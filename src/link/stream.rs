@@ -1,4 +1,4 @@
-//! Links of the stream protocols: VLESS, Trojan, VMess and Shadowsocks. They share the
+//! Links of the stream protocols: VLESS, Trojan, VMess, Shadowsocks and AnyTLS. They share the
 //! transport and security parameters.
 
 use base64::Engine;
@@ -13,9 +13,9 @@ use super::parameters::Parameters;
 use super::uri::{Uri, parse_host, parse_port, split_name};
 use super::{Link, LinkError};
 use crate::client::settings::{
-    GrpcSettings, Protocol, RealitySettings, Security, ServerSettings, ShadowsocksMethod,
-    ShadowsocksSettings, StreamServer, TlsSettings, Transport, TrojanSettings, Vision,
-    VlessSettings, VmessCipher, VmessSettings, WebSocketSettings, XhttpMode, XhttpSettings,
+    AnyTlsSettings, GrpcSettings, Protocol, RealitySettings, Security, ServerSettings,
+    ShadowsocksMethod, ShadowsocksSettings, StreamServer, TlsSettings, Transport, TrojanSettings,
+    Vision, VlessSettings, VmessCipher, VmessSettings, WebSocketSettings, XhttpMode, XhttpSettings,
 };
 use crate::named_id::id_from_text;
 use crate::reality::{BrowserChoice, PublicKeyBytes, ShortId};
@@ -98,6 +98,32 @@ pub(super) fn trojan(uri: &Uri) -> Result<Link, LinkError> {
         password: uri.user.clone(),
     });
     stream_link(uri, protocol, "tls", parameters)
+}
+
+/// `anytls://password@server:443/?sni=...&insecure=0`; the port may be missing.
+pub(super) fn anytls(uri: &Uri) -> Result<Link, LinkError> {
+    let mut parameters = Parameters::from_query(&uri.query)?;
+    if uri.user.is_empty() {
+        return Err(LinkError::Malformed("user: no password"));
+    }
+    // UDP always goes through the server.
+    parameters.ignore("udp");
+    let port = uri.port.as_deref().map_or(Ok(443), parse_port)?;
+    let protocol = Protocol::AnyTls(AnyTlsSettings {
+        password: uri.user.clone(),
+    });
+    let server = Target::new(uri.host.clone(), port);
+    let link = finish(uri.name.clone(), server, protocol, "tls", parameters)?;
+    if let ServerSettings::Stream(server) = &link.settings {
+        // The password's hash would be there for all to read.
+        if server.security == Security::None {
+            return Err(LinkError::unsupported("security", "none"));
+        }
+        if server.transport != Transport::Raw {
+            return Err(LinkError::unsupported("type", "not tcp"));
+        }
+    }
+    Ok(link)
 }
 
 /// Two forms: base64 of a JSON object, and a URI like VLESS's.
@@ -302,13 +328,14 @@ pub(super) fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// One value under several names, some of which may repeat it.
+/// One value under several names, some of which may repeat it: in other case, and hashes with colons.
 fn same(parameters: &mut Parameters, names: &[&str]) -> Result<Option<String>, LinkError> {
-    let mut value = None;
+    let plain = |value: &str| value.replace(':', "").to_ascii_lowercase();
+    let mut value: Option<String> = None;
     for name in names {
         let other = parameters.take(name);
         if let (Some(value), Some(other)) = (&value, &other)
-            && value != other
+            && plain(value) != plain(other)
         {
             return Err(LinkError::bad(name, other));
         }

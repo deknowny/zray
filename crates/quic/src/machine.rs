@@ -724,6 +724,14 @@ impl Quic {
 
 /// Streams and datagrams.
 impl Quic {
+    /// Bytes that only the two ends of this connection know (RFC 8446 §7.5). False: the
+    /// handshake is not over, or `out` is too long.
+    #[must_use]
+    pub fn export_keying_material(&self, out: &mut [u8], label: &[u8], context: &[u8]) -> bool {
+        let session = self.connection.crypto_session();
+        session.export_keying_material(out, label, context).is_ok()
+    }
+
     /// A new two-way stream; `None` until the server allows more ([`Event::Available`]).
     pub fn open_bi(&mut self) -> Option<StreamId> {
         self.connection.streams().open(Dir::Bi)

@@ -196,6 +196,12 @@ fn one_value_under_two_names() {
     .unwrap();
     assert_eq!(same.server_name, "a.example");
     assert_eq!(same.pinned_sha256, [[0xab; 32]]);
+    let colons = ["AB"; 32].join(":");
+    let written = tls(&format!(
+        "sni=a.example&peer=A.Example&pcs={hash}&pinSHA256={colons}"
+    ))
+    .unwrap();
+    assert_eq!(written, same);
     let alone = tls(&format!("peer=b.example&pinSHA256={hash}")).unwrap();
     assert_eq!(alone.server_name, "b.example");
     assert_eq!(alone.pinned_sha256, [[0xab; 32]]);
@@ -276,6 +282,45 @@ fn hysteria2_ports_and_obfuscation() {
 }
 
 #[test]
+fn anytls_links() {
+    let server = stream("anytls://p%40ss:w@example.com/?sni=front.test&insecure=0#n");
+    assert_eq!(server.server.port, 443);
+    assert_eq!(server.security.server_name(), Some("front.test"));
+    let Protocol::AnyTls(settings) = &server.protocol else {
+        panic!("anytls");
+    };
+    assert_eq!(settings.password, "p@ss:w");
+    assert!(!format!("{server:?}").contains("ss:w"));
+
+    let link = Link::parse("anytls://pw@[2001:db8::1]:8964/?insecure=1").unwrap();
+    assert!(link.unverified);
+    for (text, error) in [
+        (
+            "anytls://example.com:443",
+            LinkError::Malformed("user: no password"),
+        ),
+        (
+            "anytls://pw@example.com?what=1",
+            LinkError::UnknownParameter("what".to_owned()),
+        ),
+        (
+            "anytls://pw@example.com?security=none",
+            LinkError::unsupported("security", "none"),
+        ),
+        (
+            "anytls://pw@example.com?type=ws&path=%2F",
+            LinkError::unsupported("type", "not tcp"),
+        ),
+        (
+            "anytls://pw@example.com?type=tcp&headerType=http",
+            LinkError::unsupported("type", "not tcp"),
+        ),
+    ] {
+        assert_eq!(Link::parse(text), Err(error), "{text}");
+    }
+}
+
+#[test]
 fn tuic_link() {
     let link = Link::parse(&format!(
         "tuic://{USER}:p%3Aw@[2001:db8::1]:443?congestion_control=bbr&udp_relay_mode=quic&alpn=h3"
@@ -312,6 +357,7 @@ fn damaged_links_do_not_panic() {
         "ss://YWVzLTI1Ni1nY206cA@h:1?plugin=x#%F0%9F".to_owned(),
         "hy2://a@h:1-2,3?obfs=salamander".to_owned(),
         format!("tuic://{USER}:p@h:1?alpn=h3"),
+        "anytls://p%40@h:1/?sni=x&insecure=1#n".to_owned(),
         "vmess://eyJhZGQiOiJoIiwicG9ydCI6MX0=".to_owned(),
     ];
     let mut state = 1u32;

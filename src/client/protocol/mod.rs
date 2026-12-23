@@ -1,6 +1,7 @@
 //! Proxy protocols: each turns a target into sans-IO machines. One file per protocol.
 
 mod address;
+pub mod anytls;
 pub(super) mod late_end;
 mod sealed;
 pub mod shadowsocks;
@@ -41,5 +42,6 @@ pub fn protocol(server: &StreamServer) -> Result<Box<dyn ProxyProtocol>, DialErr
         Protocol::Trojan(settings) => trojan::protocol(settings),
         Protocol::Vmess(settings) => vmess::protocol(settings),
         Protocol::Shadowsocks(settings) => shadowsocks::protocol(settings),
+        Protocol::AnyTls(_) => Ok(anytls::protocol()),
     }
 }

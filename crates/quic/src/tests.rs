@@ -55,6 +55,25 @@ fn the_same_seed_gives_the_same_losses() {
     assert_eq!(run(), run());
 }
 
+/// That the value is the one the server has is seen only with a reference server.
+#[test]
+fn keying_material_is_there_after_the_handshake() {
+    let mut world = World::new(Setup::default());
+    let export = |world: &World, context: &[u8]| {
+        let mut out = [0; 32];
+        let is_there = world
+            .client
+            .export_keying_material(&mut out, b"label", context);
+        is_there.then_some(out)
+    };
+    assert_eq!(export(&world, b"one"), None);
+    world.connect();
+    let one = export(&world, b"one");
+    assert!(one.is_some());
+    assert_eq!(one, export(&world, b"one"));
+    assert_ne!(one, export(&world, b"two"));
+}
+
 #[test]
 fn a_hello_retry_request_is_answered() {
     let mut world = World::new(Setup {

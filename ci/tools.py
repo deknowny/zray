@@ -35,6 +35,12 @@ TOOLS = {
         "aarch64": (GH + "tuic-protocol/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-aarch64-unknown-linux-gnu",
                     "0403ba2a5f3e463f000b5db897baad9f5d077ef304e0f8d537334b6e4c324f4a", None),
     },
+    "anytls": {
+        "x86_64": (GH + "anytls/anytls-go/releases/download/v0.0.13/anytls_0.0.13_linux_amd64.zip",
+                   "7e80fc099ea54a71110d256dd60648c47c63c70a3c499eb1f6d7aaa4edb7016f", "anytls-server"),
+        "aarch64": (GH + "anytls/anytls-go/releases/download/v0.0.13/anytls_0.0.13_linux_arm64.zip",
+                    "88cb762c3c8eb56b46a2d8d6feab9c0858655192143fc164874229499246a956", "anytls-server"),
+    },
     "shoes": {
         "x86_64": (GH + "cfal/shoes/releases/download/v0.3.8/shoes-x86_64-unknown-linux-gnu.tar.gz",
                    "a964374ad1e6df2e15354ca9b239ee411560ed85b4a002e48877a00b5ce49128", "shoes"),
