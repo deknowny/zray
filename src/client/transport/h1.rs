@@ -1,6 +1,9 @@
 //! HTTP/1.1 as far as the transports need it: one request in front of a connection's bytes and
 //! one response in front of the answer (RFC 9112).
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
 use bytes::BytesMut;
 use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage};
 
@@ -84,10 +87,55 @@ pub(super) fn refused(status: u16) -> DialError {
     )
 }
 
-/// The request a browser opens a WebSocket with, in Chrome's order. It does not offer
-/// compression: what passes here is encrypted already. An empty `key`: not a real WebSocket.
-pub(super) fn upgrade(scheme: &str, host: &str, path: &str, key: &str, early: &str) -> String {
+/// Statuses that find fault with the request itself (Bad Request, Upgrade Required), not with
+/// the path or the user.
+pub(super) const BAD_REQUEST: &[u16] = &[400, 426];
+
+/// The refusal may have been an accident, or the other way may fail unseen. So it is not kept for ever.
+pub(super) const KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// Whether new connections to a server ask in the other way for a while. Shared by all of them.
+#[derive(Clone, Debug, Default)]
+pub(super) struct OtherWay(Arc<Mutex<Option<Instant>>>);
+
+impl OtherWay {
+    fn locked(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn is_taken(&self, now: Instant) -> bool {
+        self.locked().is_some_and(|until| now < until)
+    }
+
+    pub(super) fn take(&self, now: Instant) {
+        *self.locked() = Some(now + KEPT);
+    }
+
+    pub(super) fn leave(&self) {
+        *self.locked() = None;
+    }
+}
+
+/// What Chrome offers with every WebSocket.
+const COMPRESSION: &str =
+    "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n";
+
+/// The request a browser opens a WebSocket with, in Chrome's order. An empty `key`: not a real
+/// WebSocket. `is_squeezed`: it offers compression.
+pub(super) fn upgrade(
+    scheme: &str,
+    host: &str,
+    path: &str,
+    key: &str,
+    is_squeezed: bool,
+    early: &str,
+) -> String {
     let agent = browser::user_agent();
+    let version = if key.is_empty() {
+        ""
+    } else {
+        "Sec-WebSocket-Version: 13\r\n"
+    };
     let mut request = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -97,12 +145,14 @@ pub(super) fn upgrade(scheme: &str, host: &str, path: &str, key: &str, early: &s
          User-Agent: {agent}\r\n\
          Upgrade: websocket\r\n\
          Origin: {scheme}://{host}\r\n\
-         Accept-Encoding: gzip, deflate, br, zstd\r\n\
+         {version}Accept-Encoding: gzip, deflate, br, zstd\r\n\
          Accept-Language: en-US,en;q=0.9\r\n"
     );
     if !key.is_empty() {
-        request.push_str("Sec-WebSocket-Version: 13\r\n");
         request.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
+    }
+    if is_squeezed {
+        request.push_str(COMPRESSION);
     }
     if !early.is_empty() {
         request.push_str(&format!("Sec-WebSocket-Protocol: {early}\r\n"));

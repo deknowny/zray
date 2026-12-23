@@ -56,7 +56,7 @@ impl StreamOutbound {
     pub(super) fn new(server: &StreamServer, platform: &Platform) -> Result<Self, DialError> {
         Ok(Self {
             protocol: protocol(server)?,
-            transport: match plan(server)? {
+            transport: match plan(server, &platform.limits)? {
                 Plan::Direct => Transport::Direct,
                 Plan::Layer {
                     alpn,
@@ -110,9 +110,12 @@ impl StreamOutbound {
                 Ok(Box::new(stream))
             }
             Transport::Shared { alpn, shared } => {
-                let stream = self
+                let mut stream = self
                     .shared_step(opening, shared.open(&self.connector, *alpn, opening))
                     .await?;
+                if self.may_resend(layer.as_ref()) {
+                    stream = stream.replayable();
+                }
                 Ok(Box::new(
                     LayerStream::new(layer, stream)
                         .reporting(opening)
@@ -120,6 +123,11 @@ impl StreamOutbound {
                 ))
             }
         }
+    }
+
+    /// Whether a first write that got lost may go over another connection.
+    fn may_resend(&self, layer: &dyn Layer) -> bool {
+        self.limits.resend && layer.is_replayable()
     }
 
     async fn open_packets(
@@ -287,15 +295,24 @@ mod tests {
     use zray_outbound::SystemDialer;
 
     use super::*;
-    use crate::client::outbound;
+    use crate::client::{ServerSettings, outbound};
     use crate::link::Link;
 
     type Seen = Arc<Mutex<Vec<bool>>>;
-    /// By whether the request has a key, and how many came before it.
+    /// By whether the request has the header looked for, and how many came before it.
     type Answer = fn(bool, usize) -> &'static str;
 
     /// An HTTPUpgrade server, and which of the requests it saw had a key.
     async fn server(answer: Answer) -> (Arc<dyn Outbound>, Seen) {
+        server_of("type=httpupgrade&path=/u", "Sec-WebSocket-Key", answer).await
+    }
+
+    /// A server for links with this `query`, and which of the requests it saw had `header`.
+    async fn server_of(
+        query: &str,
+        header: &'static str,
+        answer: Answer,
+    ) -> (Arc<dyn Outbound>, Seen) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Seen::default();
@@ -308,18 +325,18 @@ mod tests {
                 while !head.ends_with(b"\r\n\r\n") {
                     head.push(stream.read_u8().await.unwrap());
                 }
-                let has_key = String::from_utf8(head)
+                let has_it = String::from_utf8(head)
                     .unwrap()
-                    .contains("\r\nSec-WebSocket-Key: ");
+                    .contains(&format!("\r\n{header}: "));
                 let before = requests.lock().unwrap().len();
-                requests.lock().unwrap().push(has_key);
-                let head = format!("HTTP/1.1 {}\r\n\r\n", answer(has_key, before));
+                requests.lock().unwrap().push(has_it);
+                let head = format!("HTTP/1.1 {}\r\n\r\n", answer(has_it, before));
                 stream.write_all(head.as_bytes()).await.unwrap();
                 open.push(stream);
             }
         });
         let link = Link::parse(&format!(
-            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:{port}?type=httpupgrade&path=/u"
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:{port}?{query}"
         ))
         .unwrap();
         let platform = Platform::new(Arc::new(SystemDialer));
@@ -333,6 +350,28 @@ mod tests {
     async fn open(outbound: &Arc<dyn Outbound>, handshakes: u32) -> Result<(), DialError> {
         let opening = Opening::silent(Instant::now() + Duration::from_secs(10), handshakes);
         outbound.connect_tcp(&target(), &opening).await.map(drop)
+    }
+
+    #[test]
+    fn nothing_is_sent_again_unless_the_application_says_so() {
+        let link = Link::parse(
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:1?type=grpc&serviceName=p",
+        )
+        .unwrap();
+        let ServerSettings::Stream(server) = &link.settings else {
+            panic!("not a stream server");
+        };
+        let mut platform = Platform::new(Arc::new(SystemDialer));
+        assert!(
+            !platform.limits.resend,
+            "off unless the application says otherwise"
+        );
+        for resend in [true, false] {
+            platform.limits.resend = resend;
+            let outbound = StreamOutbound::new(server, &platform).unwrap();
+            let layer = outbound.protocol.tcp(&target()).unwrap();
+            assert_eq!(outbound.may_resend(layer.as_ref()), resend);
+        }
     }
 
     #[tokio::test]
@@ -357,6 +396,35 @@ mod tests {
         assert_eq!(error.reason, Reason::HttpStatus(400));
         open(&outbound, 1).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [false, true]);
+    }
+
+    /// Early data has left with the refused request, so nothing is sent again: the application hears of it.
+    #[tokio::test]
+    async fn early_data_that_a_server_refused_is_an_error() {
+        for query in ["type=ws&path=/w", "type=ws&path=/w&ed=2048"] {
+            let (outbound, seen) =
+                server_of(query, "Sec-WebSocket-Extensions", |_, _| "400 a").await;
+            let is_early = query.contains("ed=");
+            if !is_early {
+                // Nothing of the application's was sent: asked once more, and then it fails.
+                let error = open(&outbound, 3).await.unwrap_err();
+                assert_eq!(error.reason, Reason::HttpStatus(400));
+                assert_eq!(*seen.lock().unwrap(), [true, false]);
+                continue;
+            }
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 3);
+            let mut stream = outbound.connect_tcp(&target(), &opening).await.unwrap();
+            stream.write_all(b"first").await.unwrap();
+            stream.flush().await.unwrap();
+            let refused = |error: std::io::Error| {
+                let error = DialError::from_io(Stage::Proxy, &error);
+                assert_eq!(error.reason, Reason::HttpStatus(400));
+            };
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read_u8()).await;
+            refused(read.expect("an answer in time").unwrap_err());
+            refused(stream.write_all(b"second").await.unwrap_err());
+            assert_eq!(*seen.lock().unwrap(), [true]);
+        }
     }
 
     #[tokio::test]

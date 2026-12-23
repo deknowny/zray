@@ -3,12 +3,18 @@
 //! There is no half-close in WebSocket: `Close` ends both directions, and a CDN on the way
 //! treats a half-closed connection as a closed one. So the application's end is not passed on,
 //! or the rest of the answer would be lost with it.
+//!
+//! The request offers compression, as Chrome's does, and a server may take the offer (RFC 7692).
+//! Then what comes is unpacked, and our frames are marked as compressed but hold the bytes as they
+//! are: they are encrypted already, and Chrome's frames with such bytes have the same size.
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::{BufMut, BytesMut};
 use zray_machine::{DialError, Duplex, Env, Layer, Reason, Stage};
 
+use super::deflate::{Inflater, stored};
+use super::h1::{BAD_REQUEST, OtherWay};
 use super::{Plan, browser, h1};
 use crate::client::security::Alpn;
 use crate::client::settings::{StreamServer, WebSocketSettings};
@@ -17,6 +23,9 @@ use crate::client::settings::{StreamServer, WebSocketSettings};
 const MAX_PAYLOAD: usize = 16_384 - 14;
 /// More does not fit into the headers servers accept.
 const MAX_EARLY_DATA: usize = 8192;
+
+/// The first of the flags for extensions: a message is compressed.
+const SQUEEZED: u8 = 0x40;
 
 mod opcode {
     pub const CONTINUATION: u8 = 0;
@@ -32,10 +41,11 @@ pub(super) fn plan(settings: &WebSocketSettings, server: &StreamServer) -> Resul
     h1::check("path", &settings.path)?;
     let scheme = browser::scheme(server);
     let settings = settings.clone();
+    let plainly = OtherWay::default();
     Ok(Plan::Layer {
         alpn: Alpn::Only(&["http/1.1"]),
-        repeat_on: &[],
-        new: Box::new(move || Box::new(WebSocket::new(scheme, settings.clone()))),
+        repeat_on: BAD_REQUEST,
+        new: Box::new(move || Box::new(WebSocket::new(scheme, settings.clone(), plainly.clone()))),
     })
 }
 
@@ -45,6 +55,16 @@ struct WebSocket {
     state: State,
     incoming: Incoming,
     is_closed: bool,
+    /// Taken by connections that do not offer compression, because the server could not do it.
+    plainly: OtherWay,
+    /// Decided with the request.
+    is_offered: bool,
+    /// The server took the offer.
+    inflater: Option<Inflater>,
+    /// The message that comes now is compressed.
+    is_squeezed: bool,
+    /// Some data came.
+    is_answered: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,17 +81,22 @@ enum State {
 #[derive(Clone, Copy, Debug)]
 enum Incoming {
     Header,
-    Data { left: u64 },
+    Data { left: u64, is_final: bool },
 }
 
 impl WebSocket {
-    const fn new(scheme: &'static str, settings: WebSocketSettings) -> Self {
+    const fn new(scheme: &'static str, settings: WebSocketSettings, plainly: OtherWay) -> Self {
         Self {
             scheme,
             settings,
             state: State::New,
             incoming: Incoming::Header,
             is_closed: false,
+            plainly,
+            is_offered: false,
+            inflater: None,
+            is_squeezed: false,
+            is_answered: false,
         }
     }
 
@@ -92,7 +117,8 @@ impl WebSocket {
         }
         let key = STANDARD.encode(env.bytes::<16>());
         let WebSocketSettings { host, path, .. } = &self.settings;
-        let request = h1::upgrade(self.scheme, host, path, &key, &early);
+        self.is_offered = !self.plainly.is_taken(env.now);
+        let request = h1::upgrade(self.scheme, host, path, &key, self.is_offered, &early);
         wire.up.push_slice(request.as_bytes());
         self.state = State::Waiting {
             accept: accept(&key),
@@ -106,7 +132,26 @@ impl WebSocket {
         wire: &mut Duplex,
     ) -> Result<(), DialError> {
         while app.down.room() > 0 {
-            if let Incoming::Data { left } = &mut self.incoming {
+            if let Incoming::Data { left, is_final } = &mut self.incoming {
+                let inflater = self.inflater.as_mut().filter(|_| self.is_squeezed);
+                if let Some(inflater) = inflater {
+                    if let Some(part) = inflater.pull(app.down.room())? {
+                        app.down.push_slice(part);
+                    } else if *left > 0 {
+                        let most = usize::try_from(*left).unwrap_or(usize::MAX);
+                        let Some(data) = wire.down.pop_up_to(most) else {
+                            break;
+                        };
+                        *left -= data.len() as u64;
+                        inflater.feed(data);
+                    } else if !*is_final {
+                        self.incoming = Incoming::Header;
+                    } else if !inflater.end() {
+                        self.is_squeezed = false;
+                        self.incoming = Incoming::Header;
+                    }
+                    continue;
+                }
                 if *left == 0 {
                     self.incoming = Incoming::Header;
                     continue;
@@ -122,10 +167,12 @@ impl WebSocket {
             let Some(&[first, second]) = wire.down.peek(2) else {
                 break;
             };
-            if first & 0x70 != 0 || second & 0x80 != 0 {
+            let (kind, is_final) = (first & 0x0f, first & 0x80 != 0);
+            let begins = matches!(kind, opcode::TEXT | opcode::BINARY);
+            let is_squeezed = first & 0x70 == SQUEEZED && begins && self.inflater.is_some();
+            if (first & 0x70 != 0 && !is_squeezed) || second & 0x80 != 0 {
                 return Err(protocol("a frame with flags nobody agreed on"));
             }
-            let (kind, is_final) = (first & 0x0f, first & 0x80 != 0);
             let short = u64::from(second);
             let head = match short {
                 126 => 4,
@@ -141,9 +188,17 @@ impl WebSocket {
                     .iter()
                     .fold(0, |length, byte| length << 8 | u64::from(*byte)),
             };
-            if matches!(kind, opcode::CONTINUATION | opcode::TEXT | opcode::BINARY) {
+            if begins || kind == opcode::CONTINUATION {
+                if begins && self.is_squeezed {
+                    return Err(protocol("a message inside a compressed one"));
+                }
+                self.is_squeezed |= is_squeezed;
+                self.is_answered = true;
                 wire.down.skip(head);
-                self.incoming = Incoming::Data { left: length };
+                self.incoming = Incoming::Data {
+                    left: length,
+                    is_final,
+                };
                 continue;
             }
             if !is_final || length > 125 {
@@ -155,11 +210,11 @@ impl WebSocket {
             match kind {
                 // Nobody has to answer faster than the server reads.
                 opcode::PING if wire.up.room() > 0 => {
-                    wire.up.push(frame(env, opcode::PONG, &control[head..]));
+                    wire.up.push(frame(env, opcode::PONG, &[&control[head..]]));
                 }
                 opcode::PING | opcode::PONG => {}
                 opcode::CLOSE => {
-                    wire.up.push(frame(env, opcode::CLOSE, &control[head..]));
+                    wire.up.push(frame(env, opcode::CLOSE, &[&control[head..]]));
                     wire.up.finish();
                     app.down.finish();
                     self.is_closed = true;
@@ -181,10 +236,18 @@ impl WebSocket {
         }
         Ok(())
     }
-}
 
-impl Layer for WebSocket {
-    fn advance(
+    /// Whether this may have failed only because of the offer.
+    fn may_blame_offer(&self, error: &DialError) -> bool {
+        match error.reason {
+            Reason::HttpStatus(status) => BAD_REQUEST.contains(&status),
+            Reason::Protocol => true,
+            Reason::Closed => self.state != State::Open,
+            _ => false,
+        }
+    }
+
+    fn step(
         &mut self,
         env: &mut Env<'_>,
         app: &mut Duplex,
@@ -204,6 +267,9 @@ impl Layer for WebSocket {
                     "the server did not understand the WebSocket request",
                 ));
             }
+            if self.is_offered && takes_offer(&head)? {
+                self.inflater = Some(Inflater::new());
+            }
             self.state = State::Open;
         }
         if self.state != State::Open {
@@ -213,6 +279,10 @@ impl Layer for WebSocket {
             self.read(env, app, wire)?;
         }
         if self.is_closed || app.down.is_ended() {
+            if self.inflater.is_some() && !self.is_answered {
+                // It took the offer and hung up on our first frames.
+                self.plainly.take(env.now);
+            }
             app.up.skip(app.up.len());
             wire.down.skip(wire.down.len());
             wire.up.finish();
@@ -222,9 +292,37 @@ impl Layer for WebSocket {
             let Some(data) = app.up.pop_up_to(MAX_PAYLOAD) else {
                 break;
             };
-            wire.up.push(frame(env, opcode::BINARY, &data));
+            wire.up.push(if self.inflater.is_some() {
+                // `MAX_PAYLOAD` is less than a block can hold.
+                let (before, after) = stored(data.len() as u16);
+                frame(env, SQUEEZED | opcode::BINARY, &[&before, &data, &after])
+            } else {
+                frame(env, opcode::BINARY, &[&data])
+            });
         }
         Ok(())
+    }
+}
+
+impl Layer for WebSocket {
+    fn advance(
+        &mut self,
+        env: &mut Env<'_>,
+        app: &mut Duplex,
+        wire: &mut Duplex,
+    ) -> Result<(), DialError> {
+        let result = self.step(env, app, wire);
+        if let Err(error) = &result {
+            if self.is_offered {
+                if self.may_blame_offer(error) {
+                    self.plainly.take(env.now);
+                }
+            } else if self.state != State::Open {
+                // It was not the offer.
+                self.plainly.leave();
+            }
+        }
+        result
     }
 
     fn is_open(&self) -> bool {
@@ -239,12 +337,50 @@ fn accept(key: &str) -> String {
     STANDARD.encode(rock::sha1::digest(text.as_bytes()))
 }
 
+/// Whether the server compresses, by its answer to our offer (RFC 7692, section 7.1).
+fn takes_offer(head: &h1::Head) -> Result<bool, DialError> {
+    let mut answers = head
+        .fields
+        .iter()
+        .filter(|(name, _)| name == "sec-websocket-extensions");
+    let Some((_, answer)) = answers.next() else {
+        return Ok(false);
+    };
+    let refuse = || protocol("the server agreed to something we did not offer");
+    let mut parts = answer.split(';').map(str::trim);
+    let name = parts.next().unwrap_or_default();
+    if answers.next().is_some() || !name.eq_ignore_ascii_case("permessage-deflate") {
+        return Err(refuse());
+    }
+    let mut seen = Vec::new();
+    for part in parts {
+        let (name, value) = part
+            .split_once('=')
+            .map_or((part, None), |(name, value)| (name.trim(), Some(value)));
+        let name = name.to_ascii_lowercase();
+        let is_good = match name.as_str() {
+            "server_no_context_takeover" | "client_no_context_takeover" => value.is_none(),
+            // Whatever the size: ours is the largest, and what we send refers to nothing before it.
+            "server_max_window_bits" | "client_max_window_bits" => value
+                .and_then(|value| value.trim().trim_matches('"').parse().ok())
+                .is_some_and(|bits: u8| (8..=15).contains(&bits)),
+            _ => false,
+        };
+        if !is_good || seen.contains(&name) {
+            return Err(refuse());
+        }
+        seen.push(name);
+    }
+    Ok(true)
+}
+
 /// One whole frame, masked as a client's must be.
-fn frame(env: &mut Env<'_>, kind: u8, payload: &[u8]) -> BytesMut {
+fn frame(env: &mut Env<'_>, kind: u8, payload: &[&[u8]]) -> BytesMut {
     let mask: [u8; 4] = env.bytes();
-    let mut out = BytesMut::with_capacity(payload.len() + 14);
+    let size = payload.iter().map(|part| part.len()).sum();
+    let mut out = BytesMut::with_capacity(size + 14);
     out.put_u8(0x80 | kind);
-    match payload.len() {
+    match size {
         length @ 0..=125 => out.put_u8(0x80 | length as u8),
         length @ 126..=0xffff => {
             out.put_u8(0x80 | 126);
@@ -257,7 +393,9 @@ fn frame(env: &mut Env<'_>, kind: u8, payload: &[u8]) -> BytesMut {
     }
     out.put_slice(&mask);
     let start = out.len();
-    out.put_slice(payload);
+    for part in payload {
+        out.put_slice(part);
+    }
     for block in out[start..].chunks_mut(4) {
         for (byte, key) in block.iter_mut().zip(mask) {
             *byte ^= key;
@@ -281,6 +419,7 @@ mod tests {
     use zray_machine::SeededRandom;
     use zray_simnet::hostile::{End, play};
 
+    use super::super::deflate::tests::Deflater;
     use super::*;
 
     fn layer(early_data: usize) -> WebSocket {
@@ -289,7 +428,7 @@ mod tests {
             path: "/p".to_owned(),
             early_data,
         };
-        WebSocket::new("https", settings)
+        WebSocket::new("https", settings, OtherWay::default())
     }
 
     fn step(layer: &mut WebSocket, app: &mut Duplex, wire: &mut Duplex) -> Result<(), DialError> {
@@ -328,6 +467,11 @@ mod tests {
 
     /// The seeded key is always the same, so an answer recorded once fits every run.
     fn answer(frames: &[u8]) -> Vec<u8> {
+        answer_with("", frames)
+    }
+
+    /// `more`: header lines.
+    fn answer_with(more: &str, frames: &[u8]) -> Vec<u8> {
         let key = STANDARD.encode(
             Env {
                 now: Instant::now(),
@@ -337,7 +481,7 @@ mod tests {
             .bytes::<16>(),
         );
         let mut out = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {}\r\n{more}\r\n",
             accept(&key)
         )
         .into_bytes();
@@ -386,6 +530,228 @@ mod tests {
             wire.down.push_slice(answer);
             let error = step(&mut layer, &mut app, &mut wire).unwrap_err();
             assert_eq!((error.stage, error.reason), (Stage::Transport, reason));
+        }
+    }
+
+    const AGREED: &str = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+
+    /// A server's frame: `first` is its first byte.
+    fn served(first: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![first, 127];
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// The mask taken off, and the header.
+    fn payload(frame: &[u8]) -> Vec<u8> {
+        let head = if frame[1] & 0x7f == 126 { 4 } else { 2 };
+        let (mask, body) = frame[head..].split_at(4);
+        let body = body.iter().zip(mask.iter().cycle());
+        body.map(|(byte, key)| byte ^ key).collect()
+    }
+
+    /// The order of Chrome 159.0.8154.112 on Linux, seen with a local listener.
+    #[test]
+    fn the_request_offers_compression() {
+        let mut layer = layer(5);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(b"first");
+        step(&mut layer, &mut app, &mut wire).unwrap();
+        let request = String::from_utf8(wire.up.pop().unwrap().to_vec()).unwrap();
+        let names: Vec<_> = request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Host",
+                "Connection",
+                "Pragma",
+                "Cache-Control",
+                "User-Agent",
+                "Upgrade",
+                "Origin",
+                "Sec-WebSocket-Version",
+                "Accept-Encoding",
+                "Accept-Language",
+                "Sec-WebSocket-Key",
+                "Sec-WebSocket-Extensions",
+                "Sec-WebSocket-Protocol"
+            ]
+        );
+        assert!(request.contains(
+            "\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+        ));
+    }
+
+    #[test]
+    fn compressed_messages_there_and_back() {
+        let text = b"what passes here is mostly encrypted, ".repeat(3_000);
+        let mut deflater = Deflater::new();
+        let (first, second) = (deflater.message(&text), deflater.message(b"the end"));
+        let (left, right) = first.split_at(100);
+        let mut frames = served(0x42, left);
+        frames.extend_from_slice(b"\x89\x02hi");
+        frames.extend(served(0x00, right));
+        frames.extend(served(0x80, b""));
+        // The server need not compress everything.
+        frames.extend_from_slice(b"\x82\x05plain");
+        frames.extend(served(0xc2, &second));
+
+        let mut layer = layer(0);
+        // Little room for the application, so every message waits half way.
+        let (mut app, mut wire) = (Duplex::new(5_000), Duplex::default());
+        step(&mut layer, &mut app, &mut wire).unwrap();
+        wire.up.pop();
+        wire.down.push_slice(&answer_with(AGREED, &frames));
+        app.up.push_slice(&text[..3_000]);
+        let mut got = Vec::new();
+        loop {
+            step(&mut layer, &mut app, &mut wire).unwrap();
+            assert!(app.down.len() <= 5_000);
+            let Some(part) = app.down.pop() else {
+                break;
+            };
+            got.extend_from_slice(&part);
+        }
+        assert!(got == [&text[..], b"plainthe end"].concat());
+
+        let sent: Vec<_> = std::iter::from_fn(|| wire.up.pop()).collect();
+        let pong = sent.iter().find(|frame| frame[0] == 0x8a).unwrap();
+        assert_eq!(payload(pong), b"hi");
+        let data = sent.iter().find(|frame| frame[0] == 0xc2).unwrap();
+        // As much as Chrome makes of bytes that cannot be compressed.
+        assert_eq!(data.len(), 3_006 + 8);
+        let mut inflater = Inflater::new();
+        inflater.feed(BytesMut::from(&payload(data)[..]));
+        assert_eq!(inflater.pull(9_000).unwrap(), Some(&text[..3_000]));
+        assert!(inflater.pull(9_000).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_full_frame_is_one_record() {
+        let mut layer = layer(0);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        layer.state = State::Open;
+        layer.inflater = Some(Inflater::new());
+        app.up.push_slice(&[1; MAX_PAYLOAD + 1]);
+        step(&mut layer, &mut app, &mut wire).unwrap();
+        assert_eq!(wire.up.pop().unwrap().len(), 16_384);
+        assert_eq!(wire.up.pop().unwrap().len(), 1 + 6 + 6);
+    }
+
+    #[test]
+    fn only_what_was_offered_may_be_agreed() {
+        for (extensions, is_good) in [
+            ("permessage-deflate", true),
+            (
+                "Permessage-Deflate; server_no_context_takeover ;client_no_context_takeover; \
+                 server_max_window_bits=10; client_max_window_bits=\"15\"",
+                true,
+            ),
+            ("permessage-deflate; client_max_window_bits", false),
+            ("permessage-deflate; server_max_window_bits=7", false),
+            ("permessage-deflate; server_max_window_bits=16", false),
+            ("permessage-deflate; server_no_context_takeover=1", false),
+            (
+                "permessage-deflate; server_no_context_takeover; server_no_context_takeover",
+                false,
+            ),
+            ("permessage-deflate; more", false),
+            ("permessage-deflate, permessage-deflate", false),
+            (
+                "permessage-deflate\r\nSec-WebSocket-Extensions: permessage-deflate",
+                false,
+            ),
+            ("x-webkit-deflate-frame", false),
+        ] {
+            let mut layer = layer(0);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            step(&mut layer, &mut app, &mut wire).unwrap();
+            let line = format!("Sec-WebSocket-Extensions: {extensions}\r\n");
+            wire.down.push_slice(&answer_with(&line, b""));
+            let result = step(&mut layer, &mut app, &mut wire);
+            assert_eq!(result.is_ok(), is_good, "{extensions}");
+            assert_eq!(layer.inflater.is_some(), is_good, "{extensions}");
+        }
+    }
+
+    /// One connection that gets this answer and then its end: whether it offered compression.
+    fn connect(plainly: &OtherWay, answer: &[u8]) -> (bool, Result<(), DialError>) {
+        let mut layer = layer(0);
+        layer.plainly = plainly.clone();
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        step(&mut layer, &mut app, &mut wire).unwrap();
+        let request = String::from_utf8(wire.up.pop().unwrap().to_vec()).unwrap();
+        wire.down.push_slice(answer);
+        wire.down.finish();
+        let result = step(&mut layer, &mut app, &mut wire);
+        (request.contains("permessage-deflate"), result)
+    }
+
+    #[test]
+    fn a_server_that_cannot_compress_is_not_asked_again() {
+        let bad = served(0xc2, &[0xff; 9]);
+        for answer in [
+            b"HTTP/1.1 400 a\r\n\r\n".to_vec(),
+            b"HTTP/1.1 426 a\r\n\r\n".to_vec(),
+            // It hangs up instead of answering, or on the first frame.
+            Vec::new(),
+            answer_with(AGREED, b""),
+            answer_with(AGREED, b"\x88\x02\x03\xea"),
+            // It agrees to nonsense, sends nonsense, or compresses without a word.
+            answer_with("Sec-WebSocket-Extensions: foo\r\n", b""),
+            answer_with(AGREED, &bad),
+            answer_with("", &bad),
+        ] {
+            let plainly = OtherWay::default();
+            assert!(connect(&plainly, &answer).0);
+            let good = answer_with("", b"\x82\x02ok");
+            for _ in 0..2 {
+                let (is_offered, result) = connect(&plainly, &good);
+                assert!(!is_offered && result.is_ok());
+            }
+            // Without the offer it fails as well: so that was not it.
+            assert!(!connect(&plainly, b"HTTP/1.1 400 a\r\n\r\n").0);
+            assert!(connect(&plainly, &good).0);
+        }
+    }
+
+    #[test]
+    fn other_failures_do_not_end_the_offer() {
+        for answer in [
+            b"HTTP/1.1 404 a\r\n\r\n".to_vec(),
+            answer_with("", b""),
+            answer_with(AGREED, b"\x82\x02ok"),
+            answer_with(AGREED, b"\x82\x02ok\x82\x05cut"),
+        ] {
+            let plainly = OtherWay::default();
+            assert!(connect(&plainly, &answer).0);
+            assert!(connect(&plainly, &answer).0);
+        }
+    }
+
+    #[test]
+    fn whatever_comes_compressed_ends() {
+        let mut deflater = Deflater::new();
+        let text: Vec<u8> = (0..300_u32).flat_map(|n| (n * n).to_le_bytes()).collect();
+        let mut frames = served(0xc2, &deflater.message(&text));
+        let second = deflater.message(&text[..700]);
+        let (left, right) = second.split_at(second.len() / 2);
+        frames.extend(served(0x42, left));
+        frames.extend_from_slice(b"\x89\x01!");
+        frames.extend(served(0x80, right));
+        let open = || {
+            let mut layer = layer(0);
+            layer.state = State::Open;
+            layer.inflater = Some(Inflater::new());
+            layer
+        };
+        for seed in 0..5_000 {
+            play(seed, &mut open(), b"x", &frames);
         }
     }
 

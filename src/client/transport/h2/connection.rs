@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, BytesMut};
 use zray_machine::{DialError, Duplex, Pipe, Reason, Stage};
 
+use super::super::carrier::{Health, Pulse};
 use super::hpack::{Decoder, Encoder, Field};
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -41,8 +42,16 @@ const MAX_REPLIES: usize = 256 * 1024;
 
 /// A connection silent for this long is asked whether it is alive before a new request.
 const QUIET_AFTER: Duration = Duration::from_secs(1);
-/// How long the answer to any question may take. Then the connection is dead.
+/// The same while the server has not confirmed all we sent: an upload that fell silent asks nothing by
+/// itself, and nobody else may come who would. Chrome asks after the same time, but only when it sends.
+const UNCONFIRMED_FOR: Duration = Duration::from_secs(10);
+/// What is on its way on a slow network keeps an answer back by no more than this.
+const MOST_QUEUE: Duration = Duration::from_secs(45);
+/// How long the answer to any question may take. Then the connection is dead, unless
+/// [`Connection::silence`] says otherwise.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
+/// More silence than this is not waited for, whatever the application says.
+const MOST_SILENCE: Duration = Duration::from_secs(24 * 3600);
 /// Silence after a question that makes the connection doubtful: three round trips, but not
 /// less than the first, nor more than the second while a round trip is unknown or short.
 const LEAST_PATIENCE: Duration = Duration::from_millis(300);
@@ -55,9 +64,26 @@ const REPLACEMENT_PATIENCE: Duration = Duration::from_millis(4_500);
 /// Without an answer for one and a half round trips, but not less than this, another connection
 /// is opened to be there in case the answer never comes.
 const LEAST_SPARE_DELAY: Duration = Duration::from_millis(50);
+/// The server's window holds uploads back if, whenever it is used up, the server takes this share of
+/// it (percent) in little more than the shortest round trip (percent of that). When the line is the
+/// limit it takes longer: what is on its way waits in a queue.
+const TAKEN_SHARE: i64 = 95;
+const TAKEN_WITHIN: u32 = 115;
+/// Margin over the usual round trip before a lost request is given up for lost.
+const LEAST_MARGIN: Duration = Duration::from_millis(10);
+/// So much more before a request is sent again: TCP repeats a single lost packet by itself.
+const LOSS_MARGIN: Duration = Duration::from_millis(150);
+/// Uploads this small in front of a question do not delay its answer.
+const FEW: u64 = 2_048;
+/// Fewer do not show how fast the network is, only that it is not slower than this.
+const ENOUGH: u64 = 8_192;
+/// Bytes a second, until an answer has told more. Faster networks show it at once.
+const SLOW_RATE: u64 = 12_000;
 /// `PING`s that go along with requests until the server sends headers or data. gRPC servers
 /// hang up on a client that asks for the third time without any.
 const MAX_ASKS: u32 = 2;
+/// So many more while a request waits for its target, unless the server is one of those.
+const MORE_ASKS: u32 = 3;
 
 mod kind {
     pub const DATA: u8 = 0;
@@ -170,18 +196,65 @@ struct Question {
     must_wait: bool,
     /// Another connection was opened because the answer is late.
     has_spare: bool,
+    /// Body bytes sent before it on this connection.
+    behind: u64,
 }
 
-/// What [`Connection::check`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Health {
-    Good,
-    /// Asked; the answer or its absence comes soon.
-    Asked,
-    /// Asked, and the answer should have been here.
-    Late,
-    /// Silent for too long. It may come back.
-    Doubtful,
+/// Body bytes on their way up, as far as the server's answers tell.
+#[derive(Debug, Default)]
+struct Uploads {
+    sent: u64,
+    /// The server has these: it answered a `PING` behind them, or gave their window back.
+    arrived: u64,
+    /// The window it gave back so far.
+    returned: u64,
+    /// Since when something is on its way, and how many bytes had arrived then.
+    since: Option<(Instant, u64)>,
+    /// Bytes a second, at least.
+    rate: Option<u64>,
+}
+
+impl Uploads {
+    fn send(&mut self, now: Instant, bytes: u64) {
+        self.since.get_or_insert((now, self.arrived));
+        self.sent += bytes;
+    }
+
+    fn arrive(&mut self, now: Instant, count: u64) {
+        let count = count.min(self.sent);
+        let Some((at, before)) = self.since.filter(|_| count > self.arrived) else {
+            return;
+        };
+        self.arrived = count;
+        let bytes = count - before;
+        let time = now.saturating_duration_since(at).as_millis().max(1) as u64;
+        let rate = bytes * 1_000 / time;
+        self.rate = Some(if bytes < ENOUGH {
+            rate.max(self.rate.unwrap_or(SLOW_RATE))
+        } else {
+            rate.max(1)
+        });
+        if count == self.sent {
+            self.since = None;
+        }
+    }
+
+    /// How long they may keep the answer to a question back that was sent after `behind` bytes.
+    fn queue(&self, behind: u64) -> Duration {
+        let bytes = behind.saturating_sub(self.arrived).saturating_sub(FEW);
+        Duration::from_millis(bytes * 1_000 / self.rate.unwrap_or(SLOW_RATE))
+    }
+}
+
+/// What other connections to the server heard while this one owed an answer.
+#[derive(Debug)]
+struct Elsewhere {
+    last: Instant,
+    /// TCP repeats what was lost less and less often. After a pause of the whole network it may
+    /// take as long again until this connection has its turn.
+    wait_until: Instant,
+    /// They heard something when the answer should have been here.
+    is_proof: bool,
 }
 
 /// The connection. Its bytes travel through the link's [`Duplex`], given to every call.
@@ -214,13 +287,33 @@ pub(crate) struct Connection {
     /// When our settings went out, until the server confirms them.
     hello_at: Option<Instant>,
     round_trip: Option<Duration>,
+    /// The shortest one so far, most likely without queues.
+    least_trip: Option<Duration>,
+    /// The most the server ever let us send ahead.
+    top_window: i64,
+    /// Since the window was used up: when that was and how much the server took.
+    full: Option<(Instant, i64)>,
+    /// The window was what held uploads back, and nobody was told yet.
+    was_limited: bool,
+    /// The usual round trip and how much it varies, as RFC 6298 smooths them for TCP.
+    usual_trip: Option<(Duration, Duration)>,
+    /// A request got no sign of life here. Until there is one, new requests go elsewhere.
+    is_shunned: bool,
+    uploads: Uploads,
     /// The network under it changed: doubtful until it answers a new `PING`.
     is_suspect: bool,
     /// Opened because another one fell silent, and that one is still in doubt. When both are
     /// silent the network is rather slow than dead: this one gets the longest patience.
     pub(super) is_replacement: bool,
+    /// The server may hang up on a client with too many `PING`s.
+    pub(super) counts_pings: bool,
     /// Send a `PING` at the next occasion.
     must_ask: bool,
+    elsewhere: Option<Elsewhere>,
+    /// See [`crate::client::Limits::silence`].
+    pub(super) silence: Duration,
+    /// The last [`Connection::receive`] found something new.
+    has_news: bool,
     /// The time of the last [`Connection::receive`].
     now: Instant,
     keep_alive: Option<Duration>,
@@ -259,6 +352,7 @@ impl Connection {
                 deadline: Some(now + PING_TIMEOUT),
                 must_wait: false,
                 has_spare: false,
+                behind: 0,
             }),
             is_unheard: true,
             unsent: 0,
@@ -267,9 +361,20 @@ impl Connection {
             asked_at: None,
             hello_at: Some(now),
             round_trip: None,
+            least_trip: None,
+            top_window: INITIAL_WINDOW,
+            full: None,
+            was_limited: false,
+            usual_trip: None,
+            is_shunned: false,
+            uploads: Uploads::default(),
             is_suspect: false,
             is_replacement: false,
+            counts_pings: true,
             must_ask: false,
+            elsewhere: None,
+            silence: PING_TIMEOUT,
+            has_news: false,
             now,
             keep_alive,
         }
@@ -334,7 +439,72 @@ impl Connection {
 
     /// Silent for longer than an answer takes.
     pub(crate) fn is_doubtful(&self) -> bool {
-        self.is_suspect || self.doubt_at().is_some_and(|at| self.now >= at)
+        self.is_suspect || self.is_shunned || self.doubt_at().is_some_and(|at| self.now >= at)
+    }
+
+    /// Whether the connection shows a sign of life after the request sent at `since`: any answer
+    /// counts, the one to a `PING` too. A slow target is not a silent server.
+    pub(crate) fn pulse(&mut self, since: Instant, wire: &mut Duplex) -> Pulse {
+        if self.question.is_none() {
+            let most = if self.counts_pings {
+                MAX_ASKS
+            } else {
+                MAX_ASKS + MORE_ASKS
+            };
+            if self.asked_at.is_some_and(|at| at >= since) || self.asks >= most {
+                return Pulse::Alive;
+            }
+            self.send_ping(false, wire);
+        }
+        let Some(question) = &self.question else {
+            return Pulse::Alive;
+        };
+        let (usual, varies) = self.usual_trip.unwrap_or((LEAST_PATIENCE, Duration::ZERO));
+        let delay = if wire.up.is_empty() {
+            (usual + (varies * 4).max(LEAST_MARGIN)).max(LEAST_SPARE_DELAY)
+        } else {
+            // The system is full. It takes more in large steps, with pauses on a slow network.
+            self.patience()
+        };
+        // The first round trip may hold a server that has just started: nobody waits longer than
+        // a living connection was ever silent.
+        let queue = self.uploads.queue(question.behind);
+        if queue > REPLACEMENT_PATIENCE {
+            // The line is slow, not dead. One more connection would only take its share of it.
+            return Pulse::Alive;
+        }
+        let delay = (delay + LOSS_MARGIN).min(REPLACEMENT_PATIENCE) + queue;
+        let at = question.sent.max(self.last_heard).max(since) + delay;
+        if self.now >= at {
+            Pulse::Silent
+        } else {
+            Pulse::Unknown(at.max(self.now + LEAST_MARGIN))
+        }
+    }
+
+    pub(crate) const fn now(&self) -> Instant {
+        self.now
+    }
+
+    /// Sends new requests elsewhere until something comes.
+    pub(crate) const fn shun(&mut self) {
+        self.is_shunned = true;
+    }
+
+    /// An answer to what went out at `sent`.
+    fn measured(&mut self, sent: Instant) {
+        let trip = self.now.saturating_duration_since(sent);
+        // Queues come and go: what was slow once is trusted to be fast slowly.
+        let before = self.round_trip.unwrap_or_default();
+        self.round_trip = Some(trip.max(before * 7 / 8));
+        self.least_trip = Some(self.least_trip.map_or(trip, |one| one.min(trip)));
+        self.usual_trip = Some(match self.usual_trip {
+            None => (trip, trip / 2),
+            Some((usual, varies)) => (
+                (usual * 7 + trip) / 8,
+                (varies * 3 + usual.abs_diff(trip)) / 4,
+            ),
+        });
     }
 
     /// The server has not said a word yet.
@@ -372,6 +542,18 @@ impl Connection {
         Some(question.sent.max(self.last_heard) + self.patience())
     }
 
+    /// When a `PING` sent now is given up if no other connection hears anything. Moved to
+    /// another network, a connection seldom comes back. `behind`: see [`Question::behind`].
+    fn last_chance(&self, behind: u64) -> Instant {
+        let least = self.now + PING_TIMEOUT;
+        if self.is_suspect {
+            least
+        } else {
+            let queue = self.uploads.queue(behind).min(MOST_QUEUE);
+            least.max(self.last_heard + self.silence.min(MOST_SILENCE)) + queue
+        }
+    }
+
     fn send_ping(&mut self, must_wait: bool, wire: &mut Duplex) {
         self.pings += 1;
         self.asks = self.asks.saturating_add(1);
@@ -380,9 +562,10 @@ impl Connection {
         self.question = Some(Question {
             ping: Some(self.pings),
             sent: self.now,
-            deadline: Some(self.now + PING_TIMEOUT),
+            deadline: Some(self.last_chance(self.uploads.sent)),
             must_wait,
             has_spare: false,
+            behind: self.uploads.sent,
         });
     }
 
@@ -437,6 +620,7 @@ impl Connection {
                 deadline: None,
                 must_wait: false,
                 has_spare: false,
+                behind: self.uploads.sent,
             });
         }
         id
@@ -464,14 +648,57 @@ impl Connection {
         if one.is_sent || one.broken.is_some() {
             return;
         }
+        self.uploads.send(self.now, data.len() as u64);
         one.window -= data.len() as i64;
         self.window -= data.len() as i64;
+        if self.window <= 0 {
+            self.full.get_or_insert((self.now, 0));
+        }
         one.is_sent = is_last;
         let flags = if is_last { flag::END_STREAM } else { 0 };
         push_frame(wire, kind::DATA, flags, id, data);
         if self.is_quiet() {
             self.ask_along(wire);
         }
+    }
+
+    /// The server lets `more` go on the way.
+    fn taken(&mut self, more: i64) {
+        if self.window > self.top_window {
+            // Not what it took: the window itself has grown.
+            self.top_window = self.window;
+            self.full = None;
+            return;
+        }
+        self.uploads.returned += more as u64;
+        self.uploads.arrive(self.now, self.uploads.returned);
+        let Some((since, taken)) = &mut self.full else {
+            return;
+        };
+        *taken += more;
+        if *taken * 100 >= self.top_window * TAKEN_SHARE {
+            let time = self.now.saturating_duration_since(*since);
+            let trip = self.least_trip.unwrap_or_default();
+            self.was_limited |= time * 100 <= trip * TAKEN_WITHIN;
+            self.full = None;
+        }
+    }
+
+    /// Whether the server's window, not the line, held several uploads back. Says so once.
+    pub(crate) fn take_limited(&mut self) -> bool {
+        let is_unsent = |one: &&Exchange| !one.is_sent && one.broken.is_none();
+        std::mem::take(&mut self.was_limited)
+            && self.exchanges.values().filter(is_unsent).nth(1).is_some()
+    }
+
+    /// Silent for too long, and not because we know that the network changed.
+    pub(crate) fn is_silent(&self) -> bool {
+        !self.is_suspect && self.is_doubtful()
+    }
+
+    /// The network under it changed, and it has not answered since.
+    pub(crate) const fn is_suspect(&self) -> bool {
+        self.is_suspect
     }
 
     /// Whether the request can take no more body: all sent, or the server does not want it.
@@ -507,8 +734,10 @@ impl Connection {
         self.now = now;
         // A connection may freeze in the middle of a frame: what already lay here is no news.
         let is_news = wire.down.len() > self.unread;
+        self.has_news = is_news;
         if is_news {
             self.is_unheard = false;
+            self.is_shunned = false;
             if self.question.as_ref().is_some_and(|one| one.ping.is_none()) {
                 self.question = None;
             }
@@ -518,13 +747,22 @@ impl Connection {
         let is_draining = !wire.up.is_empty() && wire.up.len() < self.unsent;
         if is_news || is_draining {
             self.last_heard = now;
+            self.elsewhere = None;
+            let behind = self.question.as_ref().map_or(0, |one| one.behind);
+            let last_chance = self.last_chance(behind);
             // The answer, too, may stand behind a lot of data on a slow network.
             if let Some(Question {
                 deadline: Some(deadline),
+                ping,
                 ..
             }) = &mut self.question
             {
-                *deadline = (*deadline).max(now + PING_TIMEOUT);
+                let end = if ping.is_some() {
+                    last_chance
+                } else {
+                    now + PING_TIMEOUT
+                };
+                *deadline = (*deadline).max(end);
             }
         }
         while self.receive_one(wire)? {}
@@ -541,7 +779,7 @@ impl Connection {
             self.send_ping(true, wire);
         }
         if let Some(question) = &self.question
-            && let Some(deadline) = question.deadline
+            && let Some(deadline) = self.deadline()
         {
             if now >= deadline {
                 let detail = if question.ping.is_some() {
@@ -553,8 +791,67 @@ impl Connection {
             }
         } else if self.keep_alive_at().is_some_and(|at| now >= at) {
             self.send_ping(false, wire);
+        } else if self.unconfirmed_at().is_some_and(|at| now >= at) {
+            if self.may_ask() {
+                self.send_ping(false, wire);
+            } else if !wire.up.is_empty() {
+                // No `PING` is left, but what waits here does not move, and that is a question too.
+                let behind = self.uploads.sent;
+                self.question = Some(Question {
+                    ping: None,
+                    sent: now,
+                    deadline: Some(self.last_chance(behind)),
+                    must_wait: false,
+                    has_spare: false,
+                    behind,
+                });
+            }
         }
         Ok(())
+    }
+
+    /// Whether the last [`Connection::receive`] found something new from the server. The next
+    /// one may be at the same moment, and then it is old.
+    pub(super) const fn has_news(&self) -> bool {
+        self.has_news
+    }
+
+    /// Another connection to the server has heard something.
+    pub(super) fn heard_elsewhere(&mut self) {
+        let Some(question) = self.question.as_ref().filter(|one| one.ping.is_some()) else {
+            return;
+        };
+        let since = question.sent.max(self.last_heard);
+        let is_proof = self.is_doubtful();
+        let now = self.now;
+        let seen = self.elsewhere.get_or_insert(Elsewhere {
+            last: since,
+            wait_until: since,
+            is_proof: false,
+        });
+        let pause = now.saturating_duration_since(seen.last);
+        // Later pauses are only the application's.
+        if pause >= QUIET_AFTER && !seen.is_proof {
+            seen.wait_until = seen.wait_until.max(now + pause);
+        }
+        seen.last = now;
+        seen.is_proof |= is_proof;
+    }
+
+    /// When the connection is given up unless the server is heard.
+    fn deadline(&self) -> Option<Instant> {
+        let question = self.question.as_ref()?;
+        let deadline = question.deadline?;
+        let seen = self.elsewhere.as_ref().filter(|one| one.is_proof);
+        let dead_at = seen.map(|one| {
+            let since = question.sent.max(self.last_heard);
+            one.wait_until.max(since + PING_TIMEOUT)
+        });
+        Some(match dead_at {
+            Some(at) if self.is_suspect => at.min(deadline),
+            Some(at) => at,
+            None => deadline,
+        })
     }
 
     fn keep_alive_at(&self) -> Option<Instant> {
@@ -565,9 +862,24 @@ impl Connection {
             .map(|period| self.last_heard + period)
     }
 
+    /// When an upload has waited long enough for a word of the server. A target that reads slowly
+    /// keeps the server silent as well, so this asks and proves nothing.
+    fn unconfirmed_at(&self) -> Option<Instant> {
+        let is_used = self.exchanges.values().any(|one| !one.is_over());
+        let is_unconfirmed = self.uploads.sent > self.uploads.arrived;
+        (is_used && is_unconfirmed && self.question.is_none())
+            .then(|| self.last_heard + UNCONFIRMED_FOR)
+    }
+
+    /// Whether one more `PING` does no harm.
+    const fn may_ask(&self) -> bool {
+        self.asks < MAX_ASKS
+    }
+
     pub(crate) fn wake_at(&self) -> Option<Instant> {
-        let deadline = self.question.as_ref().and_then(|one| one.deadline);
-        let steps = [self.spare_at(), self.doubt_at()].into_iter().flatten();
+        let deadline = self.deadline();
+        let steps = [self.spare_at(), self.doubt_at(), self.unconfirmed_at()];
+        let steps = steps.into_iter().flatten();
         let end = deadline.or_else(|| self.keep_alive_at());
         steps.filter(|at| *at > self.now).chain(end).min()
     }
@@ -750,10 +1062,9 @@ impl Connection {
                     if let Some(question) = &self.question
                         && number.is_some_and(|number| payload == number.to_be_bytes())
                     {
-                        let trip = self.now.saturating_duration_since(question.sent);
-                        // Queues come and go: what was slow once is trusted to be fast slowly.
-                        let before = self.round_trip.unwrap_or_default();
-                        self.round_trip = Some(trip.max(before * 7 / 8));
+                        let (sent, behind) = (question.sent, question.behind);
+                        self.measured(sent);
+                        self.uploads.arrive(self.now, behind);
                         self.question = None;
                         self.is_suspect = false;
                     }
@@ -785,6 +1096,7 @@ impl Connection {
                     if self.window > MAX_WINDOW {
                         return Err(protocol("a window without measure"));
                     }
+                    self.taken(more);
                 } else {
                     self.known(id)?;
                     if let Some(one) = self.exchanges.get_mut(&id) {
@@ -813,7 +1125,7 @@ impl Connection {
         }
         if flags & flag::ACK != 0 {
             if let Some(sent) = self.hello_at.take() {
-                self.round_trip = Some(self.now.saturating_duration_since(sent));
+                self.measured(sent);
             }
             return Ok(());
         }
@@ -1125,6 +1437,111 @@ mod tests {
     }
 
     #[test]
+    fn news_is_news_once() {
+        let (mut connection, mut wire, now) = heard();
+        come(&mut wire, kind::PING, 0, 0, &[1; 8]);
+        connection.receive(now, &mut wire).unwrap();
+        assert!(connection.has_news());
+        connection.receive(now, &mut wire).unwrap();
+        assert!(!connection.has_news());
+        // The head of a frame is news, and what lies here from then on is not.
+        wire.down.push_slice(&[0, 0, 8, kind::PING, 0]);
+        connection.receive(now, &mut wire).unwrap();
+        assert!(connection.has_news());
+        connection.receive(now, &mut wire).unwrap();
+        assert!(!connection.has_news());
+    }
+
+    /// Asked, and other connections hear something after so many seconds each. When this one is
+    /// given up, in seconds.
+    fn given_up_after(silence: Duration, news: &[u64]) -> u64 {
+        let (mut connection, mut wire, now) = heard();
+        connection.silence = silence;
+        let asked = now + QUIET_AFTER;
+        connection.receive(asked, &mut wire).unwrap();
+        assert_eq!(connection.check(&mut wire), Health::Asked);
+        for second in 1..200 {
+            let time = asked + Duration::from_secs(second);
+            if connection.receive(time, &mut wire).is_err() {
+                return second;
+            }
+            if news.contains(&second) {
+                connection.heard_elsewhere();
+            }
+        }
+        panic!("never given up");
+    }
+
+    #[test]
+    fn an_application_that_waits_for_ever_waits_for_a_day() {
+        let (mut connection, mut wire, now) = heard();
+        connection.silence = Duration::MAX;
+        connection.receive(now + QUIET_AFTER, &mut wire).unwrap();
+        assert_eq!(connection.check(&mut wire), Health::Asked);
+        let end = now + MOST_SILENCE;
+        assert!(connection.receive(end - LEAST_MARGIN, &mut wire).is_ok());
+        assert!(connection.receive(end, &mut wire).is_err());
+    }
+
+    #[test]
+    fn after_a_change_of_network_nobody_waits_for_the_old_one() {
+        let (mut connection, mut wire, now) = heard();
+        connection.question(true);
+        connection.receive(now, &mut wire).unwrap();
+        let end = now + PING_TIMEOUT;
+        assert!(connection.receive(end - LEAST_MARGIN, &mut wire).is_ok());
+        assert!(connection.receive(end, &mut wire).is_err());
+    }
+
+    #[test]
+    fn a_silent_connection_is_given_up_when_the_network_works() {
+        let usual = crate::client::Limits::default().silence;
+        let minute = Duration::from_secs(60);
+        // Nobody hears anything.
+        assert_eq!(given_up_after(usual, &[]), 20 - QUIET_AFTER.as_secs());
+        assert_eq!(given_up_after(minute, &[]), 60 - QUIET_AFTER.as_secs());
+        for silence in [usual, minute] {
+            // The others work all the time: only this one is dead.
+            let always: Vec<u64> = (1..200).collect();
+            assert_eq!(given_up_after(silence, &always), 15);
+            // The others have little to do. Their pauses do not keep the dead one.
+            let seldom: Vec<u64> = (1..40).map(|number| number * 5).collect();
+            assert_eq!(given_up_after(silence, &seldom), 15);
+        }
+        // The network was away and is back. TCP may need as long again.
+        for (silence, back) in [(usual, 8), (usual, 14), (minute, 30), (minute, 50)] {
+            let later: Vec<u64> = (back..200).collect();
+            assert_eq!(given_up_after(silence, &later), back * 2);
+        }
+    }
+
+    /// What is on its way delays an answer by as long as the network showed that it takes.
+    #[test]
+    fn uploads_tell_how_long_an_answer_may_take() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let mut uploads = Uploads::default();
+        uploads.send(start, 1_000);
+        assert_eq!(uploads.queue(1_000), Duration::ZERO);
+        uploads.send(start, 61_000);
+        // Nothing is known: a slow network.
+        assert_eq!(uploads.queue(62_000), Duration::from_millis(4_996));
+        // It is a fast one.
+        uploads.arrive(after(100), 20_000);
+        assert_eq!(uploads.queue(62_000), Duration::from_millis(199));
+        uploads.arrive(after(300), 62_000);
+        assert_eq!(uploads.queue(62_000), Duration::ZERO);
+        // After a rest the time begins anew, and a few bytes do not make it look slow.
+        uploads.send(after(60_000), 500);
+        uploads.arrive(after(60_500), 62_500);
+        uploads.send(after(61_000), 102_048);
+        assert!(uploads.queue(164_548) < Duration::from_millis(600));
+        // More window than there were bytes: the server only gave more.
+        uploads.arrive(after(61_100), u64::MAX);
+        assert_eq!(uploads.arrived, uploads.sent);
+    }
+
+    #[test]
     fn data_that_comes_is_as_good_as_the_answer() {
         let (mut connection, mut wire, now) = heard();
         let later = now + QUIET_AFTER;
@@ -1188,6 +1605,82 @@ mod tests {
         come(&mut wire, kind::HEADERS, flag::END_HEADERS, 3, OK);
         connection.receive(now + PING_TIMEOUT, &mut wire).unwrap();
         assert_eq!(connection.check(&mut wire), Health::Good);
+    }
+
+    /// How soon an upload finds out that nobody is there, in seconds after the last word. `asked`: so
+    /// many `PING`s went out before.
+    fn upload_given_up_after(asked: u32, is_stuck: bool) -> Option<u64> {
+        let (mut connection, mut wire, now) = heard();
+        // As over gRPC, where nobody asks for minutes.
+        connection.keep_alive = Some(Duration::from_secs(330));
+        connection.silence = Duration::from_secs(20);
+        connection.asks = asked;
+        // So little that it needs no time of its own.
+        connection.send(1, &[0; 2_000], false, &mut wire);
+        if !is_stuck {
+            wire.up.skip(usize::MAX);
+        }
+        connection.unsent = wire.up.len();
+        (1..200).find(|second| {
+            let time = now + Duration::from_secs(*second);
+            connection.receive(time, &mut wire).is_err()
+        })
+    }
+
+    #[test]
+    fn an_upload_that_fell_silent_is_given_up() {
+        assert_eq!(upload_given_up_after(0, false), Some(25));
+        assert_eq!(upload_given_up_after(0, true), Some(25));
+        // A gRPC server hangs up on one `PING` more. The data that does not leave says it as well.
+        assert_eq!(upload_given_up_after(MAX_ASKS, true), Some(25));
+        assert_eq!(upload_given_up_after(MAX_ASKS, false), None);
+    }
+
+    /// A slow target: the server is alive and has nothing to say.
+    #[test]
+    fn an_upload_asks_once_about_the_same_data() {
+        let (mut connection, mut wire, now) = heard();
+        connection.keep_alive = Some(Duration::from_secs(330));
+        connection.send(1, &[0; 9_000], false, &mut wire);
+        let mut pings = Vec::new();
+        for second in 1..300 {
+            while let Some(sent) = wire.up.pop() {
+                if sent[3] == kind::PING {
+                    pings.push(second - 1);
+                    come(&mut wire, kind::PING, flag::ACK, 0, &sent[FRAME_HEADER..]);
+                }
+            }
+            connection
+                .receive(now + Duration::from_secs(second), &mut wire)
+                .unwrap();
+        }
+        assert_eq!(pings, [UNCONFIRMED_FOR.as_secs()]);
+    }
+
+    /// 12 KB/s and a long queue: the answer stands behind it.
+    #[test]
+    fn a_slow_network_has_time_to_answer() {
+        let (mut connection, mut wire, now) = heard();
+        connection.keep_alive = None;
+        connection.uploads.rate = Some(SLOW_RATE);
+        connection.window = 1 << 20;
+        connection.exchanges.get_mut(&1).unwrap().window = 1 << 20;
+        for _ in 0..30 {
+            connection.send(1, &[0; 12_000], false, &mut wire);
+            wire.up.skip(usize::MAX);
+        }
+        // 360 KB take 30 s.
+        for second in 1..30 {
+            connection
+                .receive(now + Duration::from_secs(second), &mut wire)
+                .unwrap();
+        }
+        let ping = wire.up.pop().unwrap();
+        come(&mut wire, kind::PING, flag::ACK, 0, &ping[FRAME_HEADER..]);
+        connection
+            .receive(now + Duration::from_secs(30), &mut wire)
+            .unwrap();
+        assert!(connection.question.is_none());
     }
 
     /// The `PING` stands behind our own data, and the server has nothing to say meanwhile.

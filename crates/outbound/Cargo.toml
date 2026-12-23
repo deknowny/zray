@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 publish = false
-description = "The contract between Z-Ray's core and its outbound protocols: targets, the outbound trait, typed dial errors, sockets"
+description = "The contract between zray's core and its outbound protocols: targets, the outbound trait, typed dial errors, sockets"
 
 # A separate crate: the QUIC protocols need these types and cannot depend on `zray`.
 
