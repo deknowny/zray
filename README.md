@@ -50,6 +50,7 @@ As a client, from a share link:
 - Not a server.
 - Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3, REALITY's ML-DSA-65 check.
 - No JSON configuration files.
+- It does not repeat requests: one that was lost with its connection is the application's to send again.
 
 ## What it is checked against
 
@@ -58,7 +59,7 @@ CI runs official builds with pinned checksums on the same machine:
 - Xray, sing-box and shoes: the protocols and transports each of them has, with traffic both ways,
   half-close, UDP, many connections at once, and a wrong user or path. Hysteria: also losses, port
   hops and a change of network. [`docs/compat.md`](docs/compat.md) lists the
-  servers, old releases among them, that a daily run compares with.
+  servers, old releases among them, that a daily run tries.
 - `ci/netlab.py`: white lists of addresses and names, closed UDP, silence after 16 KB, delay, loss, a
   narrow link, an outage and a change of address, made by the Linux kernel between network namespaces.
 - Parsers are fuzzed; TLS is checked against RFC 8448 and local servers.

@@ -4,7 +4,8 @@
 
 ZRAY and XRAY name the two clients. Clients and servers are black boxes: SOCKS5 in, the link out.
 Releases are downloaded into --cache and checked against lab/servers.json; `--local ID=PATH` runs a
-program at hand instead. The exit code is 1 when zray fails where the reference works.
+program at hand instead. The exit code is 1 when zray fails where the reference works. What the reference
+did is printed only with --reference: public logs, summaries and artifacts carry our side alone.
 """
 import argparse
 import asyncio
@@ -845,7 +846,7 @@ def is_ok(verdict):
     return verdict.startswith("ok")
 
 
-def report(results):
+def report(results, with_reference=False):
     """A row per server and link, and what is ours to mend."""
     lines, ours = [], []
     lines += ["| server | used by | link | fp | " + " | ".join(STEPS) + " |", "|---" * (4 + len(STEPS)) + "|"]
@@ -861,11 +862,10 @@ def report(results):
             row = []
             for step in STEPS:
                 a, b = (zray or {}).get(step), (xray or {}).get(step)
-                if a is None and b is None:
-                    row.append("")
-                    continue
-                note = a if b is None or (b and is_ok(b)) else f"{a}; reference: {b}"
-                row.append(re.sub(r"[|\n]", " ", note or f"reference: {b}")[:160])
+                note = a or ""
+                if with_reference and b is not None and not (a and is_ok(b)):
+                    note = f"{note}; reference: {b}" if note else f"reference: {b}"
+                row.append(re.sub(r"[|\n]", " ", note)[:160])
                 if (a and not is_ok(a) and (b is None or is_ok(b))
                         and not is_the_servers(server, kind, step, a)):
                     ours.append(f"{server['id']} {kind} {fp}, {step}: {a}")
@@ -896,6 +896,7 @@ async def main():
     parser.add_argument("--idle", type=int, default=30, help="seconds of silence on an open connection")
     parser.add_argument("--part", help="K/N: every N-th process from the K-th, for runs side by side")
     parser.add_argument("--report", help="also write the table here")
+    parser.add_argument("--reference", action="store_true", help="show the reference's side too; not for public runs")
     options = parser.parse_args()
     local = dict(item.split("=", 1) for item in options.local)
     if local:
@@ -930,14 +931,15 @@ async def main():
 
         results = await asyncio.gather(*(
             one(server, programs[server["id"]], links) for server, links in jobs if programs[server["id"]]))
-    table, ours = report(results)
+    table, ours = report(results, options.reference)
     if "GITHUB_ACTIONS" in os.environ:  # there every program can be had: a missing one is a hole in the table
         ours += [f"{server['id']}: no program" for server in servers if not programs[server["id"]]]
     print(table)
-    for result in results:
-        if any(line.startswith(result["server"]["id"] + " ") for line in ours):
-            print(f"\n--- {result['server']['id']}\n{result['log']}")
-    print("\n".join(lab.notes[:12]))
+    if options.reference:  # both clients are in the server's log
+        for result in results:
+            if any(line.startswith(result["server"]["id"] + " ") for line in ours):
+                print(f"\n--- {result['server']['id']}\n{result['log']}")
+        print("\n".join(lab.notes[:12]))
     if options.report:
         pathlib.Path(options.report).write_text(table + "\n")
     print(f"\n{len(ours)} to mend, {time.monotonic() - started:.0f} s\n" + "\n".join(ours))
