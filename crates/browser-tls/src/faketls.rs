@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at
+// https://mozilla.org/MPL/2.0/.
+//
+// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
+// with it file by file. See NOTICE.
+
 //! MTProxy FakeTLS (`ee` secrets) on the browser hello: the ClientHello is the profile's,
 //! byte for byte, with the proxy's signature only in the random (an HMAC-SHA256 of the record
 //! under the secret, the Unix time folded into its last four bytes) and a browser-random

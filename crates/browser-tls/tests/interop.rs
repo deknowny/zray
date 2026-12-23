@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at
+// https://mozilla.org/MPL/2.0/.
+//
+// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
+// with it file by file. See NOTICE.
+
 //! Interoperability with real servers (network): full handshake with Mozilla's roots and rock
 //! verifying the chain, X25519MLKEM768 where the server supports it, h2 via ALPN with an
 //! HTTP/2 exchange (preface + SETTINGS, the server's SETTINGS back), then resumption from the

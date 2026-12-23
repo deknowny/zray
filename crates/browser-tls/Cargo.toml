@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 # rock's `as_chunks_mut` and edition 2024.
 rust-version = "1.88"
-license = "MIT"
+license = "MIT AND MPL-2.0"
 publish = false
 description = "Browser TLS (Chrome/Safari ClientHello byte for byte, TLS 1.3 client on rock)"
 

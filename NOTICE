@@ -1,0 +1,88 @@
+zray
+
+Files are under the MIT license (LICENSE-MIT) unless they are listed here. The files below carry a
+notice of their own and stay under it until they are replaced.
+
+1. Descend from a Rust port of Xray-core, https://github.com/XTLS/Xray-core
+   Mozilla Public License 2.0, see LICENSE-MPL-2.0
+
+  src/runtime.rs
+  examples/bench_proxy.rs
+  tests/compat/xray_config.rs
+  src/proxy/vless/mod.rs
+  src/config.rs
+  src/proxy/vless/wire.rs
+  src/proxy/socks.rs
+  src/proxy/freedom.rs
+  src/cli/mod.rs
+  src/proxy/vless/xudp.rs
+  src/net.rs
+  src/session.rs
+  src/core.rs
+  src/io.rs
+  examples/inbound_outbound_pipeline.rs
+  examples/config_json.rs
+  examples/vless_request_header.rs
+  src/proxy/vless/mux.rs
+  src/error.rs
+  src/buf.rs
+  src/proxy/mod.rs
+  examples/session_pipeline.rs
+  examples/udp_bridge.rs
+  src/dns.rs
+  src/transport/mod.rs
+  src/observability.rs
+  src/lib.rs
+  src/main.rs
+  tests/compat.rs
+  examples/socks_freedom.json
+
+2. Descend from a Rust port of REALITY, https://github.com/XTLS/REALITY, and of Xray-core
+   REALITY: Copyright (c) 2023 RPRX, Mozilla Public License 2.0, see LICENSE-MPL-2.0
+   REALITY is a fork of Go's crypto/tls: Copyright (c) 2009 The Go Authors, BSD 3-Clause, see
+   LICENSE-BSD-3-Clause. uTLS, https://github.com/refraction-networking/utls, which the port also
+   used as a reference, has the same notice.
+
+  src/transport/reality/service.rs
+  src/transport/reality/client_hello.rs
+  src/transport/reality/tls13/server.rs
+  src/transport/reality/accept.rs
+  src/transport/reality/tls13/record.rs
+  src/transport/reality/tls13/crypto.rs
+  src/transport/reality/metadata.rs
+  src/transport/reality/tls13/stream.rs
+  src/transport/reality/certificate.rs
+  src/transport/reality/client_tls.rs
+  src/transport/reality/tls13/asn1.rs
+  src/transport/reality/keys.rs
+  examples/reality_client_hello.rs
+  src/transport/reality/short_id.rs
+  src/transport/reality/mod.rs
+  src/transport/reality/constants.rs
+  examples/reality_keys.rs
+  src/transport/reality/tls13/mod.rs
+  examples/short_id.rs
+
+3. Written beside that port by an author who could see it, and not yet compared with it file by file.
+   Treated as Mozilla Public License 2.0, see LICENSE-MPL-2.0, until they are.
+
+  crates/browser-tls/src/client.rs
+  crates/browser-tls/src/profile.rs
+  crates/browser-tls/tests/fingerprint.rs
+  crates/browser-tls/src/hello.rs
+  crates/browser-tls/src/stream.rs
+  crates/browser-tls/src/crypto.rs
+  crates/browser-tls/src/verify.rs
+  crates/browser-tls/tests/local_server.rs
+  crates/browser-tls/src/sigalgs.rs
+  crates/browser-tls/src/faketls.rs
+  crates/browser-tls/src/shaping.rs
+  crates/browser-tls/src/keyshare.rs
+  crates/browser-tls/tests/interop.rs
+  crates/browser-tls/src/codec.rs
+  crates/browser-tls/tests/faketls.rs
+  crates/browser-tls/src/record.rs
+  crates/browser-tls/src/session.rs
+  crates/browser-tls/src/error.rs
+  crates/browser-tls/src/lib.rs
+  crates/browser-tls/src/rng.rs

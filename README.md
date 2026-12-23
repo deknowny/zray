@@ -6,12 +6,10 @@ a library, or run the `zray` command with a local SOCKS5 port.
 It speaks VLESS, Vision and REALITY, and works with [Xray](https://github.com/XTLS/Xray-core)
 servers. It does not link Go.
 
-zray began as a Rust port of Xray-core, and some of its authors have read the source of Xray-core and
-[Hysteria](https://github.com/apernet/hysteria). The code was compared with Xray-core, REALITY and
-uTLS by reading, and the matches found were rewritten; a comparison file by file is still going on.
-New code is written from protocol descriptions, RFCs and captured traffic, with official Xray builds
-run as a black box in tests. Much of it is written by AI models, whose training data may include these
-projects.
+Started as a Rust port of Xray-core. Some authors have read its source and the source of
+[Hysteria](https://github.com/apernet/hysteria). Matches found so far were rewritten; files that still
+descend from the port are marked and stay under MPL-2.0 until they are replaced. New code is written
+from protocol descriptions and captured traffic.
 
 **Status: in development.** The API changes, there is no release and no external audit.
 
@@ -82,4 +80,5 @@ Cryptography comes from [rock](https://github.com/deknowny/rock-crypto) and Rust
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE-MIT), except for the files listed in [NOTICE](NOTICE). Those are under
+[MPL-2.0](LICENSE-MPL-2.0), and the REALITY files among them also under [BSD-3-Clause](LICENSE-BSD-3-Clause).
