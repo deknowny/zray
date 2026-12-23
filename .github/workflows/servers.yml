@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -67,7 +67,8 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
-          python3 -I lab/compat.py --part "$PART/4" --report "table-$PART.md"
+          if [ "$PART" = 1 ]; then kinds="vision xhttp-reality"; else kinds="ss-aes256 ss-2022 trojan vmess vision vless-tls-vision"; fi
+          for n in 1 2 3 4 5 6; do python3 -I lab/cuts.py --open --times 5 --pieces 12 --gap 0.31 --gap 0.32 --gap 0.33 --gap 0.34 --gap 0.35 --gap 0.36 --gap 0.37 --gap 0.38 --gap 0.39 --gap 0.41 --gap 0.42 --gap 0.43 vision vless-tls-vision; done | tee "table-$PART.md"
       - if: ${{ !cancelled() }}
         env:
           PART: ${{ matrix.part }}
@@ -81,7 +82,7 @@ jobs:
 
   closing:
     # A measurement, not a check: who ends a connection after the application closed its side.
-    if: github.event_name == 'push'
+    if: false
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 20

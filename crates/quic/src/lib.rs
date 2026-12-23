@@ -28,3 +28,5 @@ pub use quinn_proto::{Dir, StreamId, TransportConfig, VarInt, congestion};
 #[cfg(feature = "tokio")]
 pub use sockets::{Bind, Sockets};
 pub use tls::Hello;
+#[cfg(feature = "fuzzing")]
+pub use tls::fuzzing;

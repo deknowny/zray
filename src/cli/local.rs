@@ -3,14 +3,16 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use zray_opener::NetworkNotes;
 use zray_outbound::{
@@ -422,9 +424,75 @@ async fn relay(
         }
         Some(request) => remote.write_all(&request).await?,
     }
-    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
-        .await
-        .map(drop)
+    let mut remote = Watched {
+        stream: remote,
+        is_whole: false,
+        failure: None,
+    };
+    let copied =
+        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
+            .await;
+    if let Some(failure) = remote.failure
+        && !remote.is_whole
+    {
+        // Dropped as it is, the client's socket would say that the answer was whole.
+        let _ = client.set_zero_linger();
+        eprintln!("zray: a connection broke before its end: {failure}");
+    }
+    copied.map(drop)
+}
+
+/// Remembers how the server's side went.
+struct Watched {
+    stream: BoxStream,
+    /// The answer has come to its end.
+    is_whole: bool,
+    failure: Option<String>,
+}
+
+impl Watched {
+    fn note<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if let Poll::Ready(Err(error)) = &result {
+            self.failure.get_or_insert_with(|| error.to_string());
+        }
+        result
+    }
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buffer);
+        if matches!(result, Poll::Ready(Ok(()))) && buffer.filled().len() == before {
+            self.is_whole = true;
+        }
+        self.note(result)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.note(result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        self.note(result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.note(result)
+    }
 }
 
 async fn refuse(client: &mut TcpStream, is_http: bool, error: &DialError) -> io::Result<()> {
@@ -607,6 +675,41 @@ mod tests {
         };
         local.network_changed();
         assert_eq!(*outbound.told.lock().unwrap(), [NetworkNotes::default()]);
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap());
+        let (near, far) = tokio::join!(near, listener.accept());
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    /// An answer cut short must not look whole.
+    #[tokio::test]
+    async fn a_broken_connection_does_not_end_as_a_whole_one() {
+        for is_broken in [false, true] {
+            let (mut application, client) = pair().await;
+            let (remote, mut server) = pair().await;
+            let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
+            application.shutdown().await.unwrap();
+            server.write_all(b"half").await.unwrap();
+            let mut answer = vec![0; b"HTTP/1.1 200 Connection established\r\n\r\nhalf".len()];
+            application.read_exact(&mut answer).await.unwrap();
+            assert!(answer.ends_with(b"half"));
+            if is_broken {
+                server.set_zero_linger().unwrap();
+            }
+            drop(server);
+            let end = application.read(&mut [0; 16]).await;
+            assert_eq!(relay.await.unwrap().is_err(), is_broken);
+            match end {
+                Ok(count) => assert!(!is_broken && count == 0),
+                Err(error) => {
+                    assert!(is_broken);
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                }
+            }
+        }
     }
 
     #[test]
