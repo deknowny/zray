@@ -62,7 +62,7 @@ jobs:
         env:
           PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
           # Pull requests from forks get no secrets.
-          PRIVATE_NAMES_REQUIRED: ${{ github.repository == 'deknowny/zray-core' && github.event.pull_request.head.repo.fork != true }}
+          PRIVATE_NAMES_REQUIRED: ${{ contains(fromJSON('["deknowny/zray", "deknowny/zray-core"]'), github.repository) && github.event.pull_request.head.repo.fork != true }}
 
   plan:
     runs-on: ubuntu-latest

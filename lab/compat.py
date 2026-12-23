@@ -70,8 +70,6 @@ TRANSPORTS = {
     "upgrade": ("httpupgrade", "httpupgradeSettings", {"path": "/u"}, {"type": "httpupgrade", "path": "/u"}),
     "xhttp": ("xhttp", "xhttpSettings", {"path": "/x"}, {"type": "xhttp", "path": "/x", "mode": "auto"}),
 }
-# These cannot say that our end closed while the answer goes on (docs/transports.md).
-NO_HALF_CLOSE = {"ws-tls", "upgrade-tls", "xhttp-tls"}
 PORTS = iter(range(20000, 32000))  # below the ports the system gives to outgoing connections
 
 
@@ -603,7 +601,8 @@ async def half_close(port, stand):
     writer.write_eof()
     count = 0
     try:
-        while data := await asyncio.wait_for(reader.read(65536), 8):
+        # Where the server cannot hear of our end or keeps the connection, the client ends it after 7 s of silence.
+        while data := await asyncio.wait_for(reader.read(65536), 12):
             count += len(data)
     except TimeoutError:
         raise Failed(f"{count} of 100000 bytes after our end, and no end from the server") from None
@@ -713,10 +712,7 @@ class Cell:
                 idle.cancel()
             self.full = False
         if self.full:
-            got = await verdict(half_close(port, stand))
-            if got == ALL_BUT_THE_END and self.kind in NO_HALF_CLOSE:
-                got = "ok (all bytes; the transport cannot tell our end)"
-            self.result["half-close"] = got
+            self.result["half-close"] = await verdict(half_close(port, stand))
             self.result["udp"] = await verdict(datagrams(port, stand), 30)
             self.result["wrong user"] = await self.refusal("user", user=STRANGER)
             if self.kind in ("vision", "plain") or self.kind.endswith("-reality"):
@@ -823,23 +819,11 @@ class Lab:
         return {"server": server, "error": error, "log": process.tail(4000), "cells": cells}
 
 
-ALL_BUT_THE_END = "100000 of 100000 bytes after our end, and no end from the server"
-# These keep a Shadowsocks 2022 connection for 300 s after our end (lab/closing.py). Every byte has
-# come by then, and the reference only looks better: it ends the connection itself after 2 s.
-KEEP_OPEN = {"xray-1.8.10", "xray-25.1.1", "xray-25.3.6", "xray-25.8.3", "xray-26.2.6", "xray-26.7.28"}
-
-
 def is_the_servers(server, kind, step, verdict):
     """A difference that belongs to the server: shown in the table, not ours to mend."""
     # It loses the first byte that comes right after its 101 (lab/first_byte.py). 1.14.10 does not,
     # and goes the same way through this client, so a loss of ours would still be seen there.
-    if (server["id"], kind, step, verdict) == ("sing-box-1.12.12", "upgrade-tls", "udp", "no answer to 1 bytes"):
-        return True
-    if step != "half-close" or verdict != ALL_BUT_THE_END:
-        return False
-    # The same bytes make Xray, v2ray-core and shoes end a VMess stream over WebSocket.
-    return (kind == "ss-2022" and server["id"] in KEEP_OPEN
-            or kind == "vmess-ws" and server["family"] in ("sing-box", "mihomo"))
+    return (server["id"], kind, step, verdict) == ("sing-box-1.12.12", "upgrade-tls", "udp", "no answer to 1 bytes")
 
 
 def is_ok(verdict):
@@ -848,7 +832,7 @@ def is_ok(verdict):
 
 def report(results, with_reference=False):
     """A row per server and link, and what is ours to mend."""
-    lines, ours = [], []
+    lines, ours = ["A cell other than ok in a green run is a known case, see docs/compat.md.", ""], []
     lines += ["| server | used by | link | fp | " + " | ".join(STEPS) + " |", "|---" * (4 + len(STEPS)) + "|"]
     for result in results:
         server = result["server"]

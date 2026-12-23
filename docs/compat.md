@@ -48,7 +48,6 @@ steps, aes-128-gcm with the first one. The servers above, each with all these ki
 
 | server | link | step | what is seen |
 |---|---|---|---|
-| Xray 1.8.10, 25.1.1, 25.8.3, 26.2.6, 26.7.28 | Shadowsocks 2022 | our end closed first | all bytes return, the end does not come in 8 s (see below) |
 | shoes 0.3.8 | Trojan, Shadowsocks | UDP | no answer |
 | v2ray-core, both | all | UDP of 7000 bytes | lost or another answer |
 | shadowsocks-libev | aes-256-gcm | UDP of 7000 bytes | no answer |
@@ -108,6 +107,13 @@ All steps pass, with these remarks:
   of one that pauses that long. With sing-box and mihomo it arrives. The price of the 2 s: a target that waits
   for our end answers that much later with sing-box. With Xray's server its answer never comes, over VMess, which
   tells the end at once, neither.
+- **An ordinary end without any answer does not prove that an upload arrived.** When nobody listens at the target,
+  Xray 26.11.9 accepts VLESS all the same and ends the connection a second after our end, with no word of the
+  failure. The application then saw an ordinary end though nothing had reached the target, five times of five:
+  over gRPC with TLS after 100 bytes and after 300 KB, over WebSocket with TLS after 100 bytes. TUIC to sing-box
+  1.14.10 did the same with both sizes. HTTPUpgrade and XHTTP were not tried. The same uploads ended with an error over
+  Vision, Trojan, Shadowsocks and VMess, and with sing-box 1.14.10 over WebSocket, gRPC, AnyTLS and Hysteria 2.
+  A program that must know needs an answer from the target.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and
   XHTTP with TLS. Elsewhere Xray itself ends the connection earlier: after 1 s with Vision, XHTTP with REALITY and VMess
@@ -122,8 +128,9 @@ Remarks:
 
 - **Our end closed first**: told of it at once, hysteria itself lost part of the answer, up to all of it. Now our
   end is told after 2 s of silence, and all six versions return everything.
-- **UDP of 7000 bytes** comes back only from shoes; hysteria does not answer it, sing-box answers
-  with the first 4096 bytes, as v2ray-core does with 2048 over Trojan: the server cuts, not this client.
+- **UDP of 7000 bytes** comes back only from shoes; hysteria, mihomo and sing-box 1.8.8.h4 do not answer it,
+  sing-box 1.12.12 and 1.14.10 answer with the first 4096 bytes, as v2ray-core does with 2048 over Trojan:
+  the server cuts, not this client.
   Up to 1200 bytes pass everywhere.
 - hysteria 2.8.0 crashed under the first connections. Its notes to 2.8.1, a day later, name that crash, so
   2.8.2 is tried instead.
@@ -171,8 +178,7 @@ Uploads of 2 MB to the official TUIC server and to hysteria, three times each. O
   half-close on within milliseconds. Now, with Trojan, Shadowsocks, Hysteria 2 and gRPC, it does so after 2 s of silence
   in the answer, and five runs of five on each of the three return everything (`lab/closing.py`).
 - **Older Xray keeps a Shadowsocks 2022 connection open after our end**: 26.2.6 for 300 s, 26.9.30 for
-  about 1 s. The table shows this for the older servers but does not count it as ours: every byte
-  arrives.
+  about 1 s. Every byte arrives, and this client ends the connection itself (see Transports), so the step passes.
 - **A wrong key and an unsuitable server look the same** to the client: `reality_rejected`. A wrong
   user is told apart: `proxy: closed` after a finished handshake.
 - **A wrong password often looks like silence.** Xray and v2ray-core (VMess, Shadowsocks before 2022),

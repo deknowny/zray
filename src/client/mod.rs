@@ -17,6 +17,7 @@
 mod checked;
 pub mod driver;
 pub mod fragment;
+mod harmless;
 pub mod head;
 mod parting;
 mod pins;
@@ -35,7 +36,7 @@ use zray_browser_tls::verify::{ServerCertVerifier, WebPkiVerifier};
 use zray_opener::NetworkNotes;
 use zray_outbound::{DialError, Dialer, Outbound, Reason, Stage};
 
-pub use security::{Alpn, Connection, Connector, Limits, SecureStream};
+pub use security::{Alpn, Connection, Connector, Limits, Second, SecureStream};
 pub use settings::{
     Protocol, RealitySettings, Security, ServerSettings, StreamServer, TlsSettings, Transport,
 };
