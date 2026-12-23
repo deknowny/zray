@@ -358,6 +358,39 @@ async fn links_carry_traffic_through_xray() {
     }
 }
 
+/// An upload to a target that is not there must not look delivered.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires XRAY_BIN=/path/to/xray and openssl"]
+async fn a_missing_target_is_an_error() {
+    let Some(stand) = Stand::start("missing").await else {
+        return;
+    };
+    let missing = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    let mut silent = Vec::new();
+    for (name, link) in stand.links() {
+        for size in [100, 300_000] {
+            let outbound = client(&link);
+            let attempt = async {
+                let mut stream = outbound
+                    .connect_tcp(&missing.into(), &opening())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let io = |error: std::io::Error| error.to_string();
+                stream.write_all(&vec![7; size]).await.map_err(io)?;
+                stream.shutdown().await.map_err(io)?;
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).await.map_err(io)
+            };
+            let end = limited(name, attempt).await;
+            println!("{name}, {size} bytes: {end:?}");
+            if end.is_ok() {
+                silent.push((name, size));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "looked delivered: {silent:?}");
+}
+
 /// Every way to be refused ends in an error that says what happened, and soon.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires XRAY_BIN=/path/to/xray and openssl"]

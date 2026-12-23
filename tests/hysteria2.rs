@@ -576,8 +576,11 @@ async fn half_close_is_what_the_official_client_gets() {
     };
     official.kill().unwrap();
     official.wait().unwrap();
-    eprintln!("after half-close: ours {ours:?}, theirs {theirs:?}");
-    assert_eq!(Some(ours), theirs);
+    // Only our side is printed: the log is public.
+    assert!(
+        Some(&ours) == theirs.as_ref(),
+        "not what the official client gets: {ours:?}"
+    );
 }
 
 /// Ports in front of the server, like the redirect that port hopping needs, and a network
@@ -1174,8 +1177,8 @@ async fn calls_next_to_the_official_client() {
         );
         official.kill().unwrap();
         official.wait().unwrap();
-        let line =
-            format!("call at {loss:2} %: ours {ours}\ncall at {loss:2} %: theirs {theirs}\n");
+        // Only ours: the log is public.
+        let line = format!("call at {loss:2} %: {ours}\n");
         let _ = std::io::stderr().write_all(line.as_bytes());
         if ours.delivered + 50 < theirs.delivered || ours.p95 > theirs.p95 * 3 / 2 {
             worse.push(loss);
@@ -1194,7 +1197,7 @@ async fn calls_next_to_the_official_client() {
         client.network_changed();
     };
     let (moved, ()) = tokio::join!(call(port, Duration::from_secs(10), || ()), moving);
-    let line = format!("call through a change of network: ours {moved}\n");
+    let line = format!("call through a change of network: {moved}\n");
     let _ = std::io::stderr().write_all(line.as_bytes());
     assert!(moved.gap < Duration::from_secs(1), "{moved}");
     assert!(

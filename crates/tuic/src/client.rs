@@ -64,6 +64,9 @@ struct Tcp<S> {
     /// Taken from the application (or our request), not yet accepted by QUIC.
     unsent: Bytes,
     finished: bool,
+    /// The target has said something. Until then an end is an error: the server may end in order
+    /// also when it could not reach the target, and TUIC has no word for that.
+    is_answered: bool,
 }
 
 #[derive(Debug, Default)]
@@ -136,6 +139,7 @@ impl<S: Copy + Ord> Client<S> {
                 stream: None,
                 unsent: Bytes::new(),
                 finished: false,
+                is_answered: true,
             };
             self.tcp.insert(id, tcp);
         } else if let Some(entry) = streams.get_mut(id) {
@@ -146,6 +150,12 @@ impl<S: Copy + Ord> Client<S> {
             ));
         }
         id
+    }
+
+    /// How many bytes of a stream were taken from the application and wait for QUIC to take them.
+    #[must_use]
+    pub fn unsent(&self, id: StreamId) -> usize {
+        self.tcp.get(&id).map_or(0, |tcp| tcp.unsent.len())
     }
 
     /// Starts a UDP session: a port of its own on the server.
@@ -348,16 +358,21 @@ impl<S: Copy + Ord> Tcp<S> {
             }
         };
         self.send(quic, stream, entry);
-        entry.is_sending = !self.unsent.is_empty();
         let mut has_answered = false;
         while entry.pipes.down.room() > 0 && !entry.pipes.down.is_ended() {
             match quic.read(stream, entry.pipes.down.room()) {
                 Read::Data(data) => {
                     has_answered = true;
+                    self.is_answered = true;
                     entry.pipes.down.push(BytesMut::from(data));
                 }
                 Read::Blocked => break,
-                Read::End => entry.pipes.down.finish(),
+                Read::End if self.is_answered => entry.pipes.down.finish(),
+                Read::End => {
+                    let detail = "closed after an empty answer: unreachable target, or a target \
+                                  that said nothing";
+                    return Err(DialError::new(Stage::Proxy, Reason::Closed, detail));
+                }
                 Read::Reset => {
                     let detail = "the server gave the stream up: it could not reach the target, \
                                   or lost it";
@@ -589,6 +604,28 @@ mod tests {
         let down = &mut bed.streams.get_mut(id).unwrap().pipes.down;
         assert_eq!(down.pop().unwrap(), &b"answer"[..]);
         assert!(down.is_finished() && bed.client.has_answered());
+    }
+
+    #[test]
+    fn an_end_without_an_answer_is_an_error_of_that_stream() {
+        let mut bed = Bed::new(UdpMode::Datagrams);
+        bed.client.log_in(&[2; 32]);
+        let empty = bed.client.open_tcp(&mut bed.streams, &target());
+        let brief = bed.client.open_tcp(&mut bed.streams, &target());
+        bed.at(0, true);
+        bed.quic.answers.insert(4, [Read::End].into());
+        let byte = Read::Data(Bytes::from_static(b"1"));
+        bed.quic.answers.insert(6, [byte].into());
+        bed.at(0, true);
+        // The end comes much later than the only byte.
+        bed.quic.answers.insert(6, [Read::End].into());
+        bed.at(3600, true);
+        let state = &bed.streams.get_mut(empty).unwrap().state;
+        assert!(matches!(state, StreamState::Failed(error) if error.reason == Reason::Closed));
+        let entry = bed.streams.get_mut(brief).unwrap();
+        assert_eq!(entry.state, StreamState::Open);
+        assert_eq!(entry.pipes.down.pop().unwrap(), &b"1"[..]);
+        assert!(entry.pipes.down.is_finished());
     }
 
     #[test]

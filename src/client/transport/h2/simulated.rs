@@ -710,6 +710,63 @@ fn a_goodbye_before_the_first_request_is_the_answer() {
     }
 }
 
+/// The application goes on talking after the only connection fell silent, and nobody can pay for
+/// another. The upload stays with the one there is and in the end says what became of it.
+#[test]
+fn an_upload_asks_once_for_a_connection_nobody_pays_for() {
+    let mut machine = machine("type=xhttp&path=/p&mode=packet-up");
+    let (mut streams, mut links) = (Streams::default(), Links::default());
+    let id = streams.add();
+    let mut random = SeededRandom(1);
+    let start = Instant::now();
+    let mut first = None;
+    let mut refused = 0;
+    for tenth in 0..600 {
+        let env = &mut Env {
+            now: start + Duration::from_millis(tenth * 100),
+            unix_time: Duration::ZERO,
+            random: &mut random,
+        };
+        let entry = streams.get_mut(id).unwrap();
+        if matches!(entry.state, StreamState::Failed(_)) {
+            break;
+        }
+        if tenth % 10 == 0 {
+            entry.pipes.up.push_slice(b"still here");
+        }
+        // As the driver does: again while a connection has news.
+        let mut moved = true;
+        while moved {
+            moved = false;
+            machine.advance(env, &mut streams, &mut links);
+            for (link, entry) in links.iter_mut() {
+                if entry.state == LinkState::Connecting && *first.get_or_insert(link) == link {
+                    entry.state = LinkState::Open {
+                        alpn: Some("h2".to_owned()),
+                    };
+                    // The server's settings are the last thing it says.
+                    let mut settings = BytesMut::new();
+                    frame(&mut settings, 4, 0, 0, &[]);
+                    entry.pipes.down.push(settings);
+                    moved = true;
+                } else if entry.state == LinkState::Connecting {
+                    let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
+                    entry.state = LinkState::Failed(error);
+                    refused += 1;
+                    assert!(refused < 10, "asks without end");
+                    moved = true;
+                }
+                entry.pipes.up.skip(usize::MAX);
+            }
+        }
+    }
+    assert_eq!(refused, 1);
+    let StreamState::Failed(error) = &streams.get_mut(id).unwrap().state else {
+        panic!("nobody told the application");
+    };
+    assert_eq!(error.reason, Reason::Timeout, "{error}");
+}
+
 #[test]
 fn a_refusal_says_what_it_was() {
     let mut out = BytesMut::new();
