@@ -1074,8 +1074,10 @@ dependencies = [
 name = "zray-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "libfuzzer-sys",
  "zray",
+ "zray-hysteria2",
  "zray-machine",
  "zray-simnet",
 ]
