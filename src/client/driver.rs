@@ -24,6 +24,7 @@ use zray_machine::{
 };
 use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
 
+use super::parting::Parting;
 use super::security::{Alpn, Connector, SecureStream};
 
 /// The operating system's randomness.
@@ -55,6 +56,10 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn write_raw(&mut self) {}
     /// Reads do.
     fn read_raw(&mut self) {}
+    /// Nothing written is known to be still on its way to the server.
+    fn has_arrived(&self) -> bool {
+        true
+    }
 }
 
 impl Below for SecureStream {
@@ -69,7 +74,11 @@ impl Below for SecureStream {
 
 impl Below for tokio::io::DuplexStream {}
 
-impl<S: Below> Below for LayerStream<S> {}
+impl<S: Below> Below for LayerStream<S> {
+    fn has_arrived(&self) -> bool {
+        self.app.up.is_empty() && self.wire.has_arrived()
+    }
+}
 
 /// What one read asks the socket for.
 const READ_SIZE: usize = 16 * 1024;
@@ -173,6 +182,10 @@ impl<S: Below> Wire<S> {
     fn is_flushed(&self) -> bool {
         self.writing.is_empty() && self.pipes.up.is_empty() && !self.needs_flush
     }
+
+    fn has_arrived(&self) -> bool {
+        self.is_flushed() && self.io.has_arrived()
+    }
 }
 
 /// Wakes the reader and the writer: they may be different tasks, and progress of one can be
@@ -252,6 +265,8 @@ pub struct LayerStream<S> {
     failed: Option<DialError>,
     /// Hears of the first byte from the target, once.
     waiting: Option<Opening>,
+    /// Makes the end where the server would not.
+    parting: Option<Parting>,
 }
 
 impl<S> std::fmt::Debug for LayerStream<S> {
@@ -274,7 +289,15 @@ impl<S: Below> LayerStream<S> {
             wakers: Arc::default(),
             failed: None,
             waiting: None,
+            parting: None,
         }
+    }
+
+    /// With `is_needed` the stream ends by itself some time after the application's end.
+    #[must_use]
+    pub(super) fn parting(mut self, is_needed: bool) -> Self {
+        self.parting = is_needed.then(Parting::default);
+        self
     }
 
     /// Reports the first byte from the target to the opening.
@@ -292,10 +315,17 @@ impl<S: Below> LayerStream<S> {
             let before = self.app.version() + self.wire.pipes.version();
             let mut random = SystemRandom;
             let env = &mut env_now(&mut random);
-            let result = self
-                .layer
-                .advance(env, &mut self.app, &mut self.wire.pipes)
-                .and_then(|()| self.wire.pump(cx));
+            let now = env.now;
+            let unread = self.app.down.len();
+            let result = if self.parting.as_ref().is_some_and(Parting::is_over) {
+                while self.wire.pipes.down.pop().is_some() {}
+                self.wire.pump(cx)
+            } else {
+                self.layer
+                    .advance(env, &mut self.app, &mut self.wire.pipes)
+                    .and_then(|()| self.wire.pump(cx))
+                    .and_then(|()| self.part(now, unread))
+            };
             if let Err(error) = result {
                 self.failed = Some(error);
                 return;
@@ -306,10 +336,33 @@ impl<S: Below> LayerStream<S> {
                 opening.report(Progress::Answered);
             }
             let moved = self.app.version() + self.wire.pipes.version() != before;
-            if !moved && !self.timer.poll(self.layer.wake_at(), cx) {
+            let wake_at = match &self.parting {
+                Some(parting) if parting.is_over() => None,
+                Some(parting) => self
+                    .layer
+                    .wake_at()
+                    .into_iter()
+                    .chain(parting.wake_at())
+                    .min(),
+                None => self.layer.wake_at(),
+            };
+            if !moved && !self.timer.poll(wake_at, cx) {
                 return;
             }
         }
+    }
+
+    /// `unread`: how much the application had to read before the layer's turn.
+    fn part(&mut self, now: Instant, unread: usize) -> Result<(), DialError> {
+        let Some(parting) = &mut self.parting else {
+            return Ok(());
+        };
+        let is_answer = self.app.down.len() > unread;
+        parting.advance(now, &mut self.app, is_answer, self.wire.has_arrived())?;
+        if parting.is_over() {
+            self.wire.pipes.up.finish();
+        }
+        Ok(())
     }
 
     fn failure(&self) -> Option<io::Error> {
@@ -761,7 +814,15 @@ pub struct SharedStream {
     wakers: Arc<BothWakers>,
 }
 
-impl Below for SharedStream {}
+impl Below for SharedStream {
+    fn has_arrived(&self) -> bool {
+        let state = &mut *locked(&self.state);
+        state
+            .streams
+            .get_mut(self.id)
+            .is_none_or(|entry| entry.pipes.up.is_empty() && !entry.is_sending)
+    }
+}
 
 impl Drop for SharedStream {
     fn drop(&mut self) {

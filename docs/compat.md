@@ -97,7 +97,10 @@ All steps pass, with these remarks:
   when refused, once more with it, and passes both.
 - WebSocket, HTTPUpgrade and XHTTP over TLS cannot tell the server that our end closed: all bytes return
   and the connection stays open. With VMess over WebSocket sing-box and mihomo do the same, while Xray,
-  v2ray-core and shoes end the stream.
+  v2ray-core and shoes end the stream. With these transports and with Shadowsocks 2022 this client ends the
+  connection itself: after 7 s of silence in an answer that went on after our end, after 30 s if all of it
+  came before, counted from when our last bytes have arrived. An answer with longer pauses is cut there, and
+  the application sees an ordinary end. Without any answer 300 s of silence are an error, `proxy: timeout`.
 - UDP of 7000 bytes is lost by v2ray-core here too, in both clients.
 
 ## Hysteria 2 (23.12.2026)

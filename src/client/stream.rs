@@ -13,6 +13,7 @@ use zray_outbound::{BoxFuture, BoxStream, Dialer, Outbound, UdpSession};
 
 use super::Platform;
 use super::driver::{LayerStream, Shared, datagram_session, packet_session, within};
+use super::parting::is_end_answered;
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
 use super::settings::StreamServer;
@@ -25,6 +26,7 @@ pub struct StreamOutbound {
     connector: Arc<Connector>,
     dialer: Arc<dyn Dialer>,
     limits: Limits,
+    is_end_answered: bool,
 }
 
 enum Transport {
@@ -76,6 +78,7 @@ impl StreamOutbound {
             ),
             dialer: platform.dialer.clone(),
             limits: platform.limits,
+            is_end_answered: is_end_answered(server),
         })
     }
 
@@ -88,13 +91,17 @@ impl StreamOutbound {
             Transport::Direct => {
                 let connection = self.connector.connect(Alpn::Default, opening).await?;
                 Ok(Box::new(
-                    LayerStream::new(layer, connection.stream).reporting(opening),
+                    LayerStream::new(layer, connection.stream)
+                        .reporting(opening)
+                        .parting(!self.is_end_answered),
                 ))
             }
             Transport::Layer { alpn, new, .. } => {
                 let connection = self.connector.connect(*alpn, opening).await?;
                 let stack = Box::new(Stack::new(layer, new()));
-                let mut stream = LayerStream::new(stack, connection.stream).reporting(opening);
+                let mut stream = LayerStream::new(stack, connection.stream)
+                    .reporting(opening)
+                    .parting(!self.is_end_answered);
                 self.transport_step(opening, stream.opened()).await?;
                 Ok(Box::new(stream))
             }
@@ -102,7 +109,11 @@ impl StreamOutbound {
                 let stream = self
                     .shared_step(opening, shared.open(&self.connector, *alpn, opening))
                     .await?;
-                Ok(Box::new(LayerStream::new(layer, stream).reporting(opening)))
+                Ok(Box::new(
+                    LayerStream::new(layer, stream)
+                        .reporting(opening)
+                        .parting(!self.is_end_answered),
+                ))
             }
         }
     }

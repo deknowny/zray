@@ -14,14 +14,14 @@ case "$1" in
     ;;
   sing-box)
     need SING_BOX_BIN
-    run --test transports -- --ignored --test-threads=1 every_transport
+    run --test transports -- --ignored --test-threads=1 every_transport an_answer
     run --test protocols -- --ignored --test-threads=1 sing_box
     run --test anytls -- --ignored --test-threads=1 sing_box
     ;;
   shoes)
     need SHOES_BIN
     run --no-fail-fast --test shoes -- --ignored --test-threads=1
-    run --test transports -- --ignored --test-threads=1 every_transport
+    run --test transports -- --ignored --test-threads=1 every_transport an_answer
     run --test protocols -- --ignored --test-threads=1 shoes
     ;;
   hysteria)
