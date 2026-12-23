@@ -295,7 +295,8 @@ impl RuntimeStats {
     /// Records a closed stream and saturates the active stream count at zero.
     pub fn record_stream_closed(&self) {
         self.closed_streams.fetch_add(1, Ordering::Relaxed);
-        #[allow(deprecated)] // its new name needs a newer Rust than the oldest supported one
+        // Its new name, try_update, is younger than our rust-version.
+        #[allow(deprecated)]
         let _ = self
             .active_streams
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -487,6 +488,7 @@ pub async fn run_socks_tcp_listener(
 
 /// Runs one VLESS TCP listener and dispatches accepted streams through the
 /// configured outbound manager.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_vless_tcp_listener(
     settings: vless::InboundSettings,
     reality: Option<reality::ServerSettings>,

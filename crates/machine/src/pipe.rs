@@ -1,0 +1,306 @@
+//! Bytes on their way between two neighbouring machines.
+
+use std::collections::VecDeque;
+
+use bytes::{Buf, BytesMut};
+
+/// How much a pipe holds before its writer must wait.
+const DEFAULT_CAPACITY: usize = 64 * 1024;
+
+/// One direction between two neighbours: a queue of chunks.
+///
+/// Chunk boundaries mean "written together": TLS seals a chunk into a record of its own, a
+/// driver writes it in one call. A reader is free to ignore them.
+///
+/// Backpressure: a writer pushes only while [`Pipe::room`] is not zero. One push may overshoot
+/// the capacity, so a protocol unit never has to be split for it.
+#[derive(Debug)]
+pub struct Pipe {
+    chunks: VecDeque<BytesMut>,
+    len: usize,
+    capacity: usize,
+    ended: bool,
+    one_at_a_time: bool,
+    /// Chunks still to be taken before the bytes go around the layer below.
+    direct_after: Option<usize>,
+    version: u64,
+}
+
+impl Default for Pipe {
+    fn default() -> Self {
+        Self::new(DEFAULT_CAPACITY)
+    }
+}
+
+impl Pipe {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            len: 0,
+            capacity,
+            ended: false,
+            one_at_a_time: false,
+            direct_after: None,
+            version: 0,
+        }
+    }
+
+    /// Bytes waiting.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// How much the writer may still add; zero: wait until the reader takes some.
+    #[must_use]
+    pub const fn room(&self) -> usize {
+        if self.ended || (self.one_at_a_time && self.len > 0) {
+            0
+        } else {
+            self.capacity.saturating_sub(self.len)
+        }
+    }
+
+    /// Adds a chunk. Empty chunks vanish. After [`Pipe::finish`] nothing may follow; a late
+    /// chunk is dropped.
+    pub fn push(&mut self, chunk: BytesMut) {
+        debug_assert!(!self.ended, "a chunk after the end");
+        if chunk.is_empty() || self.ended {
+            return;
+        }
+        self.len += chunk.len();
+        self.chunks.push_back(chunk);
+        self.version += 1;
+    }
+
+    /// Adds a copy of `data` as one chunk.
+    pub fn push_slice(&mut self, data: &[u8]) {
+        self.push(BytesMut::from(data));
+    }
+
+    /// The writer is done: the reader sees the end after the remaining bytes.
+    pub fn finish(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.version += 1;
+        }
+    }
+
+    /// The writer is done and everything was taken.
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.ended && self.len == 0
+    }
+
+    /// The writer is done; bytes may still wait.
+    #[must_use]
+    pub const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The next chunk, whole.
+    pub fn pop(&mut self) -> Option<BytesMut> {
+        let chunk = self.chunks.pop_front()?;
+        self.taken(chunk.len(), true);
+        Some(chunk)
+    }
+
+    /// Up to `limit` bytes from the front, without copying.
+    pub fn pop_up_to(&mut self, limit: usize) -> Option<BytesMut> {
+        if limit == 0 {
+            return None;
+        }
+        let front = self.chunks.front_mut()?;
+        if front.len() <= limit {
+            return self.pop();
+        }
+        let part = front.split_to(limit);
+        self.taken(part.len(), false);
+        Some(part)
+    }
+
+    /// The first `count` bytes in one piece, not taken yet; `None` until they are there.
+    pub fn peek(&mut self, count: usize) -> Option<&[u8]> {
+        if self.len < count {
+            return None;
+        }
+        if count == 0 {
+            return Some(&[]);
+        }
+        while self.chunks[0].len() < count {
+            // Joining costs a copy, but only units split across chunks pay it.
+            let next = self.chunks.remove(1)?;
+            self.chunks[0].extend_from_slice(&next);
+            if let Some(after) = &mut self.direct_after {
+                *after = after.saturating_sub(1).max(1);
+            }
+        }
+        Some(&self.chunks[0][..count])
+    }
+
+    /// Exactly `count` bytes in one piece; `None` (and nothing taken) until they are there.
+    pub fn take(&mut self, count: usize) -> Option<BytesMut> {
+        self.peek(count)?;
+        self.pop_up_to(count).or_else(|| Some(BytesMut::new()))
+    }
+
+    /// Drops up to `count` bytes from the front; returns how many.
+    pub fn skip(&mut self, count: usize) -> usize {
+        let mut left = count;
+        while left > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            if front.len() > left {
+                front.advance(left);
+                self.taken(left, false);
+                return count;
+            }
+            left -= front.len();
+            self.pop();
+        }
+        count - left
+    }
+
+    /// Moves everything `to` has room for, and the end.
+    pub fn forward(&mut self, to: &mut Self) {
+        while to.room() > 0 {
+            let Some(chunk) = self.pop() else {
+                break;
+            };
+            to.push(chunk);
+        }
+        if self.is_finished() {
+            to.finish();
+        }
+    }
+
+    /// From here on the writer adds a chunk only when the reader took the last one. For a
+    /// reader that may have to call [`Pipe::go_direct`] between two chunks.
+    pub fn set_one_at_a_time(&mut self, enabled: bool) {
+        self.one_at_a_time = enabled;
+        self.version += 1;
+    }
+
+    /// Whatever is pushed after what is queued now goes around the layer below (XTLS Vision:
+    /// below TLS). On the way up the writer calls it; on the way down the reader does, with the
+    /// pipe empty, to say it wants the rest as it is on the wire.
+    pub fn go_direct(&mut self) {
+        if self.direct_after.is_none() {
+            self.direct_after = Some(self.chunks.len());
+            self.version += 1;
+        }
+    }
+
+    /// The bytes at the front (or, in an empty pipe, the next ones) go around the layer below.
+    #[must_use]
+    pub fn is_direct(&self) -> bool {
+        self.direct_after == Some(0)
+    }
+
+    /// Changes whenever something happened to the pipe: how a driver knows to go on.
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn taken(&mut self, count: usize, whole: bool) {
+        self.len -= count;
+        self.version += 1;
+        if whole && let Some(after) = &mut self.direct_after {
+            *after = after.saturating_sub(1);
+        }
+    }
+}
+
+/// Both directions between two neighbours. `up`: from the application to the server, `down`:
+/// back.
+#[derive(Debug, Default)]
+pub struct Duplex {
+    pub up: Pipe,
+    pub down: Pipe,
+}
+
+impl Duplex {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            up: Pipe::new(capacity),
+            down: Pipe::new(capacity),
+        }
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.up.version() + self.down.version()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_come_out_whole_whatever_the_chunks() {
+        let mut pipe = Pipe::new(100);
+        for part in [&b"ab"[..], b"c", b"", b"defg"] {
+            pipe.push_slice(part);
+        }
+        assert_eq!(pipe.peek(8), None);
+        assert_eq!(pipe.peek(4), Some(&b"abcd"[..]));
+        assert_eq!(pipe.take(4).as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(pipe.take(0).as_deref(), Some(&b""[..]));
+        assert_eq!(pipe.skip(2), 2);
+        assert_eq!(pipe.pop().as_deref(), Some(&b"g"[..]));
+        assert_eq!(pipe.skip(1), 0);
+        assert!(pipe.is_empty() && !pipe.is_finished());
+    }
+
+    #[test]
+    fn backpressure_and_the_end_travel_with_forward() {
+        let (mut from, mut to) = (Pipe::new(100), Pipe::new(4));
+        from.push_slice(b"12345");
+        from.push_slice(b"6");
+        from.finish();
+        from.forward(&mut to);
+        assert_eq!((to.len(), to.is_ended()), (5, false));
+        assert_eq!(to.pop().as_deref(), Some(&b"12345"[..]));
+        from.forward(&mut to);
+        assert_eq!(to.pop().as_deref(), Some(&b"6"[..]));
+        assert!(to.is_finished());
+    }
+
+    #[test]
+    fn the_direct_mark_keeps_its_place_among_the_chunks() {
+        let mut pipe = Pipe::default();
+        pipe.push_slice(b"sealed");
+        pipe.push_slice(b"sealed too");
+        pipe.go_direct();
+        pipe.push_slice(b"raw");
+        assert!(!pipe.is_direct());
+        pipe.pop();
+        pipe.pop_up_to(3);
+        assert!(!pipe.is_direct());
+        pipe.pop();
+        assert!(pipe.is_direct());
+        assert_eq!(pipe.pop().as_deref(), Some(&b"raw"[..]));
+        assert!(pipe.is_direct());
+    }
+
+    #[test]
+    fn one_at_a_time_leaves_no_room_behind_a_chunk() {
+        let mut pipe = Pipe::default();
+        pipe.set_one_at_a_time(true);
+        assert!(pipe.room() > 0);
+        pipe.push_slice(b"x");
+        assert_eq!(pipe.room(), 0);
+        pipe.pop();
+        assert!(pipe.room() > 0);
+    }
+}

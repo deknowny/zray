@@ -1,14 +1,26 @@
 //! Client fingerprints, each checked against fixtures in `tests/fixtures`.
 //!
-//! - [`Profile::Chrome`]: Chrome 153 (Chrome for Testing 153.0.8010.12), captured with a local
-//!   listener. Optional: some networks drop its large ML-KEM hello.
-//! - [`Profile::AndroidWebView`]: Android System WebView 153. Chrome's hello without desktop
-//!   Chrome's trust anchor extensions, permuted per connection, X25519MLKEM768, ECH GREASE; on
-//!   resumption the same plus a PSK. JA4 t13d1516h2_8daaf6152771_806a8c22fdea.
+//! - [`Profile::Chrome`]: Chrome 159 (159.0.8154.113, macOS), captured with a local listener:
+//!   143 first hellos, second hellos after a HelloRetryRequest (with and without a cookie) and
+//!   resumptions, in a window and headless, with a new and a used browser profile.
+//!   Chrome 159 on Windows and Linux sends the same hello.
+//! - [`Profile::Edge`]: Edge 159 (159.0.4402.55, Windows), captured the same way: Chrome's hello
+//!   without the trust anchor IDs.
+//! - [`Profile::Firefox`]: Firefox 162 (Windows and Linux, the same hello), captured the same way:
+//!   no GREASE, one fixed order, three key shares, ECH GREASE of a computed length.
+//! - [`Profile::AndroidWebView`]: Android System WebView 153, described from observed hellos; the
+//!   fixtures are synthetic. The template is the one captured from Edge 159, permuted per
+//!   connection; on resumption the same plus a PSK. JA4 t13d1516h2_8daaf6152771_806a8c22fdea.
 //! - [`Profile::TelegramAndroid`]: the FakeTLS hello of Telegram for Android (512 bytes, fixed
 //!   order, ALPS 0x4469). For MTProxy only.
-//! - [`Profile::Safari`]: Safari 27.2 on macOS 27.2.1, captured with a local listener. Apple has
+//! - [`Profile::Safari`]: Safari 27.3 on macOS 27.3, captured with a local
+//!   listener (first hellos and both kinds of retry; its resumption is not captured yet). Apple has
 //!   one system TLS stack, so this is also the iOS profile.
+//!
+//! Every profile has a short variant (`post_quantum: false` in [`crate::hello::HelloOptions`] and
+//! [`crate::ClientConfig`]): the same hello without the X25519MLKEM768 group and share, for
+//! networks that lose hellos longer than one segment. No current browser sends it, so it is
+//! derived from the full hello, not captured; the caller chooses it.
 //!
 //! A template lists the cipher suites and extensions in the browser's order with GREASE
 //! placeholders; [`crate::hello`] fills in names, keys and GREASE values per connection.
@@ -45,6 +57,7 @@ pub mod scheme {
     pub const RSA_PKCS1_SHA384: u16 = 0x0501;
     pub const RSA_PKCS1_SHA512: u16 = 0x0601;
     pub const RSA_PKCS1_SHA1: u16 = 0x0201;
+    pub const ECDSA_SHA1: u16 = 0x0203;
     pub const ED25519: u16 = 0x0807;
     pub const MLDSA44: u16 = 0x0904;
     pub const MLDSA65: u16 = 0x0905;
@@ -64,6 +77,8 @@ pub mod ext {
     pub const EXTENDED_MASTER_SECRET: u16 = 0x0017;
     pub const COMPRESS_CERTIFICATE: u16 = 0x001b;
     pub const SESSION_TICKET: u16 = 0x0023;
+    pub const RECORD_SIZE_LIMIT: u16 = 0x001c;
+    pub const DELEGATED_CREDENTIALS: u16 = 0x0022;
     pub const PRE_SHARED_KEY: u16 = 0x0029;
     pub const EARLY_DATA: u16 = 0x002a;
     pub const SUPPORTED_VERSIONS: u16 = 0x002b;
@@ -82,6 +97,7 @@ pub mod ext {
 pub mod compression {
     pub const ZLIB: u16 = 0x0001;
     pub const BROTLI: u16 = 0x0002;
+    pub const ZSTD: u16 = 0x0003;
 }
 
 /// One extension of a template.
@@ -95,6 +111,8 @@ pub enum Extension {
     ExtendedMasterSecret,
     RenegotiationInfo,
     SessionTicket,
+    /// The same, but left out of a hello that offers a PSK (Firefox).
+    SessionTicketUnlessResuming,
     SupportedGroups(&'static [u16]),
     EcPointFormats,
     Alpn,
@@ -108,12 +126,29 @@ pub enum Extension {
     SupportedVersions(&'static [u16]),
     CompressCertificate(&'static [u16]),
     /// ECH GREASE (draft-ietf-tls-esni §6.2): a fake outer ECH extension.
-    EchGrease,
+    EchGrease(EchStyle),
+    /// The largest record the browser takes (RFC 8449).
+    RecordSizeLimit(u16),
+    /// The schemes accepted from a delegated credential (RFC 9345).
+    DelegatedCredentials(&'static [u16]),
     /// An extension whose bytes are the same in every hello of the browser (e.g. Chrome's
     /// trust anchor IDs): type and data verbatim from the capture.
     Fixed(u16, &'static [u8]),
+    /// The server's cookie: only in a hello that answers a HelloRetryRequest carrying one, at
+    /// this place in the order (Chrome permutes it with the rest).
+    Cookie,
     /// RFC 7685 padding, BoringSSL's rule: a hello of 256..511 bytes grows to 512.
     Padding,
+}
+
+/// How a browser fills its ECH GREASE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EchStyle {
+    /// BoringSSL in Chrome: AES-128-GCM and one of four payload lengths, drawn per connection.
+    Chromium,
+    /// NSS in Firefox: AES-128-GCM or ChaCha20-Poly1305, a payload as long as a real inner hello
+    /// would be.
+    Nss,
 }
 
 /// How GREASE values are drawn per connection.
@@ -138,14 +173,20 @@ pub enum GreaseRole {
 }
 
 /// A browser's ClientHello.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Template {
     pub name: &'static str,
+    /// The browser and version the template was compared with byte for byte; `None`: described,
+    /// not captured.
+    pub captured_from: Option<&'static str>,
     pub cipher_suites: &'static [u16],
     pub extensions: &'static [Extension],
     /// Chrome permutes every extension but the GREASE ones (and pre_shared_key, last).
     pub permute_extensions: bool,
     pub grease: GreaseStyle,
+    /// The hybrid share and the X25519 share carry one X25519 key (Firefox); otherwise each has
+    /// its own (Chrome, Safari).
+    pub one_x25519_key: bool,
     /// Default ALPN.
     pub alpn: &'static [&'static str],
 }
@@ -153,26 +194,27 @@ pub struct Template {
 /// The ALPS protocols Chrome sets up (`h2`).
 pub const ALPS_PROTOCOLS: &[&str] = &["h2"];
 
-/// Chrome 153's trust anchor IDs extension (0xca34), verbatim.
+/// Chrome 159's trust anchor IDs extension (0xca34), verbatim: the IDs in ascending order.
 const CHROME_TRUST_ANCHOR_IDS: &[u8] = &[
-    0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x06, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x13, 0x04, 0xd6,
-    0x79, 0x09, 0x06, 0x04, 0xd6, 0x79, 0x09, 0x05, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x12, 0x04, 0xd6,
-    0x79, 0x09, 0x0c, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, 0x08, 0x83, 0x9a, 0x64,
-    0x8c, 0x9b, 0x2d, 0x01, 0x07, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f, 0x05, 0x82, 0xdf, 0x13, 0x02,
-    0x14, 0x04, 0xd6, 0x79, 0x09, 0x0a, 0x04, 0xd6, 0x79, 0x09, 0x01, 0x04, 0xd6, 0x79, 0x09, 0x04,
-    0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e, 0x04, 0xd6, 0x79, 0x09,
-    0x0f, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b,
-    0x2d, 0x01, 0x13, 0x04, 0xd6, 0x79, 0x09, 0x08, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01,
-    0x08, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0d, 0x04, 0xd6, 0x79, 0x09, 0x07, 0x08, 0x83, 0x9a, 0x64,
-    0x8c, 0x9b, 0x2d, 0x01, 0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0d, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b,
-    0x2d, 0x01, 0x0c, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09, 0x04, 0xd6, 0x79, 0x09,
-    0x0b, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a,
+    0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x06, 0x05, 0x82,
+    0xdf, 0x13, 0x02, 0x0d, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f,
+    0x05, 0x82, 0xdf, 0x13, 0x02, 0x12, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x13, 0x05, 0x82, 0xdf, 0x13,
+    0x02, 0x14, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07, 0x08, 0x83, 0x9a, 0x64, 0x8c,
+    0x9b, 0x2d, 0x01, 0x08, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09, 0x08, 0x83, 0x9a,
+    0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, 0x08,
+    0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01,
+    0x0d, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b,
+    0x2d, 0x01, 0x13, 0x04, 0xd6, 0x79, 0x09, 0x01, 0x04, 0xd6, 0x79, 0x09, 0x04, 0x04, 0xd6, 0x79,
+    0x09, 0x05, 0x04, 0xd6, 0x79, 0x09, 0x06, 0x04, 0xd6, 0x79, 0x09, 0x07, 0x04, 0xd6, 0x79, 0x09,
+    0x08, 0x04, 0xd6, 0x79, 0x09, 0x0a, 0x04, 0xd6, 0x79, 0x09, 0x0b, 0x04, 0xd6, 0x79, 0x09, 0x0c,
+    0x04, 0xd6, 0x79, 0x09, 0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0f,
 ];
 
-/// Chrome 153: GREASE, the three TLS 1.3 suites, then ECDHE/RSA legacy suites; every
+/// Chrome 159: GREASE, the three TLS 1.3 suites, then ECDHE/RSA legacy suites; every
 /// extension but the GREASE pair permuted per connection.
 pub static CHROME: Template = Template {
-    name: "chrome153",
+    name: "chrome159",
+    captured_from: Some("Chrome 159.0.8154.113, macOS"),
     cipher_suites: &[
         GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
         0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
@@ -211,23 +253,24 @@ pub static CHROME: Template = Template {
         Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
         Extension::PskKeyExchangeModes,
         Extension::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
+        Extension::Cookie,
         Extension::CompressCertificate(&[compression::BROTLI]),
         Extension::ApplicationSettings(ext::APPLICATION_SETTINGS),
         Extension::Fixed(0xca34, CHROME_TRUST_ANCHOR_IDS),
-        Extension::Fixed(0x12e0, &[0x00, 0x00]),
-        Extension::EchGrease,
+        Extension::EchGrease(EchStyle::Chromium),
         Extension::Grease { last: true },
     ],
     permute_extensions: true,
     grease: GreaseStyle::Chromium,
+    one_x25519_key: false,
     alpn: &["h2", "http/1.1"],
 };
 
-/// Android System WebView:
-/// Chrome 153's hello without the trust anchor IDs (0xca34) and 0x12e0 extensions, extensions
-/// permuted per connection. JA4 t13d1516h2_8daaf6152771_806a8c22fdea.
-pub static ANDROID_WEBVIEW: Template = Template {
-    name: "android-webview",
+/// Edge 159: Chrome's hello without the trust anchor IDs (0xca34) extension, extensions permuted
+/// per connection. JA4 t13d1516h2_8daaf6152771_806a8c22fdea.
+const EDGE_159: Template = Template {
+    name: "edge159",
+    captured_from: Some("Edge 159.0.4402.55, Windows"),
     cipher_suites: &[
         GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
         0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
@@ -266,13 +309,90 @@ pub static ANDROID_WEBVIEW: Template = Template {
         Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
         Extension::PskKeyExchangeModes,
         Extension::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
+        Extension::Cookie,
         Extension::CompressCertificate(&[compression::BROTLI]),
         Extension::ApplicationSettings(ext::APPLICATION_SETTINGS),
-        Extension::EchGrease,
+        Extension::EchGrease(EchStyle::Chromium),
         Extension::Grease { last: true },
     ],
     permute_extensions: true,
     grease: GreaseStyle::Chromium,
+    one_x25519_key: false,
+    alpn: &["h2", "http/1.1"],
+};
+
+pub static EDGE: Template = EDGE_159;
+
+/// Android System WebView: observed to send the hello Edge sends.
+pub static ANDROID_WEBVIEW: Template = Template {
+    name: "android-webview",
+    captured_from: None,
+    ..EDGE_159
+};
+
+/// Firefox 162: NSS's fixed order without GREASE, AES-128 and ChaCha20 before AES-256, key shares
+/// for X25519MLKEM768, X25519 and P-256, delegated credentials, a record size limit.
+///
+/// After several failed connections in a row Firefox leaves compress_certificate out of its next
+/// tries; the template is the hello of a first try.
+pub static FIREFOX: Template = Template {
+    name: "firefox162",
+    captured_from: Some("Firefox 162.0, Windows and Linux"),
+    cipher_suites: &[
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
+    ],
+    extensions: &[
+        Extension::ServerName,
+        Extension::ExtendedMasterSecret,
+        Extension::RenegotiationInfo,
+        Extension::SupportedGroups(&[
+            group::X25519_MLKEM768,
+            group::X25519,
+            group::SECP256R1,
+            group::SECP384R1,
+            group::SECP521R1,
+        ]),
+        Extension::EcPointFormats,
+        Extension::SessionTicketUnlessResuming,
+        Extension::Alpn,
+        Extension::StatusRequest,
+        Extension::DelegatedCredentials(&[
+            scheme::ECDSA_SECP256R1_SHA256,
+            scheme::ECDSA_SECP384R1_SHA384,
+            scheme::ECDSA_SECP521R1_SHA512,
+            scheme::ECDSA_SHA1,
+        ]),
+        Extension::SignedCertificateTimestamp,
+        Extension::KeyShare(&[group::X25519_MLKEM768, group::X25519, group::SECP256R1]),
+        Extension::SupportedVersions(&[0x0304, 0x0303]),
+        Extension::SignatureAlgorithms(&[
+            scheme::ECDSA_SECP256R1_SHA256,
+            scheme::ECDSA_SECP384R1_SHA384,
+            scheme::ECDSA_SECP521R1_SHA512,
+            scheme::RSA_PSS_RSAE_SHA256,
+            scheme::RSA_PSS_RSAE_SHA384,
+            scheme::RSA_PSS_RSAE_SHA512,
+            scheme::RSA_PKCS1_SHA256,
+            scheme::RSA_PKCS1_SHA384,
+            scheme::RSA_PKCS1_SHA512,
+            scheme::ECDSA_SHA1,
+            scheme::RSA_PKCS1_SHA1,
+        ]),
+        Extension::Cookie,
+        Extension::PskKeyExchangeModes,
+        Extension::RecordSizeLimit(0x4001),
+        Extension::CompressCertificate(&[
+            compression::ZLIB,
+            compression::BROTLI,
+            compression::ZSTD,
+        ]),
+        Extension::EchGrease(EchStyle::Nss),
+    ],
+    permute_extensions: false,
+    // No GREASE in the template.
+    grease: GreaseStyle::Distinct,
+    one_x25519_key: true,
     alpn: &["h2", "http/1.1"],
 };
 
@@ -281,6 +401,7 @@ pub static ANDROID_WEBVIEW: Template = Template {
 /// supported_versions, ALPS on the old codepoint. JA4 t13d1516h2_8daaf6152771_e5627efa2ab1.
 pub static TELEGRAM_ANDROID: Template = Template {
     name: "telegram-android-faketls",
+    captured_from: None,
     cipher_suites: &[
         GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
         0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
@@ -309,6 +430,7 @@ pub static TELEGRAM_ANDROID: Template = Template {
         Extension::KeyShare(&[GREASE, group::X25519]),
         Extension::PskKeyExchangeModes,
         Extension::SupportedVersions(&[GREASE, 0x0304, 0x0303, 0x0302, 0x0301]),
+        Extension::Cookie,
         Extension::CompressCertificate(&[compression::BROTLI]),
         Extension::ApplicationSettings(ext::APPLICATION_SETTINGS_OLD),
         Extension::Grease { last: true },
@@ -316,13 +438,15 @@ pub static TELEGRAM_ANDROID: Template = Template {
     ],
     permute_extensions: false,
     grease: GreaseStyle::Chromium,
+    one_x25519_key: false,
     alpn: &["h2", "http/1.1"],
 };
 
 /// Safari 27 / iOS 26: Apple's fixed extension order, AES-256 first, legacy CBC suites,
-/// X25519MLKEM768 first, zlib certificate compression, RFC 7685 padding for short hellos.
+/// X25519MLKEM768 first, zlib certificate compression. Short hellos are not padded.
 pub static SAFARI: Template = Template {
     name: "safari27",
+    captured_from: Some("Safari 27.3, macOS 27.3"),
     cipher_suites: &[
         GREASE, 0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
         0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
@@ -359,12 +483,13 @@ pub static SAFARI: Template = Template {
         Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
         Extension::PskKeyExchangeModes,
         Extension::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
+        Extension::Cookie,
         Extension::CompressCertificate(&[compression::ZLIB]),
         Extension::Grease { last: true },
-        Extension::Padding,
     ],
     permute_extensions: false,
     grease: GreaseStyle::Distinct,
+    one_x25519_key: false,
     alpn: &["h2", "http/1.1"],
 };
 
@@ -375,9 +500,13 @@ pub enum Profile {
     AndroidWebView,
     /// The FakeTLS hello of Telegram for Android (512 bytes): MTProxy only.
     TelegramAndroid,
-    /// Chrome 153 with X25519MLKEM768 (about 1.9 KB; some networks drop hellos this large):
+    /// Chrome 159 with X25519MLKEM768 (about 1.9 KB; some networks drop hellos this large):
     /// optional.
     Chrome,
+    /// Edge 159: Chrome's hello without the trust anchor IDs.
+    Edge,
+    /// Firefox 162.
+    Firefox,
     /// Safari 27 / iOS 26 (Apple's system TLS).
     Safari,
 }
@@ -393,6 +522,20 @@ impl Profile {
         }
     }
 
+    /// Whether a current browser sends this very hello. The short variant (`post_quantum: false`)
+    /// of a browser that always offers X25519MLKEM768 is not a real browser's: try it only after
+    /// the full hello did not get through.
+    #[must_use]
+    pub fn is_real_browser(self, post_quantum: bool) -> bool {
+        match self {
+            Self::Chrome | Self::Edge | Self::Firefox | Self::Safari | Self::AndroidWebView => {
+                post_quantum
+            }
+            // An application's own hello, whatever it imitates.
+            Self::TelegramAndroid => false,
+        }
+    }
+
     /// Whether the profile's hello carries an X25519MLKEM768 share.
     #[must_use]
     pub fn has_post_quantum(self) -> bool {
@@ -400,8 +543,8 @@ impl Profile {
     }
 
     /// The profile for an Xray/uTLS fingerprint name (`chrome`, `safari`, `ios`, `android`,
-    /// `edge`, ...): the Chromium family maps to Chrome, Apple's to Safari. `None` for
-    /// families we do not reproduce (Firefox, randomized).
+    /// `edge`, ...): other Chromium browsers map to Chrome, Apple's to Safari. `None`
+    /// for families we do not reproduce (randomized).
     #[must_use]
     pub fn from_fingerprint(name: &str) -> Option<Self> {
         let name = name.to_ascii_lowercase();
@@ -410,11 +553,14 @@ impl Profile {
             Some(Self::AndroidWebView)
         } else if family.is_empty()
             || family.starts_with("chrome")
-            || family.starts_with("edge")
             || family.starts_with("360")
             || family.starts_with("qq")
         {
             Some(Self::Chrome)
+        } else if family.starts_with("edge") {
+            Some(Self::Edge)
+        } else if family.starts_with("firefox") {
+            Some(Self::Firefox)
         } else if family.starts_with("safari") || family.starts_with("ios") {
             Some(Self::Safari)
         } else {
@@ -429,6 +575,8 @@ impl Profile {
             Self::AndroidWebView => &ANDROID_WEBVIEW,
             Self::TelegramAndroid => &TELEGRAM_ANDROID,
             Self::Chrome => &CHROME,
+            Self::Edge => &EDGE,
+            Self::Firefox => &FIREFOX,
             Self::Safari => &SAFARI,
         }
     }
@@ -447,6 +595,17 @@ impl Profile {
             }
         }
         Vec::new()
+    }
+
+    /// The schemes the profile accepts from a delegated credential.
+    #[must_use]
+    pub fn delegated_schemes(self) -> &'static [u16] {
+        for extension in self.template().extensions {
+            if let Extension::DelegatedCredentials(schemes) = extension {
+                return schemes;
+            }
+        }
+        &[]
     }
 
     /// The supported groups the profile offers (GREASE removed).

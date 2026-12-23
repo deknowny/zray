@@ -3,6 +3,9 @@
 mod named_id;
 mod text;
 
+mod check;
+mod local;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -34,6 +37,8 @@ pub async fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             Ok(())
         }
         CliCommand::Run(options) => run_config(options).await,
+        CliCommand::Local(options) => local::run(options).await,
+        CliCommand::Check(options) => check::run(options).await,
         CliCommand::Uuid { input } => {
             println!("{}", generate_uuid(input.as_deref())?);
             Ok(())
@@ -193,6 +198,8 @@ enum ConfigSource {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum CliCommand {
     Run(RunOptions),
+    Check(check::CheckOptions),
+    Local(local::LocalOptions),
     Version,
     Help {
         topic: Option<String>,
@@ -214,7 +221,15 @@ impl CliCommand {
         }
         let command = args.remove(0);
         match command.as_str() {
+            "run"
+                if args
+                    .iter()
+                    .any(|arg| arg.trim_start_matches('-') == "links") =>
+            {
+                Ok(Self::Local(local::LocalOptions::parse(args)?))
+            }
             "run" => Ok(Self::Run(parse_run_options(args)?)),
+            "check" => Ok(Self::Check(check::CheckOptions::parse(args)?)),
             "version" => Ok(Self::Version),
             "help" => Ok(Self::Help {
                 topic: args.first().cloned(),

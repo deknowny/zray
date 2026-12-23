@@ -927,7 +927,8 @@ fn vless_reality_inbound_config() -> String {
             }}],
             "outbounds": [{{
                 "tag": "direct",
-                "protocol": "freedom"
+                "protocol": "freedom",
+                "settings": {{ "finalRules": [{{ "action": "allow" }}] }}
             }}]
         }}"#
     )
@@ -1079,7 +1080,8 @@ fn socks_freedom_server_config(port: u16) -> String {
             }}],
             "outbounds": [{{
                 "tag": "direct",
-                "protocol": "freedom"
+                "protocol": "freedom",
+                "settings": {{ "finalRules": [{{ "action": "allow" }}] }}
             }}]
         }}"#
     )
@@ -1171,7 +1173,8 @@ fn vless_freedom_server_config(port: u16) -> String {
             }}],
             "outbounds": [{{
                 "tag": "direct",
-                "protocol": "freedom"
+                "protocol": "freedom",
+                "settings": {{ "finalRules": [{{ "action": "allow" }}] }}
             }}]
         }}"#
     )
@@ -1207,7 +1210,8 @@ fn vless_reality_freedom_server_config(port: u16) -> String {
             }}],
             "outbounds": [{{
                 "tag": "direct",
-                "protocol": "freedom"
+                "protocol": "freedom",
+                "settings": {{ "finalRules": [{{ "action": "allow" }}] }}
             }}]
         }}"#
     )

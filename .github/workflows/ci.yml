@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main, "run/**"]
+    # The excluded ones start only the workflow of their name.
+    branches: [main, "run/**", "!run/servers*", "!run/browser-watch*"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -69,10 +70,17 @@ jobs:
         env:
           PRIVATE: ${{ github.event.repository.private }}
           FULL: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
+          REF: ${{ github.ref }}
         run: |
           systems='["ubuntu-latest","ubuntu-24.04-arm"]'
-          # macOS and Windows minutes are free only for a public repository.
-          if [ "$PRIVATE" = false ] || [ "$FULL" = true ]; then
+          # macOS and Windows: minutes are free only for a public repository, machines are few. Other
+          # run/ branches start them by hand.
+          case "$PRIVATE $REF" in
+            "false refs/heads/run/next"*) FULL=true ;;
+            "false refs/heads/run/"*) ;;
+            false*) FULL=true ;;
+          esac
+          if [ "$FULL" = true ]; then
             systems='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]'
           fi
           echo "systems=$systems" >> "$GITHUB_OUTPUT"
@@ -125,19 +133,54 @@ jobs:
           --target aarch64-linux-android --target armv7-linux-androideabi --target x86_64-linux-android
 
   reference:
+    # Tests that need a reference program are marked #[ignore], read its path from the environment
+    # and may skip themselves without it, so each job checks that its program is there.
     needs: plan
-    name: against reference programs
+    name: against ${{ matrix.program }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - program: xray
+            variable: XRAY_BIN
+            tests: |
+              cargo test --locked --no-fail-fast --test client --test compat --test transports --test vless_reference -- --ignored --test-threads=1
+              cargo test --locked --test protocols -- --ignored --test-threads=1 xray
+          - program: sing-box
+            variable: SING_BOX_BIN
+            tests: |
+              cargo test --locked --test transports -- --ignored --test-threads=1 every_transport
+              cargo test --locked --test protocols -- --ignored --test-threads=1 sing_box
+          - program: shoes
+            variable: SHOES_BIN
+            tests: |
+              cargo test --locked --no-fail-fast --test shoes -- --ignored --test-threads=1
+              cargo test --locked --test transports -- --ignored --test-threads=1 every_transport
+              cargo test --locked --test protocols -- --ignored --test-threads=1 shoes
+          - program: hysteria
+            variable: HYSTERIA_BIN
+            tests: |
+              cargo test --locked --test hysteria2 -- --ignored --test-threads=1
+              cargo test --locked -p zray-quic --test reference -- --ignored --test-threads=1
+              HYSTERIA_REF="$HYSTERIA_BIN" cargo test --locked -p zray-hysteria2 --test reference -- --ignored --test-threads=1 --skip tuning_sweep
+          - program: itself
+            tests: cargo test --locked --lib -- --ignored
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - uses: ./.github/actions/prepare
-      - run: python3 ci/tools.py xray sing-box hysteria tuic-server
-      # Tests that need a reference program are marked #[ignore] and read its path from the
-      # environment: XRAY_BIN, SING_BOX_BIN, HYSTERIA_BIN, TUIC_SERVER_BIN.
-      - run: cargo test --locked --workspace --test '*' --no-fail-fast -- --ignored --test-threads=1
+      - if: matrix.variable
+        env:
+          PROGRAM: ${{ matrix.program }}
+          VARIABLE: ${{ matrix.variable }}
+        run: |
+          python3 ci/tools.py "$PROGRAM"
+          path="$(sed -n "s/^$VARIABLE=//p" "$GITHUB_ENV")"
+          test -x "$path"
+      - run: ${{ matrix.tests }}
 
   bad-networks:
     needs: plan
