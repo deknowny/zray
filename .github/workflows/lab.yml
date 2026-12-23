@@ -1,0 +1,36 @@
+# This client in the modelled bad networks of lab/bench.py. Prints numbers, judges nothing.
+name: Lab
+
+on:
+  push:
+    branches: ["run/lab*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: cargo build --locked --release -p zray -p zray-pilot-lab
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zray-mac
+          path: |
+            target/release/zray
+            target/release/zray-pilot-lab
+          retention-days: 3
+

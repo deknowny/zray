@@ -107,7 +107,7 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="zray-closing-") as folder:
         lab = compat.Lab(argparse.Namespace(idle=0, link=[]), pathlib.Path(folder))
         lab.stand = await compat.Stand().start(lab.folder)
-        programs = compat.get_programs([servers[name] for name in dict.fromkeys(x["id"] for _, x in pairs)], {}, cache)
+        programs = {server["id"]: compat.fetch(server, cache) for _, server in pairs}
         jobs = [watch(lab, core, server, programs[server["id"]], kind, turn, options.limit)
                 for turn in range(options.times) for kind, server in pairs for core, program in (("zray", lab.zray), ("xray", lab.xray)) if program]
         results = await asyncio.gather(*jobs, return_exceptions=True)

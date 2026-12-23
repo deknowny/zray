@@ -17,6 +17,21 @@
 //!   answers first is used.
 //! - Handshakes to one door (address, port, name) are as many as a browser's, until a network
 //!   punishes a crowd of them. There they are few and spaced from then on.
+//!
+//! # Shared connections
+//!
+//! XHTTP, gRPC and Hysteria2 carry many streams over one connection, so a driver keeps one
+//! `Outbound` for a way and gives it to every attempt. Two rules go with that:
+//!
+//! - When a flow that already has an attempt gets another [`Action::Dial`], what it has is silent.
+//!   Forget the outbound of the silent attempt: this dial and all later ones, of other flows too,
+//!   start with a new one. Streams that still use the old one keep it. Otherwise a new request
+//!   may wait on the silent connection until the pilot tries another way.
+//! - `Outbound::network_changed` is not for that. It is only for a real change of network, and then
+//!   every outbound hears it, together with [`Pilot::set_network`].
+//!
+//! Not even so is a connection known to be dead when its last answer came within the last second:
+//! a request goes there, and the pilot tries another way after [`Policy::silence_min`].
 
 #![forbid(unsafe_code)]
 
@@ -83,7 +98,8 @@ pub struct AttemptId(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Connect through `route` (an index into the routes given) with `hello` (an index into its
-    /// hellos), and send the target a request that it must answer.
+    /// hellos), and send the target a request that it must answer. If the flow has an attempt
+    /// already, see "Shared connections" above.
     Dial {
         attempt: AttemptId,
         flow: FlowId,

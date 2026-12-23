@@ -63,62 +63,8 @@ steps, aes-128-gcm with the first one. The servers above, each with all these ki
 
 UDP up to 1200 bytes passes on v2ray-core and shadowsocks-libev.
 
-## Transports (23.12.2026)
-
-| kinds | servers |
-|---|---|
-| VLESS over WebSocket and gRPC with TLS, VMess over WebSocket | Xray, sing-box, mihomo, v2ray-core; shoes without gRPC |
-| VLESS over gRPC with REALITY | Xray, sing-box, mihomo |
-| VLESS over HTTPUpgrade with TLS | Xray, sing-box |
-| VLESS over XHTTP with TLS and with REALITY, `mode=auto` | Xray from 25.8.3 on, shoes |
-
-All steps pass, with these remarks:
-
-- XHTTP to Xray 25.1.1 fails with status 400 in both clients. Xray's notes to 25.3.6 say that servers must
-  be updated for newer clients. Xray 1.8.10 has no XHTTP.
-- XHTTP to Xray 25.3.6, which Hiddify 14.2 installs, passes.
-- gRPC to sing-box 1.8.8.h4, Hiddify's own build: told of our end at once, it lost the whole answer. Now our
-  end is told after 2 s of silence in the answer, and everything returns.
-- HTTPUpgrade to sing-box works here and fails in the reference ("unrecognized reply").
-- sing-box 1.12.12 loses the first byte of a connection over HTTPUpgrade when it comes less than 1 ms after its
-  101 (it logs `unknown version: 91`, the second byte of our header). `lab/first_byte.py`, a bare socket
-  without this client and without TLS: 370 of 110037 with UDP and 293 of 132449 with TCP right after the 101,
-  none of 42075 and 46613 after 1 ms. This client waits for the 101, so there is nothing to mend here;
-  sing-box 1.14.10 loses none. This is the loopback: on a busy server the window may be wider, not measured.
-  So the table does not fail when only the first datagram to 1.12.12 is lost.
-- Not explained: with Xray 26.11.9, HTTPUpgrade and TLS, under load, the first datagram had no answer 4 times
-  of 18941 here and 15 of 13223 in the reference, without `unknown version` in the server's log. `lab/udploss.py`
-  lost none there until the machine ran out of UDP ports: over VLESS with HTTPUpgrade Xray
-  keeps the port of every association for as long as was watched, 75 s, after the client has gone. It does so
-  after the reference client too. Over Trojan it lets them go at once, and so does sing-box.
-- nginx, haproxy and Caddy in front of Xray 26.11.9, holding the certificate, pass WebSocket, gRPC, HTTPUpgrade
-  and XHTTP. haproxy refuses HTTPUpgrade without `Sec-WebSocket-Key`; the reference sends it, and sing-box
-  refuses the reference, so the two servers seem to want opposite things. This client asks without the key and,
-  when refused, once more with it, and passes both.
-- WebSocket, HTTPUpgrade and XHTTP over TLS cannot tell the server that our end closed: all bytes return
-  and the connection stays open. With VMess over WebSocket sing-box and mihomo do the same, while Xray,
-  v2ray-core and shoes end the stream.
-- UDP of 7000 bytes is lost by v2ray-core here too, in both clients.
-
-## Hysteria 2 (23.12.2026)
-
-hysteria 2.0.0, 2.2.4, 2.4.5, 2.6.1, 2.8.2 and 2.14.1, sing-box 1.8.8.h4, 1.12.12 and 1.14.10, mihomo 1.19.35, with and without
-salamander; shoes 0.3.8 without. The reference client is sing-box 1.14.10. 3 MB both ways, 30 s of silence,
-a restart of the server (the reference mostly hangs after it) and a wrong password (`proxy: auth`) pass.
-Remarks:
-
-- **Our end closed first**: told of it at once, hysteria itself lost part of the answer, up to all of it. Now our
-  end is told after 2 s of silence, and all six versions return everything. The reference still loses most
-  or all of it with every server here.
-- **UDP of 7000 bytes** comes back only from shoes; hysteria does not answer it, sing-box answers
-  with the first 4096 bytes, as v2ray-core does with 2048 over Trojan: the server cuts, not this client.
-  The reference gets no answer from any of them. Up to 1200 bytes pass everywhere here,
-  while the reference gets nothing at all through hysteria 2.0.0 and 2.2.4: since 2.8.2 its notes say that
-  newer clients have no UDP with older servers.
-- hysteria 2.8.0 crashed under the first connections. Its notes to 2.8.1, a day later, name that crash, so
-  2.8.2 is tried instead.
-
 ## What was learned
+
 
 - **The client version matters.** Xray 26.7.28 refused every connection that claimed version 1.8.24
   and accepts 26.11.9 from the same client. Neighbouring versions accept both.
@@ -130,7 +76,7 @@ Remarks:
   refused. Ours pass because for these names we send Chrome's hello, not a real Edge's or QQ's.
 - **Some servers drop the answer when told of our end at once.** shadowsocks-libev, trojan and
   sometimes trojan-go lost part or all of 100 000 bytes when this client passed the application's
-  half-close on within milliseconds. Now, with Trojan, Shadowsocks, Hysteria 2 and gRPC, it does so after 2 s of silence
+  half-close on within milliseconds. Now, with Trojan and Shadowsocks, it does so after 2 s of silence
   in the answer, and five runs of five on each of the three return everything (`lab/closing.py`). The
   reference as a client says nothing to the server and ends the connection itself after about 2 s.
 - **Older Xray keeps a Shadowsocks 2022 connection open after our end**: 26.2.6 for 300 s, 26.9.30 for
@@ -141,18 +87,3 @@ Remarks:
 - **A wrong password often looks like silence.** Xray and v2ray-core (VMess, Shadowsocks before 2022),
   shadowsocks-rust and -libev do not close the connection, so the client only sees `proxy: timeout`, and
   the reference hangs as well. Trojan servers may hand a stranger to a web site, whose answer comes back.
-
-## What the exchange tells about the server
-
-No step above needed the name or the version of the server, and nothing in this table shows a version
-directly. What a client can notice is a refusal of one particular form, and each has its own answer:
-
-| what is seen | seen with | what this client does |
-|---|---|---|
-| `reality_rejected`, then success without X25519MLKEM768 | Xray 25.1.1, 1.8.10 with such a site | a second hello |
-| an error status to HTTPUpgrade without `Sec-WebSocket-Key` | haproxy in front | asks again with the key |
-| status 400 to XHTTP | Xray 25.1.1 | `http_status`; the server must be updated |
-| the end of the answer missing after our end | hysteria, shadowsocks-libev, trojan, trojan-go, sing-box 1.8.8 with gRPC | our end is told after 2 s of silence |
-
-So the client should go by the refusal and remember what worked, not guess the program: the same refusal
-may come from several of them, and `reality_rejected` also means a wrong key.

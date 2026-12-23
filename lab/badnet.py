@@ -54,6 +54,7 @@ class Link:
         self.events = collections.Counter()
         self.opened = []             # monotonic times of new connections
         self.peak_handshakes = 0
+        self.writers = set()
         self.tasks = set()           # asyncio itself keeps only weak references
 
     async def start(self):
@@ -65,11 +66,17 @@ class Link:
         """Every open connection goes silent without a FIN or RST; new ones work."""
         self.epoch += 1
 
+    def cut_connections(self):
+        """Every open connection is reset; new ones work."""
+        for writer in list(self.writers):
+            writer.transport.abort()
+
     async def serve(self, reader, writer):
         task = asyncio.current_task()
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         me, epoch = object(), self.epoch
+        self.writers.add(writer)
         self.events["tcp"] += 1
         self.opened.append(time.monotonic())
         up_writer, lines = None, []
@@ -147,6 +154,7 @@ class Link:
             pass
         finally:
             self.shaking.discard(me)
+            self.writers.discard(writer)
             for line in lines:
                 line.cancel()
             for each in (writer, up_writer):

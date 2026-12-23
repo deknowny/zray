@@ -58,9 +58,8 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/zray-compat
-          # Each part keeps the programs it runs.
-          key: servers-${{ matrix.part }}-${{ hashFiles('lab/servers.json') }}
-          restore-keys: servers-${{ matrix.part }}-
+          key: servers-${{ hashFiles('lab/servers.json') }}
+          restore-keys: servers-
       - run: chmod +x clients/*
       - name: The matrix
         env:

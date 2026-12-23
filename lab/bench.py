@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from badnet import Link  # noqa: E402
@@ -24,6 +25,7 @@ BUILT = os.environ.get("ZRAY", os.path.join(os.path.dirname(os.path.abspath(__fi
 SHOES = os.environ.get("SHOES", "shoes")
 NAME = "front.test"
 PROBE = "10.9.9.9"  # shoes refuses to probe loopback; the server leads this address to the target
+BODY = bytes(range(251)) * 100_000  # every byte of an answer is known: a spliced one is checked too
 PATIENCE = 12  # seconds the application itself waits for an answer before it starts over
 
 
@@ -31,11 +33,23 @@ def run(*args):
     return subprocess.run(args, capture_output=True, text=True, check=True).stdout
 
 
+# Ports of this process only, below those the system hands out: between the check and the start of
+# the client another process must not take it.
+# "3": three connections of XHTTP, one request on each in turn. Empty: what each client does itself.
+CONNECTIONS = os.environ.get("CONNECTIONS", "")
+SLOT = int(os.environ.get("SLOT", "0"))
+PORTS = iter(range(10000 + 1000 * SLOT, 11000 + 1000 * SLOT))
+
+
 async def free_port():
-    server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    server.close()
-    return port
+    for port in PORTS:
+        try:
+            server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", port)
+        except OSError:
+            continue
+        server.close()
+        return port
+    raise SystemExit("no free port")
 
 
 async def target(reader, writer):
@@ -56,7 +70,7 @@ async def target(reader, writer):
                     left -= len(await reader.read(min(left, 65536))) or left
                 path = "0"
             size = int(path)
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + os.urandom(size))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + BODY[:size])
             await writer.drain()
     except (OSError, asyncio.IncompleteReadError, ValueError):
         writer.close()
@@ -145,6 +159,8 @@ class Lab:
                                       "fingerprint": fp}}
         if kind == "xhttp":
             stream["xhttpSettings"] = {"path": "/x"}
+            if CONNECTIONS:
+                stream["xhttpSettings"]["extra"] = {"xmux": {"maxConnections": int(CONNECTIONS)}}
         out = {"tag": tag, "protocol": "vless", "streamSettings": stream,
                "settings": {"vnext": [{"address": "127.0.0.1", "port": link.port, "users": [user]}]}}
         if mux:
@@ -200,6 +216,8 @@ class Lab:
     def link(self, link, kind, fp):
         """The same server as a share link."""
         extra = {"vision": "&type=tcp&flow=xtls-rprx-vision", "plain": "&type=tcp", "xhttp": "&type=xhttp&path=%2Fx"}
+        if CONNECTIONS:
+            extra["xhttp"] += "&extra=" + urllib.parse.quote(json.dumps({"xmux": {"maxConnections": int(CONNECTIONS)}}))
         return (f"vless://{self.uuid}@127.0.0.1:{link.port}?encryption=none&security=reality&sni={NAME}"
                 f"&pbk={self.public}&sid=ab12&fp={fp}{extra[kind]}#{link.name}")
 
@@ -246,6 +264,8 @@ async def get(lab, socks, size, wait, put=False):
             data = await reader.read(65536)
             if not data:
                 raise OSError("closed early")
+            if data != BODY[result["bytes"]:result["bytes"] + len(data)]:
+                raise OSError("wrong bytes")
             result["bytes"] += len(data)
         result["ok"] = True
 
@@ -277,13 +297,23 @@ def memory(child):
     return round(int(run("ps", "-o", "rss=", "-p", str(child.pid))) / 1024, 1)
 
 
+def cpu_seconds(child):
+    """Processor time of a client so far, Linux only."""
+    try:
+        with open(f"/proc/{child.pid}/stat") as file:
+            fields = file.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return 0.0
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
 def seen(link):
     return {**{k: v for k, v in link.events.items()}, "peak_handshakes": link.peak_handshakes}
 
 
 async def scenario_clean(lab, core, wait):
     out = {}
-    for kind, mux in (("vision", False), ("plain", True), ("xhttp", False)):
+    for kind, mux in kinds(core):
         link = await Link(kind, lab.server_ports[kind]).start()
         link.delay = 0.03
         child, socks = await lab.client(core, [link], kind, mux=mux)
@@ -293,6 +323,26 @@ async def scenario_clean(lab, core, wait):
         out[kind] = {"first": one["first"], "second": two["first"], "20MB": big["took"], "ok": big["ok"],
                      "rss_mb": memory(child), "net": seen(link)}
         lab.stop(child)
+    return out
+
+
+async def scenario_speed(lab, core, wait):
+    """20 MB again and again: with a 60 ms round trip and with none, where only the work counts."""
+    out = {}
+    for kind, mux in kinds(core):
+        for delay in (0.03, 0.0):
+            link = await Link(kind, lab.server_ports[kind]).start()
+            link.delay = delay
+            child, socks = await lab.client(core, [link], kind, mux=mux)
+            took, cpu = [], cpu_seconds(child)
+            for _ in range(int(os.environ.get("SPEED", "5"))):
+                answer = await get(lab, socks, 20_000_000, wait)
+                took.append(answer["took"] if answer["ok"] else wait)
+            took.sort()
+            out[f"{kind}/rtt{int(delay * 2000)}"] = {
+                "20MB": took[len(took) // 2], "best": took[0], "worst": took[-1],
+                "cpu_ms_each": round((cpu_seconds(child) - cpu) * 1000 / len(took), 1), "rss_mb": memory(child)}
+            lab.stop(child)
     return out
 
 
@@ -307,11 +357,13 @@ async def scenario_freeze(lab, core, wait):
         lab.stop(child)
         return result
 
-    return await each(KINDS, case)
+    return await each(kinds(core), case)
 
 
 async def scenario_freeze_spare(lab, core, wait):
     """The first link freezes, the second is fine; the subscription has both."""
+    if core == "zray-bare":
+        return {"skipped": "one link only"}
     bad = await Link("bad", lab.server_ports["vision"]).start()
     good = await Link("good", lab.server_ports["vision"]).start()
     bad.freeze_after, good.delay = 16_384, 0.05
@@ -337,16 +389,38 @@ async def scenario_hello(lab, core, wait):
 
 
 async def scenario_burst(lab, core, wait):
-    """A page opens 12 connections at once; over 3 handshakes at once is a 120 s ban."""
+    """A page opens 12 connections at once."""
+    return await twelve(lab, core, wait, 0)
+
+
+async def scenario_ban(lab, core, wait):
+    """The same where over 3 handshakes at once is a 120 s ban."""
+    async def case(kind, mux):
+        return await twelve(lab, core, wait, 3, only=(kind, mux))
+
+    parts = await each(kinds(core), case)
+    return {name: value for kind, part in parts.items()
+            for name, value in (part if "error" not in part else {kind: part}).items()}
+
+
+async def twelve(lab, core, wait, *limits, only=None):
     out = {}
-    for kind, mux in (("vision", False), ("plain", True), ("xhttp", False)):
-        for limit in (0, 3):
+    for kind, mux in [only] if only else kinds(core):
+        for limit in limits:
             link = await Link(kind, lab.server_ports[kind]).start()
             link.delay, link.handshake_limit = 0.03, limit
             child, socks = await lab.client(core, [link], kind, mux=mux)
             results = await asyncio.gather(*(get(lab, socks, 5000, wait) for _ in range(12)))
             out[f"{kind}/limit{limit}"] = {"ok": sum(r["ok"] for r in results), "of": 12,
                                            "slowest": max(r["took"] for r in results), "net": seen(link)}
+            if limit:  # the same client once the ban is over: did it learn?
+                link.banned_until = 0.0
+                await asyncio.sleep(1)
+                before = seen(link).get("hello", 0)
+                again = await asyncio.gather(*(get(lab, socks, 5000, wait) for _ in range(12)))
+                out[f"{kind}/limit{limit}/again"] = {
+                    "ok": sum(r["ok"] for r in again), "of": 12, "slowest": max(r["took"] for r in again),
+                    "net": {"hello": seen(link).get("hello", 0) - before}}
             lab.stop(child)
     return out
 
@@ -358,7 +432,7 @@ async def scenario_switch(lab, core, wait):
         child, socks = await lab.client(core, [link], kind, mux=mux)
         reader, writer = await open_app(socks, lab.app_port)
         writer.write(b"GET /drip HTTP/1.1\r\n\r\n")
-        await reader.readexactly(1000)
+        await asyncio.wait_for(reader.readexactly(1000), wait)
         lab.change_network(core, child, link)
         start = time.monotonic()
 
@@ -381,13 +455,13 @@ async def scenario_switch(lab, core, wait):
         lab.stop(child)
         return result
 
-    return await each(KINDS, case)
+    return await each(kinds(core), case)
 
 
 async def scenario_media(lab, core, wait):
     """Photos as the messenger moves them: 8 connections at once, 512 KB each, 30 ms one way."""
     out = {}
-    for kind, mux in (("vision", False), ("plain", True), ("xhttp", False)):
+    for kind, mux in kinds(core):
         for put in (False, True):
             link = await Link(kind, lab.server_ports[kind]).start()
             link.delay = 0.03
@@ -419,7 +493,9 @@ class Ear(asyncio.DatagramProtocol):
 async def scenario_call(lab, core, wait):
     """A call: 50 packets a second for 20 s, the network changes after 5 s."""
     out = {}
-    for kind, mux in (("vision", False), ("xhttp", False)):
+    for kind, mux in kinds(core):
+        if mux:
+            continue
         link = await Link(kind, lab.server_ports[kind]).start()
         link.delay = 0.03
         child, socks = await lab.client(core, [link], kind, mux=mux)
@@ -468,24 +544,58 @@ async def scenario_wake(lab, core, wait):
         lab.stop(child)
         return result
 
-    return await each(KINDS, case)
+    return await each(kinds(core), case)
+
+
+async def scenario_warm(lab, core, wait):
+    """The client has been at work: three requests one after another, so its shared connections
+    are all there. They go silent; then a new request, after 2 s of rest or at once while a
+    stream was running. An application gives each try 5 s and rests 1 s."""
+    async def case(name):
+        kind, how = name.split("/")
+        link = await Link(kind, lab.server_ports[kind]).start()
+        link.delay = 0.03
+        child, socks = await lab.client(core, [link], kind)
+        writer = None
+        if how == "load":
+            reader, writer = await open_app(socks, lab.app_port)
+            writer.write(b"GET /drip HTTP/1.1\r\n\r\n")
+            await asyncio.wait_for(reader.readexactly(500), wait)
+        for _ in range(3):
+            await get(lab, socks, 1000, wait)
+        before = link.events["hello"]
+        lab.change_network(core, child, link)
+        if how == "rest":
+            await asyncio.sleep(2)
+        result = {**await recovered(lab, socks, wait), "hellos_before": before, "net": seen(link)}
+        if writer:
+            writer.close()
+        lab.stop(child)
+        return result
+
+    return await each([f"{kind}/{how}" for kind, mux in kinds(core) if not mux and kind != "plain"
+                       for how in ("rest", "load")], case)
 
 
 async def scenario_session(lab, core, wait):
-    """The chats: one connection, a small question every half a second; the network changes, then
-    one that nobody is told about (a frozen connection). Seconds without answers."""
-    async def case(told):
-        link = await Link("chat", lab.server_ports["vision"]).start()
+    """The chats: one connection, a small question every half a second. After 3 s the network
+    changes and the client is told, or the connection freezes, or it is reset. Seconds without
+    answers."""
+    async def case(name):
+        kind, how = name.split("/")
+        link = await Link("chat", lab.server_ports[kind]).start()
         link.delay = 0.03
-        child, socks = await lab.client(core, [link])
+        child, socks = await lab.client(core, [link], kind)
         reader, writer = await open_app(socks, lab.app_port)
         gap, broken, reopened = 0.0, None, 0
         start = last = time.monotonic()
         while time.monotonic() - start < wait and (broken is None or not gap):
             if broken is None and last - start > 3:
                 broken = last
-                if told:
+                if how == "told":
                     lab.change_network(core, child, link)
+                elif how == "cut":
+                    link.cut_connections()
                 else:
                     link.change_network()
             try:
@@ -506,7 +616,8 @@ async def scenario_session(lab, core, wait):
         lab.stop(child)
         return {"silent_for": round(gap, 2) or None, "app_reopened": reopened, "net": seen(link)}
 
-    return await each([True, False], case)
+    return await each([f"{kind}/{how}" for kind, mux in kinds(core) if not mux and kind != "plain"
+                       for how in ("told", "silent", "cut")], case)
 
 
 async def scenario_dead(lab, core, wait):
@@ -519,17 +630,35 @@ async def scenario_dead(lab, core, wait):
     return out
 
 
-ALONE = ("clean", "media", "burst")
+ALONE = ("clean", "media", "burst", "speed")
 
 
 async def each(cases, case):
     """Independent cases side by side, each with its own link and client process."""
-    results = await asyncio.gather(*(case(*c) if isinstance(c, tuple) else case(c) for c in cases))
+    async def one(c):
+        try:
+            return await (case(*c) if isinstance(c, tuple) else case(c))
+        except (OSError, asyncio.IncompleteReadError, TimeoutError) as error:
+            return {"error": f"{type(error).__name__}: {error}"[:200]}
+
+    results = await asyncio.gather(*(one(c) for c in cases))
     return {(c[0] if isinstance(c, tuple) else c): r for c, r in zip(cases, results)}
 
 
 HELLOS = ["chrome", "firefox", "safari", "qq", "edge", "ios", "random"]
-KINDS = [("vision", False), ("plain", True), ("xhttp", False)]
+
+
+def all_kinds(core):
+    """Transports a client has: zray has no mux yet, shoes no mux of Xray's kind."""
+    if core.startswith("zray") and not os.environ.get("ZRAY_XHTTP"):
+        return [("vision", False), ("plain", False)]
+    return [("vision", False), ("plain", core == "xray"), ("xhttp", False)]
+
+
+def kinds(core):
+    """KINDS="vision xhttp" leaves the rest out."""
+    wanted = os.environ.get("KINDS", "").split()
+    return [(kind, mux) for kind, mux in all_kinds(core) if not wanted or kind in wanted]
 
 
 async def main():
@@ -541,14 +670,22 @@ async def main():
         try:
             await lab.start()
             async def one(name):
-                result = await table[name](lab, core, wait)
-                print(json.dumps({"client": core, "scenario": name, "wait": wait, "result": result}), flush=True)
+                try:
+                    result = await asyncio.wait_for(table[name](lab, core, wait), 60 + wait * 12)
+                except Exception as error:  # one broken scenario must not hide the others
+                    result = {"error": f"{type(error).__name__}: {error}"[:300]}
+                print(json.dumps({"client": core, "scenario": name, "wait": wait,
+                                  "repeat": os.environ.get("REPEAT"), "result": result}), flush=True)
 
             wanted = names or list(table)
-            for name in wanted:  # these measure speed and memory: nothing else runs meanwhile
-                if name in ALONE:
-                    await one(name)
-            await asyncio.gather(*(one(name) for name in wanted if name not in ALONE))
+            repeats = int(os.environ.get("REPEATS", "1"))
+            for _ in range(repeats):
+                for name in wanted:  # these measure speed and memory: nothing else runs meanwhile
+                    if name in ALONE:
+                        await one(name)
+            waiting = [name for name in wanted if name not in ALONE]
+            for _ in range(repeats if waiting else 0):  # mostly waiting: one of each at a time
+                await asyncio.gather(*(one(name) for name in waiting))
         finally:
             if os.environ.get("LOGS"):
                 for name in sorted(os.listdir(folder)):
@@ -561,4 +698,5 @@ async def main():
     os._exit(0)  # links left silent on purpose have nothing to finish
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
