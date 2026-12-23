@@ -5,7 +5,7 @@
 use std::fmt;
 
 use uuid::Uuid;
-use zray_outbound::{Hysteria1Settings, Hysteria2Settings, Target, TuicSettings};
+use zray_outbound::{Hysteria2Settings, Target, TuicSettings};
 
 use crate::reality::{PublicKeyBytes, ShortId};
 
@@ -14,7 +14,6 @@ use crate::reality::{PublicKeyBytes, ShortId};
 pub enum ServerSettings {
     /// A protocol over a byte stream transport.
     Stream(Box<StreamServer>),
-    Hysteria1(Hysteria1Settings),
     Hysteria2(Hysteria2Settings),
     Tuic(TuicSettings),
 }
@@ -32,7 +31,6 @@ impl ServerSettings {
                 }
                 Security::None | Security::Reality(_) => false,
             },
-            Self::Hysteria1(settings) => settings.tls.is_unverified(),
             Self::Hysteria2(settings) => settings.tls.is_unverified(),
             Self::Tuic(settings) => settings.tls.is_unverified(),
         }
@@ -47,7 +45,6 @@ impl ServerSettings {
                     tls.insecure = false;
                 }
             }
-            Self::Hysteria1(settings) => settings.tls.insecure = false,
             Self::Hysteria2(settings) => settings.tls.insecure = false,
             Self::Tuic(settings) => settings.tls.insecure = false,
         }

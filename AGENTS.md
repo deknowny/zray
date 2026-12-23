@@ -14,8 +14,7 @@ and "faster" need numbers and the way they were measured.
 
 ## Other people's code
 
-Our code is under the MIT license. `NOTICE` tells where it comes from. A file that takes code, pseudocode or
-tables from an RFC or a draft says so in its first lines and is listed in `NOTICE` with the license.
+The MIT license must be true for every file. `NOTICE` tells where the code comes from.
 
 - Write from RFCs, protocol descriptions and captures of exchanges. Do not open the sources of Xray,
   REALITY, uTLS, sing-box, hysteria or tuic while writing the same part, and do not add them here.

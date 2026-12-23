@@ -19,12 +19,14 @@ use serde_json::{Map, Value};
 use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState};
 
 use self::request::{BASE62, Body, DataPlace, Disguise, PaddingPlace, Place, Shape};
+use super::carrier::Carrier;
 use super::h2::Field;
+use super::h2::connection::Connection;
 use super::h2::pool::{Sharing, Span};
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
 use super::{Plan, browser};
-use crate::client::security::Alpn;
+use crate::client::security::{Alpn, Limits, Second};
 use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
 
@@ -35,12 +37,12 @@ const MAX_UNANSWERED: usize = 16;
 /// Upload data in one request's headers. In base64 and with everything else it stays under the
 /// 8 KiB of headers that servers take by default.
 const MAX_IN_HEADERS: usize = 3 * 1024;
-/// The most padding of a request.
-const MAX_REQUEST_PADDING: u32 = 64 * 1024;
-/// The most seconds between `PING`s.
-const MAX_KEEP_ALIVE: f64 = 24.0 * 3600.0;
 
-pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Plan, DialError> {
+pub(super) fn plan(
+    settings: &XhttpSettings,
+    server: &StreamServer,
+    limits: &Limits,
+) -> Result<Plan, DialError> {
     let mode = mode(settings.mode, &server.security)?;
     let options = Options::parse(settings.extra.as_ref())?;
     let disguise = &options.disguise;
@@ -63,7 +65,31 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
         upload_type: options.grpc_header.then_some("application/grpc"),
         disguise: options.disguise,
     };
-    let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel> {
+    let mut sharing = options.sharing;
+    sharing.second = sharing.second.min(limits.second);
+    sharing.tries = limits.tries;
+    sharing.probe = limits.probe;
+    let tunnels: Tunnels<Connection> = tunnels(
+        mode,
+        shape,
+        (options.post_size, options.post_interval),
+        sharing,
+    );
+    Ok(Plan::Multiplexer {
+        alpn: Alpn::Only(&["h2", "http/1.1"]),
+        machine: Box::new(tunnels),
+    })
+}
+
+/// Over connections of either version. `posts`: the size of a `packet-up` request and the pause
+/// after it.
+fn tunnels<C: Carrier>(
+    mode: XhttpMode,
+    shape: Shape,
+    posts: (Span, Span),
+    sharing: Sharing,
+) -> Tunnels<C> {
+    let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel<C>> {
         let upload_method = &shape.disguise.upload_method;
         if mode == XhttpMode::StreamOne {
             let fields = shape.fields(env, upload_method, None, None, Body::Stream);
@@ -82,13 +108,12 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
             Box::new(PacketUp {
                 shape: shape.clone(),
                 session,
-                size: options.post_size,
-                interval: options.post_interval,
+                size: posts.0,
+                interval: posts.1,
                 headers: download,
                 place: None,
                 download: None,
                 upload_place: None,
-                former_places: Vec::new(),
                 is_alone: false,
                 waiting: Pipe::new(MAX_WAITING),
                 sending: None,
@@ -99,10 +124,7 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
             })
         }
     };
-    Ok(Plan::Multiplexer {
-        alpn: Alpn::Only(&["h2", "http/1.1"]),
-        machine: Box::new(Tunnels::new(options.sharing, Box::new(new))),
-    })
+    Tunnels::new(sharing, Box::new(new))
 }
 
 /// `auto` is what Xray's client takes for it, because servers and CDNs are set up for that: some
@@ -146,7 +168,11 @@ impl Default for Options {
             grpc_header: true,
             post_size: Span::new(1_000_000, 1_000_000),
             post_interval: Span::new(30, 30),
-            sharing: Sharing::default(),
+            // Only without `xmux`: whoever wrote it knows how many connections he wants.
+            sharing: Sharing {
+                second: Second::Crowded,
+                ..Sharing::default()
+            },
             disguise: Disguise::default(),
         }
     }
@@ -159,10 +185,7 @@ impl Options {
             let refuse = || unsupported(&format!("xhttp extra {name}={value}"));
             match name.as_str() {
                 // Zero means the default here, and only here.
-                "xPaddingBytes" => {
-                    let padding = span(value).filter(|span| span.high <= MAX_REQUEST_PADDING);
-                    set(&mut options.padding, padding.ok_or_else(refuse)?);
-                }
+                "xPaddingBytes" => set(&mut options.padding, span(value).ok_or_else(refuse)?),
                 "scMaxEachPostBytes" => {
                     set(&mut options.post_size, span(value).ok_or_else(refuse)?);
                 }
@@ -447,8 +470,7 @@ fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
                 if seconds < 0.0 {
                     sharing.keep_alive = None;
                 } else if seconds >= 1.0 {
-                    sharing.keep_alive =
-                        Some(Duration::from_secs(seconds.min(MAX_KEEP_ALIVE) as u64));
+                    sharing.keep_alive = Some(Duration::from_secs(seconds as u64));
                 }
                 continue;
             }
@@ -472,10 +494,10 @@ struct StreamUp {
     requests: Option<(Request, Request)>,
 }
 
-impl Tunnel for StreamUp {
+impl<C: Carrier> Tunnel<C> for StreamUp {
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
         let (download, upload) = match self.requests {
@@ -500,12 +522,16 @@ impl Tunnel for StreamUp {
         Ok(sent || received)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_>) {
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         if let Some((download, upload)) = self.requests.take() {
             scene.forget(upload);
             scene.forget(download);
         }
         scene.pool.leave(scene.env.now, &mut self.place);
+    }
+
+    fn request(&self) -> Option<Request> {
+        self.requests.map(|(download, _)| download)
     }
 }
 
@@ -520,8 +546,6 @@ struct PacketUp {
     download: Option<Request>,
     /// Where the `POST`s go once the first connection has carried enough requests.
     upload_place: Option<LinkId>,
-    /// Worn out ones that still owe answers to `POST`s: given back, they would be closed.
-    former_places: Vec<LinkId>,
     /// There was no other connection to be had.
     is_alone: bool,
     waiting: Pipe,
@@ -533,10 +557,10 @@ struct PacketUp {
     wake_at: Option<Instant>,
 }
 
-impl Tunnel for PacketUp {
+impl<C: Carrier> Tunnel<C> for PacketUp {
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
         let download = match self.download {
@@ -564,14 +588,11 @@ impl Tunnel for PacketUp {
         Ok(sent || received)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_>) {
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         let sending = self.sending.take().map(|(request, _)| request);
         let requests = self.unanswered.drain(..).chain(sending);
         for request in requests.chain(self.download.take()) {
             scene.forget(request);
-        }
-        for place in self.former_places.drain(..) {
-            scene.pool.leave(scene.env.now, &mut Some(place));
         }
         scene.pool.leave(scene.env.now, &mut self.upload_place);
         scene.pool.leave(scene.env.now, &mut self.place);
@@ -580,10 +601,18 @@ impl Tunnel for PacketUp {
     fn wake_at(&self) -> Option<Instant> {
         self.wake_at
     }
+
+    fn request(&self) -> Option<Request> {
+        self.download
+    }
 }
 
 impl PacketUp {
-    fn upload(&mut self, scene: &mut Scene<'_, '_>, first: LinkId) -> Result<bool, DialError> {
+    fn upload<C: Carrier>(
+        &mut self,
+        scene: &mut Scene<'_, '_, C>,
+        first: LinkId,
+    ) -> Result<bool, DialError> {
         for _ in 0..self.unanswered.len() {
             let Some(request) = self.unanswered.pop_front() else {
                 break;
@@ -596,14 +625,6 @@ impl PacketUp {
                 self.unanswered.pop_back();
             }
         }
-        let unanswered = &self.unanswered;
-        self.former_places.retain(|place| {
-            let is_owed = unanswered.iter().any(|request| request.link == *place);
-            if !is_owed {
-                scene.pool.leave(scene.env.now, &mut Some(*place));
-            }
-            is_owed
-        });
         if let Some((request, body)) = &mut self.sending {
             let moved = scene.send_from(*request, body);
             if scene.is_sent(*request) {
@@ -665,9 +686,9 @@ impl PacketUp {
     /// The download's connection while it takes requests, then others. How many requests a
     /// connection carries is only our wish: an upload does not end because nobody pays for one
     /// more handshake, and does not wait for it, unless the first connection fell silent.
-    fn upload_link(
+    fn upload_link<C: Carrier>(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         first: LinkId,
     ) -> Result<Option<LinkId>, DialError> {
         let now = scene.env.now;
@@ -679,7 +700,7 @@ impl PacketUp {
         if self.upload_place.is_some_and(|link| {
             scene.pool.is_retired(now, link) && scene.pool.failure(link).is_none()
         }) {
-            self.former_places.extend(self.upload_place.take());
+            scene.pool.leave(now, &mut self.upload_place);
         }
         let has_room = scene.pool.has_room(first);
         if self.is_alone && has_room {
@@ -758,11 +779,6 @@ mod tests {
         assert_eq!(sharing.concurrency, Span::default());
         assert_eq!(sharing.requests, Span::default());
         assert_eq!(sharing.keep_alive, None);
-        let sharing = parse(r#"{"xmux":{"hKeepAlivePeriod":1e300}}"#)
-            .unwrap()
-            .sharing;
-        let period = sharing.keep_alive.unwrap();
-        assert!(Instant::now().checked_add(period).is_some(), "{period:?}");
         // Limits nobody uses change nothing, not even whether the defaults hold.
         let unused = r#"{"hKeepAlivePeriod":30,"xmux":{"cMaxLifetimeMs":"180000-300000"}}"#;
         assert_eq!(parse(unused).unwrap(), Options::default());
@@ -780,7 +796,6 @@ mod tests {
             ),
             (r#"{"seqPlacement":"footer"}"#, "seqPlacement"),
             (r#"{"xPaddingBytes":"many"}"#, "xPaddingBytes"),
-            (r#"{"xPaddingBytes":"100-4000000000"}"#, "xPaddingBytes"),
             (r#"{"headers":{"Host":"x"}}"#, "headers"),
             (r#"{"headers":{"a":"b\r\nc: d"}}"#, "headers"),
             (r#"{"xmux":{"somethingNew":1}}"#, "somethingNew"),

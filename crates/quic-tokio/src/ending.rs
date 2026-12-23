@@ -3,12 +3,11 @@
 //! QUIC can say "I am done, but still listening", but the official server takes it for the end
 //! of everything and drops the part of the answer it has not sent yet. So the end waits until
 //! the answer has been quiet for a while. The price: a target that answers only after the end
-//! hears of it later. The same is done for Trojan and Shadowsocks. A protocol whose servers keep
-//! to QUIC's meaning says so, and its end goes at once.
+//! hears of it later. The same is done for Trojan and Shadowsocks.
 
 use std::time::{Duration, Instant};
 
-use zray_machine::{Pipe, StreamEntry, StreamState};
+use zray_machine::{StreamEntry, StreamState};
 
 /// Longer than a mobile network usually pauses in the middle of an answer.
 const QUIET: Duration = Duration::from_secs(2);
@@ -22,9 +21,6 @@ pub(crate) struct Ending {
     since: Instant,
     /// The pipes as they were left the last time.
     versions: (u64, u64),
-    /// The server knows of the end already. What is left is to let what was written leave if the
-    /// application drops the stream.
-    told: bool,
     /// The application has dropped the stream.
     dropped: bool,
 }
@@ -34,17 +30,7 @@ impl Ending {
         Self {
             since: now,
             versions: (0, 0),
-            told: false,
             dropped: false,
-        }
-    }
-
-    /// The end goes right after what was written.
-    pub(crate) fn at_once(now: Instant, entry: &mut StreamEntry) -> Self {
-        entry.pipes.up.finish();
-        Self {
-            told: true,
-            ..Self::new(now)
         }
     }
 
@@ -55,7 +41,7 @@ impl Ending {
         entry.pipes.up.finish();
     }
 
-    /// True: nothing is left to do here.
+    /// True: nothing is left to do here. The client has to look at the stream then.
     pub(crate) fn advance(&mut self, now: Instant, entry: &mut StreamEntry) -> bool {
         if matches!(entry.state, StreamState::Failed(_)) {
             return true;
@@ -68,28 +54,21 @@ impl Ending {
             while pipes.down.pop().is_some() {}
         }
         self.versions = (pipes.up.version(), pipes.down.version());
-        // Until QUIC has all of it, a dropped stream would take the rest along.
-        let has_left = |up: &Pipe| up.is_finished() && !entry.is_sending;
         if self.dropped {
             if moves {
                 self.since = now;
             }
             // An answer that goes on would only be thrown away.
-            let is_over = has_left(&pipes.up) && (answers || pipes.down.is_ended());
+            let is_over = pipes.up.is_finished() && (answers || pipes.down.is_ended());
             entry.abandoned = is_over || now >= self.since + LINGER;
             return entry.abandoned;
         }
-        if self.told {
-            return pipes.down.is_ended() && has_left(&pipes.up);
-        }
         // An application that reads slowly holds the rest of the answer back, and a server that
         // has not reached the target yet has not begun with it.
-        let is_ours_left = pipes.up.is_empty() && !entry.is_sending;
-        let is_busy = moves || !is_ours_left || entry.state == StreamState::Opening;
+        let is_busy = moves || !pipes.up.is_empty() || entry.state == StreamState::Opening;
         if pipes.down.is_ended() || (!is_busy && now >= self.since + QUIET) {
             pipes.up.finish();
-            self.told = true;
-            return has_left(&pipes.up);
+            return true;
         }
         if is_busy {
             self.since = now;
@@ -101,12 +80,8 @@ impl Ending {
         self.dropped
     }
 
-    pub(crate) fn wake_at(&self) -> Option<Instant> {
-        match (self.dropped, self.told) {
-            (true, _) => Some(self.since + LINGER),
-            (false, true) => None,
-            (false, false) => Some(self.since + QUIET),
-        }
+    pub(crate) fn wake_at(&self) -> Instant {
+        self.since + if self.dropped { LINGER } else { QUIET }
     }
 }
 
@@ -140,64 +115,11 @@ mod tests {
         assert!(!ending.advance(start + ms(20_000), entry));
         entry.pipes.down.pop();
         assert!(!ending.advance(start + ms(21_000), entry));
-        assert_eq!(ending.wake_at(), Some(start + ms(23_000)));
+        assert_eq!(ending.wake_at(), start + ms(23_000));
         assert!(!ending.advance(start + ms(22_999), entry));
         assert!(!entry.pipes.up.is_ended());
         assert!(ending.advance(start + ms(23_000), entry));
         assert!(entry.pipes.up.is_ended() && !entry.abandoned);
-    }
-
-    #[test]
-    fn an_end_at_once_waits_for_nothing_and_still_lets_everything_leave() {
-        let start = Instant::now();
-        let mut streams = Streams::default();
-        let id = streams.add();
-        let entry = streams.get_mut(id).unwrap();
-        entry.state = StreamState::Open;
-        entry.pipes.up.push_slice(b"question");
-        let mut ending = Ending::at_once(start, entry);
-        assert!(entry.pipes.up.is_ended() && !entry.pipes.up.is_finished());
-        assert_eq!(ending.wake_at(), None);
-        // The answer may take its time.
-        assert!(!ending.advance(start + ms(60_000), entry) && !entry.abandoned);
-        // Dropped before the question has left.
-        ending.drop_stream(start + ms(60_000), entry);
-        assert!(!ending.advance(start + ms(60_001), entry) && !entry.abandoned);
-        assert!(ending.wake_at().is_some());
-        while entry.pipes.up.pop().is_some() {}
-        entry.pipes.down.finish();
-        assert!(ending.advance(start + ms(60_100), entry) && entry.abandoned);
-    }
-
-    /// The server has ended its side, ours still has something to say, and is dropped.
-    #[test]
-    fn what_was_written_after_the_servers_end_still_leaves() {
-        let start = Instant::now();
-        for is_at_once in [true, false] {
-            let mut streams = Streams::default();
-            let id = streams.add();
-            let entry = streams.get_mut(id).unwrap();
-            entry.state = StreamState::Open;
-            entry.pipes.down.finish();
-            entry.pipes.up.push_slice(b"last words");
-            let mut ending = if is_at_once {
-                Ending::at_once(start, entry)
-            } else {
-                Ending::new(start)
-            };
-            assert!(!ending.advance(start, entry));
-            assert!(entry.pipes.up.is_ended());
-            // Nothing to wait for but the connection.
-            assert_eq!(ending.wake_at(), None);
-            ending.drop_stream(start, entry);
-            assert!(!ending.advance(start, entry) && !entry.abandoned);
-            // Taken, but not with QUIC yet.
-            entry.pipes.up.pop();
-            entry.is_sending = true;
-            assert!(!ending.advance(start, entry) && !entry.abandoned);
-            entry.is_sending = false;
-            assert!(ending.advance(start, entry) && entry.abandoned);
-        }
     }
 
     #[test]

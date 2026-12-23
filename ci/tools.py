@@ -29,12 +29,6 @@ TOOLS = {
         "aarch64": (GH + "apernet/hysteria/releases/download/app/v2.14.1/hysteria-linux-arm64",
                     "01dc94b66fbe0b59e8ccfcc9884bf86436f705aa85d5ad91b41e4392edc2ac18", None),
     },
-    "hysteria1": {
-        "x86_64": (GH + "HyNetworks/hysteria/releases/download/v1.3.5/hysteria-linux-amd64",
-                   "41dc8bc3fff6fc1f031666eb294f10b481b80b66229d7c6aca88398d0fba839d", None),
-        "aarch64": (GH + "HyNetworks/hysteria/releases/download/v1.3.5/hysteria-linux-arm64",
-                    "702cd2f3f7bb1d00d463ece4547b6a80de85aa4f6fa8fd1dc7ebd87eb0e2c7b9", None),
-    },
     "tuic-server": {
         "x86_64": (GH + "tuic-protocol/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-x86_64-unknown-linux-gnu",
                    "7cd85d8857cef7990ce067d8b48595e6532f0440522529d796d3a8b2f29e7b9f", None),

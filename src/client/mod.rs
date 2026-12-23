@@ -17,6 +17,7 @@
 mod checked;
 pub mod driver;
 pub mod fragment;
+mod harmless;
 pub mod head;
 mod parting;
 mod pins;
@@ -35,7 +36,7 @@ use zray_browser_tls::verify::{ServerCertVerifier, WebPkiVerifier};
 use zray_opener::NetworkNotes;
 use zray_outbound::{DialError, Dialer, Outbound, Reason, Stage};
 
-pub use security::{Alpn, Connection, Connector, Limits, SecureStream};
+pub use security::{Alpn, Connection, Connector, Limits, Second, SecureStream};
 pub use settings::{
     Protocol, RealitySettings, Security, ServerSettings, StreamServer, TlsSettings, Transport,
 };
@@ -88,12 +89,6 @@ pub fn outbound(
         ServerSettings::Stream(server) => {
             Ok(Arc::new(stream::StreamOutbound::new(server, platform)?))
         }
-        ServerSettings::Hysteria1(settings) => Ok(Arc::new(zray_hysteria1_tokio::Hysteria1::new(
-            settings.clone(),
-            platform.dialer.clone(),
-            platform.certificates.clone(),
-            platform.allow_unverified,
-        )?)),
         ServerSettings::Hysteria2(settings) => Ok(Arc::new(zray_hysteria2_tokio::Hysteria2::new(
             settings.clone(),
             platform.dialer.clone(),

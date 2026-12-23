@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use zray::client::protocol::{Udp, protocol};
 use zray::client::transport::{Plan, plan};
-use zray::client::{ServerSettings, StreamServer};
+use zray::client::{Limits, Second, ServerSettings, StreamServer};
 use zray::link::{Link, parse_subscription};
 use zray_machine::{DialError, Duplex, Env, Host, Layer, Reason, Stage, Target};
 use zray_simnet::hostile::{End, play, play_packets, play_shared};
@@ -229,6 +229,10 @@ fn damaged_shared_transports_never_hang_or_panic() {
     ));
     answer.extend(frame(6, 0, 0, &[1; 8]));
     answer.extend(frame(0, 1, 1, &[]));
+    let limits = Limits {
+        second: Second::Crowded,
+        ..Limits::default()
+    };
     for query in [
         "type=grpc&serviceName=chat",
         "type=http&path=%2Fchat",
@@ -238,7 +242,7 @@ fn damaged_shared_transports_never_hang_or_panic() {
             "encryption=none&security=tls&sni=front.test&{query}"
         ));
         for seed in 0..3_000 {
-            let Plan::Multiplexer { mut machine, .. } = plan(&server).unwrap() else {
+            let Plan::Multiplexer { mut machine, .. } = plan(&server, &limits).unwrap() else {
                 panic!("{query}: not shared");
             };
             play_shared(seed, &mut *machine, Some("h2"), b"question", &answer);

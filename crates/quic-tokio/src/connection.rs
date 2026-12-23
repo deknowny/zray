@@ -168,26 +168,24 @@ impl State {
 
     /// True: the protocol has to look at its streams again.
     fn advance_endings(&mut self, now: Instant) -> bool {
-        let mut is_news = false;
+        let before = self.endings.len();
         let streams = &mut self.streams;
         self.endings.retain(|id, ending| {
             let Some(entry) = streams.get_mut(*id) else {
                 return false;
             };
-            let was_ended = entry.pipes.up.is_ended();
             let is_done = ending.advance(now, entry);
-            is_news |= is_done || entry.pipes.up.is_ended() != was_ended;
             if is_done && ending.is_dropped() && matches!(entry.state, StreamState::Failed(_)) {
                 // The protocol has let go of it already.
                 streams.remove(*id);
             }
             !is_done
         });
-        is_news
+        self.endings.len() != before
     }
 
     fn wake_at(&mut self) -> Option<Instant> {
-        let ending = self.endings.values().filter_map(Ending::wake_at).min();
+        let ending = self.endings.values().map(Ending::wake_at).min();
         let all = [self.quic.wake_at(), self.protocol.wake_at(), ending];
         all.into_iter().flatten().min()
     }
@@ -487,8 +485,7 @@ impl Connection {
         };
         let was_full = entry.pipes.down.room() == 0;
         if let Some(data) = entry.pipes.down.pop_up_to(limit) {
-            // An ending counts the quiet from the last read, so the task has to see it now.
-            if was_full || state.endings.contains_key(&id) {
+            if was_full {
                 self.shared.work.notify_one();
             }
             return Poll::Ready(Ok(data));
@@ -544,13 +541,8 @@ impl Connection {
         if let Some(entry) = state.streams.get_mut(id)
             && !entry.pipes.up.is_ended()
         {
-            let now = Instant::now();
-            let ending = if state.protocol.answers_after_the_end() {
-                Ending::at_once(now, entry)
-            } else {
-                Ending::new(now)
-            };
-            state.endings.entry(id).or_insert(ending);
+            let ending = || Ending::new(Instant::now());
+            state.endings.entry(id).or_insert_with(ending);
         }
         self.shared.work.notify_one();
     }

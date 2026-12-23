@@ -8,7 +8,7 @@ use zray_machine::{
     DialError, Duplex, Env, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState,
 };
 
-use super::super::late_end::LateEnd;
+use super::super::late_end::{LateEnd, QUIET};
 use super::padding::Scheme;
 use super::{HEADER, WASTE, put_header};
 
@@ -44,10 +44,6 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// The end of our side closes the stream for the server, the answer included. A target that has
 /// not said a word is given this long to begin.
 const THINKING: Duration = Duration::from_secs(30);
-
-/// And this long a pause in its answer. The price: a target that ends its answer only after our
-/// end hears of it that much later.
-pub const PAUSE: Duration = Duration::from_secs(7);
 
 /// The proxied connection a session carries.
 #[derive(Debug)]
@@ -105,8 +101,6 @@ pub struct Session {
     /// Gets no new streams.
     is_retired: bool,
     is_questioned: bool,
-    /// The server's question to answer.
-    pong_due: Option<u32>,
 }
 
 fn broken(detail: &str) -> DialError {
@@ -153,7 +147,6 @@ impl Session {
             idle_since: env.now,
             is_retired: false,
             is_questioned: false,
-            pong_due: None,
         }
     }
 
@@ -177,7 +170,7 @@ impl Session {
             is_accepted: false,
             has_answer: false,
             ended_at: None,
-            end: LateEnd::after(PAUSE),
+            end: LateEnd::default(),
             is_told: false,
         });
     }
@@ -211,7 +204,7 @@ impl Session {
                 .then(|| self.heard_at + Self::silence(tenant)),
         };
         let end = tenant.ended_at.filter(|_| !tenant.is_told).map(|at| {
-            let quiet = tenant.end.wake_at().unwrap_or(at + PAUSE);
+            let quiet = tenant.end.wake_at().unwrap_or(at + QUIET);
             if tenant.has_answer {
                 quiet
             } else {
@@ -316,8 +309,11 @@ impl Session {
                 }
                 // A scheme we cannot read: the present one still works.
                 NEW_SCHEME => received.scheme = Scheme::parse(data).or(received.scheme),
-                // Several questions need one answer.
-                PING => self.pong_due = Some(number),
+                PING => {
+                    let mut answer = BytesMut::with_capacity(HEADER);
+                    put_header(&mut answer, PONG, number, 0);
+                    self.write(env, answer, &mut wire.up);
+                }
                 PONG => {
                     if self.is_draining {
                         self.is_draining = false;
@@ -352,11 +348,7 @@ impl Session {
 
     /// The stream is over on both sides.
     fn release(&mut self, now: Instant, entry: Option<&mut StreamEntry>) {
-        let is_silent = |tenant: &Tenant| tenant.is_told && !tenant.has_answer;
-        if self.tenant.as_ref().is_some_and(is_silent) {
-            let detail = "the server went silent after our end";
-            fail(entry, DialError::new(Stage::Proxy, Reason::Timeout, detail));
-        } else if let Some(entry) = entry {
+        if let Some(entry) = entry {
             entry.pipes.down.finish();
             entry.pipes.up.skip(usize::MAX);
         }
@@ -391,15 +383,8 @@ impl Session {
         self.write(env, out, wire);
     }
 
-    /// Sends what the tenant has, its end, our questions and answers.
+    /// Sends what the tenant has, its end, and our questions.
     pub fn send(&mut self, env: &mut Env<'_>, wire: &mut Pipe, entry: Option<&mut StreamEntry>) {
-        if wire.room() > 0
-            && let Some(number) = self.pong_due.take()
-        {
-            let mut answer = BytesMut::with_capacity(HEADER);
-            put_header(&mut answer, PONG, number, 0);
-            self.write(env, answer, wire);
-        }
         if let Some(entry) = entry
             && self.tenant.is_some()
         {

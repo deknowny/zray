@@ -280,6 +280,10 @@ impl Layer for Exchange {
     fn wake_at(&self) -> Option<std::time::Instant> {
         self.request.wake_at()
     }
+
+    fn is_replayable(&self) -> bool {
+        true
+    }
 }
 
 /// Frame states.

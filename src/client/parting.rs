@@ -6,11 +6,7 @@
 //! the answer has been silent long enough. A target that is only slow must not be cut: how long
 //! is enough depends on what it has said, and the count begins when all of ours has arrived.
 //!
-//! Where the end travels both ways a silent server may still be waiting for its target. But the
-//! path may also have died, with a change of network for one, and then the server's end never
-//! comes. And an application that left altogether looks to us like one that only finished
-//! sending. So such a connection is given up as well, and as a failure: nobody can say that the
-//! answer was whole. The same goes for a server that has not said a word.
+//! Where the end travels both ways silence says nothing about it, and nothing is done.
 
 use std::time::{Duration, Instant};
 
@@ -22,12 +18,12 @@ use super::transport::xhttp;
 /// Silence after an answer that went on after our end.
 const AFTER_ANSWER: Duration = Duration::from_secs(7);
 
-/// Silence when nothing came, or all of it before our end. That may have been about something else
+/// Silence when all that came was before our end. It may have been about something else
 /// (`100 Continue`), and the target may still be working on what it was sent.
-const BEFORE_ANSWER: Duration = Duration::from_secs(30);
+const AFTER_EARLIER_ANSWER: Duration = Duration::from_secs(30);
 
-/// Silence while something of ours is still on its way. Slow uploads take their time, but a
-/// forgotten connection costs a socket.
+/// Silence after our end that nobody waits out, answer or not: a forgotten connection costs a
+/// socket. It is a failure, not an end: nobody has seen the whole answer.
 const FORGOTTEN: Duration = Duration::from_secs(300);
 
 /// How often to look whether everything has arrived.
@@ -54,13 +50,10 @@ pub fn is_end_answered(server: &StreamServer) -> bool {
 }
 
 /// Watches one connection.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Parting {
-    /// See [`is_end_answered`].
-    is_end_answered: bool,
-    has_answer: bool,
-    /// How long a silence ends the wait.
-    patience: Duration,
+    /// After such a silence the answer counts as whole; `None`: nothing came.
+    patience: Option<Duration>,
     /// Since when the server is silent and the application waits.
     silent_since: Option<Instant>,
     /// Since when, besides, everything we sent has arrived.
@@ -70,18 +63,6 @@ pub struct Parting {
 }
 
 impl Parting {
-    pub const fn new(is_end_answered: bool) -> Self {
-        Self {
-            is_end_answered,
-            has_answer: false,
-            patience: BEFORE_ANSWER,
-            silent_since: None,
-            arrived_since: None,
-            looks_at: None,
-            is_over: false,
-        }
-    }
-
     /// Called after the layers. `is_answer`: they have just given the application something;
     /// `has_arrived`: nothing of ours is still on its way, as far as anybody knows. Ends `app`
     /// when it is time.
@@ -93,10 +74,11 @@ impl Parting {
         has_arrived: bool,
     ) -> Result<(), DialError> {
         if is_answer {
-            self.has_answer = true;
-            if app.up.is_ended() && !self.is_end_answered {
-                self.patience = AFTER_ANSWER;
-            }
+            self.patience = Some(if app.up.is_ended() {
+                AFTER_ANSWER
+            } else {
+                AFTER_EARLIER_ANSWER
+            });
         }
         // An application that reads slowly is not a silent server.
         let is_waiting = app.up.is_finished() && app.down.is_empty() && !app.down.is_ended();
@@ -108,24 +90,29 @@ impl Parting {
         if !is_waiting {
             return Ok(());
         }
-        let silent_since = *self.silent_since.get_or_insert(now);
-        let (ends_at, looks_at) = if has_arrived {
-            let at = *self.arrived_since.get_or_insert(now) + self.patience;
-            (at, at)
-        } else {
-            self.arrived_since = None;
-            let at = silent_since + FORGOTTEN;
-            (at, at.min(now + LOOK))
-        };
-        if now < ends_at {
-            self.looks_at = Some(looks_at);
-            return Ok(());
+        let forgotten_at = *self.silent_since.get_or_insert(now) + FORGOTTEN;
+        if now >= forgotten_at {
+            return Err(DialError::new(
+                Stage::Proxy,
+                Reason::Timeout,
+                "the server went silent after our end and did not end the connection",
+            ));
         }
-        if self.is_end_answered || !self.has_answer || !has_arrived {
-            return Err(given_up());
+        let mut looks_at = forgotten_at;
+        if let Some(patience) = self.patience {
+            looks_at = if has_arrived {
+                *self.arrived_since.get_or_insert(now) + patience
+            } else {
+                self.arrived_since = None;
+                now + LOOK
+            };
+            if now >= looks_at {
+                self.is_over = true;
+                app.down.finish();
+                return Ok(());
+            }
         }
-        self.is_over = true;
-        app.down.finish();
+        self.looks_at = Some(looks_at.min(forgotten_at));
         Ok(())
     }
 
@@ -137,14 +124,6 @@ impl Parting {
     pub const fn wake_at(&self) -> Option<Instant> {
         self.looks_at
     }
-}
-
-fn given_up() -> DialError {
-    DialError::new(
-        Stage::Proxy,
-        Reason::Timeout,
-        "the server went silent after our end and did not end the connection",
-    )
 }
 
 #[cfg(test)]
@@ -159,15 +138,10 @@ mod tests {
     }
 
     impl Bed {
-        /// Where the end does not travel.
         fn new() -> Self {
-            Self::with(false)
-        }
-
-        fn with(is_end_answered: bool) -> Self {
             Self {
                 start: Instant::now(),
-                parting: Parting::new(is_end_answered),
+                parting: Parting::default(),
                 app: Duplex::default(),
                 has_arrived: true,
             }
@@ -200,7 +174,7 @@ mod tests {
     fn a_silent_server_is_left_after_its_answer() {
         let mut bed = Bed::new();
         bed.app.up.finish();
-        assert_eq!(bed.at(0), Ok((false, Some(30))));
+        assert_eq!(bed.at(0), Ok((false, Some(300))));
         bed.app.down.push_slice(b"answer");
         // Unread, however long.
         assert_eq!(bed.step(1, true), Ok((false, None)));
@@ -246,41 +220,20 @@ mod tests {
     }
 
     #[test]
-    fn a_server_that_says_nothing_is_a_failure() {
-        for is_end_answered in [false, true] {
-            let mut bed = Bed::with(is_end_answered);
-            assert_eq!(
-                bed.at(1_000),
-                Ok((false, None)),
-                "the application is not done"
-            );
-            bed.app.up.finish();
-            assert_eq!(bed.at(1_000), Ok((false, Some(1_030))));
-            assert_eq!(bed.at(1_029), Ok((false, Some(1_030))));
-            assert_eq!(bed.at(1_030), Err(Reason::Timeout));
-            assert!(!bed.app.down.is_ended());
-        }
-    }
-
-    /// An upload nobody confirms, and one that is confirmed at the last moment.
-    #[test]
-    fn an_upload_on_its_way_gets_longer() {
-        for is_end_answered in [false, true] {
-            for has_answer in [false, true] {
-                let mut bed = Bed::with(is_end_answered);
-                if has_answer {
-                    bed.answer_at(0);
-                }
-                bed.has_arrived = false;
-                bed.app.up.finish();
-                assert_eq!(bed.at(0), Ok((false, Some(1))));
-                assert_eq!(bed.at(299), Ok((false, Some(300))));
-                bed.has_arrived = true;
-                assert_eq!(bed.at(299), Ok((false, Some(329))));
-                bed.has_arrived = false;
-                assert_eq!(bed.at(300), Err(Reason::Timeout));
-                assert!(!bed.app.down.is_ended());
+    fn a_forgotten_connection_is_a_failure() {
+        // Without an answer, and with an upload nobody confirms.
+        for has_answer in [false, true] {
+            let mut bed = Bed::new();
+            if has_answer {
+                bed.answer_at(0);
             }
+            bed.has_arrived = false;
+            assert_eq!(bed.at(1_000), Ok((false, None)));
+            bed.app.up.finish();
+            assert!(bed.at(1_000).is_ok());
+            assert!(bed.at(1_299).is_ok_and(|(_, wake)| wake == Some(1_300)));
+            assert_eq!(bed.at(1_300), Err(Reason::Timeout));
+            assert!(!bed.app.down.is_ended());
         }
     }
 
@@ -288,27 +241,11 @@ mod tests {
     fn the_servers_own_end_stops_the_count() {
         let mut bed = Bed::new();
         bed.app.up.finish();
-        assert_eq!(bed.at(0), Ok((false, Some(30))));
+        assert_eq!(bed.at(0), Ok((false, Some(300))));
         bed.app.down.finish();
         let end = bed.start + Duration::from_secs(1_000);
         bed.parting.advance(end, &mut bed.app, false, true).unwrap();
         assert_eq!(bed.parting.wake_at(), None);
-    }
-
-    /// Where the end travels, pauses in the answer are nobody's end, and a silence is no whole
-    /// answer.
-    #[test]
-    fn a_server_that_could_have_ended_is_given_up() {
-        let mut bed = Bed::with(true);
-        bed.app.up.finish();
-        assert_eq!(bed.at(0), Ok((false, Some(30))));
-        for second in [10, 39, 68] {
-            bed.answer_at(second);
-            assert_eq!(bed.at(second), Ok((false, Some(second + 30))));
-        }
-        assert_eq!(bed.at(97), Ok((false, Some(98))));
-        assert_eq!(bed.at(98), Err(Reason::Timeout));
-        assert!(!bed.app.down.is_ended());
     }
 
     #[test]

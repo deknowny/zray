@@ -9,22 +9,21 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local -- --ignored --test-threads=1
+    run --test protocols -- --ignored --test-threads=1 xray
     ;;
   sing-box)
     need SING_BOX_BIN
-    run --test transports -- --ignored --nocapture --test-threads=1 every_transport an_answer
-    run --test protocols -- --ignored --nocapture --test-threads=1 sing_box
+    run --test transports -- --ignored --test-threads=1 every_transport an_answer
+    run --test protocols -- --ignored --test-threads=1 sing_box
     run --test anytls -- --ignored --test-threads=1 sing_box
     run --test tuic -- --ignored --nocapture --test-threads=1 sing_box
-    run --test hysteria1 -- --ignored --nocapture --test-threads=1 sing_box
     ;;
   shoes)
     need SHOES_BIN
     run --no-fail-fast --test shoes -- --ignored --test-threads=1
-    run --test transports -- --ignored --nocapture --test-threads=1 every_transport an_answer
-    run --test protocols -- --ignored --nocapture --test-threads=1 shoes
+    run --test transports -- --ignored --test-threads=1 every_transport an_answer
+    run --test protocols -- --ignored --test-threads=1 shoes
     run --test tuic -- --ignored --nocapture --test-threads=1 shoes
     ;;
   hysteria)
@@ -37,10 +36,6 @@ case "$1" in
   anytls)
     need ANYTLS_BIN
     run --test anytls -- --ignored --test-threads=1 official
-    ;;
-  hysteria1)
-    need HYSTERIA1_BIN
-    run --test hysteria1 -- --ignored --nocapture --test-threads=1 official
     ;;
   tuic-server)
     need TUIC_SERVER_BIN
