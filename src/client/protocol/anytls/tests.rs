@@ -7,6 +7,7 @@ use zray_simnet::{Path, ServerId, Service, World};
 
 use super::session::PAUSE;
 use super::*;
+use crate::client::Limits;
 
 /// `printf password | openssl dgst -sha256`.
 const TOKEN: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
@@ -21,7 +22,7 @@ fn sessions() -> Box<dyn Multiplexer> {
     let crate::client::ServerSettings::Stream(server) = link.settings else {
         panic!("not a stream server");
     };
-    match crate::client::transport::plan(&server).unwrap() {
+    match crate::client::transport::plan(&server, &Limits::default()).unwrap() {
         Plan::Multiplexer { machine, .. } => machine,
         _ => panic!("not shared"),
     }
@@ -35,7 +36,7 @@ fn nothing_is_sent_without_tls() {
         panic!("not a stream server");
     };
     server.security = crate::client::settings::Security::None;
-    let Err(error) = crate::client::transport::plan(&server) else {
+    let Err(error) = crate::client::transport::plan(&server, &Limits::default()) else {
         panic!("a plan without TLS");
     };
     assert_eq!(error.reason, Reason::Unsupported);

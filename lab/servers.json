@@ -21,6 +21,7 @@
   {"id": "trojan-gfw", "family": "trojan", "seen": "packages of Ubuntu", "apt": "trojan"},
   {"id": "trojan-go-0.10.6", "family": "trojan-go", "seen": "its publisher gives no sum: this is the one first downloaded", "url": "https://github.com/p4gefau1t/trojan-go/releases/download/v0.10.6/trojan-go-linux-amd64.zip", "sha256": "764480722783a6d76ed8401f6d2f1d87d8df7e60bf261f69c67eb94b77e732af"},
   {"id": "nginx", "family": "nginx", "seen": "in front of Xray 26.11.9; packages of Ubuntu", "apt": "nginx", "behind": "xray-26.11.9"},
+  {"id": "cdn", "family": "cdn", "seen": "nginx that takes requests whole, in front of Xray 26.11.9", "apt": "nginx", "behind": "xray-26.11.9"},
   {"id": "haproxy", "family": "haproxy", "seen": "in front of Xray 26.11.9; packages of Ubuntu", "apt": "haproxy", "behind": "xray-26.11.9"},
   {"id": "caddy", "family": "caddy", "seen": "in front of Xray 26.11.9; packages of Ubuntu", "apt": "caddy", "behind": "xray-26.11.9"},
   {"id": "hysteria-2.14.1", "family": "hysteria", "seen": "the latest", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64", "sha256": "365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"},
@@ -28,5 +29,6 @@
   {"id": "hysteria-2.6.1", "family": "hysteria", "seen": "2025-02", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.6.1/hysteria-linux-amd64", "sha256": "4bcdd7941a0fb85d3c55babe10cc2748fa0345c19a9b4bbf9b6b42613db149e3"},
   {"id": "hysteria-2.4.5", "family": "hysteria", "seen": "2024-06", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.4.5/hysteria-linux-amd64", "sha256": "b99d5f73444feef2db4fafe019e9ab370cd628fc81e61ce1ee43dfe5ce6930c7"},
   {"id": "hysteria-2.2.4", "family": "hysteria", "seen": "2024-01", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.2.4/hysteria-linux-amd64", "sha256": "2913882a96ba4ecdb7e504d260ca5a0b2d6c0a2d916f146156c54ea7447990a4"},
-  {"id": "hysteria-2.0.0", "family": "hysteria", "seen": "the first of version 2", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.0.0/hysteria-linux-amd64", "sha256": "13c073e6c98cacda2492faa1edb997a30282b57b99429d9f4b25530bdf23f04f"}
+  {"id": "hysteria-2.0.0", "family": "hysteria", "seen": "the first of version 2", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.0.0/hysteria-linux-amd64", "sha256": "13c073e6c98cacda2492faa1edb997a30282b57b99429d9f4b25530bdf23f04f"},
+  {"id": "tuic-1.0.0", "family": "tuic", "seen": "the official server; only lab/held.py runs it", "url": "https://github.com/tuic-protocol/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-x86_64-unknown-linux-gnu", "sha256": "7cd85d8857cef7990ce067d8b48595e6532f0440522529d796d3a8b2f29e7b9f"}
 ]
