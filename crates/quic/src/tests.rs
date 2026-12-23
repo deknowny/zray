@@ -942,3 +942,111 @@ fn bbr_does_not_stop_a_call_to_measure() {
     ));
     assert!(longest < Duration::from_millis(5));
 }
+
+type Congestion = Arc<dyn ControllerFactory + Send + Sync>;
+
+/// Eight uploads leave just before all datagrams disappear for `pause`. How long after the last
+/// word of the server it is heard again, and when all the echoes are here.
+fn heard_after_a_pause(
+    seed: u64,
+    pause: Duration,
+    congestion: Congestion,
+) -> Result<(Duration, Duration), String> {
+    let mut world = World::new(Setup {
+        seed,
+        conditions: Conditions {
+            delay: Duration::from_millis(40),
+            jitter: Duration::from_millis(5),
+            narrow: Some((400_000, SECOND)),
+            ..Conditions::default()
+        },
+        congestion: Some(congestion),
+        ..Setup::default()
+    });
+    world.connect();
+    assert_eq!(world.echo(b"warm", SECOND, |_, _| {}), b"warm");
+    world.run_for(5 * SECOND);
+    let data = pattern(40_000);
+    let streams: Vec<_> = (0..8)
+        .map(|_| {
+            let stream = world.client.open_bi().unwrap();
+            assert_eq!(world.client.write(stream, &data), Write::Accepted(40_000));
+            world.client.finish(stream);
+            world.run_for(Duration::from_millis(10));
+            stream
+        })
+        .collect();
+    world.with_env(|client, env| client.check(env));
+    world.conditions.blocked = true;
+    let mut story = vec![format!("the break: {}", world.state())];
+    // What is on its way still arrives.
+    world.run_for(SECOND);
+    let last = world.client.heard_at().unwrap();
+    world.run_for(pause.saturating_sub(SECOND));
+    world.conditions.blocked = false;
+    story.push(format!(
+        "{:?}, the end: {}",
+        world.now - last,
+        world.state()
+    ));
+    let is_heard = |world: &World| world.client.heard_at() > Some(last);
+    if !world.run_until(60 * SECOND, is_heard) {
+        story.push(format!("never heard, {}", world.state()));
+        story.push(format!("{:?}", world.failure()));
+        return Err(story.join("\n"));
+    }
+    let heard = world.now - last;
+    let mut left = 8 * data.len();
+    let limit = world.now + 60 * SECOND;
+    let mut told = last;
+    loop {
+        for stream in &streams {
+            while let Read::Data(bytes) = world.client.read(*stream, 64 * 1024) {
+                left -= bytes.len();
+            }
+        }
+        if left == 0 {
+            return Ok((heard, world.now - last));
+        }
+        if world.now >= told + SECOND / 2 && story.len() < 40 {
+            told = world.now;
+            let state = world.state();
+            story.push(format!("{:?}: {left} left, {state}", world.now - last));
+        }
+        if !world.step(limit) {
+            let state = world.state();
+            story.push(format!("heard after {heard:?}, {left} left, {state}"));
+            story.push(format!("{:?}", world.failure()));
+            return Err(story.join("\n"));
+        }
+    }
+}
+
+#[test]
+fn a_pause_of_the_network_is_survived() {
+    let mut stories = Vec::new();
+    let mut table = Vec::new();
+    let controllers: [(&str, Congestion); 2] = [
+        ("cubic", Arc::new(CubicConfig::default())),
+        ("bbr", Arc::new(BbrConfig { seed: 1 })),
+    ];
+    for (name, congestion) in controllers {
+        for pause in [2, 3, 5, 8, 10, 12, 14, 15] {
+            for seed in 0..5 {
+                let result = heard_after_a_pause(seed, pause * SECOND, congestion.clone());
+                let times = result.as_ref().map_err(|_| "stuck");
+                table.push(format!("{name}, pause {pause} s, seed {seed}: {times:?}"));
+                if let Err(story) = result {
+                    stories.push(format!("{name}, pause {pause} s, seed {seed}\n{story}"));
+                }
+            }
+        }
+    }
+    let first: Vec<_> = stories.iter().take(3).cloned().collect();
+    assert!(
+        stories.is_empty(),
+        "PAUSE\n{}\n{}\nPAUSE END",
+        table.join("\n"),
+        first.join("\n\n")
+    );
+}

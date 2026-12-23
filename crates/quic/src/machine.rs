@@ -615,6 +615,11 @@ impl Quic {
         self.silent |= !lately;
     }
 
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> String {
+        state(&self.connection, self.path.socket)
+    }
+
     /// Whether to wait for the sign of life asked for before relying on the connection.
     pub const fn is_silent(&self) -> bool {
         self.silent || self.in_doubt
@@ -882,6 +887,24 @@ impl Quic {
     pub fn read_datagram(&mut self) -> Option<Bytes> {
         self.connection.datagrams().recv()
     }
+}
+
+/// For the messages of tests.
+#[cfg(test)]
+pub(crate) fn state(connection: &Connection, socket: u64) -> String {
+    let stats = connection.stats();
+    format!(
+        "socket {socket}, window {}, rtt {:?}, lost {}, black holes {}, sent {}, got {}, streams {}/{}, closed {}",
+        stats.path.cwnd,
+        stats.path.rtt,
+        stats.path.lost_packets,
+        stats.path.black_holes_detected,
+        stats.udp_tx.datagrams,
+        stats.udp_rx.datagrams,
+        stats.frame_tx.stream,
+        stats.frame_rx.stream,
+        connection.is_closed(),
+    )
 }
 
 fn tls_error(error: &TlsError) -> DialError {

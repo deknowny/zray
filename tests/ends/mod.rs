@@ -59,20 +59,20 @@ async fn one(
         .unwrap();
     let (mut near, _) = door.accept().await.unwrap();
     let relay = tokio::spawn(async move {
-        // What the connection says at the end does not matter here.
-        let _ = tokio::io::copy_bidirectional(&mut near, &mut remote).await;
+        let last_words = tokio::io::copy_bidirectional(&mut near, &mut remote).await;
         drop(remote);
-        Instant::now()
+        (Instant::now(), last_words)
     });
     application.write_all(b"question").await.unwrap();
     if !is_target_first {
         application.shutdown().await.unwrap();
     }
     let mut answer = [0; 6];
-    application
-        .read_exact(&mut answer)
-        .await
-        .map_err(|error| DialError::from_io(Stage::Target, &error))?;
+    if application.read_exact(&mut answer).await.is_err() {
+        let (_, last_words) = relay.await.unwrap();
+        let detail = format!("the target first: {is_target_first}; no answer: {last_words:?}");
+        return Err(DialError::new(Stage::Target, Reason::Closed, detail));
+    }
     assert_eq!(&answer, b"answer");
     if is_target_first {
         // Some servers keep the target's end to themselves until ours; that is not waited out.
@@ -84,6 +84,7 @@ async fn one(
     }
     let left = Instant::now();
     let closed = serving.await.unwrap().unwrap();
-    let gone = relay.await.unwrap();
+    // What the connection says at the end does not matter here.
+    let (gone, _) = relay.await.unwrap();
     Ok(gone.saturating_duration_since(closed.max(left)))
 }

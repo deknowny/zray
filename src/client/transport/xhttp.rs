@@ -25,7 +25,7 @@ use super::h2::connection::Connection;
 use super::h2::pool::{Sharing, Span};
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
-use super::{Plan, browser};
+use super::{Plan, browser, h3};
 use crate::client::security::{Alpn, Limits, Second};
 use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
@@ -73,12 +73,14 @@ pub(super) fn plan(
     sharing.second = sharing.second.min(limits.second);
     sharing.tries = limits.tries;
     sharing.silence = limits.silence;
-    let tunnels: Tunnels<Connection> = tunnels(
-        mode,
-        shape,
-        (options.post_size, options.post_interval),
-        sharing,
-    );
+    let posts = (options.post_size, options.post_interval);
+    if matches!(&server.security, Security::Tls(tls) if tls.alpn == ["h3"]) {
+        let tunnels: Tunnels<h3::Connection> = tunnels(mode, shape, posts, sharing);
+        return Ok(Plan::Quic {
+            machine: Box::new(tunnels),
+        });
+    }
+    let tunnels: Tunnels<Connection> = tunnels(mode, shape, posts, sharing);
     Ok(Plan::Multiplexer {
         alpn: Alpn::Only(&["h2", "http/1.1"]),
         machine: Box::new(tunnels),
@@ -140,9 +142,6 @@ pub(in crate::client) fn mode(
 ) -> Result<XhttpMode, DialError> {
     let auto = match security {
         Security::Reality(_) => XhttpMode::StreamOne,
-        Security::Tls(tls) if tls.alpn == ["h3"] => {
-            return Err(unsupported("xhttp over HTTP/3 (alpn=h3)"));
-        }
         Security::Tls(_) => XhttpMode::PacketUp,
         Security::None => return Err(unsupported("xhttp without TLS (HTTP/1.1)")),
     };

@@ -198,7 +198,7 @@ impl<C: Carrier> Tunnels<C> {
 
     /// One round over everything.
     pub(crate) fn run(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
-        self.pool.receive(env.now, links);
+        self.pool.receive(env, links);
         let mut gone = Vec::new();
         for (id, entry) in streams.iter_mut() {
             let tunnel = self

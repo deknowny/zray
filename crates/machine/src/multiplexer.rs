@@ -47,18 +47,21 @@ pub enum StreamState {
     Failed(DialError),
 }
 
+/// The most that [`StreamEntry::replay`] keeps.
+pub const MAX_REPLAY: usize = 16 * 1024;
+
 /// A stream's entry.
 pub struct StreamEntry {
     pub pipes: Duplex,
     pub state: StreamState,
     /// The application dropped the stream: free what it holds and [`Streams::remove`] it.
     pub abandoned: bool,
-    /// All the stream has sent so far, while the target may get it twice; set by the driver.
-    /// `None`: it may not, or the server has answered.
-    pub replay: Option<BytesMut>,
     /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
     /// protocol that hears of it sets this.
     pub is_sending: bool,
+    /// All the stream has sent so far, while the target may get it twice; set by the driver.
+    /// `None`: it may not, or the server has answered.
+    pub replay: Option<BytesMut>,
 }
 
 impl fmt::Debug for StreamEntry {
@@ -68,8 +71,8 @@ impl fmt::Debug for StreamEntry {
             .field("pipes", &self.pipes)
             .field("state", &self.state)
             .field("abandoned", &self.abandoned)
-            .field("replay", &self.replay.as_ref().map(BytesMut::len))
             .field("is_sending", &self.is_sending)
+            .field("replay", &self.replay.as_ref().map(BytesMut::len))
             .finish()
     }
 }
@@ -80,8 +83,8 @@ impl Default for StreamEntry {
             pipes: Duplex::default(),
             state: StreamState::Opening,
             abandoned: false,
-            replay: None,
             is_sending: false,
+            replay: None,
         }
     }
 }

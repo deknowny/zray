@@ -196,6 +196,11 @@ pub(crate) struct Pool<C> {
     tries: u32,
 }
 
+/// Nobody answered an attempt to connect; over QUIC that is said of UDP.
+fn is_unanswered(error: &DialError) -> bool {
+    error.stage == Stage::Connect && matches!(error.reason, Reason::Timeout | Reason::UdpBlocked)
+}
+
 impl<C: Carrier> Pool<C> {
     pub(crate) const fn new(sharing: Sharing) -> Self {
         Self {
@@ -215,8 +220,9 @@ impl<C: Carrier> Pool<C> {
     }
 
     /// Reads what came on every connection.
-    pub(super) fn receive(&mut self, now: Instant, links: &mut C::Lines) {
-        self.receive_all(now, links);
+    pub(super) fn receive(&mut self, env: &mut Env<'_>, links: &mut C::Lines) {
+        let now = env.now;
+        self.receive_all(env, links);
         self.try_at = self.try_at.filter(|at| self.is_away && now < *at);
         self.compare(now);
         self.watch_for_trouble(now);
@@ -257,7 +263,8 @@ impl<C: Carrier> Pool<C> {
         }
     }
 
-    fn receive_all(&mut self, now: Instant, links: &mut C::Lines) {
+    fn receive_all(&mut self, env: &mut Env<'_>, links: &mut C::Lines) {
+        let now = env.now;
         for (id, member) in &mut self.members {
             let Some((state, mut wire)) = links.get(*id) else {
                 continue;
@@ -276,7 +283,7 @@ impl<C: Carrier> Pool<C> {
                         format!("the server chose {other}, the transport needs {}", C::ALPN),
                     ));
                 } else {
-                    member.connection = Some(C::new(now, &self.sharing, wire));
+                    member.connection = Some(C::new(env, &self.sharing, wire));
                     member.opened = Some(now);
                     self.is_away = false;
                 }
@@ -348,9 +355,7 @@ impl<C: Carrier> Pool<C> {
                         // The network may be away. Who came late has not waited long, and a new
                         // try is answered sooner than an old one that is repeated less and less
                         // often. The openings' own deadlines and budgets end this.
-                        let is_unanswered =
-                            error.stage == Stage::Connect && error.reason == Reason::Timeout;
-                        if is_unanswered && self.has_worked {
+                        if is_unanswered(&error) && self.has_worked {
                             self.is_away = true;
                             // All who waited for the same one share the next.
                             if self.try_at.is_some() || self.opening().is_some() {
@@ -879,5 +884,19 @@ impl<C: Carrier> Pool<C> {
         };
         let members = self.members.values().filter_map(member_wakes);
         members.chain(self.head_start).chain(self.try_at).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_no_answer_over_tcp_and_over_udp() {
+        let is_silence = |stage, reason| is_unanswered(&DialError::new(stage, reason, "a test"));
+        assert!(is_silence(Stage::Connect, Reason::Timeout));
+        assert!(is_silence(Stage::Connect, Reason::UdpBlocked));
+        assert!(!is_silence(Stage::Security, Reason::Timeout));
+        assert!(!is_silence(Stage::Connect, Reason::BudgetSpent));
     }
 }

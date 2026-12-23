@@ -81,6 +81,18 @@ async fn listens(port: u16) -> bool {
     false
 }
 
+/// The same for a server on QUIC: its port is taken.
+async fn listens_on_udp(port: u16) -> bool {
+    for _ in 0..150 {
+        let address = (Ipv4Addr::LOCALHOST, port);
+        if tokio::net::UdpSocket::bind(address).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
 /// Makes `cert.pem` and `key.pem`; returns the certificate's SHA-256.
 fn certificate(folder: &Path) -> String {
     let status = Command::new("openssl")
@@ -109,6 +121,8 @@ fn certificate(folder: &Path) -> String {
 enum Guard {
     None,
     Tls,
+    /// TLS inside QUIC, for HTTP/3.
+    Quic,
     Reality,
 }
 
@@ -125,6 +139,7 @@ impl Keys {
         match guard {
             Guard::None => "security=none".to_owned(),
             Guard::Tls => format!("security=tls&sni=front.test&pcs={}", self.pin),
+            Guard::Quic => format!("{}&alpn=h3", self.query(Guard::Tls)),
             Guard::Reality => {
                 let key = URL_SAFE_NO_PAD.encode(self.private.public_key().as_bytes());
                 format!("security=reality&sni=front.test&pbk={key}&sid=c0de&fp=chrome")
@@ -177,7 +192,11 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
         "type": "http", "request": { "path": ["/h"] },
     } } });
     let mut kinds = Vec::new();
-    for (guard, name) in [(Guard::Tls, "tls"), (Guard::Reality, "reality")] {
+    for (guard, name) in [
+        (Guard::Tls, "tls"),
+        (Guard::Quic, "h3"),
+        (Guard::Reality, "reality"),
+    ] {
         for (mode, half_close) in [
             // Over TLS it is `packet-up`, which has no way to say that the upload ended.
             ("auto", matches!(guard, Guard::Reality)),
@@ -189,9 +208,23 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
             let link = format!("type=xhttp&path=/x&mode={mode}").leak();
             kinds.push((&*name, guard, xhttp.clone(), &*link, half_close));
         }
+        if guard == Guard::Quic {
+            continue;
+        }
         let name = format!("grpc {name}").leak();
         let link = "type=grpc&serviceName=a%20b";
         kinds.push((&*name, guard, grpc("a b"), link, true));
+    }
+    // A long upload wears out one connection after another.
+    for (guard, name) in [
+        (Guard::Tls, "xhttp short-lived connections tls"),
+        (Guard::Quic, "xhttp short-lived connections h3"),
+    ] {
+        let extra = json!({ "xmux": { "hMaxRequestTimes": 8 }, "scMinPostsIntervalMs": 1,
+            "scMaxEachPostBytes": 20_000 });
+        let extra = escape(&extra.to_string());
+        let link = format!("type=xhttp&path=/x&mode=packet-up&extra={extra}");
+        kinds.push((name, guard, xhttp.clone(), link.leak(), false));
     }
     // One `extra` for both sides, as a link carries it.
     for (name, extra) in [
@@ -307,11 +340,14 @@ fn xray(dir: &Path, keys: &Keys) -> (Value, Vec<(u16, Row)>) {
         let port = free_port();
         match guard {
             Guard::None => {}
-            Guard::Tls => {
+            Guard::Tls | Guard::Quic => {
                 stream["security"] = "tls".into();
                 stream["tlsSettings"] = json!({ "certificates": [{
                     "certificateFile": dir.join("cert.pem"), "keyFile": dir.join("key.pem"),
                 }] });
+                if guard == Guard::Quic {
+                    stream["tlsSettings"]["alpn"] = json!(["h3"]);
+                }
             }
             Guard::Reality => {
                 stream["security"] = "reality".into();
@@ -535,7 +571,12 @@ impl Stand {
             udp_echo: udp_echo().await,
         };
         for (port, row) in started {
-            assert!(listens(port).await, "{}: {}", row.name, stand.logs());
+            let is_there = if row.link.contains("alpn=h3") {
+                listens_on_udp(port).await
+            } else {
+                listens(port).await
+            };
+            assert!(is_there, "{}: {}", row.name, stand.logs());
             stand.rows.push(row);
         }
         Some(stand)

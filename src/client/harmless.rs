@@ -1,7 +1,7 @@
 //! Which first bytes of an application a target may get twice.
 
 /// How much is looked at, and kept to be sent again.
-pub const MAX_START: usize = 16 * 1024;
+pub const MAX_START: usize = zray_machine::MAX_REPLAY;
 
 /// The whole first write of an application is something a target may get twice, on two
 /// connections of which one is dropped: a TLS `ClientHello` without 0-RTT. It carries nothing of

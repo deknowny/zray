@@ -36,8 +36,8 @@ impl Carrier for Connection {
     const ALPN: &'static str = "h2";
     type Lines = Links;
 
-    fn new(now: Instant, sharing: &Sharing, wire: &mut Duplex) -> Self {
-        let mut connection = Self::new(now, sharing.keep_alive, wire);
+    fn new(env: &mut Env<'_>, sharing: &Sharing, wire: &mut Duplex) -> Self {
+        let mut connection = Self::new(env.now, sharing.keep_alive, wire);
         connection.silence = sharing.silence;
         connection.counts_pings = sharing.counts_pings;
         connection

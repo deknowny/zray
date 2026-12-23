@@ -113,7 +113,7 @@ fn step(server: &mut Server, what: u8, on: u8, data: &[u8]) {
         request if request < REQUESTS => request,
         own => SERVER + own - REQUESTS,
     };
-    match what % 10 {
+    match what % 11 {
         0 => server.give(stream, data),
         1 => server.give(stream, &frame(0, data)),
         2 => server.give(stream, &frame(1, data)),
@@ -131,6 +131,8 @@ fn step(server: &mut Server, what: u8, on: u8, data: &[u8]) {
         6 => server.announced = (server.announced + 1).min(100),
         7 => server.full = !server.full,
         8 => server.refuses = true,
+        // A table both sides may use.
+        9 => server.give(stream, &[0, 4, 5, 1, 0x50, 0, 7, 16]),
         _ => {
             let end = if on >= 128 { Read::End } else { Read::Reset };
             server
@@ -145,9 +147,18 @@ fn step(server: &mut Server, what: u8, on: u8, data: &[u8]) {
 
 fuzz_target!(|input: &[u8]| {
     let mut server = Server::default();
-    let mut connection = Connection::new();
+    let is_chrome = input.first().is_some_and(|first| first % 2 == 0);
+    let mut connection = if is_chrome {
+        Connection::like_chrome([7; 16])
+    } else {
+        Connection::new()
+    };
     let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
-    let fields = [field(":method", "POST"), field(":path", "/")];
+    let fields = [
+        field(":method", "POST"),
+        field(":path", "/"),
+        field("priority", "u=1, i"),
+    ];
     let ids: Vec<RequestId> = (0..REQUESTS)
         .map(|number| connection.request(&fields, number == 0, &mut server))
         .collect();

@@ -26,7 +26,7 @@ pub struct Stopped;
 
 /// The streams of an established QUIC connection, client side. Nothing here blocks.
 pub trait QuicStreams {
-    type Stream: Copy + Ord;
+    type Stream: Copy + Ord + Send + 'static;
 
     /// `None`: the server allows no more streams now.
     fn open_bi(&mut self) -> Option<Self::Stream>;

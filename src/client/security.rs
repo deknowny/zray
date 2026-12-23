@@ -55,14 +55,16 @@ pub struct Limits {
     /// How many more times in a row HTTP/2 and gRPC try to connect for the requests that wait,
     /// after a server that has answered before does not even answer to TCP. With one a request
     /// lives through about 12 s without a network, with two about 20 s, and with none through less
-    /// than eight. All who wait share a try, and an answer of the server gives them back.
+    /// than eight. All who wait share a try, and an answer of the server gives them back. Over
+    /// HTTP/3 it is QUIC that gets no answer, and one attempt takes 5 s, not 8.
     pub tries: u32,
     /// How long an HTTP/2 or gRPC connection may be silent while requests wait on it and nothing
     /// says that the network works. Then it is closed, and they fail. Longer than the default,
     /// they live through longer pauses of the network, but on a connection that is dead for good
     /// they learn it that much later. Once another connection hears the server, or the application
     /// says that the network changed, it is 15 s, and never less than that after a question. More
-    /// than a day counts as a day.
+    /// than a day counts as a day, and over HTTP/3 more than 30 s as 30: QUIC itself ends a
+    /// connection then.
     pub silence: Duration,
 }
 
@@ -660,7 +662,7 @@ fn unknown_fingerprint(name: &str) -> DialError {
 
 /// The browser for a TLS link's `fp`. Xray's `unsafe` is Go's own hello, recognisable as Go,
 /// so it gets the default browser too.
-fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
+pub(super) fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
     if fingerprint == "unsafe" {
         return Ok(Profile::Chrome);
     }

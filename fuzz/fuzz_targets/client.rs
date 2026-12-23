@@ -81,5 +81,7 @@ fuzz_target!(|data: &[u8]| {
         Plan::Multiplexer { mut machine, .. } => {
             play_shared(0, &mut *machine, Some("h2"), b"question", answer);
         }
+        // Its frames have a target of their own (`http3`).
+        Plan::Quic { .. } => {}
     }
 });

@@ -21,11 +21,31 @@ public settings pages, and what this client does about it.
 - Xray offers `h2` and `http/1.1` for gRPC whatever `alpn` the link has; links with
   `alpn=http/1.1` and gRPC exist and work.
 
-Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it) and over HTTP/3 (`alpn=h3`),
-`downloadSettings`, and any word or value of `extra` this client does not know.
+Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it), `downloadSettings`, and
+any word or value of `extra` this client does not know.
 
 - XHTTP over TLS: Xray offers `h2` and `http/1.1` and then speaks HTTP/1.1 only if the link says exactly
   `alpn=http/1.1`. This client speaks what the server chose.
+
+### Over HTTP/3
+
+XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `mode=auto` is `packet-up` then.
+
+- The ClientHello is Chrome's whatever `fp` the link has, and an unknown `fp` is refused. Xray sent one like
+  Chrome's too without `fp`, with `chrome` and with `firefox`. We have no capture of another browser over QUIC.
+- Connections are shared, doubted and replaced as over HTTP/2, with these differences. A connection in use
+  is asked every 10 s, because QUIC ends one after 30 s of silence, so a longer `Limits::silence` means 30 s.
+  When another connection shows that the network was away, a silent one gets no more time than that. A
+  new one that UDP does not answer is given up after 5 s, not 8, and tried once more like one over TCP.
+- There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
+- An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
+  comes together with it, as when an application sends a few bytes and closes.
+- A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a
+  reserved frame, `PRIORITY_UPDATE` before each request, the numbers of the streams and how the QPACK table is
+  filled. The sources are the QUIC Interop Runner's recordings of Chrome 144 against eight servers (23.12.2026)
+  and our own of Chrome 159; `crates/http3/tests/chrome.txt` is one of ours, and our encoder repeats it byte for byte.
+  The table is used only if the server's settings allow one. The settings leave in a packet of their own, as in
+  all eight recordings; the first request follows in the next one without waiting for the server.
 
 ## Decisions
 

@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use zray_machine::{DialError, LinkId, LinkState, Pipe};
+use zray_machine::{DialError, Env, LinkId, LinkState, Pipe};
 
 use super::h2::Field;
 use super::h2::pool::Sharing;
@@ -70,7 +70,7 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     type Lines: Lines;
 
     /// For a connection that is open now.
-    fn new(now: Instant, sharing: &Sharing, wire: &mut Wire<Self>) -> Self;
+    fn new(env: &mut Env<'_>, sharing: &Sharing, wire: &mut Wire<Self>) -> Self;
     /// Reads what came. An error is the end of the connection; what arrived before it is in the
     /// replies.
     fn receive(&mut self, now: Instant, wire: &mut Wire<Self>) -> Result<(), DialError>;

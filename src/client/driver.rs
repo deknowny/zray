@@ -57,11 +57,21 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn write_raw(&mut self) {}
     /// Reads do.
     fn read_raw(&mut self) {}
-    /// The application's data came, or more of it: whether everything so far may be sent twice.
-    fn set_replayable(&mut self, _is_replayable: bool) {}
     /// Nothing written is known to be still on its way to the server.
     fn has_arrived(&self) -> bool {
         true
+    }
+    /// The application's data came, or more of it: whether everything so far may be sent twice.
+    fn set_replayable(&mut self, _is_replayable: bool) {}
+}
+
+impl Below for zray_quic_tokio::SharedStream {
+    fn has_arrived(&self) -> bool {
+        Self::has_arrived(self)
+    }
+
+    fn set_replayable(&mut self, is_replayable: bool) {
+        Self::set_replayable(self, is_replayable);
     }
 }
 
@@ -832,18 +842,18 @@ pub struct SharedStream {
 }
 
 impl Below for SharedStream {
-    fn set_replayable(&mut self, is_replayable: bool) {
-        if !is_replayable && let Some(entry) = locked(&self.state).streams.get_mut(self.id) {
-            entry.replay = None;
-        }
-    }
-
     fn has_arrived(&self) -> bool {
         let state = &mut *locked(&self.state);
         state
             .streams
             .get_mut(self.id)
             .is_none_or(|entry| entry.pipes.up.is_empty() && !entry.is_sending)
+    }
+
+    fn set_replayable(&mut self, is_replayable: bool) {
+        if !is_replayable && let Some(entry) = locked(&self.state).streams.get_mut(self.id) {
+            entry.replay = None;
+        }
     }
 }
 

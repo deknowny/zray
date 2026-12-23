@@ -1,0 +1,773 @@
+//! One HTTP/3 connection and whether it is still alive.
+//!
+//! The requests are `zray_http3`'s. Here is what a pool needs to choose between connections: the
+//! rules are those of HTTP/2, only the question and the answer differ. QUIC repeats a lost
+//! question itself, and any packet that comes after it is an answer.
+
+use std::time::{Duration, Instant};
+
+use zray_http3::connection::{self as http3, RequestId};
+use zray_machine::quic::{Liveness, QuicLinks, QuicMultiplexer, QuicStreams};
+use zray_machine::{DialError, Env, LinkId, LinkState, Pipe, Reason, Stage, Streams};
+
+use super::super::carrier::{Carrier, Health, Lines, Pulse, Reply};
+use super::super::h2::Field;
+use super::super::h2::pool::Sharing;
+use super::super::h2::tunnels::Tunnels;
+
+/// A connection silent for this long is asked whether it is alive before a new request.
+const QUIET_AFTER: Duration = Duration::from_secs(1);
+/// How long the answer to any question may take. Then the connection is dead, unless
+/// [`Connection::silence`] says otherwise.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Silence after a question that makes the connection doubtful: three round trips, but not
+/// less than the first, nor more than the second while a round trip is unknown or short.
+const LEAST_PATIENCE: Duration = Duration::from_millis(300);
+const PATIENCE: Duration = Duration::from_secs(1);
+/// Whatever the round trip was measured to be: the process may have slept meanwhile.
+const MOST_PATIENCE: Duration = Duration::from_secs(3);
+/// For a connection opened instead of a silent one that is still in doubt.
+const REPLACEMENT_PATIENCE: Duration = Duration::from_millis(4_500);
+/// Without an answer for one and a half round trips, but not less than this, another connection
+/// is opened to be there in case the answer never comes.
+const LEAST_SPARE_DELAY: Duration = Duration::from_millis(50);
+/// The shortest pause between two looks at a connection that owes an answer.
+const LEAST_PAUSE: Duration = Duration::from_millis(10);
+/// `H3_NO_ERROR` (RFC 9114, 8.1).
+const NO_ERROR: u32 = 0x100;
+/// QUIC gives up a connection after 30 s of silence, as our transport parameters say. One in use
+/// speaks three times as often, so that two losses do not end it.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// So a longer [`Connection::silence`] means nothing.
+const MOST_SILENCE: Duration = Duration::from_secs(30);
+
+/// Something the server has to answer.
+#[derive(Debug)]
+struct Question {
+    sent: Instant,
+    /// When the connection is given up unless the server is heard.
+    deadline: Instant,
+    /// New requests wait for the answer even if the connection spoke a moment ago.
+    must_wait: bool,
+    /// Another connection was opened because the answer is late.
+    has_spare: bool,
+}
+
+/// The connection. QUIC itself is the driver's and given to every call.
+pub(crate) struct Connection<Q: QuicStreams> {
+    http: http3::Connection<Q::Stream>,
+    is_fresh: bool,
+    question: Option<Question>,
+    asked_at: Option<Instant>,
+    last_heard: Instant,
+    /// The last [`Connection::receive`] found that something had come.
+    has_news: bool,
+    /// Nothing has come since the handshake.
+    is_unheard: bool,
+    round_trip: Option<Duration>,
+    /// A request got no sign of life here. Until there is one, new requests go elsewhere.
+    is_shunned: bool,
+    /// The network under it changed: doubtful until it answers a new question.
+    is_suspect: bool,
+    is_replacement: bool,
+    /// Ask at the next occasion.
+    must_ask: bool,
+    /// The time of the last [`Connection::receive`].
+    now: Instant,
+    keep_alive: Duration,
+    /// See [`crate::client::Limits::silence`]. No more than [`MOST_SILENCE`].
+    silence: Duration,
+    /// Something was left unread for want of room, and there is room now.
+    has_more: bool,
+}
+
+impl<Q: QuicStreams + Liveness> Connection<Q> {
+    fn ask(&mut self, must_wait: bool, quic: &mut Q) {
+        quic.check(self.now);
+        self.asked_at = Some(self.now);
+        let least = self.now + ANSWER_TIMEOUT;
+        self.question = Some(Question {
+            sent: self.now,
+            // Moved to another network, a connection seldom comes back.
+            deadline: if self.is_suspect {
+                least
+            } else {
+                least.max(self.last_heard + self.silence)
+            },
+            must_wait,
+            has_spare: false,
+        });
+    }
+
+    /// Asks behind something that needs a living connection, so that whoever comes next knows.
+    /// Not every time.
+    fn ask_along(&mut self, quic: &mut Q) {
+        let is_soon = self
+            .asked_at
+            .is_some_and(|at| self.now.saturating_duration_since(at) < LEAST_PATIENCE);
+        if self.question.is_none() && !is_soon {
+            self.ask(false, quic);
+        }
+    }
+
+    fn must_wait(&self) -> bool {
+        self.question.as_ref().is_some_and(|one| one.must_wait)
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.now.saturating_duration_since(self.last_heard) >= QUIET_AFTER
+    }
+
+    fn patience(&self) -> Duration {
+        if self.is_replacement {
+            return REPLACEMENT_PATIENCE;
+        }
+        self.round_trip.map_or(PATIENCE, |trip| {
+            (trip * 3).clamp(LEAST_PATIENCE, (trip * 2).clamp(PATIENCE, MOST_PATIENCE))
+        })
+    }
+
+    fn spare_at(&self) -> Option<Instant> {
+        let delay = self.round_trip.map_or(LEAST_PATIENCE, |trip| {
+            (trip * 3 / 2).max(LEAST_SPARE_DELAY).min(self.patience())
+        });
+        self.question.as_ref().map(|one| one.sent + delay)
+    }
+
+    fn doubt_at(&self) -> Option<Instant> {
+        self.question.as_ref().map(|one| one.sent + self.patience())
+    }
+
+    fn keep_alive_at(&self) -> Option<Instant> {
+        // An idle connection may die in peace: `check` finds out when it is needed.
+        (!self.http.is_unused()).then(|| self.last_heard + self.keep_alive)
+    }
+}
+
+impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
+    const ALPN: &'static str = "h3";
+    type Lines = QuicLinks<Q>;
+
+    fn new(env: &mut Env<'_>, sharing: &Sharing, quic: &mut Q) -> Self {
+        let now = env.now;
+        let mut connection = Self {
+            http: http3::Connection::like_chrome(env.bytes()),
+            is_fresh: true,
+            question: None,
+            asked_at: None,
+            last_heard: now,
+            has_news: false,
+            is_unheard: true,
+            round_trip: quic.round_trip(),
+            is_shunned: false,
+            is_suspect: false,
+            is_replacement: false,
+            must_ask: false,
+            now,
+            keep_alive: sharing
+                .keep_alive
+                .map_or(KEEP_ALIVE, |period| period.min(KEEP_ALIVE)),
+            silence: sharing.silence.min(MOST_SILENCE),
+            has_more: false,
+        };
+        connection.ask(false, quic);
+        connection
+    }
+
+    fn has_news(&self) -> bool {
+        self.has_news
+    }
+
+    fn heard_elsewhere(&mut self) {
+        if !self.is_doubtful() {
+            return;
+        }
+        let (now, last_heard) = (self.now, self.last_heard);
+        if let Some(question) = &mut self.question {
+            // The network may have been away and be back: QUIC too repeats what was lost less and
+            // less often. Later news only make this later, so the first count.
+            let pause = now.saturating_duration_since(question.sent.max(last_heard));
+            let end = (question.sent + ANSWER_TIMEOUT).max(now + pause);
+            question.deadline = question.deadline.min(end);
+        }
+    }
+
+    fn receive(&mut self, now: Instant, quic: &mut Q) -> Result<(), DialError> {
+        self.now = now;
+        self.has_more = false;
+        self.round_trip = quic.round_trip();
+        let heard_at = quic.heard_at().filter(|at| *at > self.last_heard);
+        self.has_news = heard_at.is_some();
+        if let Some(at) = heard_at {
+            self.last_heard = at;
+            self.is_unheard = false;
+            self.is_shunned = false;
+        }
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|one| self.last_heard > one.sent)
+        {
+            self.question = None;
+            // An answer to an older question says nothing about the new network.
+            self.is_suspect &= self.must_ask;
+        }
+        self.http.advance(quic)?;
+        // An old question may be overdue only because the process slept.
+        if std::mem::take(&mut self.must_ask) {
+            self.ask(true, quic);
+        }
+        match &self.question {
+            Some(question) if now >= question.deadline => {
+                let error = DialError::new(
+                    Stage::Transport,
+                    Reason::Timeout,
+                    "the server says nothing over QUIC",
+                );
+                self.http.fail(error.clone());
+                return Err(error);
+            }
+            None if self.keep_alive_at().is_some_and(|at| now >= at) => self.ask(false, quic),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, now: Instant, error: &DialError, quic: Option<&mut Q>) {
+        self.now = now;
+        if let Some(quic) = quic {
+            // Its own complaint about a dead connection adds nothing.
+            let _ = self.http.advance(quic);
+        }
+        self.http.fail(error.clone());
+    }
+
+    fn credit(&mut self, _: &mut Q) {
+        // QUIC gives the server new room itself, once we have read what waits there.
+        self.has_more = self.http.has_room_again();
+    }
+
+    fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn close_code(&self) -> u32 {
+        self.http.close_code()
+    }
+
+    fn request(&mut self, fields: &[Field], is_last: bool, quic: &mut Q) -> u64 {
+        self.is_fresh = false;
+        let id = self.http.request(fields, is_last, quic);
+        self.ask_along(quic);
+        id.0
+    }
+
+    fn send_from(&mut self, id: u64, from: &mut Pipe, quic: &mut Q) -> bool {
+        let has_moved = self.http.send_from(RequestId(id), from, quic);
+        if has_moved && self.is_quiet() {
+            self.ask_along(quic);
+        }
+        has_moved
+    }
+
+    fn is_sent(&self, id: u64) -> bool {
+        self.http.is_sent(RequestId(id))
+    }
+
+    fn reply(&mut self, id: u64) -> Option<Reply<'_>> {
+        let exchange = self.http.exchange(RequestId(id))?;
+        let answer = exchange.answer.as_ref();
+        Some(Reply {
+            status: answer.map(|answer| answer.status),
+            fields: answer.map_or(&[], |answer| &answer.fields),
+            trailers: &[],
+            body: &mut exchange.body,
+            broken: exchange.broken.as_ref(),
+        })
+    }
+
+    fn forget(&mut self, id: u64, quic: &mut Q) {
+        self.http.forget(RequestId(id), quic);
+    }
+
+    fn has_place(&self) -> bool {
+        self.http.has_place()
+    }
+
+    fn is_leaving(&self) -> bool {
+        self.http.is_leaving()
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.is_fresh
+    }
+
+    fn is_unheard(&self) -> bool {
+        self.is_unheard
+    }
+
+    fn check(&mut self, quic: &mut Q) -> Health {
+        if self.is_doubtful() {
+            return Health::Doubtful;
+        }
+        if !self.is_quiet() && !self.must_wait() {
+            return Health::Good;
+        }
+        if self.question.is_none() {
+            self.ask(false, quic);
+        }
+        if self.is_late() {
+            Health::Late
+        } else {
+            Health::Asked
+        }
+    }
+
+    fn is_good(&self) -> bool {
+        self.has_place() && !self.is_doubtful() && !self.is_quiet() && !self.must_wait()
+    }
+
+    fn is_late(&self) -> bool {
+        self.is_doubtful() || self.spare_at().is_some_and(|at| self.now >= at)
+    }
+
+    fn is_doubtful(&self) -> bool {
+        self.is_suspect || self.is_shunned || self.doubt_at().is_some_and(|at| self.now >= at)
+    }
+
+    fn is_silent(&self) -> bool {
+        !self.is_suspect && self.is_doubtful()
+    }
+
+    fn is_suspect(&self) -> bool {
+        self.is_suspect
+    }
+
+    fn wants_spare(&mut self) -> bool {
+        let question = self.question.as_mut();
+        question.is_some_and(|one| !std::mem::replace(&mut one.has_spare, true))
+    }
+
+    fn question(&mut self, is_suspect: bool) {
+        self.is_suspect |= is_suspect;
+        self.must_ask = true;
+    }
+
+    fn shun(&mut self) {
+        self.is_shunned = true;
+    }
+
+    fn set_replacement(&mut self, is_replacement: bool) {
+        self.is_replacement = is_replacement;
+    }
+
+    fn pulse(&mut self, since: Instant, quic: &mut Q) -> Pulse {
+        if self.question.is_none() {
+            if self.asked_at.is_some_and(|at| at >= since) {
+                return Pulse::Alive;
+            }
+            self.ask(false, quic);
+        }
+        let Some(question) = &self.question else {
+            return Pulse::Alive;
+        };
+        // QUIC tells the usual round trip, not how much it varies: twice as much on top, as
+        // RFC 6298 assumes after the first measurement.
+        let delay = self
+            .round_trip
+            .map_or(LEAST_PATIENCE, |trip| trip * 3)
+            .clamp(LEAST_SPARE_DELAY, REPLACEMENT_PATIENCE);
+        let at = question.sent.max(since) + delay;
+        if self.now >= at {
+            Pulse::Silent
+        } else {
+            Pulse::Unknown(at.max(self.now + LEAST_PAUSE))
+        }
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        if self.has_more || self.http.is_holding() {
+            return Some(self.now);
+        }
+        let deadline = self.question.as_ref().map(|one| one.deadline);
+        let steps = [self.spare_at(), self.doubt_at()].into_iter().flatten();
+        let end = deadline.or_else(|| self.keep_alive_at());
+        steps.filter(|at| *at > self.now).chain(end).min()
+    }
+}
+
+impl<Q> Lines for QuicLinks<Q> {
+    type Wire = Q;
+
+    fn open(&mut self) -> LinkId {
+        Self::open(self)
+    }
+
+    fn close(&mut self, id: LinkId, code: u32) {
+        Self::close(self, id, code);
+    }
+
+    fn get(&mut self, id: LinkId) -> Option<(&LinkState, Option<&mut Q>)> {
+        let link = self.get_mut(id)?;
+        Some((&link.state, link.quic.as_mut()))
+    }
+}
+
+impl<Q: QuicStreams + Liveness + Send + 'static> QuicMultiplexer<Q> for Tunnels<Connection<Q>> {
+    fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut QuicLinks<Q>) {
+        self.run(env, streams, links);
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        self.next_wake()
+    }
+
+    fn network_changed(&mut self, now: Instant) {
+        self.leave_network(now);
+    }
+
+    fn revive(&mut self, _now: Instant) {
+        self.wake_up();
+    }
+
+    fn close_code(&self) -> u32 {
+        NO_ERROR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use bytes::Bytes;
+    use zray_http3::message;
+    use zray_http3::qpack::NeverIndex;
+    use zray_machine::SeededRandom;
+    use zray_machine::quic::{Read, Stopped};
+
+    use super::*;
+
+    const TRIP: Duration = Duration::from_millis(200);
+
+    /// A server that speaks when the test says so.
+    #[derive(Default)]
+    struct Server {
+        sent: BTreeMap<u64, Vec<u8>>,
+        incoming: BTreeMap<u64, VecDeque<Bytes>>,
+        opened: u64,
+        opened_uni: u64,
+        questions: usize,
+        heard_at: Option<Instant>,
+    }
+
+    impl QuicStreams for Server {
+        type Stream = u64;
+
+        fn open_bi(&mut self) -> Option<u64> {
+            self.opened += 1;
+            Some((self.opened - 1) * 4)
+        }
+
+        fn open_uni(&mut self) -> Option<u64> {
+            self.opened_uni += 1;
+            Some(self.opened_uni * 4 - 2)
+        }
+
+        fn accept_uni(&mut self) -> Option<u64> {
+            None
+        }
+
+        fn read(&mut self, stream: u64, _: usize) -> Read {
+            let next = self.incoming.entry(stream).or_default().pop_front();
+            next.map_or(Read::Blocked, Read::Data)
+        }
+
+        fn write(&mut self, stream: u64, data: &[u8]) -> Result<usize, Stopped> {
+            self.sent.entry(stream).or_default().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn finish(&mut self, _: u64) {}
+        fn reset(&mut self, _: u64, _: u32) {}
+        fn stop(&mut self, _: u64, _: u32) {}
+    }
+
+    impl Liveness for Server {
+        fn check(&mut self, _: Instant) {
+            self.questions += 1;
+        }
+
+        fn heard_at(&self) -> Option<Instant> {
+            self.heard_at
+        }
+
+        fn round_trip(&self) -> Option<Duration> {
+            Some(TRIP)
+        }
+    }
+
+    struct Bench {
+        start: Instant,
+        server: Server,
+        connection: Connection<Server>,
+    }
+
+    impl Bench {
+        /// The server has answered the first question after 100 ms.
+        fn new() -> Self {
+            let start = Instant::now();
+            let mut server = Server::default();
+            let mut env = Env {
+                now: start,
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            let connection =
+                <Connection<_> as Carrier>::new(&mut env, &Sharing::default(), &mut server);
+            let mut bench = Self {
+                start,
+                server,
+                connection,
+            };
+            assert!(bench.connection.is_unheard());
+            bench.packet(100).unwrap();
+            assert!(!bench.connection.is_unheard());
+            bench
+        }
+
+        fn at(&mut self, ms: u64) -> Result<(), DialError> {
+            let now = self.start + Duration::from_millis(ms);
+            self.connection.receive(now, &mut self.server)
+        }
+
+        /// A packet comes.
+        fn packet(&mut self, ms: u64) -> Result<(), DialError> {
+            self.server.heard_at = Some(self.start + Duration::from_millis(ms));
+            self.at(ms)?;
+            assert!(self.connection.has_news());
+            // The same moment again: that is no news any more.
+            self.at(ms)?;
+            assert!(!self.connection.has_news());
+            Ok(())
+        }
+
+        fn check(&mut self) -> Health {
+            self.connection.check(&mut self.server)
+        }
+
+        fn request(&mut self) -> u64 {
+            let fields = [(":method".to_owned(), "GET".to_owned())];
+            self.connection.request(&fields, true, &mut self.server)
+        }
+
+        fn pulse(&mut self, since: u64) -> Pulse {
+            let since = self.start + Duration::from_millis(since);
+            self.connection.pulse(since, &mut self.server)
+        }
+    }
+
+    #[test]
+    fn a_request_and_its_answer() {
+        let mut bench = Bench::new();
+        assert!(bench.connection.is_fresh() && bench.connection.is_good());
+        let id = bench.request();
+        assert!(!bench.connection.is_fresh());
+        assert!(!bench.server.sent[&0].is_empty());
+        let mut answer = message::request(&[(":status", b"200", NeverIndex(false))]);
+        answer.extend(b"\x00\x05hello");
+        bench
+            .server
+            .incoming
+            .entry(0)
+            .or_default()
+            .push_back(answer.into());
+        bench.packet(300).unwrap();
+        let reply = bench.connection.reply(id).unwrap();
+        assert_eq!(reply.status, Some(200));
+        assert_eq!(reply.body.pop_up_to(100).unwrap(), "hello");
+    }
+
+    #[test]
+    fn a_quiet_connection_is_asked_first() {
+        let mut bench = Bench::new();
+        bench.at(1_000).unwrap();
+        assert_eq!(bench.check(), Health::Good);
+        bench.at(1_100).unwrap();
+        assert_eq!(bench.check(), Health::Asked);
+        assert!(!bench.connection.is_good());
+        let questions = bench.server.questions;
+        assert_eq!(bench.check(), Health::Asked);
+        assert_eq!(bench.server.questions, questions);
+        bench.packet(1_300).unwrap();
+        assert_eq!(bench.check(), Health::Good);
+    }
+
+    #[test]
+    fn a_late_answer_brings_one_spare_and_then_doubt() {
+        let mut bench = Bench::new();
+        bench.at(2_000).unwrap();
+        assert_eq!(bench.check(), Health::Asked);
+        let spare = bench.start + Duration::from_millis(2_300);
+        assert_eq!(bench.connection.wake_at(), Some(spare));
+        bench.at(2_300).unwrap();
+        assert_eq!(bench.check(), Health::Late);
+        assert!(bench.connection.wants_spare() && !bench.connection.wants_spare());
+        bench.at(2_600).unwrap();
+        assert_eq!(bench.check(), Health::Doubtful);
+        assert!(bench.connection.is_silent());
+        bench.connection.set_replacement(true);
+        assert_eq!(bench.check(), Health::Late);
+        bench.connection.set_replacement(false);
+        bench.packet(2_700).unwrap();
+        assert_eq!(bench.check(), Health::Good);
+    }
+
+    #[test]
+    fn a_new_network_puts_it_in_doubt_until_it_answers() {
+        let mut bench = Bench::new();
+        bench.at(1_200).unwrap();
+        assert_eq!(bench.check(), Health::Asked);
+        bench.connection.question(true);
+        // The answer to the old question.
+        bench.packet(1_250).unwrap();
+        assert!(bench.connection.is_suspect() && !bench.connection.is_silent());
+        assert_eq!(bench.check(), Health::Doubtful);
+        bench.packet(1_450).unwrap();
+        assert!(!bench.connection.is_suspect());
+        assert_eq!(bench.check(), Health::Good);
+    }
+
+    #[test]
+    fn silence_ends_it_but_sleep_does_not() {
+        let mut bench = Bench::new();
+        let id = bench.request();
+        bench.at(15_099).unwrap();
+        // The process slept over the deadline: the server gets another chance.
+        bench.connection.question(false);
+        bench.at(60_000).unwrap();
+        assert_eq!(bench.check(), Health::Asked);
+        bench.at(74_999).unwrap();
+        let error = bench.at(75_000).unwrap_err();
+        assert_eq!(error.reason, Reason::Timeout);
+        assert!(bench.connection.reply(id).unwrap().broken.is_some());
+    }
+
+    /// Asked at 2 s, 1.9 s after the server's last word, and another connection hears something
+    /// `news` seconds later and then every second. When this one is given up, in seconds.
+    fn given_up_after(silence: u64, news: u64) -> u64 {
+        let mut bench = Bench::new();
+        bench.connection.silence = Duration::from_secs(silence);
+        bench.at(2_000).unwrap();
+        assert_eq!(bench.check(), Health::Asked);
+        for second in 1..100 {
+            if bench.at(2_000 + second * 1_000).is_err() {
+                return second;
+            }
+            if second >= news {
+                bench.connection.heard_elsewhere();
+            }
+        }
+        panic!("never given up");
+    }
+
+    #[test]
+    fn the_application_says_how_long_it_may_be_silent() {
+        let never = 1_000;
+        assert_eq!(given_up_after(15, never), 15);
+        assert_eq!(given_up_after(5, never), 15);
+        assert_eq!(given_up_after(25, never), 24);
+        // The network works, only this connection is dead.
+        assert_eq!(given_up_after(15, 1), 15);
+        assert_eq!(given_up_after(25, 1), 15);
+        // It was away and is back.
+        assert_eq!(given_up_after(25, 9), 18);
+        assert_eq!(given_up_after(25, 20), 24);
+    }
+
+    #[test]
+    fn an_endless_silence_ends_as_well() {
+        let sharing = Sharing {
+            silence: Duration::MAX,
+            ..Sharing::default()
+        };
+        let start = Instant::now();
+        let mut server = Server::default();
+        let mut env = Env {
+            now: start,
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        let mut connection = <Connection<_> as Carrier>::new(&mut env, &sharing, &mut server);
+        let mut at = |ms| connection.receive(start + Duration::from_millis(ms), &mut server);
+        at(29_999).unwrap();
+        assert!(at(30_000).is_err());
+    }
+
+    #[test]
+    fn on_a_new_network_it_is_not_given_more_time() {
+        let mut bench = Bench::new();
+        bench.connection.silence = Duration::from_secs(25);
+        bench.connection.question(true);
+        bench.at(1_000).unwrap();
+        bench.at(15_999).unwrap();
+        assert!(bench.at(16_000).is_err());
+    }
+
+    #[test]
+    fn only_a_connection_in_use_is_kept_alive() {
+        let mut bench = Bench::new();
+        let questions = bench.server.questions;
+        bench.at(20_000).unwrap();
+        assert_eq!(bench.server.questions, questions);
+        assert_eq!(bench.connection.wake_at(), None);
+        let id = bench.request();
+        bench.packet(20_200).unwrap();
+        let next = bench.start + Duration::from_millis(30_200);
+        assert_eq!(bench.connection.wake_at(), Some(next));
+        let questions = bench.server.questions;
+        bench.at(30_200).unwrap();
+        assert_eq!(bench.server.questions, questions + 1);
+        bench.packet(30_400).unwrap();
+        bench.connection.forget(id, &mut bench.server);
+        assert_eq!(bench.connection.wake_at(), None);
+    }
+
+    #[test]
+    fn a_slow_target_is_not_a_silent_server() {
+        let mut bench = Bench::new();
+        bench.at(1_000).unwrap();
+        bench.request();
+        let look = bench.start + Duration::from_millis(1_600);
+        assert_eq!(bench.pulse(1_000), Pulse::Unknown(look));
+        bench.packet(1_200).unwrap();
+        assert_eq!(bench.pulse(1_000), Pulse::Alive);
+
+        bench.at(2_000).unwrap();
+        bench.request();
+        bench.at(2_600).unwrap();
+        assert_eq!(bench.pulse(2_000), Pulse::Silent);
+        bench.connection.shun();
+        assert_eq!(bench.check(), Health::Doubtful);
+        bench.packet(2_700).unwrap();
+        assert_eq!(bench.check(), Health::Good);
+    }
+
+    #[test]
+    fn what_came_before_the_end_is_kept() {
+        let mut bench = Bench::new();
+        let id = bench.request();
+        let answer = message::request(&[(":status", b"200", NeverIndex(false))]);
+        bench
+            .server
+            .incoming
+            .entry(0)
+            .or_default()
+            .push_back(answer.into());
+        let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+        let (now, server) = (bench.start, &mut bench.server);
+        bench.connection.fail(now, &error, Some(server));
+        let reply = bench.connection.reply(id).unwrap();
+        assert!(reply.status.is_some());
+        assert_eq!(reply.broken.unwrap().reason, Reason::Closed);
+    }
+}
