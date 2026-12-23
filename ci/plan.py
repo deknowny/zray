@@ -9,7 +9,7 @@ import re
 import sys
 
 SYSTEMS = {"arm": "ubuntu-24.04-arm", "macos": "macos-latest", "windows": "windows-latest"}
-PROGRAMS = ["xray", "sing-box", "shoes", "hysteria", "anytls", "tuic-server", "itself"]
+PROGRAMS = ["xray", "sing-box", "shoes", "hysteria", "itself"]
 OTHERS = ["mobile", "networks", "fuzz"]
 
 

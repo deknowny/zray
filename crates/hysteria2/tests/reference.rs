@@ -11,10 +11,9 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use support::{Driver, LossyPath, ReferenceClient, Server, http_target, tcp_sink, udp_echo};
-use zray_http3::connection::{Connection, Field, RequestId};
 use zray_hysteria2::brutal::Tuning;
 use zray_hysteria2::client::Credentials;
-use zray_machine::{Packet, Pipe, Reason, Stage, StreamState, Target};
+use zray_machine::{Packet, Reason, Stage, StreamState, Target};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const OBFS: &str = "obfs:\n  type: salamander\n  salamander:\n    password: our-test-mask\n";
@@ -111,65 +110,6 @@ fn a_wrong_password_is_named() {
     let error = driver.run_until(LIMIT, |_, _| false).unwrap_err();
     eprintln!("{error}");
     assert_eq!((error.stage, error.reason), (Stage::Proxy, Reason::Auth));
-}
-
-/// To a stranger the server is an ordinary website over HTTP/3, made by somebody else: many
-/// requests at once, with and without a body, and answers longer than any window.
-#[test]
-#[ignore = "needs HYSTERIA_REF"]
-fn ordinary_http3_requests() {
-    let page: String = ('a'..='z').cycle().take(200_000).collect();
-    let server = Server::start(
-        "website",
-        &format!(
-            "masquerade:\n  type: string\n  string:\n    content: {page}\n    headers:\n      \
-             x-page: ours\n    statusCode: 203\n"
-        ),
-    );
-    let mut driver = Driver::new(&server, credentials("nobody asks"), None);
-    let mut connection = Connection::new();
-    let mut requests: Vec<(RequestId, Pipe, Vec<u8>)> = Vec::new();
-    let field = |name: &str, value: &str| -> Field { (name.to_owned(), value.to_owned()) };
-    driver
-        .run_quic(LIMIT, |quic| {
-            for number in requests.len()..40 {
-                let has_body = number % 2 == 1;
-                let fields = [
-                    field(":method", if has_body { "POST" } else { "GET" }),
-                    field(":scheme", "https"),
-                    field(":authority", "localhost"),
-                    field(":path", &format!("/page/{number}")),
-                    field("x-own", "value"),
-                ];
-                let id = connection.request(&fields, !has_body, quic);
-                let mut up = Pipe::new(200_000);
-                if has_body {
-                    up.push(BytesMut::from(&vec![7; 100_000][..]));
-                    up.finish();
-                }
-                requests.push((id, up, Vec::new()));
-            }
-            connection.advance(quic).unwrap();
-            let mut is_over = true;
-            for (id, up, page) in &mut requests {
-                connection.send_from(*id, up, quic);
-                let exchange = connection.exchange(*id).unwrap();
-                assert!(exchange.broken.is_none(), "{:?}", exchange.broken);
-                while let Some(chunk) = exchange.body.pop() {
-                    page.extend_from_slice(&chunk);
-                }
-                is_over &= exchange.body.is_finished() && connection.is_sent(*id);
-            }
-            is_over
-        })
-        .unwrap();
-    for (id, _, received) in &requests {
-        let answer = connection.exchange(*id).unwrap().answer.as_ref().unwrap();
-        assert_eq!(answer.status, 203);
-        assert_eq!(answer.field("x-page"), Some("ours"));
-        assert!(received == page.as_bytes(), "{} bytes", received.len());
-    }
-    driver.close();
 }
 
 #[test]

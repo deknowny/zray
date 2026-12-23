@@ -152,9 +152,7 @@ async fn first_bytes(
             .wake_at()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         tokio::select! {
-            (socket, datagram) = sockets.receive() => {
-                with_env(|env| quic.receive_on(env, socket, datagram));
-            }
+            datagram = sockets.receive() => with_env(|env| quic.receive(env, datagram)),
             () = tokio::time::sleep_until(wake.into()) => {}
         }
     }

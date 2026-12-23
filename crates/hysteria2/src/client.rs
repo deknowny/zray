@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use bytes::{Bytes, BytesMut};
-pub use zray_machine::SessionId;
 use zray_machine::{
     DialError, Env, Host, Packet, PacketDuplex, Reason, Stage, StreamEntry, StreamId, StreamState,
     Streams, Target,
@@ -11,7 +10,7 @@ use zray_machine::{
 
 use crate::auth::{self, Accepted};
 use crate::frame::{self, FrameError};
-use crate::http3::{self, Http3Error, Part, ResponseReader};
+use crate::http3::{self, Http3Error, ResponseReader};
 use crate::quic::{Quic, Read};
 use crate::udp::{self, Reassembler};
 
@@ -39,6 +38,10 @@ impl std::fmt::Debug for Credentials {
             .finish_non_exhaustive()
     }
 }
+
+/// A UDP session of the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SessionId(u32);
 
 /// The machine. Call [`Client::advance`] once the QUIC handshake is over and after any change.
 #[derive(Debug)]
@@ -246,14 +249,13 @@ impl<S: Copy + Ord> Client<S> {
             }
         }
         loop {
-            match quic.read(stream, HEAD_READ) {
-                Read::Data(data) => reader.push(data),
+            let data = match quic.read(stream, HEAD_READ) {
+                Read::Data(data) => data,
                 Read::Blocked => return Ok(()),
                 Read::End => return Err(http_error(Http3Error::Ended)),
                 Read::Reset => return Err(closed("the server reset the authentication")),
-            }
-            // The head comes first, and nothing after it is of interest.
-            let Some(Part::Head(response)) = reader.next_part().map_err(http_error)? else {
+            };
+            let Some(response) = reader.push(&data).map_err(http_error)? else {
                 continue;
             };
             let accepted = auth::accepted(&response).map_err(|status| {

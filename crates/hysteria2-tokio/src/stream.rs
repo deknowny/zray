@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
-use zray_machine::{SessionId, StreamId};
+use zray_hysteria2::client::SessionId;
+use zray_machine::StreamId;
 use zray_outbound::{
     BoxFuture, DialError, Opening, Progress, Reason, Stage, Target, UdpReceiver, UdpSender,
 };
@@ -22,7 +23,7 @@ const TARGET: Duration = Duration::from_secs(15);
 /// The largest UDP payload there is over IPv4.
 const MAX_PAYLOAD: usize = 65_507;
 
-pub(crate) struct ProxiedStream {
+pub(crate) struct HyStream {
     connection: Arc<Connection>,
     id: StreamId,
     /// Hears about the target's first bytes.
@@ -31,7 +32,7 @@ pub(crate) struct ProxiedStream {
     target_by: Option<Pin<Box<Sleep>>>,
 }
 
-impl ProxiedStream {
+impl HyStream {
     pub(crate) fn new(connection: Arc<Connection>, target: &Target, opening: &Opening) -> Self {
         let limit = opening.remaining(Instant::now(), TARGET);
         let id = connection.open_stream(target);
@@ -62,13 +63,13 @@ impl ProxiedStream {
     }
 }
 
-impl Drop for ProxiedStream {
+impl Drop for HyStream {
     fn drop(&mut self) {
         self.connection.abandon(self.id);
     }
 }
 
-impl AsyncRead for ProxiedStream {
+impl AsyncRead for HyStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -92,7 +93,7 @@ impl AsyncRead for ProxiedStream {
     }
 }
 
-impl AsyncWrite for ProxiedStream {
+impl AsyncWrite for HyStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

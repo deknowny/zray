@@ -15,9 +15,8 @@ pub mod xhttp;
 
 use zray_machine::{DialError, Layer, Multiplexer};
 
-use super::protocol::anytls;
 use super::security::Alpn;
-use super::settings::{Protocol, StreamServer, Transport};
+use super::settings::{StreamServer, Transport};
 
 /// Makes a transport's layer for a new connection.
 pub type NewLayer = Box<dyn Fn() -> Box<dyn Layer> + Send + Sync>;
@@ -43,9 +42,6 @@ pub enum Plan {
 
 /// The plan for a server's transport.
 pub fn plan(server: &StreamServer) -> Result<Plan, DialError> {
-    if let Protocol::AnyTls(settings) = &server.protocol {
-        return anytls::plan(settings, server);
-    }
     match &server.transport {
         Transport::Raw => Ok(Plan::Direct),
         Transport::RawHttp { hosts, paths } => raw_http::plan(hosts, paths),

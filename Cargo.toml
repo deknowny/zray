@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = [".", "crates/browser-tls", "crates/hysteria2", "crates/hysteria2-tokio", "crates/http3", "crates/machine", "crates/opener", "crates/outbound", "crates/pilot", "crates/pilot-lab", "crates/quic", "crates/quic-chrome", "crates/quic-tokio", "crates/simnet", "crates/tuic", "crates/tuic-tokio"]
+members = [".", "crates/browser-tls", "crates/hysteria2", "crates/hysteria2-tokio", "crates/machine", "crates/opener", "crates/outbound", "crates/pilot", "crates/pilot-lab", "crates/quic", "crates/simnet"]
 exclude = ["fuzz"]
 
 [features]
@@ -26,7 +26,6 @@ zray-machine = { path = "crates/machine" }
 zray-outbound = { path = "crates/outbound" }
 # Hysteria 2 with its own QUIC.
 zray-hysteria2-tokio = { path = "crates/hysteria2-tokio" }
-zray-tuic-tokio = { path = "crates/tuic-tokio" }
 # Which hello gets through to one server, within the caller's budget of handshakes.
 zray-opener = { path = "crates/opener" }
 # Async runtime for TCP/UDP IO, timers, task scheduling, channels, signals, and

@@ -136,27 +136,7 @@ impl Driver {
         self.transmit();
     }
 
-    /// The connection without Hysteria on it: `step` runs after the handshake, until it says so;
-    /// panics after `limit`.
-    pub fn run_quic(
-        &mut self,
-        limit: Duration,
-        mut step: impl FnMut(&mut zray_quic::Quic) -> bool,
-    ) -> Result<(), DialError> {
-        let deadline = Instant::now() + limit;
-        loop {
-            self.turn_quic()?;
-            let is_done = self.connected && step(&mut self.quic);
-            self.transmit();
-            if is_done {
-                return Ok(());
-            }
-            assert!(Instant::now() < deadline, "nothing for {limit:?}");
-            std::thread::sleep(Duration::from_micros(200));
-        }
-    }
-
-    fn turn_quic(&mut self) -> Result<(), DialError> {
+    fn turn(&mut self) -> Result<(), DialError> {
         self.receive();
         self.quic.advance(&mut env(&mut self.random));
         while let Some(event) = self.quic.poll_event() {
@@ -166,11 +146,6 @@ impl Driver {
                 _ => {}
             }
         }
-        Ok(())
-    }
-
-    fn turn(&mut self) -> Result<(), DialError> {
-        self.turn_quic()?;
         if self.connected {
             let before = self.client.accepted();
             let result = self.client.advance(

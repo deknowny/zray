@@ -1,5 +1,5 @@
-//! Share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `anytls://`, `hysteria2://`,
-//! `tuic://`) and subscriptions.
+//! Share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `tuic://`) and
+//! subscriptions.
 //!
 //! A link either becomes complete typed settings or a [`LinkError`] naming the parameter that is
 //! in the way: a parameter we do not know may change how the server must be spoken to, so it is
@@ -119,7 +119,6 @@ impl Link {
             "trojan" => stream::trojan(&Uri::parse(rest)?),
             "vmess" => stream::vmess(rest),
             "ss" => stream::shadowsocks(rest),
-            "anytls" => stream::anytls(&Uri::parse(rest)?),
             "hysteria2" | "hy2" => hysteria2(&Uri::parse(rest)?),
             "tuic" => tuic(&Uri::parse(rest)?),
             other => Err(LinkError::UnknownScheme(shorten(other))),

@@ -18,7 +18,6 @@ mod checked;
 pub mod driver;
 pub mod fragment;
 pub mod head;
-mod parting;
 mod pins;
 pub mod probe;
 pub mod protocol;
@@ -94,12 +93,7 @@ pub fn outbound(
             platform.certificates.clone(),
             platform.allow_unverified,
         )?)),
-        ServerSettings::Tuic(settings) => Ok(Arc::new(zray_tuic_tokio::Tuic::new(
-            settings.clone(),
-            platform.dialer.clone(),
-            platform.certificates.clone(),
-            platform.allow_unverified,
-        )?)),
+        ServerSettings::Tuic(_) => Err(unsupported("tuic")),
     }
 }
 

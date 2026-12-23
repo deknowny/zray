@@ -55,25 +55,6 @@ fn the_same_seed_gives_the_same_losses() {
     assert_eq!(run(), run());
 }
 
-/// That the value is the one the server has is seen only with a reference server.
-#[test]
-fn keying_material_is_there_after_the_handshake() {
-    let mut world = World::new(Setup::default());
-    let export = |world: &World, context: &[u8]| {
-        let mut out = [0; 32];
-        let is_there = world
-            .client
-            .export_keying_material(&mut out, b"label", context);
-        is_there.then_some(out)
-    };
-    assert_eq!(export(&world, b"one"), None);
-    world.connect();
-    let one = export(&world, b"one");
-    assert!(one.is_some());
-    assert_eq!(one, export(&world, b"one"));
-    assert_ne!(one, export(&world, b"two"));
-}
-
 #[test]
 fn a_hello_retry_request_is_answered() {
     let mut world = World::new(Setup {
@@ -193,47 +174,6 @@ fn ports_hop_on_time_and_streams_live() {
     world.run_for(95 * SECOND);
     assert_eq!(world.peers().len(), 4, "hops at 30, 60 and 90 s");
     assert_eq!(world.echo(b"still here", SECOND, |_, _| {}), b"still here");
-}
-
-/// What was under way to the old address when the network changed is no sign that the new one
-/// works.
-#[test]
-fn late_packets_say_nothing_about_the_new_network() {
-    let mut world = World::new(Setup::default());
-    world.connect();
-    let stream = world.client.open_bi().unwrap();
-    assert_eq!(world.client.write(stream, b"question"), Write::Accepted(8));
-    // The answer has left the server and has not arrived.
-    world.run_for(world.conditions.delay * 3 / 2);
-    world.with_env(|client, env| client.network_changed(env));
-    world.conditions.blocked = true;
-    world.run_for(world.conditions.delay);
-    assert_eq!(world.client.heard_at(), None);
-    assert!(matches!(world.client.read(stream, 100), Read::Data(_)));
-    world.run_for(4 * SECOND);
-    assert_eq!(world.failure().unwrap().reason, Reason::Timeout);
-
-    let mut world = World::new(Setup::default());
-    world.connect();
-    world.with_env(|client, env| client.network_changed(env));
-    let changed = world.now;
-    world.run_for(SECOND);
-    assert!(world.client.heard_at().unwrap() > changed);
-}
-
-#[test]
-fn what_came_before_the_end_is_still_read() {
-    let mut world = World::new(Setup::default());
-    world.connect();
-    let stream = world.client.open_bi().unwrap();
-    assert_eq!(world.client.write(stream, b"question"), Write::Accepted(8));
-    world.run_for(SECOND);
-    world.with_env(|client, env| client.close(env, 0_u32.into()));
-    assert_eq!(
-        world.client.read(stream, 100),
-        Read::Data("question".into())
-    );
-    assert_eq!(world.client.read(stream, 100), Read::Blocked);
 }
 
 #[test]

@@ -46,35 +46,6 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
   WebSocket: it answers 101, so nothing fails in the transport.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
 
-## Several uploads at once (HTTP/2)
-
-Xray 26.11.9 as an XHTTP server lets 1 MiB be on its way over one connection, all streams together. So one
-connection sends at most 1 MiB per round trip: about 140 Mbit/s with 60 ms, 84 with 100 ms, 42 with 200 ms.
-Only a line faster than that notices. Eight files of 512 KB with 60 ms, the slowest of them, over a real server
-(median of 20):
-
-| Line | 1 connection | 2 | 3 |
-|---|---|---|---|
-| no limit | 0.378 s | 0.259 s | 0.257 s |
-| 400 Mbit/s | 0.395 s | 0.290 s | 0.283 s |
-| 200 Mbit/s | 0.415 s | 0.350 s | 0.349 s |
-| 100 Mbit/s | 0.521 s | 0.514 s | |
-| 30 Mbit/s | 1.301 s | 1.277 s | |
-
-One file goes over one connection in any case, and downloads gain nothing from more. A link that wants more
-connections says so in `xmux`.
-
-Tried for small requests beside eight uploads, at 30 and 100 Mbit/s and 60 to 200 ms, and left off. These numbers
-are from the simulator, one run of each case, not from a real network:
-
-- A second connection once the only one has no window left: the requests take 22 to 26 % less time. It costs one more
-  handshake and makes the worst of the next files worse, since the new connection starts with a small congestion
-  window: with a file every 100 ms (30 Mbit/s, 60 ms) 6.7 s instead of 1.4 s.
-- At most 32 KB unsent in the socket, so that small requests need not wait behind files already there: 12 to 17 % less,
-  not enough for an option that not every system has. With 128 KB 0 to 8 %.
-- With that, also a part of the window kept for small requests: up to 4 points more, but one file of 20 MB can take
-  4 % longer.
-
 ## The first bytes in pieces (`fm`)
 
 Links made for Xray may carry `fm`, its `finalmask` in JSON. This client does masks of the type `fragment` in

@@ -15,11 +15,9 @@ bytes = "1.11.1"
 libfuzzer-sys = "0.4"
 zray = { path = ".." }
 zray-hysteria2 = { path = "../crates/hysteria2" }
-zray-http3 = { path = "../crates/http3" }
 zray-machine = { path = "../crates/machine" }
 # Plays a server's bytes to one machine and notices what is not a panic: loops, silence, bombs.
 zray-simnet = { path = "../crates/simnet" }
-zray-tuic = { path = "../crates/tuic" }
 
 [[bin]]
 name = "link"
@@ -36,22 +34,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "packets"
-path = "fuzz_targets/packets.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "hysteria2"
 path = "fuzz_targets/hysteria2.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "http3"
-path = "fuzz_targets/http3.rs"
 test = false
 doc = false
 bench = false

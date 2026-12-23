@@ -51,9 +51,6 @@ pub struct StreamEntry {
     pub state: StreamState,
     /// The application dropped the stream: free what it holds and [`Streams::remove`] it.
     pub abandoned: bool,
-    /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
-    /// protocol that hears of it sets this.
-    pub is_sending: bool,
 }
 
 /// The streams of a multiplexer.
@@ -74,7 +71,6 @@ impl Streams {
                 pipes: Duplex::default(),
                 state: StreamState::Opening,
                 abandoned: false,
-                is_sending: false,
             },
         );
         id

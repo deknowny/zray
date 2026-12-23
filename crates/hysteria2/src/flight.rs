@@ -18,10 +18,11 @@ use std::ops::Range;
 use bytes::BytesMut;
 use quinn_proto::crypto::Keys;
 use quinn_proto::{ConnectionId, Side};
-use zray_machine::{Env, varint};
+use zray_machine::Env;
 use zray_quic::{PacketMask, initial};
 
 use crate::chrome::shuffle;
+use crate::varint;
 
 /// Chrome's datagram; the machine must keep its own to 1200, the rest is room for frames.
 const DATAGRAM: usize = 1250;

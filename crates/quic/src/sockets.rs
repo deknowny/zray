@@ -45,7 +45,6 @@ pub struct Sockets {
 }
 
 struct Old {
-    number: u64,
     socket: UdpSocket,
     until: Instant,
 }
@@ -85,12 +84,11 @@ impl Sockets {
         {
             // If this fails, the socket there is stays, and the next datagram tries again.
             let socket = UdpSocket::from_std((self.bind)(self.server)?)?;
-            if let Some((number, socket)) = self.current.replace((number, socket)) {
+            if let Some((_, socket)) = self.current.replace((number, socket)) {
                 if self.old.len() == MOST_OLD {
                     self.old.remove(0);
                 }
                 self.old.push(Old {
-                    number,
                     socket,
                     until: Instant::now() + self.linger,
                 });
@@ -103,22 +101,22 @@ impl Sockets {
         Ok(())
     }
 
-    /// A datagram that is already here, without waiting, and the number of its socket.
-    pub fn try_receive(&mut self) -> Option<(u64, BytesMut)> {
+    /// A datagram that is already here, without waiting.
+    pub fn try_receive(&mut self) -> Option<BytesMut> {
         self.close_old();
         let (current, old) = (&self.current, &self.old);
-        for (number, socket) in all(current.as_ref(), old) {
+        for socket in all(current.as_ref(), old) {
             while let Ok((length, from)) = socket.try_recv_from(&mut self.buffer) {
                 if is_same(from.ip(), self.server) {
-                    return Some((number, BytesMut::from(&self.buffer[..length])));
+                    return Some(BytesMut::from(&self.buffer[..length]));
                 }
             }
         }
         None
     }
 
-    /// The next datagram of the server and the number of its socket. Dropping the future loses nothing.
-    pub async fn receive(&mut self) -> (u64, BytesMut) {
+    /// The next datagram of the server. Dropping the future loses nothing.
+    pub async fn receive(&mut self) -> BytesMut {
         loop {
             self.close_old();
             // They are in the order of their time.
@@ -132,21 +130,21 @@ impl Sockets {
                 },
             };
             match result {
-                Ok(arrival) => return arrival,
+                Ok(datagram) => return datagram,
                 Err(_) => sleep(AFTER_ERROR).await,
             }
         }
     }
 
     /// An error of one socket is reported only when the others have nothing.
-    fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<(u64, BytesMut)>> {
+    fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<BytesMut>> {
         let mut failure = None;
-        for (number, socket) in all(self.current.as_ref(), &self.old) {
+        for socket in all(self.current.as_ref(), &self.old) {
             loop {
                 let mut into = ReadBuf::new(&mut self.buffer);
                 match socket.poll_recv_from(cx, &mut into) {
                     Poll::Ready(Ok(from)) if is_same(from.ip(), self.server) => {
-                        return Poll::Ready(Ok((number, BytesMut::from(into.filled()))));
+                        return Poll::Ready(Ok(BytesMut::from(into.filled())));
                     }
                     // A stranger's.
                     Poll::Ready(Ok(_)) => {}
@@ -178,10 +176,9 @@ fn is_same(from: IpAddr, server: IpAddr) -> bool {
 fn all<'a>(
     current: Option<&'a (u64, UdpSocket)>,
     old: &'a [Old],
-) -> impl Iterator<Item = (u64, &'a UdpSocket)> {
-    let current = current.map(|(number, socket)| (*number, socket));
-    let old = old.iter().map(|old| (old.number, &old.socket));
-    current.into_iter().chain(old)
+) -> impl Iterator<Item = &'a UdpSocket> {
+    let current = current.map(|(_, socket)| socket);
+    current.into_iter().chain(old.iter().map(|old| &old.socket))
 }
 
 #[cfg(test)]
@@ -223,10 +220,10 @@ mod tests {
         let (mut sockets, server, seen) = moved(LINGER, 2).await;
         assert_ne!(seen[0], seen[1]);
         server.send_to(b"new", seen[1]).await.unwrap();
-        assert_eq!(sockets.receive().await, (2, "new".into()));
+        assert_eq!(sockets.receive().await, "new");
         sleep(Duration::from_millis(400)).await;
         server.send_to(b"late", seen[0]).await.unwrap();
-        assert_eq!(sockets.receive().await, (1, "late".into()));
+        assert_eq!(sockets.receive().await, "late");
     }
 
     #[tokio::test]
@@ -257,7 +254,7 @@ mod tests {
         let result = sockets.send(&Transmit { path, datagram }).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         server.send_to(b"still here", seen[0]).await.unwrap();
-        assert_eq!(sockets.receive().await, (1, "still here".into()));
+        assert_eq!(sockets.receive().await, "still here");
     }
 
     #[test]

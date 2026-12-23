@@ -19,7 +19,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use zray::client::{Platform, outbound};
@@ -56,8 +56,7 @@ impl Drop for Folder {
 struct Row {
     name: String,
     link: String,
-    /// The server hears of our end and makes its own; otherwise the client ends the connection
-    /// itself, some seconds after the answer.
+    /// Our end can travel separately from the server's.
     half_close: bool,
 }
 
@@ -635,33 +634,6 @@ async fn half_close(outbound: &dyn Outbound, echo: SocketAddr) -> Result<(), Dia
     Ok(())
 }
 
-/// The application leaves and the target would listen for ever: it must see the end. With
-/// `is_told` our stream is only shut down and has to end by itself, otherwise it is dropped.
-async fn leaves(outbound: &dyn Outbound, is_told: bool) -> Result<(), DialError> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target = listener.local_addr().unwrap();
-    let serving = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buffer = [0; 1000];
-        stream.read_exact(&mut buffer).await.unwrap();
-        stream.write_all(&buffer).await.unwrap();
-        while matches!(stream.read(&mut buffer).await, Ok(1..)) {}
-    });
-    let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
-    let mut data = [7; 1000];
-    stream.write_all(&data).await.map_err(failed)?;
-    stream.flush().await.map_err(failed)?;
-    stream.read_exact(&mut data).await.map_err(failed)?;
-    if is_told {
-        stream.shutdown().await.map_err(failed)?;
-        let more = stream.read(&mut data).await.map_err(failed)?;
-        assert_eq!(more, 0, "nobody sent more");
-    }
-    drop(stream);
-    serving.await.expect("no panic");
-    Ok(())
-}
-
 /// `session` differs for every caller: Xray hands a session it knows over to the newest one.
 async fn datagrams(
     outbound: &dyn Outbound,
@@ -697,7 +669,7 @@ async fn crowd(outbound: &Arc<dyn Outbound>, echo: SocketAddr) -> Result<(), Dia
 }
 
 async fn verdict(step: impl Future<Output = Result<(), DialError>>) -> String {
-    match tokio::time::timeout(Duration::from_secs(45), step).await {
+    match tokio::time::timeout(Duration::from_secs(15), step).await {
         Ok(Ok(())) => "ok".to_owned(),
         Ok(Err(error)) => error.to_string(),
         Err(_) => "hangs".to_owned(),
@@ -723,16 +695,9 @@ async fn every_transport_carries_traffic() {
             let began = Instant::now();
             let mut steps = vec![("tcp", verdict(there_and_back(&*outbound, tcp, BIG)).await)];
             let took = began.elapsed().as_millis();
-            let what = if row.half_close {
-                "half-close"
-            } else {
-                "parting"
-            };
-            steps.push((what, verdict(half_close(&*outbound, tcp)).await));
-            if !row.half_close {
-                steps.push(("end", verdict(leaves(&*outbound, true)).await));
+            if row.half_close {
+                steps.push(("half-close", verdict(half_close(&*outbound, tcp)).await));
             }
-            steps.push(("drop", verdict(leaves(&*outbound, false)).await));
             steps.push((
                 "udp",
                 verdict(datagrams(&*outbound, udp, number as u8)).await,
@@ -747,146 +712,6 @@ async fn every_transport_carries_traffic() {
         println!("{name}: {steps:?}, {took} ms for {BIG} bytes there and back");
         for (what, verdict) in steps.iter().filter(|(_, verdict)| verdict != "ok") {
             writeln!(wrong, "{name}, {what}: {verdict}").unwrap();
-        }
-    }
-    assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
-}
-
-/// A way to the server that carries so many bytes a second up, and any number down.
-async fn narrow(server: u16, rate: usize) -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((near, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let far = TcpStream::connect((Ipv4Addr::LOCALHOST, server)).await?;
-                let (mut near_reader, mut near_writer) = near.into_split();
-                let (mut far_reader, mut far_writer) = far.into_split();
-                tokio::spawn(
-                    async move { tokio::io::copy(&mut far_reader, &mut near_writer).await },
-                );
-                let mut buffer = vec![0; rate / 10];
-                loop {
-                    let count = near_reader.read(&mut buffer).await?;
-                    if count == 0 {
-                        return far_writer.shutdown().await;
-                    }
-                    far_writer.write_all(&buffer[..count]).await?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            });
-        }
-    });
-    port
-}
-
-/// The target says something first, then takes an upload that needs longer than the client's
-/// patience, and answers when it has all of it.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires openssl and XRAY_BIN"]
-async fn a_slow_upload_is_not_cut() {
-    const SIZE: usize = 120_000;
-    let Some(stand) = Stand::start("slow").await else {
-        return;
-    };
-    let Some(row) = stand
-        .rows
-        .iter()
-        .find(|row| row.name == "xray, xhttp packet-up tls")
-    else {
-        println!("skipped: only Xray's row is tried");
-        return;
-    };
-    let (before, after) = row.link.split_once("@127.0.0.1:").unwrap();
-    let (port, after) = after.split_once('?').unwrap();
-    let port = narrow(port.trim_end_matches('/').parse().unwrap(), 3_000).await;
-    let outbound = client(&format!("{before}@127.0.0.1:{port}?{after}"));
-
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        stream.write_all(b"go on").await.unwrap();
-        let mut upload = vec![0; SIZE];
-        stream.read_exact(&mut upload).await.unwrap();
-        stream.write_all(b"thanks").await.unwrap();
-        // It does not end the connection.
-        let _ = stream.read(&mut upload).await;
-    });
-    let began = Instant::now();
-    let work = async {
-        let opening = Opening::silent(Instant::now() + Duration::from_secs(20), 1);
-        let mut stream = outbound.connect_tcp(&target.into(), &opening).await?;
-        let mut first = [0; 5];
-        stream.read_exact(&mut first).await.map_err(failed)?;
-        stream.write_all(&vec![7; SIZE]).await.map_err(failed)?;
-        stream.shutdown().await.map_err(failed)?;
-        let ended = began.elapsed();
-        let mut rest = Vec::new();
-        stream.read_to_end(&mut rest).await.map_err(failed)?;
-        Ok::<_, DialError>((ended, rest))
-    };
-    let result = tokio::time::timeout(Duration::from_secs(120), work).await;
-    let took = began.elapsed();
-    println!("{result:?} in {took:?}");
-    let Ok(Ok((ended, rest))) = result else {
-        panic!("{result:?}\n{}", stand.logs());
-    };
-    assert_eq!(rest, b"thanks");
-    assert!(
-        took - ended > Duration::from_secs(30),
-        "too fast to prove anything"
-    );
-}
-
-/// The application has said its last, and the answer goes on with pauses for longer than any one
-/// of them: every byte comes, and then the end that the server never makes.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires openssl and XRAY_BIN, SING_BOX_BIN or SHOES_BIN"]
-async fn an_answer_that_goes_on_is_not_cut() {
-    const PARTS: u8 = 5;
-    let Some(stand) = Stand::start("pauses").await else {
-        return;
-    };
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                stream.read_exact(&mut [0; 8]).await?;
-                for part in 0..PARTS {
-                    stream.write_all(&[part]).await?;
-                    tokio::time::sleep(Duration::from_secs(4)).await;
-                }
-                // It does not end the connection.
-                stream.read(&mut [0; 8]).await
-            });
-        }
-    });
-    let mut all = JoinSet::new();
-    // Those that cannot tell the server that our side ended.
-    for row in stand.rows.iter().filter(|row| !row.half_close).cloned() {
-        all.spawn(async move {
-            let outbound = client(&row.link);
-            let work = async {
-                let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
-                stream.write_all(b"question").await.map_err(failed)?;
-                stream.shutdown().await.map_err(failed)?;
-                let mut answer = Vec::new();
-                stream.read_to_end(&mut answer).await.map_err(failed)?;
-                Ok::<_, DialError>(answer)
-            };
-            let answer = tokio::time::timeout(Duration::from_secs(60), work).await;
-            (row.name, answer)
-        });
-    }
-    assert!(!all.is_empty());
-    let whole: Vec<u8> = (0..PARTS).collect();
-    let mut wrong = String::new();
-    while let Some(row) = all.join_next().await {
-        let (name, answer) = row.unwrap();
-        if !matches!(&answer, Ok(Ok(answer)) if *answer == whole) {
-            writeln!(wrong, "{name}: {answer:?}").unwrap();
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());

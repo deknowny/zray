@@ -100,7 +100,6 @@ pub enum Protocol {
     Trojan(TrojanSettings),
     Vmess(VmessSettings),
     Shadowsocks(ShadowsocksSettings),
-    AnyTls(AnyTlsSettings),
 }
 
 /// VLESS.
@@ -141,20 +140,6 @@ impl fmt::Debug for TrojanSettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("TrojanSettings")
-            .finish_non_exhaustive()
-    }
-}
-
-/// AnyTLS.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AnyTlsSettings {
-    pub password: String,
-}
-
-impl fmt::Debug for AnyTlsSettings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AnyTlsSettings")
             .finish_non_exhaustive()
     }
 }

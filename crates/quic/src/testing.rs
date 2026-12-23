@@ -460,13 +460,9 @@ impl Default for Conditions {
     }
 }
 
-/// The port of the client's socket 0.
-const FIRST_PORT: u16 = 10_000;
-
 enum Flight {
     ToServer(SocketAddr, BytesMut),
-    /// To the socket with this number.
-    ToClient(u64, BytesMut),
+    ToClient(BytesMut),
 }
 
 /// A client, a server and the network between them in virtual time.
@@ -653,18 +649,15 @@ impl World {
             self.sent.0 += 1;
             self.sent.1 += transmit.datagram.len() as u64;
             // Every new socket has a port of its own.
-            let port = FIRST_PORT + transmit.path.socket as u16;
+            let port = 10_000 + transmit.path.socket as u16;
             let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
             self.launch(Flight::ToServer(from, transmit.datagram));
         }
         while let Some(event) = self.client.poll_event() {
             self.events.push(event);
         }
-        for (to, datagram) in self.server.run(self.now) {
-            self.launch(Flight::ToClient(
-                u64::from(to.port() - FIRST_PORT),
-                datagram,
-            ));
+        for (_, datagram) in self.server.run(self.now) {
+            self.launch(Flight::ToClient(datagram));
         }
     }
 
@@ -695,8 +688,8 @@ impl World {
         {
             match entry.remove() {
                 Flight::ToServer(from, datagram) => self.server.receive(self.now, from, datagram),
-                Flight::ToClient(socket, datagram) => {
-                    self.with_env(|client, env| client.receive_on(env, socket, datagram));
+                Flight::ToClient(datagram) => {
+                    self.with_env(|client, env| client.receive(env, datagram));
                 }
             }
         }
@@ -715,11 +708,8 @@ impl World {
         let limit = self.now + time;
         let mut waiting = Vec::new();
         loop {
-            for (to, datagram) in self.server.run(self.now) {
-                self.launch(Flight::ToClient(
-                    u64::from(to.port() - FIRST_PORT),
-                    datagram,
-                ));
+            for (_, datagram) in self.server.run(self.now) {
+                self.launch(Flight::ToClient(datagram));
             }
             let server = self.server.connection.as_mut();
             let timeout = server.and_then(|connection| connection.1.poll_timeout());
@@ -736,15 +726,15 @@ impl World {
                     Flight::ToServer(from, datagram) => {
                         self.server.receive(self.now, from, datagram);
                     }
-                    Flight::ToClient(socket, datagram) => waiting.push((socket, datagram)),
+                    Flight::ToClient(datagram) => waiting.push(datagram),
                 }
             }
         }
         self.now = limit;
         self.with_env(|client, env| {
             client.advance(env);
-            for (socket, datagram) in waiting {
-                client.receive_on(env, socket, datagram);
+            for datagram in waiting {
+                client.receive(env, datagram);
             }
         });
     }

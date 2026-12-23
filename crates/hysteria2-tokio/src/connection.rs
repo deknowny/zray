@@ -1,4 +1,4 @@
-//! One QUIC connection with a server and the task that runs it.
+//! One QUIC connection with a Hysteria server and the task that runs it.
 //!
 //! The machines sit behind a mutex. The task gives them datagrams and time and sends what they
 //! produce; streams take and add bytes themselves and wake the task when that lets it go on.
@@ -12,14 +12,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::Notify;
-use zray_machine::{Env, Packet, Random, SessionId, StreamEntry, StreamId, StreamState, Streams};
+use zray_hysteria2::brutal::Rate;
+use zray_hysteria2::client::{CLOSE_CODE, Client, SessionId};
+use zray_machine::{Env, Packet, Random, StreamEntry, StreamId, StreamState, Streams};
 use zray_outbound::{DialError, Opening, Progress, Reason, Stage, Target};
 use zray_quic::spare::Health;
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
 
 use crate::ending::Ending;
 use crate::pool::Member;
-use crate::protocol::Protocol;
 
 /// Datagrams made or taken under one lock, so that streams get their turn.
 const BATCH: usize = 32;
@@ -33,8 +34,7 @@ impl Random for SystemRandom {
     }
 }
 
-/// The present moment and the system's randomness, as machines take them.
-pub fn with_env<T>(act: impl FnOnce(&mut Env<'_>) -> T) -> T {
+pub(crate) fn with_env<T>(act: impl FnOnce(&mut Env<'_>) -> T) -> T {
     act(&mut Env {
         now: Instant::now(),
         unix_time: SystemTime::now()
@@ -53,12 +53,15 @@ struct Wakers {
 
 pub(crate) struct State {
     quic: Quic,
-    protocol: Box<dyn Protocol>,
+    client: Client<zray_quic::StreamId>,
     streams: Streams,
     stream_wakers: BTreeMap<StreamId, Wakers>,
     /// Streams whose application has said its last.
     endings: BTreeMap<StreamId, Ending>,
     packet_wakers: HashMap<SessionId, Waker>,
+    /// What we may send at, once the server says what it takes.
+    rate: Rate,
+    upload: Option<u64>,
     secured: bool,
     settled: bool,
     /// The application is back from the background; the task has not dealt with it yet.
@@ -118,8 +121,7 @@ impl Shared {
 
 impl State {
     fn end(&mut self, error: DialError) {
-        let code = VarInt::from_u32(self.protocol.close_code());
-        with_env(|env| self.quic.close(env, code));
+        with_env(|env| self.quic.close(env, VarInt::from_u32(CLOSE_CODE)));
         self.error = Some(error);
     }
 
@@ -133,22 +135,25 @@ impl State {
                     self.secured = true;
                     self.steps.push(Progress::Secured);
                 }
-                Event::Closed(error) if self.error.is_none() => {
-                    self.error = Some(self.protocol.explain(error));
+                Event::Closed(error) => {
+                    self.error.get_or_insert(error);
                 }
-                // The protocol looks at its streams itself.
+                // The client looks at its streams itself.
                 _ => {}
             }
         }
         if self.secured && self.error.is_none() {
-            let mut result = self.advance_protocol(env);
+            let mut result = self.client.advance(env, &mut self.quic, &mut self.streams);
             if result.is_ok() && self.advance_endings(env.now) {
-                result = self.advance_protocol(env);
+                result = self.client.advance(env, &mut self.quic, &mut self.streams);
             }
             if let Err(error) = result {
                 self.end(error);
-            } else {
-                self.settled = self.protocol.accepted().is_some();
+            } else if !self.settled
+                && let Some(accepted) = self.client.accepted()
+            {
+                self.rate.agree(accepted.send_rate(self.upload));
+                self.settled = true;
             }
         }
         while out.len() < BATCH {
@@ -161,12 +166,7 @@ impl State {
         out.len() == BATCH
     }
 
-    fn advance_protocol(&mut self, env: &mut Env<'_>) -> Result<(), DialError> {
-        self.protocol
-            .advance(env, &mut self.quic, &mut self.streams)
-    }
-
-    /// True: the protocol has to look at its streams again.
+    /// True: the client has to look at its streams again.
     fn advance_endings(&mut self, now: Instant) -> bool {
         let before = self.endings.len();
         let streams = &mut self.streams;
@@ -176,7 +176,7 @@ impl State {
             };
             let is_done = ending.advance(now, entry);
             if is_done && ending.is_dropped() && matches!(entry.state, StreamState::Failed(_)) {
-                // The protocol has let go of it already.
+                // The client has let go of it already.
                 streams.remove(*id);
             }
             !is_done
@@ -186,8 +186,7 @@ impl State {
 
     fn wake_at(&mut self) -> Option<Instant> {
         let ending = self.endings.values().map(Ending::wake_at).min();
-        let all = [self.quic.wake_at(), self.protocol.wake_at(), ending];
-        all.into_iter().flatten().min()
+        self.quic.wake_at().into_iter().chain(ending).min()
     }
 
     /// Wakes those who can go on.
@@ -217,10 +216,10 @@ impl State {
                 }
             }
         }
-        let protocol = &mut self.protocol;
+        let client = &mut self.client;
         self.packet_wakers.retain(|session, waker| {
             let waits = !over
-                && protocol
+                && client
                     .udp(*session)
                     .is_some_and(|packets| packets.down.is_empty());
             if !waits {
@@ -251,8 +250,8 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
                 // What came during the sleep goes first, or it would spoil the timing.
                 with_env(|env| {
                     state.quic.advance(env);
-                    while let Some((socket, datagram)) = sockets.try_receive() {
-                        state.quic.receive_on(env, socket, datagram);
+                    while let Some(datagram) = sockets.try_receive() {
+                        state.quic.receive(env, datagram);
                     }
                     state.quic.revive(env);
                 });
@@ -287,7 +286,7 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
         }
         let wake_at = wake_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         tokio::select! {
-            first = sockets.receive() => take(&shared, &mut sockets, first),
+            datagram = sockets.receive() => take(&shared, &mut sockets, datagram),
             () = tokio::time::sleep_until(wake_at.into()) => {}
             () = shared.work.notified() => {}
         }
@@ -295,12 +294,12 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
 }
 
 /// Hands over `first` and whatever else has come.
-fn take(shared: &Shared, sockets: &mut Sockets, first: (u64, BytesMut)) {
+fn take(shared: &Shared, sockets: &mut Sockets, first: BytesMut) {
     let mut state = shared.lock();
     let mut next = Some(first);
     let mut count = 0;
-    while let Some((socket, datagram)) = next {
-        with_env(|env| state.quic.receive_on(env, socket, datagram));
+    while let Some(datagram) = next {
+        with_env(|env| state.quic.receive(env, datagram));
         count += 1;
         next = if count < BATCH {
             sockets.try_receive()
@@ -311,9 +310,11 @@ fn take(shared: &Shared, sockets: &mut Sockets, first: (u64, BytesMut)) {
 }
 
 /// Everything a new connection is made of.
-pub struct Parts {
+pub(crate) struct Parts {
     pub quic: Quic,
-    pub protocol: Box<dyn Protocol>,
+    pub client: Client<zray_quic::StreamId>,
+    pub rate: Rate,
+    pub upload: Option<u64>,
     pub sockets: Sockets,
 }
 
@@ -323,11 +324,13 @@ impl Connection {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 quic: parts.quic,
-                protocol: parts.protocol,
+                client: parts.client,
                 streams: Streams::default(),
                 stream_wakers: BTreeMap::new(),
                 endings: BTreeMap::new(),
                 packet_wakers: HashMap::new(),
+                rate: parts.rate,
+                upload: parts.upload,
                 secured: false,
                 settled: false,
                 woken: false,
@@ -341,7 +344,7 @@ impl Connection {
         });
         tokio::spawn(drive(shared.clone(), parts.sockets));
         let connection = Self { shared };
-        // QUIC keeps the deadline of the handshake itself; this is for the answer to the login.
+        // QUIC keeps the deadline of the handshake itself; this is for the password's answer.
         let limit = opening.remaining(Instant::now(), ANSWER);
         let waited = tokio::time::timeout(limit, connection.settled()).await;
         let result = waited.unwrap_or_else(|_| {
@@ -385,10 +388,7 @@ impl Connection {
     /// Whether the server relays UDP.
     pub(crate) fn relays_udp(&self) -> bool {
         let state = self.shared.lock();
-        state
-            .protocol
-            .accepted()
-            .is_some_and(|accepted| accepted.udp)
+        state.client.accepted().is_some_and(|accepted| accepted.udp)
     }
 
     /// Asks for a stream. The server is asked for a sign of life too, so that a connection
@@ -397,7 +397,7 @@ impl Connection {
         let mut state = self.shared.lock();
         let state = &mut *state;
         with_env(|env| state.quic.check(env));
-        let id = state.protocol.open_tcp(&mut state.streams, target.clone());
+        let id = state.client.open_tcp(&mut state.streams, target.clone());
         state.stream_wakers.insert(id, Wakers::default());
         self.shared.work.notify_one();
         id
@@ -553,7 +553,7 @@ impl Connection {
         state.stream_wakers.remove(&id);
         if let Some(entry) = state.streams.get_mut(id) {
             if matches!(entry.state, StreamState::Failed(_)) {
-                // The protocol has let go of it already.
+                // The client has let go of it already.
                 state.streams.remove(id);
                 state.endings.remove(&id);
             } else if let Some(ending) = state.endings.get_mut(&id) {
@@ -569,13 +569,13 @@ impl Connection {
         let mut state = self.shared.lock();
         with_env(|env| state.quic.check(env));
         self.shared.work.notify_one();
-        state.protocol.open_udp()
+        state.client.open_udp()
     }
 
     pub(crate) fn close_session(&self, session: SessionId) {
         let mut state = self.shared.lock();
         state.packet_wakers.remove(&session);
-        state.protocol.close_udp(session);
+        state.client.close_udp(session);
     }
 
     /// Queues a datagram; dropped when the queue is full, as a socket would.
@@ -589,7 +589,7 @@ impl Connection {
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
-        let packets = state.protocol.udp(session).ok_or_else(gone)?;
+        let packets = state.client.udp(session).ok_or_else(gone)?;
         if packets.up.room() > 0 {
             packets.up.push(Packet { payload, peer });
             self.shared.work.notify_one();
@@ -604,7 +604,7 @@ impl Connection {
     ) -> Poll<Result<Packet, DialError>> {
         let mut state = self.shared.lock();
         if let Some(packet) = state
-            .protocol
+            .client
             .udp(session)
             .and_then(|packets| packets.down.pop())
         {
