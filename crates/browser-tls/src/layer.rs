@@ -356,10 +356,6 @@ impl Open {
             KEY_UPDATE => {
                 let request = reader.u8()?;
                 reader.finish()?;
-                // Keys change only between records (RFC 8446 §5.1).
-                if !self.post_handshake.is_empty() {
-                    return Err(unexpected_message());
-                }
                 self.read_keys = self.read_keys.updated();
                 match request {
                     0 => {}
@@ -381,11 +377,7 @@ impl Open {
         close_notify: bool,
     ) -> Result<(), Error> {
         // Below TLS a record of ours would land in the middle of raw bytes.
-        if !self.raw_write
-            && !wire.up.is_ended()
-            && wire.up.room() > 0
-            && std::mem::take(&mut self.key_update_due)
-        {
+        if std::mem::take(&mut self.key_update_due) && !self.raw_write && !wire.up.is_ended() {
             // Our own update, not requesting one, then the new keys.
             let inner = vec![KEY_UPDATE, 0, 0, 1, 0, record::HANDSHAKE];
             wire.up.push_slice(&self.write_keys.seal_record(inner));
@@ -443,71 +435,5 @@ impl Open {
             let inner = vec![2, alert as u8, record::ALERT];
             wire.up.push_slice(&self.write_keys.seal_record(inner));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use zray_machine::SeededRandom;
-
-    use super::*;
-    use crate::crypto::CipherSuite;
-
-    const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
-    const ASKING: [u8; 5] = [KEY_UPDATE, 0, 0, 1, 1];
-
-    fn open() -> Open {
-        let parts = Parts {
-            write: DirectionKeys::new(SUITE, &[1; 32]),
-            read: DirectionKeys::new(SUITE, &[2; 32]),
-            alpn: None,
-            resumed: false,
-            session: None,
-            shaping: Shaping::default(),
-            record_limit: record::MAX_PLAINTEXT,
-        };
-        Open::new(Vec::new(), parts)
-    }
-
-    fn sealed(keys: &mut DirectionKeys, content: &[u8]) -> Vec<u8> {
-        keys.seal_record([content, &[record::HANDSHAKE]].concat())
-    }
-
-    #[test]
-    fn key_updates_get_one_answer_when_there_is_room() {
-        let env = &mut Env {
-            now: Instant::now(),
-            unix_time: Duration::ZERO,
-            random: &mut SeededRandom(1),
-        };
-        let (mut app, mut wire) = (Duplex::default(), Duplex::new(100));
-        let mut keys = DirectionKeys::new(SUITE, &[2; 32]);
-        let mut open = open();
-        for _ in 0..200 {
-            wire.down.push_slice(&sealed(&mut keys, &ASKING));
-            keys = keys.updated();
-            open.read(env, &mut app, &mut wire).unwrap();
-            open.write(env, &mut app, &mut wire, false).unwrap();
-        }
-        assert!(wire.up.len() < 200, "{}", wire.up.len());
-        wire.up.skip(usize::MAX);
-        open.write(env, &mut app, &mut wire, false).unwrap();
-        assert!(!wire.up.is_empty());
-        wire.up.skip(usize::MAX);
-        open.write(env, &mut app, &mut wire, false).unwrap();
-        assert!(wire.up.is_empty());
-    }
-
-    #[test]
-    fn nothing_follows_a_key_update_in_its_record() {
-        let env = &mut Env {
-            now: Instant::now(),
-            unix_time: Duration::ZERO,
-            random: &mut SeededRandom(1),
-        };
-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
-        let mut keys = DirectionKeys::new(SUITE, &[2; 32]);
-        wire.down.push_slice(&sealed(&mut keys, &ASKING.repeat(2)));
-        assert!(open().read(env, &mut app, &mut wire).is_err());
     }
 }

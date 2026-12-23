@@ -94,8 +94,6 @@ pub struct ChromeHello {
 }
 
 const SOURCE_CONNECTION_ID: u64 = 0x0f;
-/// `max_datagram_frame_size` (RFC 9221, section 3).
-const MOST_DATAGRAM: u64 = 0x20;
 
 impl ChromeHello {
     /// `server_name`: an IP address is not sent (RFC 6066, 3), nor is an absent name.
@@ -137,7 +135,7 @@ impl ChromeHello {
             (0x09, number(limits::UNI_STREAMS)),
             (SOURCE_CONNECTION_ID, Vec::new()),
             (0x11, version_information(env)),
-            (MOST_DATAGRAM, number(limits::DATAGRAM)),
+            (0x20, number(limits::DATAGRAM)),
             // Google's connection options.
             (0x3128, b"ORIG".to_vec()),
             grease_parameter(env),
@@ -167,19 +165,6 @@ impl ChromeHello {
             *id != APPLICATION_SETTINGS || protocols.iter().any(|name| name == "h3")
         });
         self.protocols = protocols.to_vec();
-        self
-    }
-
-    /// Asks for smaller datagrams than Chrome does, for servers that take the limit for the size
-    /// a packet has room for.
-    #[must_use]
-    pub fn datagrams_up_to(mut self, limit: u32) -> Self {
-        for (id, value) in &mut self.parameters {
-            if *id == MOST_DATAGRAM {
-                value.clear();
-                varint::put(value, u64::from(limit));
-            }
-        }
         self
     }
 
@@ -529,22 +514,5 @@ mod tests {
         let other = shape(&other).extensions;
         assert_eq!(other[&ALPN_EXTENSION], b"\x00\x07\x03one\x02h2");
         assert!(!other.contains_key(&APPLICATION_SETTINGS));
-    }
-
-    #[test]
-    fn the_limit_of_datagrams_can_be_lowered() {
-        use zray_machine::SeededRandom;
-        let mut random = SeededRandom(1);
-        let mut env = Env {
-            now: std::time::Instant::now(),
-            unix_time: std::time::Duration::ZERO,
-            random: &mut random,
-        };
-        let hello = ChromeHello::new(&mut env, None).datagrams_up_to(1200);
-        let limits = hello.parameters.iter().filter(|one| one.0 == MOST_DATAGRAM);
-        assert_eq!(
-            limits.collect::<Vec<_>>(),
-            [&(MOST_DATAGRAM, vec![0x44, 0xb0])]
-        );
     }
 }

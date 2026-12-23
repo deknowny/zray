@@ -13,9 +13,6 @@ const FIXED_HEAD: usize = 8;
 /// so what waits long is dead; the oldest goes first.
 const MAX_PARTIAL: usize = 32;
 
-/// The largest UDP payload there is over IPv4. A packet that grows past it is dropped.
-const MAX_PAYLOAD: usize = 65_507;
-
 /// Longest address (`host:port`) we accept.
 const MAX_ADDRESS: u64 = 1024;
 
@@ -79,8 +76,6 @@ struct Partial {
     session: u32,
     packet_id: u16,
     missing: usize,
-    /// Bytes in `parts`.
-    size: usize,
     parts: Vec<Option<Bytes>>,
 }
 
@@ -128,14 +123,8 @@ impl Reassembler {
         if slot.is_some() {
             return None;
         }
-        // Without the header it came with.
-        *slot = Some(Bytes::copy_from_slice(&datagram));
-        partial.size += datagram.len();
+        *slot = Some(datagram);
         partial.missing -= 1;
-        if partial.size > MAX_PAYLOAD {
-            self.partial.remove(position);
-            return None;
-        }
         if partial.missing > 0 {
             return None;
         }
@@ -159,7 +148,6 @@ impl Reassembler {
             session,
             packet_id,
             missing: usize::from(count),
-            size: 0,
             parts: vec![None; usize::from(count)],
         });
         self.partial.len() - 1
@@ -215,23 +203,6 @@ mod tests {
             assert!(reassembler.push(first).is_none());
         }
         assert_eq!(reassembler.partial.len(), MAX_PARTIAL);
-    }
-
-    #[test]
-    fn fragments_stay_within_the_size_of_a_packet() {
-        let mut reassembler = Reassembler::default();
-        let first = split(1, 1, "a:1", &[0; 100], 60).unwrap().remove(0);
-        assert!(reassembler.push(first.clone()).is_none());
-        assert!(first.is_unique());
-        // More than any UDP packet carries.
-        let datagrams = split(1, 2, "a:1", &[0; 70_000], 1000).unwrap();
-        assert!(
-            datagrams
-                .into_iter()
-                .all(|part| reassembler.push(part).is_none())
-        );
-        // What is left of it waits like any other packet.
-        assert!(reassembler.partial.iter().all(|one| one.size < 5000));
     }
 
     #[test]

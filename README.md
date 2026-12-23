@@ -3,9 +3,9 @@
 A proxy client in Rust: a server and a destination in, a reliable stream or datagrams out. Use it as
 a library, or run the `zray` command with a local SOCKS5 port.
 
-It speaks VLESS with Vision and REALITY, Shadowsocks, Trojan, VMess, AnyTLS, Hysteria 1 and 2 and TUIC,
-and works with [Xray](https://github.com/XTLS/Xray-core), sing-box, shoes, AnyTLS, Hysteria and TUIC
-servers. It does not link Go.
+It speaks VLESS with Vision and REALITY, Shadowsocks, Trojan, VMess, AnyTLS, Hysteria 2 and TUIC, and
+works with [Xray](https://github.com/XTLS/Xray-core), sing-box, shoes, AnyTLS, Hysteria and TUIC servers. It
+does not link Go.
 
 Started as a Rust port of Xray-core. Some authors have read its source and the source of Hysteria.
 The ported files have been replaced, and matches found in a comparison with the originals were
@@ -38,7 +38,6 @@ As a client, from a share link:
 | Shadowsocks, Trojan, VMess | TCP and UDP |
 | AnyTLS | TCP and UDP, sessions used again, the server's padding scheme |
 | Hysteria 2 | TCP and UDP, port hopping, Salamander, Brutal; its own QUIC client on quinn-proto |
-| Hysteria 1 | TCP and UDP, port hopping, XPlus, Brutal; not `faketcp` and `wechat-video` |
 | TUIC v5 | TCP; UDP as datagrams or streams; Cubic, NewReno or BBR |
 | Transports | raw, WebSocket, HTTPUpgrade, gRPC, HTTP/2, XHTTP over HTTP/2 |
 | TLS and REALITY | with a browser's ClientHello, see [`crates/browser-tls`](crates/browser-tls) |
@@ -88,4 +87,4 @@ Cryptography comes from [rock](https://github.com/deknowny/rock-crypto) and Rust
 
 ## License
 
-[MIT](LICENSE-MIT). A few files contain parts of RFCs; [NOTICE](NOTICE) has the list and their license.
+[MIT](LICENSE-MIT).

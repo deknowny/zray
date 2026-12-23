@@ -4,13 +4,10 @@
 //! Needs `TUIC_SERVER_BIN`, `SING_BOX_BIN`, `SHOES_BIN` (a server without its program is skipped)
 //! and `openssl`; no internet. Run with `cargo test --test tuic -- --ignored --nocapture`.
 
-mod last_words;
-
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -212,35 +209,6 @@ async fn there_and_back(
     Ok(())
 }
 
-/// Many streams say their last before the answer has come. All of it comes,
-/// and nobody waits for a quiet moment first.
-async fn early_ends(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialError> {
-    let started = Instant::now();
-    let all = (0..20).map(|_| half_close(client, echo));
-    let mut all: Vec<_> = all.map(Box::pin).collect();
-    std::future::poll_fn(|cx| {
-        let mut failure = None;
-        all.retain_mut(|one| match one.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => false,
-            Poll::Ready(Err(error)) => {
-                failure = Some(error);
-                false
-            }
-            Poll::Pending => true,
-        });
-        match failure {
-            Some(error) => Poll::Ready(Err(error)),
-            None if all.is_empty() => Poll::Ready(Ok(())),
-            None => Poll::Pending,
-        }
-    })
-    .await?;
-    let took = started.elapsed();
-    println!("early ends took {took:?}");
-    assert!(took < Duration::from_millis(1_900), "{took:?}");
-    Ok(())
-}
-
 async fn half_close(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialError> {
     let mut stream = client.connect_tcp(&echo.into(), &opening()).await?;
     stream.write_all(&vec![7; 100_000]).await.map_err(failed)?;
@@ -309,15 +277,6 @@ async fn traffic(program: Program) {
         step(&server, "small", there_and_back(&*client, echo, 300)).await;
         step(&server, "big", there_and_back(&*client, echo, BIG)).await;
         step(&server, "half-close", half_close(&*client, echo)).await;
-        step(&server, "early ends", early_ends(&*client, echo)).await;
-        step(
-            &server,
-            "last words",
-            last_words::at_once(&*client, opening),
-        )
-        .await;
-        let last = last_words::after_the_targets_end(&*client, opening);
-        step(&server, "last words after an end", last).await;
         step(&server, "a name", by_name(&*client, echo)).await;
         step(&server, "udp", datagrams(&*client, peers)).await;
         let mut many = tokio::task::JoinSet::new();

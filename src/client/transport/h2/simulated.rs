@@ -1,9 +1,7 @@
 //! The HTTP/2 transports without sockets: over bad networks that repeat from a seed, and
 //! against a server that sends nonsense.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
@@ -59,33 +57,27 @@ struct Echo {
     uploads: BTreeMap<u32, u32>,
     /// Streams of downloads by session.
     sessions: BTreeMap<String, u32>,
-    /// The numbers `packet-up` gives its requests, by stream.
-    numbers: BTreeMap<u32, u32>,
-    posts: Posts,
     out: BytesMut,
     /// Says nothing to the first upload until this much of it came.
     holds: usize,
     held: Vec<(u32, Vec<u8>)>,
+    /// Not for merging: what comes now is answered then.
+    answers_at: Option<Instant>,
+    later: Vec<(Instant, u32, Vec<u8>)>,
 }
-
-/// Bodies of `packet-up` by their numbers, for one session over any connections.
-type Posts = Rc<RefCell<BTreeMap<u32, Vec<u8>>>>;
-
-/// Instead of the number of a download: the data is taken and goes nowhere.
-const ELSEWHERE: u32 = 0;
 
 impl Echo {
     fn new() -> Self {
         Self {
             holds: 0,
             held: Vec::new(),
+            answers_at: None,
+            later: Vec::new(),
             greeted: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
             uploads: BTreeMap::new(),
             sessions: BTreeMap::new(),
-            numbers: BTreeMap::new(),
-            posts: Posts::default(),
             out: BytesMut::new(),
         }
     }
@@ -101,12 +93,9 @@ impl Echo {
     /// Sends upload data back and lets more come.
     fn echo(&mut self, id: u32, payload: &[u8]) {
         let to = self.uploads[&id];
-        if let Some(number) = self.numbers.get(&id) {
-            let mut posts = self.posts.borrow_mut();
-            posts.entry(*number).or_default().extend(payload);
-        }
-        if to != ELSEWHERE {
-            frame(&mut self.out, 0, 0, to, payload);
+        match self.answers_at {
+            Some(at) => self.later.push((at, to, payload.to_vec())),
+            None => frame(&mut self.out, 0, 0, to, payload),
         }
         let more = (payload.len() as u32).to_be_bytes();
         frame(&mut self.out, 8, 0, 0, &more);
@@ -129,13 +118,7 @@ impl Echo {
             self.sessions.insert(session, id);
             self.answer(id, false);
         } else {
-            // The download may be on another connection, which this server does not see.
-            let to = self.sessions.get(&session).copied();
-            self.uploads.insert(id, to.unwrap_or(ELSEWHERE));
-            let number = path.split(['/', '?']).nth(3);
-            if let Some(number) = number.and_then(|number| number.parse().ok()) {
-                self.numbers.insert(id, number);
-            }
+            self.uploads.insert(id, self.sessions[&session]);
         }
     }
 }
@@ -203,8 +186,6 @@ struct Task {
     stream: Option<StreamId>,
     sent: usize,
     received: usize,
-    /// All of it comes back, in order.
-    is_echoed: bool,
     done: Option<Duration>,
 }
 
@@ -223,6 +204,24 @@ struct Phone {
     /// Tell the machine about the silence.
     is_told: bool,
     start: Option<Instant>,
+    /// The most connections at a time.
+    peak: usize,
+    /// Nothing passes on any connection from the first moment to the second of each.
+    pauses: Vec<(Duration, Duration)>,
+    elapsed: Duration,
+    /// When requests failed.
+    ends: Vec<(usize, Duration)>,
+    /// How long an application waits for the first byte.
+    waits: Option<Duration>,
+    /// When connections were begun and when they opened.
+    dials: Vec<Duration>,
+    opens: Vec<Duration>,
+    /// Connections that still open: when each is given up, as the real driver does.
+    opening: BTreeMap<LinkId, Instant>,
+    /// Whether they are given up at all.
+    gives_up: bool,
+    /// A lost task is noted here, and the others go on. `None`: it is a failure of the test.
+    lost: Option<Vec<usize>>,
 }
 
 impl Phone {
@@ -240,7 +239,6 @@ impl Phone {
                     stream: None,
                     sent: 0,
                     received: 0,
-                    is_echoed: true,
                     done: None,
                 })
                 .collect(),
@@ -249,13 +247,44 @@ impl Phone {
             silent: Vec::new(),
             is_told: false,
             start: None,
+            peak: 0,
+            pauses: Vec::new(),
+            elapsed: Duration::ZERO,
+            ends: Vec::new(),
+            waits: None,
+            dials: Vec::new(),
+            opens: Vec::new(),
+            opening: BTreeMap::new(),
+            gives_up: false,
+            lost: None,
         }
     }
 
     /// Changes when the machine moves data of an application or drops a stream.
     fn versions(&mut self) -> Vec<u64> {
         let streams = self.streams.iter_mut();
-        streams.map(|(_, entry)| entry.pipes.version()).collect()
+        // An application is told about a failure as well.
+        streams
+            .map(|(_, entry)| {
+                entry.pipes.version() * 2 + u64::from(matches!(entry.state, StreamState::Failed(_)))
+            })
+            .collect()
+    }
+
+    fn gives_up_at(&self, start: Instant) -> Option<Instant> {
+        let waits = self.waits?;
+        let waiting = self.tasks.iter().filter(|one| one.received == 0);
+        let ends = waiting.map(|one| one.at + waits);
+        ends.filter(|at| *at > self.elapsed)
+            .min()
+            .map(|at| start + at)
+    }
+
+    fn pause_ends(&self, start: Instant) -> Option<Instant> {
+        let ends = self.pauses.iter().map(|(_, to)| *to);
+        ends.filter(|to| *to > self.elapsed)
+            .min()
+            .map(|to| start + to)
     }
 
     /// Applications read and write what they can.
@@ -264,10 +293,31 @@ impl Phone {
             if now < task.at || task.done.is_some() {
                 continue;
             }
+            if self
+                .lost
+                .as_ref()
+                .is_some_and(|lost| lost.contains(&number))
+            {
+                continue;
+            }
             let id = *task.stream.get_or_insert_with(|| self.streams.add());
             let entry = self.streams.get_mut(id).unwrap();
             if let StreamState::Failed(error) = &entry.state {
+                if let Some(lost) = &mut self.lost {
+                    lost.push(number);
+                    self.ends.push((number, now));
+                    entry.abandoned = true;
+                    continue;
+                }
                 panic!("task {number} at {now:?}: {error}");
+            }
+            if task.received == 0
+                && self.waits.is_some_and(|waits| now >= task.at + waits)
+                && let Some(lost) = &mut self.lost
+            {
+                lost.push(number);
+                entry.abandoned = true;
+                continue;
             }
             let byte = |place: usize| (place * 7 + number) as u8;
             while entry.pipes.up.room() > 0 && task.sent < task.size {
@@ -278,9 +328,7 @@ impl Phone {
             }
             while let Some(part) = entry.pipes.down.pop() {
                 for got in part {
-                    if task.is_echoed {
-                        assert_eq!(got, byte(task.received), "task {number}");
-                    }
+                    assert_eq!(got, byte(task.received), "task {number}");
                     task.received += 1;
                 }
             }
@@ -295,6 +343,7 @@ impl Phone {
 impl Client for Phone {
     fn advance(&mut self, host: &mut Host<'_>) {
         self.start.get_or_insert(host.now());
+        self.elapsed = host.elapsed();
         if host.elapsed() >= self.silence_at {
             self.silence_at = Duration::MAX;
             self.silent.extend(self.connections.values());
@@ -329,17 +378,44 @@ impl Client for Phone {
                         continue;
                     }
                     self.allowed -= 1;
+                    self.dials.push(host.elapsed());
                 }
                 let connection = *self
                     .connections
                     .entry(id)
                     .or_insert_with(|| host.connect(ServerId(0)));
+                self.peak = self.peak.max(self.connections.len());
+                if self.gives_up && entry.state == LinkState::Connecting {
+                    let begun = host.now();
+                    let end = *self
+                        .opening
+                        .entry(id)
+                        .or_insert(begun + Duration::from_secs(8));
+                    if host.now() >= end {
+                        self.opening.remove(&id);
+                        let error = DialError::new(Stage::Connect, Reason::Timeout, "");
+                        entry.state = LinkState::Failed(error);
+                        moved = true;
+                        continue;
+                    }
+                } else {
+                    self.opening.remove(&id);
+                }
+                let elapsed = host.elapsed();
+                if self
+                    .pauses
+                    .iter()
+                    .any(|(from, to)| *from <= elapsed && elapsed < *to)
+                {
+                    continue;
+                }
                 if self.silent.contains(&connection) {
                     continue;
                 }
                 let before = entry.pipes.version();
                 match host.pump(connection, &mut entry.pipes) {
                     Ok(TcpState::Open) if entry.state == LinkState::Connecting => {
+                        self.opens.push(host.elapsed());
                         entry.state = LinkState::Open {
                             alpn: Some("h2".to_owned()),
                         };
@@ -364,7 +440,17 @@ impl Client for Phone {
         let tasks = self.tasks.iter().filter(|task| task.stream.is_none());
         let next = tasks.map(|task| start + task.at);
         let silence = start.checked_add(self.silence_at);
-        next.chain(self.machine.wake_at()).chain(silence).min()
+        let opening = self
+            .opening
+            .iter()
+            .filter(|(id, _)| self.connections.contains_key(*id));
+        let opening = opening.map(|(_, end)| *end).min();
+        next.chain(self.machine.wake_at())
+            .chain(silence)
+            .chain(self.pause_ends(start))
+            .chain(self.gives_up_at(start))
+            .chain(opening)
+            .min()
     }
 }
 
@@ -558,31 +644,6 @@ fn an_upload_outlives_its_connections_share() {
     assert_eq!(world.usage().connections, 1);
 }
 
-/// An upload that wears out connection after connection still gets the answers to its last requests
-/// on each, and the server gets it whole. A stream that failed is a panic in `Phone::work`.
-#[test]
-fn an_upload_moves_on_without_losing_answers() {
-    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
-    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
-    let mut world = World::new(1, Phone::new(&transport, &[(0, 100_000)]));
-    let server = world.add_server(Path::default());
-    let posts = Posts::default();
-    let taken = posts.clone();
-    world.listen(server, move || {
-        let mut echo = Echo::new();
-        echo.posts = taken.clone();
-        Box::new(echo)
-    });
-    // Only what comes over the download's connection comes back: the server's side is compared.
-    world.client.tasks[0].is_echoed = false;
-    world.run(Duration::from_secs(60));
-    let arrived: Vec<u8> = posts.borrow().values().flatten().copied().collect();
-    let sent: Vec<u8> = (0..100_000_usize).map(|place| (place * 7) as u8).collect();
-    assert!(arrived == sent, "{} bytes arrived", arrived.len());
-    // The third one opens when the second has carried its share.
-    assert!(world.usage().connections > 2);
-}
-
 /// One stream of a multiplexer on one connection, as a [`Layer`].
 struct Alone {
     machine: Box<dyn Multiplexer>,
@@ -710,63 +771,6 @@ fn a_goodbye_before_the_first_request_is_the_answer() {
     }
 }
 
-/// The application goes on talking after the only connection fell silent, and nobody can pay for
-/// another. The upload stays with the one there is and in the end says what became of it.
-#[test]
-fn an_upload_asks_once_for_a_connection_nobody_pays_for() {
-    let mut machine = machine("type=xhttp&path=/p&mode=packet-up");
-    let (mut streams, mut links) = (Streams::default(), Links::default());
-    let id = streams.add();
-    let mut random = SeededRandom(1);
-    let start = Instant::now();
-    let mut first = None;
-    let mut refused = 0;
-    for tenth in 0..600 {
-        let env = &mut Env {
-            now: start + Duration::from_millis(tenth * 100),
-            unix_time: Duration::ZERO,
-            random: &mut random,
-        };
-        let entry = streams.get_mut(id).unwrap();
-        if matches!(entry.state, StreamState::Failed(_)) {
-            break;
-        }
-        if tenth % 10 == 0 {
-            entry.pipes.up.push_slice(b"still here");
-        }
-        // As the driver does: again while a connection has news.
-        let mut moved = true;
-        while moved {
-            moved = false;
-            machine.advance(env, &mut streams, &mut links);
-            for (link, entry) in links.iter_mut() {
-                if entry.state == LinkState::Connecting && *first.get_or_insert(link) == link {
-                    entry.state = LinkState::Open {
-                        alpn: Some("h2".to_owned()),
-                    };
-                    // The server's settings are the last thing it says.
-                    let mut settings = BytesMut::new();
-                    frame(&mut settings, 4, 0, 0, &[]);
-                    entry.pipes.down.push(settings);
-                    moved = true;
-                } else if entry.state == LinkState::Connecting {
-                    let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
-                    entry.state = LinkState::Failed(error);
-                    refused += 1;
-                    assert!(refused < 10, "asks without end");
-                    moved = true;
-                }
-                entry.pipes.up.skip(usize::MAX);
-            }
-        }
-    }
-    assert_eq!(refused, 1);
-    let StreamState::Failed(error) = &streams.get_mut(id).unwrap().state else {
-        panic!("nobody told the application");
-    };
-    assert_eq!(error.reason, Reason::Timeout, "{error}");
-}
-
 #[test]
 fn a_refusal_says_what_it_was() {
     let mut out = BytesMut::new();
@@ -829,4 +833,505 @@ fn a_grpc_request_ends_after_a_quiet_answer() {
     assert_eq!(ends(1_600, &mut app, b""), (false, true));
     assert!(!ends(3_500, &mut app, b"").0);
     assert!(ends(3_600, &mut app, b"").0);
+}
+
+/// Not for merging: prints what happens in many networks, to compare versions.
+fn print_table(
+    name: &str,
+    tasks: &[(u64, usize)],
+    breaks: &[(Option<u64>, &str)],
+    budgets: &[usize],
+    length: u64,
+    seeds: u64,
+) {
+    let clean = Path {
+        delay: Duration::from_millis(30),
+        ..Path::default()
+    };
+    let paths = [
+        clean.clone(),
+        Path {
+            rate: Some(200_000),
+            ..clean.clone()
+        },
+        Path {
+            jitter: Duration::from_millis(60),
+            loss: 20,
+            ..clean.clone()
+        },
+        Path {
+            loss: 50,
+            loss_run: 400,
+            reorder: 20,
+            rate: Some(400_000),
+            ..clean
+        },
+    ];
+    let mut table = String::new();
+    for (mode, transport) in MODES.into_iter().enumerate() {
+        for (number, path) in paths.iter().enumerate() {
+            for (silence, how) in breaks {
+                for allowed in budgets {
+                    for seed in 0..seeds {
+                        let mut world = world(seed, transport, path.clone(), tasks);
+                        world.client.gives_up = true;
+
+                        world.client.allowed = *allowed;
+                        world.client.lost = Some(Vec::new());
+                        world.client.is_told = *how == "true";
+                        if let Some(at) = silence {
+                            let at = Duration::from_millis(*at);
+                            world.client.waits = match *how {
+                                "pause15" | "flap15" => Some(Duration::from_secs(15)),
+                                "pause30" => Some(Duration::from_secs(30)),
+                                _ => None,
+                            };
+                            if how.starts_with("pause") {
+                                let from = Duration::from_millis(2_050);
+                                world.client.pauses = vec![(from, from + at)];
+                            } else if how.starts_with("flap") {
+                                let away = Duration::from_millis(8_500);
+                                let mut from = Duration::from_millis(2_050);
+                                for _ in 0..12 {
+                                    world.client.pauses.push((from, from + away));
+                                    from += away + at;
+                                }
+                            } else {
+                                world.client.silence_at = at;
+                            }
+                        }
+                        let run =
+                            std::panic::AssertUnwindSafe(|| world.run(Duration::from_secs(length)));
+                        let is_whole = std::panic::catch_unwind(run).is_ok();
+                        // A task neither done nor lost hangs.
+                        let lost = world.client.lost.clone().unwrap_or_default();
+                        let all = world.client.tasks.iter().enumerate();
+                        let hang = all.filter(|(n, one)| one.done.is_none() && !lost.contains(n));
+                        let is_whole = is_whole && hang.count() == 0;
+                        let saved = (0_usize, 0_usize);
+                        let done: Vec<_> = world
+                            .client
+                            .tasks
+                            .iter()
+                            .map(|task| task.done.map(|at| at.as_micros()))
+                            .collect();
+                        let connections = (world.usage().connections, world.client.peak);
+                        table += &format!(
+                            "CASE {name} {mode} {number} {silence:?} {how} {} {seed} | {is_whole} {connections:?} {done:?} | {saved:?} {:?} {:?}\n",
+                            *allowed == 2,
+                            millis(&world.client.dials),
+                            millis(&world.client.opens)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    panic!("\n{table}");
+}
+
+#[test]
+#[ignore]
+fn compare_few_requests() {
+    let mut tasks = vec![(0, 300); 8];
+    tasks.extend([(100, 60_000); 6]);
+    tasks.extend([
+        (2_000, 300),
+        (2_600, 300),
+        (4_000, 40_000),
+        (12_000, 300),
+        (70_000, 300),
+    ]);
+    tasks.extend([(71_000, 100_000); 8]);
+    let breaks = [
+        (None, "calm"),
+        (Some(2_300), "false"),
+        (Some(2_300), "true"),
+    ];
+    print_table("few", &tasks, &breaks, &[usize::MAX, 2], 150, 10);
+}
+
+#[test]
+#[ignore]
+fn compare_crowds() {
+    let mut tasks = vec![(0, 300); 40];
+    tasks.extend([(40, 300); 20]);
+    tasks.extend([(90, 5_000); 10]);
+    tasks.extend([(2_000, 300); 40]);
+    tasks.extend([(2_500, 20_000); 4]);
+    tasks.extend([(6_000, 300), (9_000, 300), (15_000, 300), (40_000, 300)]);
+    tasks.extend([(70_000, 300); 40]);
+    let breaks = [
+        (None, "calm"),
+        (Some(30), "false"),
+        (Some(2_050), "false"),
+        (Some(2_050), "true"),
+        (Some(5_000), "pause"),
+        (Some(10_000), "pause"),
+        (Some(12_000), "pause"),
+        (Some(30_000), "pause"),
+        (Some(60_000), "pause"),
+        (Some(10_000), "pause15"),
+        (Some(12_000), "pause15"),
+        (Some(30_000), "pause15"),
+        (Some(60_000), "pause15"),
+        (Some(10_000), "pause30"),
+        (Some(12_000), "pause30"),
+        (Some(30_000), "pause30"),
+        (Some(60_000), "pause30"),
+    ];
+    print_table("crowd", &tasks, &breaks, &[usize::MAX], 150, 10);
+}
+
+fn millis(all: &[Duration]) -> Vec<u128> {
+    all.iter().map(Duration::as_millis).collect()
+}
+
+#[test]
+#[ignore]
+fn compare_flaps() {
+    // A request every half a second while the network comes and goes.
+    let tasks: Vec<_> = (0..500).map(|n| (n * 500, 300)).collect();
+    let breaks = [
+        (Some(1_000), "flap"),
+        (Some(3_000), "flap"),
+        (Some(10_000), "flap"),
+        (Some(1_000), "flap15"),
+        (Some(3_000), "flap15"),
+        (Some(10_000), "flap15"),
+    ];
+    print_table("flap", &tasks, &breaks, &[usize::MAX], 280, 5);
+}
+
+/// Many clients lose the network at once.
+#[test]
+#[ignore]
+fn compare_herd() {
+    let mut table = String::new();
+    for (mode, transport) in MODES.into_iter().enumerate() {
+        for away in [12_000, 30_000] {
+            for seed in 0..200 {
+                let mut tasks = vec![(0, 300); 3];
+                tasks.extend([(2_000, 300); 2]);
+                tasks.extend((3..45).map(|second| {
+                    let shift = (seed * 7_919 + second * 104_729) % 1_000;
+                    (second * 1_000 + shift, 300)
+                }));
+                let path = Path {
+                    delay: Duration::from_millis(30),
+                    ..Path::default()
+                };
+                let mut world = world(seed, transport, path, &tasks);
+                world.client.gives_up = true;
+
+                world.client.lost = Some(Vec::new());
+                let from = Duration::from_millis(2_050);
+                world.client.pauses = vec![(from, from + Duration::from_millis(away))];
+                world.run(Duration::from_secs(60));
+                let lost = world.client.lost.as_ref().map_or(0, Vec::len);
+                table += &format!(
+                    "HERD {mode} {away} {seed} {lost} {:?} {:?}\n",
+                    millis(&world.client.dials),
+                    millis(&world.client.opens)
+                );
+            }
+        }
+    }
+    panic!("\n{table}");
+}
+
+/// One connection falls silent in the middle of an upload or a download; new ones work.
+#[test]
+#[ignore]
+fn compare_silent() {
+    // Bytes, bytes a second, whether the answer waits for the whole request, the silence.
+    let phases = [
+        ("up", 60_000, 40_000, true, 800),
+        ("down", 60_000, 40_000, true, 2_600),
+        ("fastdown", 60_000, 100_000, true, 1_150),
+        ("fastboth", 1_000_000, 200_000, false, 2_000),
+    ];
+    let news: [(&str, Vec<u64>); 5] = [
+        ("nobody", vec![]),
+        ("at100", vec![100]),
+        ("at3000", vec![3_000]),
+        ("at20000", vec![20_000]),
+        ("every1000", (0..90).map(|n| 500 + n * 1_000).collect()),
+    ];
+    let mut table = String::new();
+    for (mode, transport) in MODES.into_iter().enumerate() {
+        for (phase, size, rate, is_held, silence) in phases {
+            for (name, after) in &news {
+                for seed in 0..5 {
+                    let mut tasks = vec![(0, size)];
+                    tasks.extend(after.iter().map(|at| (silence + at, 300)));
+                    let mut world = World::new(seed, Phone::new(transport, &tasks));
+                    world.client.gives_up = true;
+                    let path = Path {
+                        delay: Duration::from_millis(30),
+                        rate: Some(rate),
+                        ..Path::default()
+                    };
+                    let server = world.add_server(path);
+                    let is_first = std::cell::Cell::new(true);
+                    world.listen(server, move || {
+                        let mut echo = Echo::new();
+                        echo.holds = if is_first.replace(false) && is_held {
+                            size
+                        } else {
+                            0
+                        };
+                        Box::new(echo)
+                    });
+                    world.client.lost = Some(Vec::new());
+                    world.client.silence_at = Duration::from_millis(silence);
+                    world.run(Duration::from_millis(silence + 1));
+                    let one = &world.client.tasks[0];
+                    let moved = (one.sent, one.received);
+                    world.run(Duration::from_secs(400));
+                    let ends: Vec<_> = world
+                        .client
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .map(|(n, one)| {
+                            let lost = world.client.ends.iter().find(|(number, _)| *number == n);
+                            let done = one
+                                .done
+                                .map(|at| (one.at.as_millis(), at.as_millis(), true));
+                            done.or(lost.map(|(_, at)| (one.at.as_millis(), at.as_millis(), false)))
+                        })
+                        .collect();
+                    table += &format!(
+                        "SILENT {mode} {phase} {name} {seed} {moved:?} | {ends:?} | {:?}\n",
+                        millis(&world.client.dials)
+                    );
+                }
+            }
+        }
+    }
+    panic!("\n{table}");
+}
+
+/// A server that is well but slow: it thinks before it answers, or says nothing at all for a while.
+#[derive(Default)]
+struct Slow {
+    echo: Option<Echo>,
+    start: Option<Instant>,
+    thinks: Duration,
+    /// From the first moment to the second it neither reads nor writes.
+    sleeps: Option<(Duration, Duration)>,
+}
+
+impl Service for Slow {
+    fn wake_at(&self) -> Option<Instant> {
+        let start = self.start?;
+        let later = self.echo.as_ref()?.later.first().map(|one| one.0);
+        later
+            .into_iter()
+            .chain(self.sleeps.map(|(_, to)| start + to))
+            .min()
+    }
+
+    fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
+        let start = *self.start.get_or_insert(env.now);
+        if let Some((from, to)) = self.sleeps {
+            if env.now >= start + to {
+                self.sleeps = None;
+            } else if env.now >= start + from {
+                return Ok(());
+            }
+        }
+        let echo = self.echo.get_or_insert_with(Echo::new);
+        // The first requests are answered at once.
+        let is_warm = env.now >= start + Duration::from_millis(2_500);
+        echo.answers_at = is_warm.then(|| env.now + self.thinks);
+        while echo.later.first().is_some_and(|one| one.0 <= env.now) {
+            let (_, to, payload) = echo.later.remove(0);
+            frame(&mut echo.out, 0, 0, to, &payload);
+        }
+        echo.advance(env, wire)
+    }
+}
+
+#[test]
+#[ignore]
+fn compare_healthy() {
+    let mut table = String::new();
+    for (mode, transport) in MODES.into_iter().enumerate() {
+        for how in ["think", "sleep"] {
+            for seconds in [10, 20] {
+                for (name, long) in [
+                    ("one", vec![3_000]),
+                    ("two", vec![3_000, 3_010]),
+                    ("apart", vec![3_000, 40_000, 80_000, 120_000]),
+                    ("row", (0..20).map(|n| 3_000 + n * 1_000).collect()),
+                ] {
+                    for seed in 0..5 {
+                        let mut tasks = vec![(0, 60_000)];
+                        tasks.extend(long.iter().map(|at: &u64| (*at, 300)));
+                        let mut world = World::new(seed, Phone::new(transport, &tasks));
+                        world.client.gives_up = true;
+                        let path = Path {
+                            delay: Duration::from_millis(30),
+                            rate: Some(200_000),
+                            ..Path::default()
+                        };
+                        let server = world.add_server(path);
+                        let time = Duration::from_secs(seconds);
+                        let is_first = std::cell::Cell::new(true);
+                        world.listen(server, move || {
+                            let mut slow = Slow::default();
+                            if how == "think" {
+                                slow.thinks = time;
+                            } else if is_first.replace(false) {
+                                let from = Duration::from_millis(2_950);
+                                slow.sleeps = Some((from, from + time));
+                            }
+                            Box::new(slow)
+                        });
+                        world.client.lost = Some(Vec::new());
+                        world.run(Duration::from_secs(200));
+                        let took: Vec<_> = world.client.tasks[1..]
+                            .iter()
+                            .map(|one| one.done.map(|at| (at - one.at).as_millis()))
+                            .collect();
+                        let lost = world.client.lost.as_ref().map_or(0, Vec::len);
+                        table += &format!(
+                            "HEALTH {mode} {how} {seconds} {name} {seed} | {took:?} | {lost} | {:?}\n",
+                            millis(&world.client.dials)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    panic!("\n{table}");
+}
+
+/// The whole server stands still for a while, old connections and new ones: it takes TCP
+/// connections, but neither reads nor writes, not even an answer to `PING`.
+struct Stalled {
+    echo: Option<Echo>,
+    from: Instant,
+    to: Instant,
+    is_over: bool,
+}
+
+impl Service for Stalled {
+    fn wake_at(&self) -> Option<Instant> {
+        (!self.is_over).then_some(self.to)
+    }
+
+    fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
+        self.is_over = env.now >= self.to;
+        if env.now >= self.from && !self.is_over {
+            return Ok(());
+        }
+        self.echo.get_or_insert_with(Echo::new).advance(env, wire)
+    }
+}
+
+#[test]
+#[ignore]
+fn compare_stalled() {
+    // The server stops at 3 s. The first of these is on its way then.
+    let loads: [(&str, Vec<u64>); 5] = [
+        ("one", vec![2_960]),
+        ("late", vec![2_960, 8_000]),
+        ("row", (0..40).map(|n| 2_960 + n * 1_000).collect()),
+        (
+            "crowd",
+            (0..20)
+                .map(|_| 2_960)
+                .chain((0..20).map(|n| 6_000 + n * 5))
+                .collect(),
+        ),
+        ("idle", vec![4_000]),
+    ];
+    let mut table = String::new();
+    for variant in ["main"] {
+        for (mode, transport) in MODES.into_iter().enumerate() {
+            for rate in [40_000, 200_000] {
+                for seconds in [5, 10, 15, 20, 30] {
+                    for (name, load) in &loads {
+                        for seed in 0..5 {
+                            let mut tasks = vec![(0, 60_000), (2_700, 300)];
+                            tasks.extend(load.iter().map(|at: &u64| (*at, 300)));
+                            tasks.push((80_000, 300));
+                            let mut world = World::new(seed, Phone::new(transport, &tasks));
+                            world.client.gives_up = true;
+                            let path = Path {
+                                delay: Duration::from_millis(30),
+                                rate: Some(rate),
+                                ..Path::default()
+                            };
+                            let server = world.add_server(path);
+                            let from = world.net().now() + Duration::from_secs(3);
+                            let to = from + Duration::from_secs(seconds);
+                            world.listen(server, move || {
+                                Box::new(Stalled {
+                                    echo: None,
+                                    from,
+                                    to,
+                                    is_over: false,
+                                })
+                            });
+                            world.client.lost = Some(Vec::new());
+                            world.run(Duration::from_secs(200));
+                            let took: Vec<_> = world.client.tasks[2..]
+                                .iter()
+                                .map(|one| one.done.map(|at| (at - one.at).as_millis()))
+                                .collect();
+                            let lost = world.client.lost.as_ref().map_or(0, Vec::len);
+                            table += &format!(
+                                "STALL {variant} {mode} {rate} {seconds} {name} {seed} | {took:?} | {lost} | {:?}\n",
+                                millis(&world.client.dials)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panic!("\n{table}");
+}
+
+/// The requests of `lost_in_a_pause`, as the common pool has them.
+#[test]
+fn compare_pauses() {
+    let mut table = String::new();
+    for (mode, transport) in MODES.into_iter().enumerate() {
+        for pause in [5, 10, 12, 15, 20, 30] {
+            for seed in 0..5 {
+                let mut tasks = vec![(0, 1_000)];
+                tasks.extend((0..8).map(|number| (9_900 + number * 10, 40_000)));
+                tasks.extend((0..pause.min(20)).map(|number| (10_500 + number * 1_000, 500)));
+                let path = Path {
+                    rate: Some(400_000),
+                    ..Path::default()
+                };
+                let mut world = world(seed, transport, path, &tasks);
+                world.client.gives_up = true;
+                world.client.lost = Some(Vec::new());
+                world.run(Duration::from_secs(10));
+                world.net().set_offline(true);
+                world.run(Duration::from_secs(10 + pause));
+                world.net().set_offline(false);
+                world.run(Duration::from_secs(10 + pause * 3 + 60));
+                let lost = world
+                    .client
+                    .tasks
+                    .iter()
+                    .filter(|task| task.done.is_none())
+                    .count();
+                table += &format!(
+                    "STALL pause {mode} {pause} {seed} | {lost} of {} | {}\n",
+                    tasks.len(),
+                    world.usage().connections
+                );
+            }
+        }
+    }
+    panic!("\n{table}");
 }

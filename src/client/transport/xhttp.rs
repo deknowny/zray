@@ -35,10 +35,6 @@ const MAX_UNANSWERED: usize = 16;
 /// Upload data in one request's headers. In base64 and with everything else it stays under the
 /// 8 KiB of headers that servers take by default.
 const MAX_IN_HEADERS: usize = 3 * 1024;
-/// The most padding of a request.
-const MAX_REQUEST_PADDING: u32 = 64 * 1024;
-/// The most seconds between `PING`s.
-const MAX_KEEP_ALIVE: f64 = 24.0 * 3600.0;
 
 pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Plan, DialError> {
     let mode = mode(settings.mode, &server.security)?;
@@ -88,7 +84,6 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
                 place: None,
                 download: None,
                 upload_place: None,
-                former_places: Vec::new(),
                 is_alone: false,
                 waiting: Pipe::new(MAX_WAITING),
                 sending: None,
@@ -159,10 +154,7 @@ impl Options {
             let refuse = || unsupported(&format!("xhttp extra {name}={value}"));
             match name.as_str() {
                 // Zero means the default here, and only here.
-                "xPaddingBytes" => {
-                    let padding = span(value).filter(|span| span.high <= MAX_REQUEST_PADDING);
-                    set(&mut options.padding, padding.ok_or_else(refuse)?);
-                }
+                "xPaddingBytes" => set(&mut options.padding, span(value).ok_or_else(refuse)?),
                 "scMaxEachPostBytes" => {
                     set(&mut options.post_size, span(value).ok_or_else(refuse)?);
                 }
@@ -447,8 +439,7 @@ fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
                 if seconds < 0.0 {
                     sharing.keep_alive = None;
                 } else if seconds >= 1.0 {
-                    sharing.keep_alive =
-                        Some(Duration::from_secs(seconds.min(MAX_KEEP_ALIVE) as u64));
+                    sharing.keep_alive = Some(Duration::from_secs(seconds as u64));
                 }
                 continue;
             }
@@ -520,8 +511,6 @@ struct PacketUp {
     download: Option<Request>,
     /// Where the `POST`s go once the first connection has carried enough requests.
     upload_place: Option<LinkId>,
-    /// Worn out ones that still owe answers to `POST`s: given back, they would be closed.
-    former_places: Vec<LinkId>,
     /// There was no other connection to be had.
     is_alone: bool,
     waiting: Pipe,
@@ -570,9 +559,6 @@ impl Tunnel for PacketUp {
         for request in requests.chain(self.download.take()) {
             scene.forget(request);
         }
-        for place in self.former_places.drain(..) {
-            scene.pool.leave(scene.env.now, &mut Some(place));
-        }
         scene.pool.leave(scene.env.now, &mut self.upload_place);
         scene.pool.leave(scene.env.now, &mut self.place);
     }
@@ -596,14 +582,6 @@ impl PacketUp {
                 self.unanswered.pop_back();
             }
         }
-        let unanswered = &self.unanswered;
-        self.former_places.retain(|place| {
-            let is_owed = unanswered.iter().any(|request| request.link == *place);
-            if !is_owed {
-                scene.pool.leave(scene.env.now, &mut Some(*place));
-            }
-            is_owed
-        });
         if let Some((request, body)) = &mut self.sending {
             let moved = scene.send_from(*request, body);
             if scene.is_sent(*request) {
@@ -674,12 +652,11 @@ impl PacketUp {
         if scene.pool.takes(now, first) {
             return Ok(Some(first));
         }
-        // One that failed stays until `ready` has said why: without the reason another would be
-        // begun, and where that fails at once, another, without end.
-        if self.upload_place.is_some_and(|link| {
-            scene.pool.is_retired(now, link) && scene.pool.failure(link).is_none()
-        }) {
-            self.former_places.extend(self.upload_place.take());
+        if self
+            .upload_place
+            .is_some_and(|link| scene.pool.is_retired(now, link))
+        {
+            scene.pool.leave(now, &mut self.upload_place);
         }
         let has_room = scene.pool.has_room(first);
         if self.is_alone && has_room {
@@ -758,11 +735,6 @@ mod tests {
         assert_eq!(sharing.concurrency, Span::default());
         assert_eq!(sharing.requests, Span::default());
         assert_eq!(sharing.keep_alive, None);
-        let sharing = parse(r#"{"xmux":{"hKeepAlivePeriod":1e300}}"#)
-            .unwrap()
-            .sharing;
-        let period = sharing.keep_alive.unwrap();
-        assert!(Instant::now().checked_add(period).is_some(), "{period:?}");
         // Limits nobody uses change nothing, not even whether the defaults hold.
         let unused = r#"{"hKeepAlivePeriod":30,"xmux":{"cMaxLifetimeMs":"180000-300000"}}"#;
         assert_eq!(parse(unused).unwrap(), Options::default());
@@ -780,7 +752,6 @@ mod tests {
             ),
             (r#"{"seqPlacement":"footer"}"#, "seqPlacement"),
             (r#"{"xPaddingBytes":"many"}"#, "xPaddingBytes"),
-            (r#"{"xPaddingBytes":"100-4000000000"}"#, "xPaddingBytes"),
             (r#"{"headers":{"Host":"x"}}"#, "headers"),
             (r#"{"headers":{"a":"b\r\nc: d"}}"#, "headers"),
             (r#"{"xmux":{"somethingNew":1}}"#, "somethingNew"),

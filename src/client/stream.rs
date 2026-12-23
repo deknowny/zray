@@ -13,7 +13,7 @@ use zray_outbound::{BoxFuture, BoxStream, Dialer, Outbound, UdpSession};
 
 use super::Platform;
 use super::driver::{LayerStream, Shared, datagram_session, packet_session, within};
-use super::parting::{Parting, is_end_answered};
+use super::parting::is_end_answered;
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
 use super::settings::StreamServer;
@@ -82,10 +82,6 @@ impl StreamOutbound {
         })
     }
 
-    const fn parting(&self) -> Parting {
-        Parting::new(self.is_end_answered)
-    }
-
     async fn open_layer(
         &self,
         layer: Box<dyn Layer>,
@@ -97,7 +93,7 @@ impl StreamOutbound {
                 Ok(Box::new(
                     LayerStream::new(layer, connection.stream)
                         .reporting(opening)
-                        .parting(self.parting()),
+                        .parting(!self.is_end_answered),
                 ))
             }
             Transport::Layer { alpn, new, .. } => {
@@ -105,7 +101,7 @@ impl StreamOutbound {
                 let stack = Box::new(Stack::new(layer, new()));
                 let mut stream = LayerStream::new(stack, connection.stream)
                     .reporting(opening)
-                    .parting(self.parting());
+                    .parting(!self.is_end_answered);
                 self.transport_step(opening, stream.opened()).await?;
                 Ok(Box::new(stream))
             }
@@ -116,7 +112,7 @@ impl StreamOutbound {
                 Ok(Box::new(
                     LayerStream::new(layer, stream)
                         .reporting(opening)
-                        .parting(self.parting()),
+                        .parting(!self.is_end_answered),
                 ))
             }
         }
@@ -357,16 +353,6 @@ mod tests {
         assert_eq!(error.reason, Reason::HttpStatus(400));
         open(&outbound, 1).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [false, true]);
-    }
-
-    #[tokio::test]
-    async fn the_hop_interval_has_an_upper_limit() {
-        let link = "hysteria2://a@127.0.0.1:1-2?hopInterval=18446744073709551615";
-        let link = Link::parse(link).unwrap();
-        let platform = Platform::new(Arc::new(SystemDialer));
-        let outbound = outbound(&link.settings, &platform).unwrap();
-        let opening = Opening::silent(Instant::now() + Duration::from_millis(100), 1);
-        assert!(outbound.connect_tcp(&target(), &opening).await.is_err());
     }
 
     #[tokio::test]

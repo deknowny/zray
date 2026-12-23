@@ -293,10 +293,10 @@ impl<S: Below> LayerStream<S> {
         }
     }
 
-    /// The stream does not wait for the server's end for ever after the application's.
+    /// With `is_needed` the stream ends by itself some time after the application's end.
     #[must_use]
-    pub(super) fn parting(mut self, parting: Parting) -> Self {
-        self.parting = Some(parting);
+    pub(super) fn parting(mut self, is_needed: bool) -> Self {
+        self.parting = is_needed.then(Parting::default);
         self
     }
 
@@ -358,8 +358,7 @@ impl<S: Below> LayerStream<S> {
             return Ok(());
         };
         let is_answer = self.app.down.len() > unread;
-        let has_arrived = self.wire.has_arrived();
-        parting.advance(now, &mut self.app, is_answer, has_arrived)?;
+        parting.advance(now, &mut self.app, is_answer, self.wire.has_arrived())?;
         if parting.is_over() {
             self.wire.pipes.up.finish();
         }
