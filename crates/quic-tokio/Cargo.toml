@@ -1,0 +1,22 @@
+[package]
+name = "zray-quic-tokio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Proxy protocols over QUIC as zray outbounds: connections, streams and UDP sessions on tokio"
+
+# A separate crate: Hysteria 2 and TUIC differ in what they say, not in how a connection is
+# made, kept, doubted and replaced.
+
+[dependencies]
+# The QUIC machine and its sockets.
+zray-quic = { path = "../quic", features = ["tokio"] }
+zray-machine = { path = "../machine" }
+# The contract this crate implements, and the host's sockets and resolver.
+zray-outbound = { path = "../outbound" }
+# Certificate checks and the system's randomness.
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

@@ -13,7 +13,7 @@ const SEND_BUFFER: usize = 128 * 1024;
 const RECEIVE_BUFFER: usize = 256 * 1024;
 const FIRST_WINDOW: usize = 10;
 const FIRST_RTO: u64 = 1_000_000_000;
-const MIN_RTO: u64 = 200_000_000;
+const MIN_MARGIN: u64 = 200_000_000;
 const MAX_RTO: u64 = 60_000_000_000;
 /// Opening gives up after this long, as phones do.
 const OPEN_FOR: u64 = 75_000_000_000;
@@ -214,7 +214,9 @@ impl Tcp {
 
     fn rto(&self) -> u64 {
         let base = self.rtt.map_or(FIRST_RTO, |(rtt, variance)| {
-            (rtt + 4 * variance).max(MIN_RTO)
+            // As Linux: the margin has a least size, not the sum. On an even network the variance
+            // goes to zero, and the timer would run out just before the answer.
+            rtt + (4 * variance).max(MIN_MARGIN)
         });
         base.saturating_mul(1 << self.timeouts.min(16)).min(MAX_RTO)
     }

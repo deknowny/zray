@@ -6,6 +6,10 @@ use bytes::Bytes;
 
 use crate::Target;
 
+/// A UDP session of a protocol that carries many of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SessionId(pub u32);
+
 /// A datagram and its peer: where it goes, or where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Packet {

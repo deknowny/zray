@@ -1160,13 +1160,12 @@ dependencies = [
 name = "zray-hysteria2-tokio"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "tokio",
  "zray-browser-tls",
  "zray-hysteria2",
  "zray-machine",
  "zray-outbound",
  "zray-quic",
+ "zray-quic-tokio",
 ]
 
 [[package]]
@@ -1225,6 +1224,18 @@ dependencies = [
  "tokio",
  "zray-browser-tls",
  "zray-machine",
+]
+
+[[package]]
+name = "zray-quic-tokio"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "tokio",
+ "zray-browser-tls",
+ "zray-machine",
+ "zray-outbound",
+ "zray-quic",
 ]
 
 [[package]]

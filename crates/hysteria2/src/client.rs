@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use bytes::{Bytes, BytesMut};
+pub use zray_machine::SessionId;
 use zray_machine::{
     DialError, Env, Host, Packet, PacketDuplex, Reason, Stage, StreamEntry, StreamId, StreamState,
     Streams, Target,
@@ -38,10 +39,6 @@ impl std::fmt::Debug for Credentials {
             .finish_non_exhaustive()
     }
 }
-
-/// A UDP session of the client.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SessionId(u32);
 
 /// The machine. Call [`Client::advance`] once the QUIC handshake is over and after any change.
 #[derive(Debug)]

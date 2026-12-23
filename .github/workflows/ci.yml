@@ -1,6 +1,7 @@
 # Pull requests and main get every check. A push to run/NAME gets format, clippy and the tests on one
 # Linux: the machines are few and shared. More for one push: a line `with: arm xray fuzz` in the commit's
-# message (arm macos windows mobile xray sing-box shoes hysteria itself networks fuzz, or `all`).
+# message (arm macos windows mobile xray sing-box shoes hysteria anytls itself networks
+# fuzz, or `all`).
 name: CI
 
 on:

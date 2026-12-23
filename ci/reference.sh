@@ -16,6 +16,7 @@ case "$1" in
     need SING_BOX_BIN
     run --test transports -- --ignored --test-threads=1 every_transport
     run --test protocols -- --ignored --test-threads=1 sing_box
+    run --test anytls -- --ignored --test-threads=1 sing_box
     ;;
   shoes)
     need SHOES_BIN
@@ -28,6 +29,10 @@ case "$1" in
     run --test hysteria2 -- --ignored --test-threads=1
     run -p zray-quic --test reference -- --ignored --test-threads=1
     HYSTERIA_REF="$HYSTERIA_BIN" run -p zray-hysteria2 --test reference -- --ignored --test-threads=1 --skip tuning_sweep
+    ;;
+  anytls)
+    need ANYTLS_BIN
+    run --test anytls -- --ignored --test-threads=1 official
     ;;
   itself) run --lib -- --ignored ;;
   *) echo "no tests against this program" >&2; exit 2 ;;

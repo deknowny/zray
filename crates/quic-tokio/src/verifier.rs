@@ -16,10 +16,8 @@ use zray_browser_tls::crypto::HashAlg;
 use zray_browser_tls::verify::{AcceptAnyChain, ServerCertVerifier, ServerKey, VerifyContext};
 use zray_outbound::QuicTls;
 
-pub(crate) fn verifier(
-    tls: &QuicTls,
-    system: Arc<dyn ServerCertVerifier>,
-) -> Arc<dyn ServerCertVerifier> {
+/// The check that `tls` asks for; `system` is the ordinary one.
+pub fn verifier(tls: &QuicTls, system: Arc<dyn ServerCertVerifier>) -> Arc<dyn ServerCertVerifier> {
     match tls.pin_sha256 {
         Some(sha256) => Arc::new(Pinned { sha256 }),
         None if tls.insecure => Arc::new(AcceptAnyChain),
