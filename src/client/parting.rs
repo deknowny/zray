@@ -6,8 +6,15 @@
 //! the answer has been silent long enough. A target that is only slow must not be cut: how long
 //! is enough depends on what it has said, and the count begins when all of ours has arrived.
 //!
-//! Where the end travels both ways silence says nothing about it, and nothing is done.
+//! Where the end travels both ways a silent server may still be waiting for its target. But the
+//! path may also have died, with a change of network for one, and then the server's end never
+//! comes: such a connection is given up as well, later, and as a failure. Nobody can say that the
+//! answer was whole.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use zray_machine::{DialError, Duplex, Reason, Stage};
@@ -25,6 +32,9 @@ const AFTER_EARLIER_ANSWER: Duration = Duration::from_secs(30);
 /// Silence after our end that nobody waits out, answer or not: a forgotten connection costs a
 /// socket. It is a failure, not an end: nobody has seen the whole answer.
 const FORGOTTEN: Duration = Duration::from_secs(300);
+
+/// The same when the network has changed since the server was heard: most likely nobody is there.
+const AFTER_CHANGE: Duration = Duration::from_secs(30);
 
 /// How often to look whether everything has arrived.
 const LOOK: Duration = Duration::from_secs(1);
@@ -49,9 +59,75 @@ pub fn is_end_answered(server: &StreamServer) -> bool {
     is_carried && !is_2022
 }
 
-/// Watches one connection.
+/// What the connections of one server hear about the network.
 #[derive(Debug, Default)]
+pub struct Network {
+    changes: AtomicU64,
+    /// Those who wait for a server's end.
+    waiting: Mutex<Waiting>,
+}
+
+#[derive(Debug, Default)]
+struct Waiting {
+    next: u64,
+    wakers: BTreeMap<u64, Waker>,
+}
+
+impl Network {
+    /// Connections made before may be dead, or not.
+    pub fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        let wakers: Vec<Waker> = self.waiting().wakers.values().cloned().collect();
+        wakers.into_iter().for_each(Waker::wake);
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A place among those who wait; given back when dropped.
+#[derive(Debug)]
+struct Place {
+    network: Arc<Network>,
+    number: u64,
+}
+
+impl Place {
+    fn take(network: &Arc<Network>, waker: &Waker) -> Self {
+        let mut waiting = network.waiting();
+        let number = waiting.next;
+        waiting.next += 1;
+        waiting.wakers.insert(number, waker.clone());
+        drop(waiting);
+        Self {
+            network: network.clone(),
+            number,
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.network.waiting().wakers.remove(&self.number);
+    }
+}
+
+/// Watches one connection.
+#[derive(Debug)]
 pub struct Parting {
+    /// See [`is_end_answered`].
+    is_end_answered: bool,
+    network: Arc<Network>,
+    /// The changes of the network when the server was heard last.
+    heard_after: u64,
+    /// Since when we wait on a network that is not the one the server was heard on.
+    changed_since: Option<Instant>,
+    place: Option<Place>,
     /// After such a silence the answer counts as whole; `None`: nothing came.
     patience: Option<Duration>,
     /// Since when the server is silent and the application waits.
@@ -63,18 +139,36 @@ pub struct Parting {
 }
 
 impl Parting {
+    pub fn new(is_end_answered: bool, network: Arc<Network>) -> Self {
+        Self {
+            is_end_answered,
+            heard_after: network.changes(),
+            network,
+            changed_since: None,
+            place: None,
+            patience: None,
+            silent_since: None,
+            arrived_since: None,
+            looks_at: None,
+            is_over: false,
+        }
+    }
+
     /// Called after the layers. `is_answer`: they have just given the application something;
     /// `has_arrived`: nothing of ours is still on its way, as far as anybody knows. Ends `app`
-    /// when it is time.
+    /// when it is time. `waker` is woken when the network changes.
     pub fn advance(
         &mut self,
+        waker: &Waker,
         now: Instant,
         app: &mut Duplex,
         is_answer: bool,
         has_arrived: bool,
     ) -> Result<(), DialError> {
         if is_answer {
-            self.patience = Some(if app.up.is_ended() {
+            self.heard_after = self.network.changes();
+            self.changed_since = None;
+            self.patience = Some(if app.up.is_ended() && !self.is_end_answered {
                 AFTER_ANSWER
             } else {
                 AFTER_EARLIER_ANSWER
@@ -88,15 +182,22 @@ impl Parting {
         }
         self.looks_at = None;
         if !is_waiting {
+            self.place = None;
             return Ok(());
         }
-        let forgotten_at = *self.silent_since.get_or_insert(now) + FORGOTTEN;
+        // The place first: a change right after the look at the count must wake us.
+        self.place
+            .get_or_insert_with(|| Place::take(&self.network, waker));
+        let mut forgotten_at = *self.silent_since.get_or_insert(now) + FORGOTTEN;
+        // What is still on its way is not judged by the server's silence.
+        if self.network.changes() != self.heard_after && has_arrived {
+            let since = *self.changed_since.get_or_insert(now);
+            forgotten_at = forgotten_at.min(since + AFTER_CHANGE);
+        } else {
+            self.changed_since = None;
+        }
         if now >= forgotten_at {
-            return Err(DialError::new(
-                Stage::Proxy,
-                Reason::Timeout,
-                "the server went silent after our end and did not end the connection",
-            ));
+            return Err(given_up());
         }
         let mut looks_at = forgotten_at;
         if let Some(patience) = self.patience {
@@ -107,6 +208,9 @@ impl Parting {
                 now + LOOK
             };
             if now >= looks_at {
+                if self.is_end_answered {
+                    return Err(given_up());
+                }
                 self.is_over = true;
                 app.down.finish();
                 return Ok(());
@@ -126,22 +230,38 @@ impl Parting {
     }
 }
 
+fn given_up() -> DialError {
+    DialError::new(
+        Stage::Proxy,
+        Reason::Timeout,
+        "the server went silent after our end and did not end the connection",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     struct Bed {
         start: Instant,
+        network: Arc<Network>,
         parting: Parting,
         app: Duplex,
         has_arrived: bool,
     }
 
     impl Bed {
+        /// Where the end does not travel.
         fn new() -> Self {
+            Self::with(false)
+        }
+
+        fn with(is_end_answered: bool) -> Self {
+            let network = Arc::<Network>::default();
             Self {
                 start: Instant::now(),
-                parting: Parting::default(),
+                parting: Parting::new(is_end_answered, network.clone()),
+                network,
                 app: Duplex::default(),
                 has_arrived: true,
             }
@@ -162,7 +282,13 @@ mod tests {
         fn step(&mut self, seconds: u64, is_answer: bool) -> Result<(bool, Option<u64>), Reason> {
             let now = self.start + Duration::from_secs(seconds);
             self.parting
-                .advance(now, &mut self.app, is_answer, self.has_arrived)
+                .advance(
+                    Waker::noop(),
+                    now,
+                    &mut self.app,
+                    is_answer,
+                    self.has_arrived,
+                )
                 .map_err(|error| error.reason)?;
             let wake = self.parting.wake_at().map(|at| (at - self.start).as_secs());
             assert_eq!(self.app.down.is_finished(), self.parting.is_over());
@@ -244,8 +370,97 @@ mod tests {
         assert_eq!(bed.at(0), Ok((false, Some(300))));
         bed.app.down.finish();
         let end = bed.start + Duration::from_secs(1_000);
-        bed.parting.advance(end, &mut bed.app, false, true).unwrap();
+        let waker = Waker::noop();
+        bed.parting
+            .advance(waker, end, &mut bed.app, false, true)
+            .unwrap();
         assert_eq!(bed.parting.wake_at(), None);
+    }
+
+    /// Where the end travels, pauses in the answer are nobody's end, and a silence is no whole
+    /// answer.
+    #[test]
+    fn a_server_that_could_have_ended_is_given_up_later() {
+        let mut bed = Bed::with(true);
+        bed.app.up.finish();
+        assert_eq!(bed.at(0), Ok((false, Some(300))));
+        for second in [10, 39, 68] {
+            bed.answer_at(second);
+            assert_eq!(bed.at(second), Ok((false, Some(second + 30))));
+        }
+        assert_eq!(bed.at(97), Ok((false, Some(98))));
+        assert_eq!(bed.at(98), Err(Reason::Timeout));
+        assert!(!bed.app.down.is_ended());
+    }
+
+    #[test]
+    fn a_change_of_network_shortens_the_wait() {
+        for is_end_answered in [false, true] {
+            // While we wait, and before the application left.
+            let mut bed = Bed::with(is_end_answered);
+            bed.app.up.finish();
+            assert_eq!(bed.at(0), Ok((false, Some(300))));
+            bed.network.changed();
+            assert_eq!(bed.at(100), Ok((false, Some(130))));
+            bed.network.changed();
+            assert_eq!(bed.at(110), Ok((false, Some(130))));
+            assert_eq!(bed.at(130), Err(Reason::Timeout));
+
+            let mut bed = Bed::with(is_end_answered);
+            bed.network.changed();
+            assert_eq!(bed.at(50), Ok((false, None)));
+            bed.app.up.finish();
+            assert_eq!(bed.at(60), Ok((false, Some(90))));
+            // Heard after all: the old way works.
+            bed.answer_at(80);
+            let patience = if is_end_answered { 30 } else { 7 };
+            assert_eq!(bed.at(80), Ok((false, Some(80 + patience))));
+        }
+    }
+
+    #[test]
+    fn a_change_of_network_does_not_hurry_an_upload() {
+        let mut bed = Bed::with(true);
+        bed.app.up.finish();
+        bed.has_arrived = false;
+        bed.network.changed();
+        assert_eq!(bed.at(0), Ok((false, Some(300))));
+        assert_eq!(bed.at(100), Ok((false, Some(300))));
+        bed.has_arrived = true;
+        assert_eq!(bed.at(110), Ok((false, Some(140))));
+    }
+
+    #[test]
+    fn those_who_wait_hear_of_a_change_and_leave_nothing() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Wake;
+
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let network = Arc::<Network>::default();
+        let count = Arc::<Count>::default();
+        let waker = Waker::from(count.clone());
+        let mut parting = Parting::new(true, network.clone());
+        let mut app = Duplex::default();
+        let now = Instant::now();
+        parting.advance(&waker, now, &mut app, false, true).unwrap();
+        network.changed();
+        assert_eq!(count.0.load(Ordering::Relaxed), 0, "nothing to wait for");
+        app.up.finish();
+        for _ in 0..3 {
+            parting.advance(&waker, now, &mut app, false, true).unwrap();
+        }
+        network.changed();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert_eq!(network.waiting().wakers.len(), 1);
+        drop(parting);
+        assert!(network.waiting().wakers.is_empty());
     }
 
     #[test]

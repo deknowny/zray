@@ -1,7 +1,9 @@
 //! The HTTP/2 transports without sockets: over bad networks that repeat from a seed, and
 //! against a server that sends nonsense.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
@@ -57,11 +59,20 @@ struct Echo {
     uploads: BTreeMap<u32, u32>,
     /// Streams of downloads by session.
     sessions: BTreeMap<String, u32>,
+    /// The numbers `packet-up` gives its requests, by stream.
+    numbers: BTreeMap<u32, u32>,
+    posts: Posts,
     out: BytesMut,
     /// Says nothing to the first upload until this much of it came.
     holds: usize,
     held: Vec<(u32, Vec<u8>)>,
 }
+
+/// Bodies of `packet-up` by their numbers, for one session over any connections.
+type Posts = Rc<RefCell<BTreeMap<u32, Vec<u8>>>>;
+
+/// Instead of the number of a download: the data is taken and goes nowhere.
+const ELSEWHERE: u32 = 0;
 
 impl Echo {
     fn new() -> Self {
@@ -73,6 +84,8 @@ impl Echo {
             encoder: Encoder::new(),
             uploads: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            numbers: BTreeMap::new(),
+            posts: Posts::default(),
             out: BytesMut::new(),
         }
     }
@@ -88,7 +101,13 @@ impl Echo {
     /// Sends upload data back and lets more come.
     fn echo(&mut self, id: u32, payload: &[u8]) {
         let to = self.uploads[&id];
-        frame(&mut self.out, 0, 0, to, payload);
+        if let Some(number) = self.numbers.get(&id) {
+            let mut posts = self.posts.borrow_mut();
+            posts.entry(*number).or_default().extend(payload);
+        }
+        if to != ELSEWHERE {
+            frame(&mut self.out, 0, 0, to, payload);
+        }
         let more = (payload.len() as u32).to_be_bytes();
         frame(&mut self.out, 8, 0, 0, &more);
         frame(&mut self.out, 8, 0, id, &more);
@@ -110,7 +129,13 @@ impl Echo {
             self.sessions.insert(session, id);
             self.answer(id, false);
         } else {
-            self.uploads.insert(id, self.sessions[&session]);
+            // The download may be on another connection, which this server does not see.
+            let to = self.sessions.get(&session).copied();
+            self.uploads.insert(id, to.unwrap_or(ELSEWHERE));
+            let number = path.split(['/', '?']).nth(3);
+            if let Some(number) = number.and_then(|number| number.parse().ok()) {
+                self.numbers.insert(id, number);
+            }
         }
     }
 }
@@ -178,6 +203,8 @@ struct Task {
     stream: Option<StreamId>,
     sent: usize,
     received: usize,
+    /// All of it comes back, in order.
+    is_echoed: bool,
     done: Option<Duration>,
 }
 
@@ -213,6 +240,7 @@ impl Phone {
                     stream: None,
                     sent: 0,
                     received: 0,
+                    is_echoed: true,
                     done: None,
                 })
                 .collect(),
@@ -250,7 +278,9 @@ impl Phone {
             }
             while let Some(part) = entry.pipes.down.pop() {
                 for got in part {
-                    assert_eq!(got, byte(task.received), "task {number}");
+                    if task.is_echoed {
+                        assert_eq!(got, byte(task.received), "task {number}");
+                    }
                     task.received += 1;
                 }
             }
@@ -526,6 +556,31 @@ fn an_upload_outlives_its_connections_share() {
     world.run(Duration::from_secs(60));
     assert!(world.client.tasks[0].done.is_some());
     assert_eq!(world.usage().connections, 1);
+}
+
+/// An upload that wears out connection after connection still gets the answers to its last requests
+/// on each, and the server gets it whole. A stream that failed is a panic in `Phone::work`.
+#[test]
+fn an_upload_moves_on_without_losing_answers() {
+    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, &[(0, 100_000)]));
+    let server = world.add_server(Path::default());
+    let posts = Posts::default();
+    let taken = posts.clone();
+    world.listen(server, move || {
+        let mut echo = Echo::new();
+        echo.posts = taken.clone();
+        Box::new(echo)
+    });
+    // Only what comes over the download's connection comes back: the server's side is compared.
+    world.client.tasks[0].is_echoed = false;
+    world.run(Duration::from_secs(60));
+    let arrived: Vec<u8> = posts.borrow().values().flatten().copied().collect();
+    let sent: Vec<u8> = (0..100_000_usize).map(|place| (place * 7) as u8).collect();
+    assert!(arrived == sent, "{} bytes arrived", arrived.len());
+    // The third one opens when the second has carried its share.
+    assert!(world.usage().connections > 2);
 }
 
 /// One stream of a multiplexer on one connection, as a [`Layer`].

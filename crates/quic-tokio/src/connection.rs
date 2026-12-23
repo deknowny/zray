@@ -485,7 +485,8 @@ impl Connection {
         };
         let was_full = entry.pipes.down.room() == 0;
         if let Some(data) = entry.pipes.down.pop_up_to(limit) {
-            if was_full {
+            // An ending counts the quiet from the last read, so the task has to see it now.
+            if was_full || state.endings.contains_key(&id) {
                 self.shared.work.notify_one();
             }
             return Poll::Ready(Ok(data));
