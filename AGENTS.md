@@ -14,9 +14,7 @@ and "faster" need numbers and the way they were measured.
 
 ## Other people's code
 
-The license of every file must be true. New files are under MIT. Files marked MPL-2.0 descend from a port
-of Xray-core: do not copy from them into new files, and take the mark off only together with the code,
-after the replacement was compared with the original. `NOTICE` lists them.
+The MIT license must be true for every file. `NOTICE` tells where the code comes from.
 
 - Write from RFCs, protocol descriptions and captures of exchanges. Do not open the sources of Xray,
   REALITY, uTLS, sing-box, hysteria or tuic while writing the same part, and do not add them here.

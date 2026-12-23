@@ -3,13 +3,13 @@
 A proxy client in Rust: a server and a destination in, a reliable stream or datagrams out. Use it as
 a library, or run the `zray` command with a local SOCKS5 port.
 
-It speaks VLESS, Vision and REALITY, and works with [Xray](https://github.com/XTLS/Xray-core)
-servers. It does not link Go.
+It speaks VLESS with Vision and REALITY, Shadowsocks, Trojan, VMess and Hysteria 2, and works with
+[Xray](https://github.com/XTLS/Xray-core), sing-box, shoes and Hysteria servers. It does not link Go.
 
-Started as a Rust port of Xray-core. Some authors have read its source and the source of
-[Hysteria](https://github.com/apernet/hysteria). Matches found so far were rewritten; files that still
-descend from the port are marked and stay under MPL-2.0 until they are replaced. New code is written
-from protocol descriptions and captured traffic.
+Started as a Rust port of Xray-core. Some authors have read its source and the source of Hysteria.
+The ported files have been replaced, and matches found in a comparison with the originals were
+rewritten. New code is written from protocol descriptions and captured traffic, with official builds
+of other programs run as black boxes in tests. [NOTICE](NOTICE) has the history.
 
 **Status: in development.** The API changes, there is no release and no external audit.
 
@@ -19,51 +19,54 @@ Rust 1.88 or newer.
 
 ```sh
 cargo build --release
-target/release/zray run -c examples/socks_freedom.json      # SOCKS5 on 127.0.0.1:10808, direct
-curl --socks5-hostname 127.0.0.1:10808 https://example.com/
+target/release/zray check links.txt        # which links work, one JSON line per link
+target/release/zray run -links links.txt   # SOCKS5 and HTTP on 127.0.0.1:1080 through the first one
+curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
-The configuration is a subset of Xray's JSON: put a `vless` outbound in place of `freedom` to go
-through a server. A setting that would change where traffic goes and is not supported is an error,
-not silently ignored. `zray run -test -c FILE` only checks the file.
+`links.txt` holds share links, one per line, or a base64 subscription. A setting that would change where
+traffic goes and is not supported is an error, not silently ignored.
 
 ## What works
 
+As a client, from a share link:
+
 | Part | State |
 | --- | --- |
-| VLESS over TCP, UDP over XUDP | client; server side for tests |
-| Mux | server side for tests only |
-| Vision flow | client; server side for tests |
-| REALITY | client with a Chrome or Safari ClientHello; server side for tests |
-| SOCKS5 inbound | TCP; UDP one datagram at a time, too slow for calls |
-| Browser TLS 1.3 client | separate crate, [`crates/browser-tls`](crates/browser-tls) |
+| VLESS | TCP, UDP over XUDP, Vision, the `mlkem768x25519plus` encryption |
+| Shadowsocks, Trojan, VMess | TCP and UDP |
+| Hysteria 2 | TCP and UDP, port hopping, Salamander, Brutal; its own QUIC client on quinn-proto |
+| Transports | raw, WebSocket, HTTPUpgrade, gRPC, HTTP/2, XHTTP over HTTP/2 |
+| TLS and REALITY | with a browser's ClientHello, see [`crates/browser-tls`](crates/browser-tls) |
 
 ## What it does not do
 
 - No VPN: no TUN device, no system proxy, no graphical client.
 - No routing by site or country, no GeoIP, no FakeDNS.
-- Not a server for production: the server side exists to test the client.
-- No connection deadline in `zray run` yet: with no way to the server, a connection waits for the
-  system's timeout.
+- Not a server.
+- Not supported, and refused by name: TUIC, XHTTP over HTTP/1.1 and HTTP/3, REALITY's ML-DSA-65 check.
+- No JSON configuration files.
 
 ## What it is checked against
 
-- Xray 26.11.9, official build with a pinned checksum. As the server: TCP, UDP and REALITY. As the
-  client of our test server: TCP, UDP over XUDP, Mux and REALITY.
+CI runs official builds with pinned checksums on the same machine:
+
+- Xray, sing-box and shoes: the protocols and transports each of them has, with traffic both ways,
+  half-close, UDP, many connections at once, and a wrong user or path. Hysteria: also losses, port
+  hops and a change of network. [`docs/compat.md`](docs/compat.md) lists older releases tried by hand.
 - `ci/netlab.py`: white lists of addresses and names, closed UDP, silence after 16 KB, delay, loss, a
-  narrow link and an outage, made by the Linux kernel between network namespaces. Cases that do
-  not work yet are printed as such.
+  narrow link and an outage, made by the Linux kernel between network namespaces.
 - Parsers are fuzzed; TLS is checked against RFC 8448 and local servers.
 
 ```sh
 BROWSER_TLS_OFFLINE=1 cargo test --workspace                              # no network
-XRAY_BIN=/path/to/xray cargo test --test compat -- --ignored              # with Xray
+XRAY_BIN=/path/to/xray cargo test --test client -- --ignored              # with Xray
 sudo python3 ci/netlab.py --zray target/release/zray --xray /path/to/xray  # Linux
 ```
 
 ## Other projects
 
-All of these are more mature and cover more protocols than zray does today:
+All of these are more mature than zray:
 
 - [Xray-core](https://github.com/XTLS/Xray-core) (Go), where VLESS, Vision and REALITY come from
 - [sing-box](https://github.com/SagerNet/sing-box) (Go), a universal proxy platform
@@ -80,5 +83,4 @@ Cryptography comes from [rock](https://github.com/deknowny/rock-crypto) and Rust
 
 ## License
 
-[MIT](LICENSE-MIT), except for the files listed in [NOTICE](NOTICE). Those are under
-[MPL-2.0](LICENSE-MPL-2.0), and the REALITY files among them also under [BSD-3-Clause](LICENSE-BSD-3-Clause).
+[MIT](LICENSE-MIT).

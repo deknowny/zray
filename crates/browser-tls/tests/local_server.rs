@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! The client against a local rustls server (an independent TLS 1.3 implementation; test-only
 //! dependency): every suite, X25519 and HelloRetryRequest to P-256/P-384, ECDSA P-256/P-384
 //! and Ed25519 CertificateVerify, ALPN, session resumption from tickets, KeyUpdate, data both
@@ -33,7 +25,7 @@ fn pki(algorithm: &'static rcgen::SignatureAlgorithm) -> Pki {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "od416 test CA");
+        .push(rcgen::DnType::CommonName, "test CA");
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
@@ -60,8 +52,7 @@ async fn server(
     key_update: bool,
 ) -> Server {
     let pki = pki(algorithm);
-    // The groups and suites are chosen below; the test needs no post-quantum default.
-    #[allow(deprecated)]
+    #[allow(deprecated)] // the server's groups are chosen by each test
     let mut provider: CryptoProvider = ring::default_provider();
     if let Some(groups) = groups {
         provider.kx_groups = groups;

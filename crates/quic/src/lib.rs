@@ -1,0 +1,28 @@
+//! A QUIC client as a pure state machine: datagrams, time and randomness go in; datagrams, a
+//! wake-up time, streams and events come out. No sockets, clocks, threads or tokio.
+//! The feature `tokio` adds [`Sockets`], the thin layer below it.
+//!
+//! Loss recovery, flow control and streams are quinn-proto's. Ours are TLS 1.3 inside QUIC on
+//! rock ([`Hello`] decides how it looks), masking of whole packets ([`PacketMask`]), moving to
+//! another port or network, a fixed sending pace, and errors that name the stage and the reason.
+
+#![forbid(unsafe_code)]
+
+mod keys;
+mod machine;
+mod pace;
+#[cfg(feature = "tokio")]
+mod sockets;
+mod tls;
+
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
+
+pub use keys::initial;
+pub use machine::{Config, Event, PacketMask, Path, Quic, Read, Transmit, Write};
+pub use quinn_proto::{Dir, StreamId, TransportConfig, VarInt, congestion};
+#[cfg(feature = "tokio")]
+pub use sockets::{Bind, Sockets};
+pub use tls::Hello;

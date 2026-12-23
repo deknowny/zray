@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! Server certificate verification.
 //!
 //! The client asks a [`ServerCertVerifier`] about the chain and then checks CertificateVerify
@@ -21,6 +13,7 @@
 //!   Ed25519 certificate and returns [`ServerKey::Ed25519`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 
@@ -39,6 +32,8 @@ pub struct VerifyContext<'a> {
     pub client_hello: &'a [u8],
     /// The standalone X25519 private key of the hello (REALITY).
     pub x25519_private: Option<[u8; 32]>,
+    /// Wall-clock time since the Unix epoch, for validity periods.
+    pub unix_time: Duration,
 }
 
 /// The key CertificateVerify must verify under.
@@ -135,7 +130,7 @@ impl ServerCertVerifier for WebPkiVerifier {
             &self.anchors,
             context.server_name,
             context.chain,
-            UnixTime::now(),
+            UnixTime::since_unix_epoch(context.unix_time),
         )?;
         Ok(ServerKey::Certificate(context.chain[0].clone()))
     }

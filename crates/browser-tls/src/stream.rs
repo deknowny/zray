@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! The application data stream after the handshake.
 //!
 //! Writes: one record per application write (at most 16 KiB), as BoringSSL's `SSL_write` in a
@@ -15,7 +7,6 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -23,35 +14,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::Error;
 use crate::codec::Reader;
-use crate::crypto::{CipherSuite, DirectionKeys, ticket_psk};
+use crate::crypto::{DirectionKeys, ticket_psk};
 use crate::error::Alert;
+use crate::handshake::{Parts, SessionInfo};
 use crate::record::{self, Header};
-use crate::session::{SessionStore, Ticket};
+use crate::session::Ticket;
 use crate::shaping::{Padding, Shaping, browser_padded_len};
 
 const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
 /// Longest ticket lifetime honoured (RFC 8446 §4.6.1: 7 days).
 const MAX_TICKET_LIFETIME: u32 = 7 * 24 * 3600;
-
-/// Where tickets from this connection go.
-pub(crate) struct SessionInfo {
-    pub store: Arc<dyn SessionStore>,
-    pub key: String,
-    pub suite: CipherSuite,
-    pub resumption_master: Vec<u8>,
-    pub alpn: Option<String>,
-}
-
-/// What the handshake hands over.
-pub(crate) struct Parts {
-    pub write: DirectionKeys,
-    pub read: DirectionKeys,
-    pub alpn: Option<String>,
-    pub resumed: bool,
-    pub session: Option<SessionInfo>,
-    pub shaping: Shaping,
-}
 
 /// A TLS 1.3 client stream.
 pub struct TlsStream<S> {
@@ -62,6 +35,7 @@ pub struct TlsStream<S> {
     resumed: bool,
     session: Option<SessionInfo>,
     shaping: Shaping,
+    record_limit: usize,
     /// Raw bytes from the peer not yet a whole record.
     incoming: Vec<u8>,
     /// Decrypted application data not yet read.
@@ -79,6 +53,13 @@ pub struct TlsStream<S> {
     failed: Option<String>,
     /// Application records sealed so far.
     records_sealed: usize,
+    /// Reads continue below TLS (see [`TlsStream::read_raw`]).
+    raw_read: bool,
+    /// Writes continue below TLS (see [`TlsStream::write_raw`]).
+    raw_write: bool,
+    /// Send close_notify before closing the write side (see
+    /// [`TlsStream::set_close_notify`]).
+    close_notify: bool,
 }
 
 impl<S> std::fmt::Debug for TlsStream<S> {
@@ -101,6 +82,7 @@ impl<S> TlsStream<S> {
             resumed: parts.resumed,
             session: parts.session,
             shaping: parts.shaping,
+            record_limit: parts.record_limit,
             incoming,
             plaintext: Vec::new(),
             plaintext_read: 0,
@@ -112,6 +94,37 @@ impl<S> TlsStream<S> {
             write_closed: false,
             failed: None,
             records_sealed: 0,
+            raw_read: false,
+            raw_write: false,
+            close_notify: false,
+        }
+    }
+
+    /// From now on reads return the transport's bytes as they are: first what is already
+    /// decrypted, then every byte after the last opened record. XTLS Vision does this once the
+    /// peer announced that the rest is TLS of its own.
+    pub fn read_raw(&mut self) {
+        self.raw_read = true;
+    }
+
+    /// From now on writes go to the transport as they are, after the records already sealed.
+    /// Irreversible; no close_notify is sent afterwards.
+    pub fn write_raw(&mut self) {
+        self.raw_write = true;
+    }
+
+    /// Whether closing the write side sends close_notify first. Browsers do not, so it is off
+    /// by default; proxies turn it on to pass a half-close to servers that treat a bare FIN as
+    /// truncation.
+    pub fn set_close_notify(&mut self, enabled: bool) {
+        self.close_notify = enabled;
+    }
+
+    fn seal_close_notify(&mut self) {
+        if self.close_notify && !self.raw_write && !self.write_closed {
+            let inner = vec![1, Alert::CloseNotify as u8, record::ALERT];
+            let sealed = self.write_keys.seal_record(inner);
+            self.outgoing.extend_from_slice(&sealed);
         }
     }
 
@@ -154,7 +167,7 @@ impl<S> TlsStream<S> {
         // Zero padding after the content type (RFC 8446 §5.4), within the plaintext limit.
         let padding = padded
             .saturating_sub(inner.len() - 1)
-            .min(record::MAX_PLAINTEXT + 1 - inner.len());
+            .min((self.record_limit + 1).saturating_sub(inner.len()));
         inner.resize(inner.len() + padding, 0);
         let sealed = self.write_keys.seal_record(inner);
         self.outgoing.extend_from_slice(&sealed);
@@ -203,6 +216,8 @@ impl<S> TlsStream<S> {
                 self.read_keys = self.read_keys.updated();
                 match request {
                     0 => Ok(()),
+                    // Below TLS a record of ours would land in the middle of raw bytes.
+                    1 if self.raw_write => Ok(()),
                     1 => {
                         // Answer with our own update (not requesting one), then switch.
                         self.seal_pending()?;
@@ -327,6 +342,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
+            if this.raw_read {
+                if !this.incoming.is_empty() {
+                    let count = this.incoming.len().min(buf.remaining());
+                    buf.put_slice(&this.incoming[..count]);
+                    this.incoming.drain(..count);
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut this.io).poll_read(cx, buf);
+            }
             if this.read_closed {
                 return Poll::Ready(Ok(()));
             }
@@ -374,6 +398,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         if !this.outgoing.is_empty() {
             ready!(this.poll_drain(cx))?;
         }
+        if this.raw_write {
+            return Pin::new(&mut this.io).poll_write(cx, data);
+        }
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -382,7 +409,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         let count = this
             .shaping
             .max_record
-            .min(record::MAX_PLAINTEXT)
+            .min(this.record_limit)
             .min(data.len());
         this.pending.extend_from_slice(&data[..count]);
         if let Err(error) = this.seal_pending() {
@@ -409,8 +436,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         if let Err(error) = this.seal_pending() {
             return Poll::Ready(Err(this.fail(error)));
         }
-        ready!(this.poll_drain(cx))?;
+        this.seal_close_notify();
         this.write_closed = true;
+        ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }

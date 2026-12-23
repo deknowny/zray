@@ -1,0 +1,21 @@
+[package]
+name = "zray-outbound"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "The contract between Z-Ray's core and its outbound protocols: targets, the outbound trait, typed dial errors, sockets"
+
+# A separate crate: the QUIC protocols need these types and cannot depend on `zray`.
+
+[dependencies]
+# Datagram payloads handed over without copying.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# Targets, errors and settings, shared with the sans-IO machines.
+zray-machine = { path = "../machine" }
+# AsyncRead/AsyncWrite, TCP sockets, name resolution, deadlines.
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "net", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "net", "rt", "time", "macros"] }

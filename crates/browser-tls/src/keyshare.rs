@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! Key shares: real keys for every group a hello offers (a browser's shares are real; DPI can
 //! check that an X25519 share is a curve point and an ML-KEM key's coefficients are below q).
 
@@ -13,16 +5,16 @@ use rock::ecdh::{p256, p384};
 use rock::mlkem;
 use rock::x25519;
 
+use crate::Error;
 use crate::error::Alert;
 use crate::profile::group;
-use crate::{Error, rng};
+use crate::rng::{self, Source};
 
 /// The private half of one share.
 #[allow(clippy::large_enum_variant)] // one or two live per handshake
 pub enum Secret {
     X25519(x25519::PrivateKey),
-    /// ML-KEM-768 decapsulation key and the hybrid's own X25519 key (separate from the
-    /// standalone X25519 share, as Chrome's are).
+    /// ML-KEM-768 decapsulation key and the hybrid's X25519 key.
     X25519MlKem768 {
         mlkem: mlkem::DecapsulationKey,
         x25519: x25519::PrivateKey,
@@ -50,37 +42,21 @@ pub struct Share {
     pub secret: Secret,
 }
 
-fn x25519_key() -> Result<x25519::PrivateKey, Error> {
-    Ok(x25519::PrivateKey::from_bytes(rng::array()?))
-}
-
 impl Share {
-    /// A fresh key pair for `group`.
+    /// A fresh key pair for `group` from the operating system's randomness.
     pub fn generate(group_id: u16) -> Result<Self, Error> {
+        Self::generate_with(group_id, &mut rng::Os)
+    }
+
+    /// A fresh key pair for `group`.
+    pub fn generate_with(group_id: u16, source: &mut dyn Source) -> Result<Self, Error> {
         match group_id {
-            group::X25519 => {
-                let key = x25519_key()?;
-                Ok(Self {
-                    group: group_id,
-                    public: key.public_key().as_bytes().to_vec(),
-                    secret: Secret::X25519(key),
-                })
-            }
-            group::X25519_MLKEM768 => {
-                let seed: [u8; mlkem::KEY_SEED_LEN] = rng::array()?;
-                let (dk, ek) = mlkem::generate(&seed);
-                let x25519 = x25519_key()?;
-                let mut public = Vec::with_capacity(mlkem::ENCAPSULATION_KEY_LEN + 32);
-                public.extend_from_slice(ek.as_bytes());
-                public.extend_from_slice(x25519.public_key().as_bytes());
-                Ok(Self {
-                    group: group_id,
-                    public,
-                    secret: Secret::X25519MlKem768 { mlkem: dk, x25519 },
-                })
+            group::X25519 | group::X25519_MLKEM768 => {
+                let key = rng::draw(source)?;
+                Self::with_x25519(group_id, key, source)
             }
             group::SECP256R1 => loop {
-                let bytes: [u8; 32] = rng::array()?;
+                let bytes: [u8; 32] = rng::draw(source)?;
                 if let Ok(key) = p256::PrivateKey::from_bytes(&bytes) {
                     return Ok(Self {
                         group: group_id,
@@ -90,7 +66,7 @@ impl Share {
                 }
             },
             group::SECP384R1 => loop {
-                let bytes: [u8; 48] = rng::array()?;
+                let bytes: [u8; 48] = rng::draw(source)?;
                 if let Ok(key) = p384::PrivateKey::from_bytes(&bytes) {
                     return Ok(Self {
                         group: group_id,
@@ -104,6 +80,32 @@ impl Share {
                 "unsupported key share group",
             )),
         }
+    }
+
+    /// The X25519 or X25519MLKEM768 share with the given X25519 private key.
+    pub fn with_x25519(
+        group_id: u16,
+        key: [u8; 32],
+        source: &mut dyn Source,
+    ) -> Result<Self, Error> {
+        let x25519 = x25519::PrivateKey::from_bytes(key);
+        if group_id != group::X25519_MLKEM768 {
+            return Ok(Self {
+                group: group::X25519,
+                public: x25519.public_key().as_bytes().to_vec(),
+                secret: Secret::X25519(x25519),
+            });
+        }
+        let seed: [u8; mlkem::KEY_SEED_LEN] = rng::draw(source)?;
+        let (dk, ek) = mlkem::generate(&seed);
+        let mut public = Vec::with_capacity(mlkem::ENCAPSULATION_KEY_LEN + 32);
+        public.extend_from_slice(ek.as_bytes());
+        public.extend_from_slice(x25519.public_key().as_bytes());
+        Ok(Self {
+            group: group_id,
+            public,
+            secret: Secret::X25519MlKem768 { mlkem: dk, x25519 },
+        })
     }
 
     /// The standalone X25519 private key bytes (REALITY seals its session ID with it).

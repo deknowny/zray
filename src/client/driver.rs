@@ -1,0 +1,1125 @@
+//! The tokio driver: moves bytes between sockets and machines, passes time and randomness in.
+//!
+//! No tasks for a connection of its own ([`LayerStream`]): it runs inside the caller's reads
+//! and writes. A multiplexer is shared by many callers, so it has one task ([`Shared`]).
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io;
+use std::mem::{Discriminant, discriminant};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UdpSocket;
+use tokio::time::Sleep;
+use zray_machine::{
+    DatagramCodec, DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Opening,
+    Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamId, StreamState,
+    Streams, Target,
+};
+use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
+
+use super::security::{Alpn, Connector, SecureStream};
+
+/// The operating system's randomness.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemRandom;
+
+impl Random for SystemRandom {
+    fn fill(&mut self, out: &mut [u8]) {
+        // Without randomness no key is safe; the systems we run on cannot fail here once booted.
+        zray_browser_tls::rng::fill(out).expect("the operating system's random source works");
+    }
+}
+
+/// This moment.
+fn env_now(random: &mut SystemRandom) -> Env<'_> {
+    Env {
+        now: Instant::now(),
+        unix_time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+        random,
+    }
+}
+
+/// What a machine's wire can be put on.
+pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Writes go around this stream's own framing from now on; see
+    /// [`Pipe::go_direct`](zray_machine::Pipe::go_direct).
+    fn write_raw(&mut self) {}
+    /// Reads do.
+    fn read_raw(&mut self) {}
+}
+
+impl Below for SecureStream {
+    fn write_raw(&mut self) {
+        Self::write_raw(self);
+    }
+
+    fn read_raw(&mut self) {
+        Self::read_raw(self);
+    }
+}
+
+impl Below for tokio::io::DuplexStream {}
+
+impl<S: Below> Below for LayerStream<S> {}
+
+/// What one read asks the socket for.
+const READ_SIZE: usize = 16 * 1024;
+
+/// A socket and the bytes in between.
+#[derive(Debug)]
+struct Wire<S> {
+    io: S,
+    pipes: Duplex,
+    writing: BytesMut,
+    needs_flush: bool,
+    is_shut: bool,
+    read_buffer: BytesMut,
+    stage: Stage,
+}
+
+impl<S: Below> Wire<S> {
+    fn new(io: S) -> Self {
+        Self {
+            io,
+            pipes: Duplex::default(),
+            writing: BytesMut::new(),
+            needs_flush: false,
+            is_shut: false,
+            read_buffer: BytesMut::new(),
+            stage: Stage::Proxy,
+        }
+    }
+
+    /// Moves what can be moved both ways.
+    fn pump(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+        let stage = self.stage;
+        self.write(cx)
+            .and_then(|()| self.read(cx))
+            .map_err(|error| DialError::from_io(stage, &error))
+    }
+
+    fn write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        loop {
+            if self.writing.is_empty() {
+                if self.pipes.up.is_direct() {
+                    self.io.write_raw();
+                }
+                let Some(chunk) = self.pipes.up.pop() else {
+                    break;
+                };
+                self.writing = chunk;
+            }
+            match Pin::new(&mut self.io).poll_write(cx, &self.writing) {
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(count)) => {
+                    let _ = self.writing.split_to(count);
+                    self.needs_flush = true;
+                }
+                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Pending => return Ok(()),
+            }
+        }
+        if self.needs_flush && Pin::new(&mut self.io).poll_flush(cx)?.is_ready() {
+            self.needs_flush = false;
+        }
+        if self.pipes.up.is_finished() && !self.is_shut && !self.needs_flush {
+            self.is_shut = Pin::new(&mut self.io).poll_shutdown(cx)?.is_ready();
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        while self.pipes.down.room() > 0 {
+            if self.pipes.down.is_direct() {
+                self.io.read_raw();
+            }
+            if self.read_buffer.len() < READ_SIZE {
+                self.read_buffer.resize(READ_SIZE, 0);
+            }
+            let mut chunk = ReadBuf::new(&mut self.read_buffer);
+            match Pin::new(&mut self.io).poll_read(cx, &mut chunk) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(result) => result?,
+            }
+            let count = chunk.filled().len();
+            if count == 0 {
+                self.pipes.down.finish();
+                self.read_buffer = BytesMut::new();
+                return Ok(());
+            }
+            // A full read is handed over as it is, a small one copied: a pipe full of tiny
+            // chunks must not pin 16 KiB each.
+            if count * 4 >= READ_SIZE {
+                let mut full = std::mem::take(&mut self.read_buffer);
+                full.truncate(count);
+                self.pipes.down.push(full);
+            } else {
+                self.pipes.down.push_slice(&self.read_buffer[..count]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything accepted so far is with the socket.
+    fn is_flushed(&self) -> bool {
+        self.writing.is_empty() && self.pipes.up.is_empty() && !self.needs_flush
+    }
+}
+
+/// Wakes the reader and the writer: they may be different tasks, and progress of one can be
+/// what the other waits for.
+#[derive(Debug, Default)]
+struct BothWakers {
+    reader: Mutex<Option<Waker>>,
+    writer: Mutex<Option<Waker>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl BothWakers {
+    fn store(slot: &Mutex<Option<Waker>>, waker: &Waker) {
+        let mut slot = locked(slot);
+        if !slot.as_ref().is_some_and(|old| old.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+    }
+}
+
+impl Wake for BothWakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        for slot in [&self.reader, &self.writer] {
+            let waker = locked(slot).take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// A timer that follows a machine's `wake_at`.
+#[derive(Debug, Default)]
+struct Timer {
+    sleep: Option<Pin<Box<Sleep>>>,
+    at: Option<Instant>,
+}
+
+impl Timer {
+    /// `true`: the time has come, call the machine again.
+    fn poll(&mut self, at: Option<Instant>, cx: &mut Context<'_>) -> bool {
+        let Some(at) = at else {
+            self.at = None;
+            return false;
+        };
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at.into())));
+        if self.at != Some(at) {
+            sleep.as_mut().reset(at.into());
+            self.at = Some(at);
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            // A finished sleep must be reset before it is polled again.
+            self.at = None;
+            self.sleep = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// A connection of its own: a layer between the caller and a stream.
+pub struct LayerStream<S> {
+    layer: Box<dyn Layer>,
+    app: Duplex,
+    wire: Wire<S>,
+    timer: Timer,
+    wakers: Arc<BothWakers>,
+    failed: Option<DialError>,
+    /// Hears of the first byte from the target, once.
+    waiting: Option<Opening>,
+}
+
+impl<S> std::fmt::Debug for LayerStream<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LayerStream")
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Below> LayerStream<S> {
+    #[must_use]
+    pub fn new(layer: Box<dyn Layer>, io: S) -> Self {
+        Self {
+            layer,
+            app: Duplex::default(),
+            wire: Wire::new(io),
+            timer: Timer::default(),
+            wakers: Arc::default(),
+            failed: None,
+            waiting: None,
+        }
+    }
+
+    /// Reports the first byte from the target to the opening.
+    #[must_use]
+    pub fn reporting(mut self, opening: &Opening) -> Self {
+        self.waiting = Some(opening.clone());
+        self
+    }
+
+    /// Runs until nothing moves.
+    fn drive(&mut self) {
+        let waker = Waker::from(self.wakers.clone());
+        let cx = &mut Context::from_waker(&waker);
+        while self.failed.is_none() {
+            let before = self.app.version() + self.wire.pipes.version();
+            let mut random = SystemRandom;
+            let env = &mut env_now(&mut random);
+            let result = self
+                .layer
+                .advance(env, &mut self.app, &mut self.wire.pipes)
+                .and_then(|()| self.wire.pump(cx));
+            if let Err(error) = result {
+                self.failed = Some(error);
+                return;
+            }
+            if !self.app.down.is_empty()
+                && let Some(opening) = self.waiting.take()
+            {
+                opening.report(Progress::Answered);
+            }
+            let moved = self.app.version() + self.wire.pipes.version() != before;
+            if !moved && !self.timer.poll(self.layer.wake_at(), cx) {
+                return;
+            }
+        }
+    }
+
+    fn failure(&self) -> Option<io::Error> {
+        self.failed.clone().map(DialError::into_io)
+    }
+
+    /// Waits until the layer's own handshake is over.
+    pub async fn opened(&mut self) -> Result<(), DialError> {
+        std::future::poll_fn(|cx| {
+            BothWakers::store(&self.wakers.reader, cx.waker());
+            self.drive();
+            match &self.failed {
+                Some(error) => Poll::Ready(Err(error.clone())),
+                None if self.layer.is_open() => Poll::Ready(Ok(())),
+                None => Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
+impl<S: Below> AsyncRead for LayerStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        BothWakers::store(&this.wakers.reader, cx.waker());
+        if this.app.down.is_empty() {
+            this.drive();
+        }
+        let before = buf.filled().len();
+        // As much as fits: every call costs the caller a write of its own.
+        while let Some(chunk) = this.app.down.pop_up_to(buf.remaining()) {
+            buf.put_slice(&chunk);
+        }
+        if buf.filled().len() > before {
+            return Poll::Ready(Ok(()));
+        }
+        if this.app.down.is_finished() {
+            return Poll::Ready(Ok(()));
+        }
+        this.failure()
+            .map_or(Poll::Pending, |error| Poll::Ready(Err(error)))
+    }
+}
+
+impl<S: Below> AsyncWrite for LayerStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        BothWakers::store(&this.wakers.writer, cx.waker());
+        if this.app.up.is_ended() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if this.app.up.room() == 0 {
+            this.drive();
+        }
+        if let Some(error) = this.failure() {
+            return Poll::Ready(Err(error));
+        }
+        let count = this.app.up.room().min(data.len());
+        if count == 0 && !data.is_empty() {
+            return Poll::Pending;
+        }
+        this.app.up.push_slice(&data[..count]);
+        this.drive();
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        BothWakers::store(&this.wakers.writer, cx.waker());
+        this.drive();
+        if let Some(error) = this.failure() {
+            return Poll::Ready(Err(error));
+        }
+        if this.app.up.is_empty() && this.wire.is_flushed() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.app.up.finish();
+        BothWakers::store(&this.wakers.writer, cx.waker());
+        this.drive();
+        if let Some(error) = this.failure() {
+            return Poll::Ready(Err(error));
+        }
+        if this.app.up.is_finished() && this.wire.is_flushed() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// A UDP session inside a stream.
+struct PacketStream<S> {
+    layer: Box<dyn PacketLayer>,
+    app: PacketDuplex,
+    wire: Wire<S>,
+    timer: Timer,
+    wakers: Arc<BothWakers>,
+    failed: Option<DialError>,
+    /// Hears of the first byte from the target, once.
+    waiting: Option<Opening>,
+}
+
+impl<S: Below> PacketStream<S> {
+    fn drive(&mut self) {
+        let waker = Waker::from(self.wakers.clone());
+        let cx = &mut Context::from_waker(&waker);
+        while self.failed.is_none() {
+            let before = self.app.version() + self.wire.pipes.version();
+            let mut random = SystemRandom;
+            let env = &mut env_now(&mut random);
+            let result = self
+                .layer
+                .advance(env, &mut self.app, &mut self.wire.pipes)
+                .and_then(|()| self.wire.pump(cx));
+            if let Err(error) = result {
+                self.failed = Some(error);
+                return;
+            }
+            if !self.app.down.is_empty()
+                && let Some(opening) = self.waiting.take()
+            {
+                opening.report(Progress::Answered);
+            }
+            let moved = self.app.version() + self.wire.pipes.version() != before;
+            if !moved && !self.timer.poll(self.layer.wake_at(), cx) {
+                return;
+            }
+        }
+    }
+}
+
+/// Runs a packet layer over a stream.
+pub fn packet_session<S: Below + 'static>(
+    layer: Box<dyn PacketLayer>,
+    io: S,
+    opening: &Opening,
+) -> UdpSession {
+    let shared = Arc::new(Mutex::new(PacketStream {
+        layer,
+        app: PacketDuplex::default(),
+        wire: Wire::new(io),
+        timer: Timer::default(),
+        wakers: Arc::default(),
+        failed: None,
+        waiting: Some(opening.clone()),
+    }));
+    UdpSession {
+        sender: Box::new(PacketHalf(shared.clone())),
+        receiver: Box::new(PacketHalf(shared)),
+    }
+}
+
+struct PacketHalf<S>(Arc<Mutex<PacketStream<S>>>);
+
+impl<S: Below + 'static> UdpSender for PacketHalf<S> {
+    fn send_to<'a>(
+        &'a mut self,
+        payload: Bytes,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<(), DialError>> {
+        let size = payload.len();
+        let mut packet = Some(Packet {
+            payload,
+            peer: target.clone(),
+        });
+        Box::pin(std::future::poll_fn(move |cx| {
+            let stream = &mut *locked(&self.0);
+            BothWakers::store(&stream.wakers.writer, cx.waker());
+            stream.drive();
+            if let Some(error) = &stream.failed {
+                return Poll::Ready(Err(error.clone()));
+            }
+            if size > stream.layer.max_payload() {
+                return Poll::Ready(Err(DialError::new(
+                    Stage::Proxy,
+                    Reason::DatagramTooLarge,
+                    format!("{size} bytes"),
+                )));
+            }
+            if stream.app.up.room() == 0 {
+                return Poll::Pending;
+            }
+            if let Some(packet) = packet.take() {
+                stream.app.up.push(packet);
+                stream.drive();
+            }
+            Poll::Ready(Ok(()))
+        }))
+    }
+}
+
+impl<S: Below + 'static> UdpReceiver for PacketHalf<S> {
+    fn recv_from(&mut self) -> BoxFuture<'_, Result<Option<(Bytes, Target)>, DialError>> {
+        Box::pin(std::future::poll_fn(move |cx| {
+            let stream = &mut *locked(&self.0);
+            BothWakers::store(&stream.wakers.reader, cx.waker());
+            if stream.app.down.is_empty() {
+                stream.drive();
+            }
+            if let Some(packet) = stream.app.down.pop() {
+                return Poll::Ready(Ok(Some((packet.payload, packet.peer))));
+            }
+            if stream.app.down.is_finished() {
+                return Poll::Ready(Ok(None));
+            }
+            match &stream.failed {
+                Some(error) => Poll::Ready(Err(error.clone())),
+                None => Poll::Pending,
+            }
+        }))
+    }
+}
+
+/// Runs a datagram codec over a connected socket.
+pub fn datagram_session(
+    codec: Box<dyn DatagramCodec>,
+    socket: UdpSocket,
+    opening: &Opening,
+) -> UdpSession {
+    let shared = Arc::new(NativeUdp {
+        codec: Mutex::new(codec),
+        waiting: Mutex::new(Some(opening.clone())),
+        socket,
+    });
+    UdpSession {
+        sender: Box::new(NativeHalf(shared.clone())),
+        receiver: Box::new(NativeHalf(shared)),
+    }
+}
+
+struct NativeUdp {
+    codec: Mutex<Box<dyn DatagramCodec>>,
+    waiting: Mutex<Option<Opening>>,
+    socket: UdpSocket,
+}
+
+struct NativeHalf(Arc<NativeUdp>);
+
+impl UdpSender for NativeHalf {
+    fn send_to<'a>(
+        &'a mut self,
+        payload: Bytes,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<(), DialError>> {
+        Box::pin(async move {
+            let datagram =
+                locked(&self.0.codec).seal(&mut env_now(&mut SystemRandom), &payload, target)?;
+            self.0
+                .socket
+                .send(&datagram)
+                .await
+                .map(drop)
+                .map_err(|error| DialError::from_io(Stage::Proxy, &error))
+        })
+    }
+}
+
+impl UdpReceiver for NativeHalf {
+    fn recv_from(&mut self) -> BoxFuture<'_, Result<Option<(Bytes, Target)>, DialError>> {
+        Box::pin(async move {
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let count = self
+                    .0
+                    .socket
+                    .recv(&mut buffer)
+                    .await
+                    .map_err(|error| DialError::from_io(Stage::Proxy, &error))?;
+                let opened =
+                    locked(&self.0.codec).open(&mut env_now(&mut SystemRandom), &buffer[..count]);
+                if let Ok(packet) = opened {
+                    if let Some(opening) = locked(&self.0.waiting).take() {
+                        opening.report(Progress::Answered);
+                    }
+                    return Ok(Some((packet.payload, packet.peer)));
+                }
+            }
+        })
+    }
+}
+
+/// A multiplexer with its task. The task ends when the last stream and handle are gone.
+pub struct Shared {
+    state: Arc<Mutex<MuxState>>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Shared").finish_non_exhaustive()
+    }
+}
+
+struct MuxState {
+    machine: Box<dyn Multiplexer>,
+    streams: Streams,
+    links: Links,
+    /// Callers waiting for a stream.
+    waiting: BTreeMap<StreamId, Waiting>,
+    /// The task; `None` while it does not run.
+    task: Option<Waker>,
+    is_running: bool,
+    handles: usize,
+}
+
+/// A stream's caller and what it was last woken for.
+struct Waiting {
+    wakers: Arc<BothWakers>,
+    seen: Option<(u64, Discriminant<StreamState>)>,
+    /// New connections are at the expense of one of these.
+    opening: Opening,
+}
+
+impl MuxState {
+    /// Wakes the callers whose streams changed.
+    fn wake_callers(&mut self) {
+        for (id, waiting) in &mut self.waiting {
+            let now = self
+                .streams
+                .get_mut(*id)
+                .map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
+            if now != waiting.seen {
+                waiting.seen = now;
+                waiting.wakers.wake_by_ref();
+            }
+        }
+    }
+
+    fn wake_task(&mut self) {
+        if let Some(waker) = self.task.take() {
+            waker.wake();
+        }
+    }
+}
+
+impl Shared {
+    #[must_use]
+    pub fn new(machine: Box<dyn Multiplexer>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MuxState {
+                machine,
+                streams: Streams::default(),
+                links: Links::default(),
+                waiting: BTreeMap::new(),
+                task: None,
+                is_running: false,
+                handles: 1,
+            })),
+        }
+    }
+
+    /// Opens a stream and waits until the server accepted it.
+    pub async fn open(
+        &self,
+        connector: &Arc<Connector>,
+        alpn: Alpn,
+        opening: &Opening,
+    ) -> Result<SharedStream, DialError> {
+        let stream = {
+            let mut state = locked(&self.state);
+            let id = state.streams.add();
+            let wakers = Arc::<BothWakers>::default();
+            state.waiting.insert(
+                id,
+                Waiting {
+                    wakers: wakers.clone(),
+                    seen: None,
+                    opening: opening.clone(),
+                },
+            );
+            if !state.is_running {
+                state.is_running = true;
+                tokio::spawn(MuxTask {
+                    state: self.state.clone(),
+                    connector: connector.clone(),
+                    alpn,
+                    links: BTreeMap::new(),
+                    timer: Timer::default(),
+                });
+            }
+            state.wake_task();
+            SharedStream {
+                state: self.state.clone(),
+                id,
+                wakers,
+            }
+        };
+        let opened = std::future::poll_fn(|cx| {
+            BothWakers::store(&stream.wakers.reader, cx.waker());
+            match locked(&stream.state)
+                .streams
+                .get_mut(stream.id)
+                .map(|entry| &entry.state)
+            {
+                Some(StreamState::Opening) => Poll::Pending,
+                Some(StreamState::Open) => Poll::Ready(Ok(())),
+                Some(StreamState::Failed(error)) => Poll::Ready(Err(error.clone())),
+                None => Poll::Ready(Err(stream_gone())),
+            }
+        });
+        opened.await?;
+        Ok(stream)
+    }
+
+    /// Tells the machine that the device moved to another network.
+    pub fn network_changed(&self) {
+        let mut state = locked(&self.state);
+        state.machine.network_changed(Instant::now());
+        state.wake_task();
+    }
+
+    /// Tells the machine that the process was suspended.
+    pub fn revive(&self) {
+        let mut state = locked(&self.state);
+        state.machine.revive(Instant::now());
+        state.wake_task();
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let mut state = locked(&self.state);
+        state.handles -= 1;
+        state.wake_task();
+    }
+}
+
+fn stream_gone() -> DialError {
+    DialError::new(Stage::Transport, Reason::Closed, "the stream is gone")
+}
+
+/// One stream of a multiplexer.
+pub struct SharedStream {
+    state: Arc<Mutex<MuxState>>,
+    id: StreamId,
+    wakers: Arc<BothWakers>,
+}
+
+impl Below for SharedStream {}
+
+impl Drop for SharedStream {
+    fn drop(&mut self) {
+        let mut state = locked(&self.state);
+        state.waiting.remove(&self.id);
+        if let Some(entry) = state.streams.get_mut(self.id) {
+            entry.abandoned = true;
+        }
+        state.wake_task();
+    }
+}
+
+impl AsyncRead for SharedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        BothWakers::store(&self.wakers.reader, cx.waker());
+        let state = &mut *locked(&self.state);
+        let Some(entry) = state.streams.get_mut(self.id) else {
+            return Poll::Ready(Err(stream_gone().into_io()));
+        };
+        if let Some(chunk) = entry.pipes.down.pop_up_to(buf.remaining()) {
+            buf.put_slice(&chunk);
+            state.wake_task();
+            return Poll::Ready(Ok(()));
+        }
+        if entry.pipes.down.is_finished() {
+            return Poll::Ready(Ok(()));
+        }
+        match &entry.state {
+            StreamState::Failed(error) => Poll::Ready(Err(error.clone().into_io())),
+            _ => Poll::Pending,
+        }
+    }
+}
+
+impl SharedStream {
+    /// Runs `with` on the stream's upward pipe unless the stream failed.
+    fn poll_up<T>(
+        &self,
+        cx: &mut Context<'_>,
+        with: impl FnOnce(&mut zray_machine::Pipe) -> Poll<T>,
+    ) -> Poll<io::Result<T>> {
+        BothWakers::store(&self.wakers.writer, cx.waker());
+        let state = &mut *locked(&self.state);
+        let Some(entry) = state.streams.get_mut(self.id) else {
+            return Poll::Ready(Err(stream_gone().into_io()));
+        };
+        if let StreamState::Failed(error) = &entry.state {
+            return Poll::Ready(Err(error.clone().into_io()));
+        }
+        let before = entry.pipes.up.version();
+        let result = with(&mut entry.pipes.up);
+        // Only for a reason: the task wakes the callers in turn.
+        if entry.pipes.up.version() != before {
+            state.wake_task();
+        }
+        result.map(Ok)
+    }
+}
+
+impl AsyncWrite for SharedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_up(cx, |up| {
+            let count = up.room().min(data.len());
+            if count == 0 && !data.is_empty() {
+                return Poll::Pending;
+            }
+            up.push_slice(&data[..count]);
+            Poll::Ready(count)
+        })
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The multiplexer sends as soon as flow control lets it.
+        self.poll_up(cx, |_| Poll::Ready(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_up(cx, |up| {
+            up.finish();
+            Poll::Ready(())
+        })
+    }
+}
+
+/// A connection of the multiplexer on the driver's side. The pipes live in [`Links`], where the
+/// machine sees them, and visit [`Wire`] for the pump.
+enum LinkIo {
+    Connecting {
+        /// Whose opening pays for it.
+        payer: Option<StreamId>,
+        step: BoxFuture<'static, Result<super::Connection, DialError>>,
+    },
+    Open(Box<Wire<SecureStream>>),
+    Dead,
+}
+
+struct MuxTask {
+    state: Arc<Mutex<MuxState>>,
+    connector: Arc<Connector>,
+    alpn: Alpn,
+    links: BTreeMap<LinkId, LinkIo>,
+    timer: Timer,
+}
+
+impl MuxTask {
+    /// Whose opening pays for one more connection: a stream that still waits for the server
+    /// before one that is open, then the one that pays for the fewest, then the one with the
+    /// most time. An opening is charged only when the connection begins, so what it already pays
+    /// for is set aside.
+    fn payer(
+        &self,
+        streams: &mut Streams,
+        waiting: &BTreeMap<StreamId, Waiting>,
+    ) -> Option<StreamId> {
+        let now = Instant::now();
+        waiting
+            .iter()
+            .filter_map(|(&id, Waiting { opening, .. })| {
+                let pays = |io: &&LinkIo| matches!(io, LinkIo::Connecting { payer, .. } if *payer == Some(id));
+                let paid = self.links.values().filter(pays).count();
+                if opening.left() as usize <= paid || opening.deadline <= now {
+                    return None;
+                }
+                let is_opening = streams
+                    .get_mut(id)
+                    .is_some_and(|entry| entry.state == StreamState::Opening);
+                Some(((is_opening, Reverse(paid), opening.deadline), id))
+            })
+            .max()
+            .map(|(_, id)| id)
+    }
+
+    fn connect(&self, streams: &mut Streams, waiting: &BTreeMap<StreamId, Waiting>) -> LinkIo {
+        let payer = self.payer(streams, waiting);
+        let opening = payer.and_then(|id| Some(waiting.get(&id)?.opening.clone()));
+        let (connector, alpn) = (self.connector.clone(), self.alpn);
+        let step = Box::pin(async move {
+            match &opening {
+                Some(opening) => connector.connect(alpn, opening).await,
+                None => Err(DialError::new(
+                    Stage::Connect,
+                    Reason::BudgetSpent,
+                    "no stream has a handshake left for a new connection",
+                )),
+            }
+        });
+        LinkIo::Connecting { payer, step }
+    }
+
+    /// One round over every connection; `true` when something changed.
+    fn pump_links(
+        &mut self,
+        links: &mut Links,
+        streams: &mut Streams,
+        waiting: &BTreeMap<StreamId, Waiting>,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        self.links.retain(|id, _| links.get_mut(*id).is_some());
+        let mut changed = false;
+        for (id, entry) in links.iter_mut() {
+            if !self.links.contains_key(&id) {
+                let io = self.connect(streams, waiting);
+                self.links.insert(id, io);
+            }
+            let Some(io) = self.links.get_mut(&id) else {
+                continue;
+            };
+            if let LinkIo::Connecting { step, .. } = io
+                && let Poll::Ready(result) = step.as_mut().poll(cx)
+            {
+                changed = true;
+                match result {
+                    Ok(connection) => {
+                        entry.state = LinkState::Open {
+                            alpn: connection.alpn,
+                        };
+                        let mut wire = Wire::new(connection.stream);
+                        wire.stage = Stage::Transport;
+                        *io = LinkIo::Open(Box::new(wire));
+                    }
+                    Err(error) => {
+                        entry.state = LinkState::Failed(error);
+                        *io = LinkIo::Dead;
+                    }
+                }
+            }
+            if let LinkIo::Open(wire) = io {
+                let before = entry.pipes.version();
+                std::mem::swap(&mut wire.pipes, &mut entry.pipes);
+                let result = wire.pump(cx);
+                std::mem::swap(&mut wire.pipes, &mut entry.pipes);
+                changed |= entry.pipes.version() != before;
+                if let Err(error) = result {
+                    changed = true;
+                    entry.state = LinkState::Failed(error);
+                    *io = LinkIo::Dead;
+                }
+            }
+        }
+        changed
+    }
+}
+
+impl Future for MuxTask {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let shared = this.state.clone();
+        let mut guard = locked(&shared);
+        let state = &mut *guard;
+        state.task = Some(cx.waker().clone());
+        loop {
+            let mut random = SystemRandom;
+            let env = &mut env_now(&mut random);
+            state
+                .machine
+                .advance(env, &mut state.streams, &mut state.links);
+            if !this.pump_links(&mut state.links, &mut state.streams, &state.waiting, cx)
+                && !this.timer.poll(state.machine.wake_at(), cx)
+            {
+                break;
+            }
+        }
+        state.wake_callers();
+        if state.handles == 0 && state.streams.is_empty() {
+            state.is_running = false;
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+/// Waits for `future` at most `limit`.
+pub(crate) async fn within<T>(
+    limit: Duration,
+    stage: Stage,
+    what: &str,
+    future: impl Future<Output = Result<T, DialError>>,
+) -> Result<T, DialError> {
+    tokio::time::timeout(limit, future)
+        .await
+        .unwrap_or_else(|_| {
+            Err(DialError::new(
+                stage,
+                Reason::Timeout,
+                format!("{what}: nothing in {} ms", limit.as_millis()),
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use zray_outbound::SystemDialer;
+
+    use super::*;
+    use crate::client::Platform;
+    use crate::client::settings::Security;
+
+    /// Opens a connection for every stream.
+    #[derive(Default)]
+    struct OneEach(BTreeMap<StreamId, LinkId>);
+
+    impl Multiplexer for OneEach {
+        fn advance(&mut self, _env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            for (id, entry) in streams.iter_mut() {
+                let link = *self.0.entry(id).or_insert_with(|| links.open());
+                match links.get_mut(link).map(|link| &link.state) {
+                    Some(LinkState::Open { .. }) => entry.state = StreamState::Open,
+                    Some(LinkState::Failed(error)) => {
+                        entry.state = StreamState::Failed(error.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn connector(listener: &TcpListener) -> Arc<Connector> {
+        let server = listener.local_addr().unwrap().into();
+        let platform = Platform::new(Arc::new(SystemDialer));
+        Arc::new(Connector::new(server, &Security::None, &platform).unwrap())
+    }
+
+    /// Ends every stream it has when told about the network.
+    #[derive(Default)]
+    struct EndsOnSignal {
+        inner: OneEach,
+        signals: Vec<&'static str>,
+    }
+
+    impl Multiplexer for EndsOnSignal {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            if self.signals == ["changed", "revived"] {
+                for (_, entry) in streams.iter_mut() {
+                    entry.pipes.down.finish();
+                }
+            }
+        }
+
+        fn network_changed(&mut self, _now: Instant) {
+            self.signals.push("changed");
+        }
+
+        fn revive(&mut self, _now: Instant) {
+            self.signals.push("revived");
+        }
+    }
+
+    #[tokio::test]
+    async fn signals_reach_the_machine_and_wake_its_task() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(EndsOnSignal::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let mut stream = shared
+            .open(&connector(&listener), Alpn::Default, &opening)
+            .await
+            .unwrap();
+        let mut byte = [0];
+        let quiet = Duration::from_millis(50);
+        let read = tokio::time::timeout(quiet, stream.read(&mut byte)).await;
+        assert!(read.is_err(), "nothing was sent yet");
+        shared.network_changed();
+        shared.revive();
+        // Nothing else happens on the wire: only the signals can have woken the task.
+        let limit = Duration::from_secs(5);
+        let read = tokio::time::timeout(limit, stream.read(&mut byte)).await;
+        assert_eq!(read.expect("the task woke up").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn every_new_connection_is_paid_by_an_opening_that_can() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let connector = connector(&listener);
+        let shared = Shared::new(Box::new(OneEach::default()));
+        let opening =
+            |handshakes| Opening::silent(Instant::now() + Duration::from_secs(10), handshakes);
+        // Both streams are there before the task connects anything.
+        let (one, other, nothing) = (opening(1), opening(1), opening(0));
+        let (first, second) = tokio::join!(
+            shared.open(&connector, Alpn::Default, &one),
+            shared.open(&connector, Alpn::Default, &other),
+        );
+        let _streams = (first.unwrap(), second.unwrap());
+        assert_eq!((one.spent(), other.spent()), (1, 1));
+        // The budgets are gone, and nobody else pays.
+        let third = shared.open(&connector, Alpn::Default, &nothing).await;
+        assert_eq!(third.err().unwrap().reason, Reason::BudgetSpent);
+    }
+}

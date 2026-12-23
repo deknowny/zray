@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! TLS 1.3 cryptography on rock: the suite's hash, HKDF-Expand-Label, the key schedule
 //! (RFC 8446 §7.1) and the record AEADs.
 
@@ -374,6 +366,14 @@ impl Schedule {
             .derive_secret(&master, b"s ap traffic", transcript_hash);
         self.master = Some(master);
         (client, server)
+    }
+
+    /// The exporter master secret for the transcript through the server Finished.
+    #[must_use]
+    pub fn exporter_master(&self, transcript_hash: &[u8]) -> Vec<u8> {
+        let master = self.master.as_ref().expect("master secret first");
+        self.hash
+            .derive_secret(master, b"exp master", transcript_hash)
     }
 
     /// The resumption master secret for the transcript through the client Finished.

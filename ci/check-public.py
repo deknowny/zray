@@ -13,6 +13,8 @@ import json, os, re, subprocess, sys
 EMAIL = re.compile(rb"[\w.+-]{1,64}@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}")
 KNOWN_EMAILS = {b"user@example.com", b"noreply@anthropic.com", b"noreply@github.com", b"git@github.com"}
 NOREPLY = "@users.noreply.github.com"
+# Names nobody can own (RFC 2606): `user@server.example` in a test link is no address.
+RESERVED = re.compile(rb"[@.](example|test|invalid|example\.(com|net|org))$", re.IGNORECASE)
 RULES = {
     "private key": re.compile(rb"BEGIN [A-Z ]*PRIVATE KEY"),
     "token": re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9]|\bAKIA[0-9A-Z]{16}|\b\d{8,10}:AA[\w-]{30}"),
@@ -61,7 +63,7 @@ def emails(line):
     # Only around each `@`: vector files have lines of many kilobytes.
     for at in re.finditer(b"@", line):
         for found in EMAIL.findall(line[max(0, at.start() - 64):at.start() + 128]):
-            if found not in KNOWN_EMAILS and not found.endswith(NOREPLY.encode()):
+            if found not in KNOWN_EMAILS and not RESERVED.search(found) and not found.endswith(NOREPLY.encode()):
                 yield found
 
 

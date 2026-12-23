@@ -1,8 +1,12 @@
+# Pull requests and main get every check. A push to run/NAME gets format, clippy and the tests on one
+# Linux: the machines are few and shared. More for one push: a line `with: arm xray fuzz` in the commit's
+# message (arm macos windows mobile xray sing-box shoes hysteria itself networks fuzz, or `all`).
 name: CI
 
 on:
   push:
-    branches: [main, "run/**"]
+    # The excluded ones start only the workflow of their name.
+    branches: [main, "run/**", "!run/servers*", "!run/browser-watch*"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -64,18 +68,19 @@ jobs:
     timeout-minutes: 5
     outputs:
       systems: ${{ steps.plan.outputs.systems }}
+      programs: ${{ steps.plan.outputs.programs }}
+      parts: ${{ steps.plan.outputs.parts }}
+      everything: ${{ steps.plan.outputs.everything }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - id: plan
         env:
           PRIVATE: ${{ github.event.repository.private }}
-          FULL: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
-        run: |
-          systems='["ubuntu-latest","ubuntu-24.04-arm"]'
-          # macOS and Windows minutes are free only for a public repository.
-          if [ "$PRIVATE" = false ] || [ "$FULL" = true ]; then
-            systems='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]'
-          fi
-          echo "systems=$systems" >> "$GITHUB_OUTPUT"
+          LIGHT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/run/') || github.event_name == 'workflow_dispatch' && !inputs.full }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: python3 -I ci/plan.py >> "$GITHUB_OUTPUT"
 
   test:
     needs: plan
@@ -108,6 +113,7 @@ jobs:
 
   mobile:
     needs: plan
+    if: contains(needs.plan.outputs.parts, ' mobile ')
     name: library for iOS and Android
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -125,22 +131,31 @@ jobs:
           --target aarch64-linux-android --target armv7-linux-androideabi --target x86_64-linux-android
 
   reference:
+    # Tests that need a reference program are marked #[ignore], read its path from the environment
+    # and may skip themselves without it, so each job checks that its program is there.
     needs: plan
-    name: against reference programs
+    if: needs.plan.outputs.programs != '[]'
+    name: against ${{ matrix.program }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        program: ${{ fromJSON(needs.plan.outputs.programs) }}
+    env:
+      PROGRAM: ${{ matrix.program }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - uses: ./.github/actions/prepare
-      - run: python3 ci/tools.py xray sing-box hysteria tuic-server
-      # Tests that need a reference program are marked #[ignore] and read its path from the
-      # environment: XRAY_BIN, SING_BOX_BIN, HYSTERIA_BIN, TUIC_SERVER_BIN.
-      - run: cargo test --locked --workspace --test '*' --no-fail-fast -- --ignored --test-threads=1
+      - if: matrix.program != 'itself'
+        run: python3 ci/tools.py "$PROGRAM"
+      - run: bash ci/reference.sh "$PROGRAM"
 
   bad-networks:
     needs: plan
+    if: contains(needs.plan.outputs.parts, ' networks ')
     name: white lists and bad networks
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -151,13 +166,6 @@ jobs:
       - uses: ./.github/actions/prepare
       - run: python3 ci/tools.py xray
       - run: cargo build --locked --release --bin zray
-      - name: The quick start of the README
-        run: |
-          python3 -m http.server 8099 --bind 127.0.0.1 --directory examples &
-          curl -sS --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null http://127.0.0.1:8099/
-          target/release/zray run -c examples/socks_freedom.json &
-          curl -sS --retry 10 --retry-connrefused --retry-delay 1 --socks5-hostname 127.0.0.1:10808 \
-            http://127.0.0.1:8099/socks_freedom.json | cmp - examples/socks_freedom.json
       - name: The same IDs from text as Xray
         run: |
           for text in a example "two words" привет xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; do
@@ -168,6 +176,7 @@ jobs:
 
   fuzz:
     needs: plan
+    if: contains(needs.plan.outputs.parts, ' fuzz ')
     name: short fuzzing
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -182,13 +191,23 @@ jobs:
       - run: python3 ci/tools.py cargo-fuzz
       - run: |
           .tools/cargo-fuzz build --target x86_64-unknown-linux-gnu
-          for target in vless reality config; do
-            .tools/cargo-fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=8192 -timeout=5
+          # The log is public, and a crash prints the input that causes it: only the place and
+          # the reason are shown.
+          for target in link client; do
+            if ! .tools/cargo-fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=8192 -timeout=5 > fuzz.log 2>&1; then
+              echo "::error::$target failed"
+              grep -E -A1 'panicked at|^SUMMARY|^ +#[0-9]+ .* in zray|^error' fuzz.log | head -60 || true
+              failed=1
+            else
+              grep -E '^Done|DONE' fuzz.log | tail -2 || true
+            fi
           done
+          test -z "${failed:-}"
 
   all:
     # The one check that main requires, besides `no private data`.
-    name: all checks
+    # A light run has another name: it must not satisfy that requirement.
+    name: ${{ needs.plan.outputs.everything == 'true' && 'all checks' || 'quick checks' }}
     if: always()
     permissions:
       actions: read
@@ -202,11 +221,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
           NEEDS: ${{ join(needs.*.result, ' ') }}
+          # Only a light run may leave something out.
+          FINE: ${{ needs.plan.outputs.everything == 'false' && 'success|skipped' || 'success' }}
         run: |
           set -euo pipefail
           echo "needs: $NEEDS"
           gh api --paginate "$JOBS?per_page=100" \
-            --jq '.jobs[] | select(.name != "all checks") | "\(.conclusion)\t\(.name)"' | tee jobs.txt
+            --jq '.jobs[] | select(.name != "all checks" and .name != "quick checks") | "\(.conclusion)\t\(.name)"' | tee jobs.txt
           test -s jobs.txt
-          if grep -v '^success' jobs.txt; then exit 1; fi
-          for result in $NEEDS; do test "$result" = success; done
+          if grep -vE "^($FINE)[[:space:]]" jobs.txt; then exit 1; fi
+          for result in $NEEDS; do [[ "$result" =~ ^($FINE)$ ]]; done
