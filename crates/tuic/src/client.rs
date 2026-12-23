@@ -148,6 +148,12 @@ impl<S: Copy + Ord> Client<S> {
         id
     }
 
+    /// How many bytes of a stream were taken from the application and wait for QUIC to take them.
+    #[must_use]
+    pub fn unsent(&self, id: StreamId) -> usize {
+        self.tcp.get(&id).map_or(0, |tcp| tcp.unsent.len())
+    }
+
     /// Starts a UDP session: a port of its own on the server.
     pub fn open_udp(&mut self) -> SessionId {
         // Numbers come round; one still in use is not given again.
@@ -348,7 +354,6 @@ impl<S: Copy + Ord> Tcp<S> {
             }
         };
         self.send(quic, stream, entry);
-        entry.is_sending = !self.unsent.is_empty();
         let mut has_answered = false;
         while entry.pipes.down.room() > 0 && !entry.pipes.down.is_ended() {
             match quic.read(stream, entry.pipes.down.room()) {

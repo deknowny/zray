@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use quinn_proto::congestion::ControllerFactory;
 use quinn_proto::crypto::{
     self, AeadKey, CryptoError, ExportKeyingMaterialError, HandshakeTokenKey, HeaderKey, KeyPair,
     Keys, PacketKey, UnsupportedVersion,
@@ -447,6 +448,11 @@ pub(crate) struct Conditions {
     /// Extra random delay, which also reorders.
     pub jitter: Duration,
     pub blocked: bool,
+    /// Bytes per second, in each direction, and the longest wait in the queue before it: a
+    /// datagram that would wait longer is dropped.
+    pub narrow: Option<(u64, Duration)>,
+    /// Jitter delays datagrams but does not let them overtake each other.
+    pub ordered: bool,
 }
 
 impl Default for Conditions {
@@ -456,6 +462,8 @@ impl Default for Conditions {
             delay: Duration::from_millis(30),
             jitter: Duration::ZERO,
             blocked: false,
+            narrow: None,
+            ordered: false,
         }
     }
 }
@@ -484,6 +492,12 @@ pub(crate) struct World {
     count: u64,
     /// Datagrams the server sends at one moment arrive last first.
     pub reversed: bool,
+    /// When the narrow place is free again, to the server and back.
+    free_at: [Instant; 2],
+    /// When the last datagram arrives, to the server and back.
+    last_at: [Instant; 2],
+    /// The client's datagrams dropped by its queue.
+    pub overflowed: u64,
 }
 
 pub(crate) struct Setup {
@@ -499,6 +513,8 @@ pub(crate) struct Setup {
     pub deadline: Option<Duration>,
     /// A hello of two packets and a mask that lets the first go only with the second.
     pub held: bool,
+    /// None: quinn's own choice.
+    pub congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
 }
 
 /// Holds the first packet back until the second.
@@ -542,6 +558,7 @@ impl Default for Setup {
             keep_alive: true,
             deadline: None,
             held: false,
+            congestion: None,
         }
     }
 }
@@ -553,6 +570,9 @@ impl World {
         let mut transport = transport();
         if setup.keep_alive {
             transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        }
+        if let Some(congestion) = setup.congestion {
+            transport.congestion_controller_factory(congestion);
         }
         let mut seed = [0; 32];
         random.fill(&mut seed);
@@ -604,6 +624,9 @@ impl World {
             flights: BTreeMap::new(),
             count: 0,
             reversed: false,
+            free_at: [now; 2],
+            last_at: [now; 2],
+            overflowed: 0,
         }
     }
 
@@ -636,8 +659,26 @@ impl World {
         }
         let jitter = self.conditions.jitter.as_micros() as u32;
         let extra = Duration::from_micros(u64::from(env.range(0, jitter)));
+        let mut leaves = self.now;
+        let (way, len) = match &flight {
+            Flight::ToServer(_, datagram) => (0, datagram.len()),
+            Flight::ToClient(_, datagram) => (1, datagram.len()),
+        };
+        if let Some((rate, queue)) = self.conditions.narrow {
+            leaves = leaves.max(self.free_at[way]);
+            if leaves - self.now > queue {
+                self.overflowed += u64::from(way == 0);
+                return;
+            }
+            leaves += Duration::from_secs_f64(len as f64 / rate as f64);
+            self.free_at[way] = leaves;
+        }
         self.count += 1;
-        let at = self.now + self.conditions.delay + extra;
+        let mut at = leaves + self.conditions.delay + extra;
+        if self.conditions.ordered {
+            at = at.max(self.last_at[way]);
+            self.last_at[way] = at;
+        }
         let order = if self.reversed {
             u64::MAX - self.count
         } else {

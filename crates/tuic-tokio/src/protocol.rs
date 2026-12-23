@@ -29,6 +29,10 @@ impl Protocol for Tuic {
         self.client.open_tcp(streams, &target)
     }
 
+    fn unsent(&self, stream: StreamId) -> usize {
+        self.client.unsent(stream)
+    }
+
     fn open_udp(&mut self) -> SessionId {
         self.client.open_udp()
     }
