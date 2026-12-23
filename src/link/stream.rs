@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use zray_outbound::{Host, Target};
 
+use super::fragments::fragments;
 use super::parameters::Parameters;
 use super::uri::{Uri, parse_host, parse_port, split_name};
 use super::{Link, LinkError};
@@ -247,7 +248,7 @@ fn finish(
     default_security: &str,
     mut parameters: Parameters,
 ) -> Result<Link, LinkError> {
-    no_masks(&mut parameters)?;
+    let fragments = fragments(&mut parameters)?;
     // Wishes to the client's own multiplexer; one connection per stream needs none.
     for name in ["mux", "concurrency", "muxConcurrency"] {
         parameters.ignore(name);
@@ -260,11 +261,13 @@ fn finish(
         protocol,
         transport,
         security,
+        fragments,
     }));
     Ok(Link::new(name, settings, parameters.finish()?))
 }
 
-/// `fm` and `fragment` disguise the outer packets. Empty ones ask for nothing.
+/// `fm` and `fragment` disguise the outer packets, which nothing does here for UDP. Empty ones
+/// ask for nothing.
 pub(super) fn no_masks(parameters: &mut Parameters) -> Result<(), LinkError> {
     if let Some(masks) = parameters.take("fm") {
         let empty = match serde_json::from_str::<Value>(&masks) {
@@ -276,13 +279,18 @@ pub(super) fn no_masks(parameters: &mut Parameters) -> Result<(), LinkError> {
             return Err(LinkError::unsupported("fm", &masks));
         }
     }
+    no_old_fragment(parameters)
+}
+
+/// The older parameter for the same as `fm`, in a form of its own.
+pub(super) fn no_old_fragment(parameters: &mut Parameters) -> Result<(), LinkError> {
     match parameters.take("fragment") {
         Some(fragment) => Err(LinkError::unsupported("fragment", &fragment)),
         None => Ok(()),
     }
 }
 
-fn is_empty(value: &Value) -> bool {
+pub(super) fn is_empty(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Bool(flag) => !flag,
@@ -460,7 +468,7 @@ fn transport(
             Some(other) => return Err(LinkError::bad("headerType", other)),
         },
         "ws" => {
-            let (path, early_data) = early_data(&slash_path())?;
+            let (path, early_data) = early_data(&slash_path());
             let early_data = parameters.number("ed")?.unwrap_or(early_data);
             if let Some(name) = parameters.take("eh")
                 && !name.eq_ignore_ascii_case("Sec-WebSocket-Protocol")
@@ -481,7 +489,7 @@ fn transport(
         }
         "httpupgrade" => Transport::HttpUpgrade {
             host: host(),
-            path: early_data(&slash_path())?.0,
+            path: early_data(&slash_path()).0,
         },
         "grpc" | "gun" => Transport::Grpc(GrpcSettings {
             // VMess links put the name into `path`.
@@ -533,16 +541,18 @@ fn check_headers(text: &str) -> Result<Option<String>, LinkError> {
     Ok(host)
 }
 
-/// Splits `ed=<bytes>` out of a WebSocket path's query.
-fn early_data(path: &str) -> Result<(String, usize), LinkError> {
+/// Splits `ed=<bytes>` out of a WebSocket path's query. A value that is not a number goes too, as
+/// with Xray, and there is no early data: links glue the next parameter to it (`ed=2560fp=chrome`),
+/// and all it costs is a round trip.
+fn early_data(path: &str) -> (String, usize) {
     let Some((base, query)) = path.split_once('?') else {
-        return Ok((path.to_owned(), 0));
+        return (path.to_owned(), 0);
     };
     let mut early = 0;
     let mut rest = Vec::new();
     for pair in query.split('&') {
         if let Some(value) = pair.strip_prefix("ed=") {
-            early = value.parse().map_err(|_| LinkError::bad("ed", value))?;
+            early = value.parse().unwrap_or(0);
         } else if !pair.is_empty() {
             rest.push(pair);
         }
@@ -552,7 +562,7 @@ fn early_data(path: &str) -> Result<(String, usize), LinkError> {
     } else {
         format!("{base}?{}", rest.join("&"))
     };
-    Ok((path, early))
+    (path, early)
 }
 
 fn xhttp_extra(

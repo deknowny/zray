@@ -4,7 +4,7 @@
 //! field 1: `bytes` once for `Tun`, any number of times for `TunMulti`. One reader understands
 //! both, and one message with one field is right for both.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use zray_machine::{DialError, LinkId, Pipe, Reason, Stage, StreamEntry, StreamState};
@@ -14,6 +14,7 @@ use super::h2::connection::{MAX_DATA, value};
 use super::h2::pool::Sharing;
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::{Plan, browser};
+use crate::client::protocol::late_end::LateEnd;
 use crate::client::security::Alpn;
 use crate::client::settings::{GrpcSettings, StreamServer};
 
@@ -47,6 +48,7 @@ pub(super) fn plan(settings: &GrpcSettings, server: &StreamServer) -> Result<Pla
             place: None,
             request: None,
             framed: Pipe::default(),
+            end: LateEnd::default(),
             reader: Reader::Prefix,
         })
     };
@@ -95,6 +97,9 @@ struct Call {
     request: Option<Request>,
     /// A message on its way out.
     framed: Pipe,
+    /// sing-box 1.8 takes the end of the request for the end of the call and drops the answer.
+    /// Xray's client tells it after 2 s without data as well.
+    end: LateEnd,
     reader: Reader,
 }
 
@@ -118,13 +123,10 @@ impl Tunnel for Call {
             }
         };
 
-        if self.framed.is_empty() {
-            if let Some(data) = entry.pipes.up.pop_up_to(MAX_DATA - MAX_OVERHEAD) {
-                self.framed.push(message(&data));
-            }
-            if entry.pipes.up.is_finished() {
-                self.framed.finish();
-            }
+        if self.framed.is_empty()
+            && let Some(data) = entry.pipes.up.pop_up_to(MAX_DATA - MAX_OVERHEAD)
+        {
+            self.framed.push(message(&data));
         }
         let mut moved = scene.send_from(request, &mut self.framed);
 
@@ -142,6 +144,17 @@ impl Tunnel for Call {
             }
             break;
         }
+        if entry.pipes.up.is_finished()
+            && self.framed.is_empty()
+            && !self.framed.is_ended()
+            && (down.is_ended()
+                || self
+                    .end
+                    .is_quiet(scene.env.now, down.version(), !down.is_empty()))
+        {
+            self.framed.finish();
+            moved |= scene.send_from(request, &mut self.framed);
+        }
         Ok(moved)
     }
 
@@ -150,6 +163,10 @@ impl Tunnel for Call {
             scene.forget(request);
         }
         scene.pool.leave(scene.env.now, &mut self.place);
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        self.end.wake_at().filter(|_| !self.framed.is_ended())
     }
 }
 

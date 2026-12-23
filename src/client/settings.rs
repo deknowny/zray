@@ -59,6 +59,38 @@ pub struct StreamServer {
     pub protocol: Protocol,
     pub transport: Transport,
     pub security: Security,
+    /// How the first bytes to the server are cut, from the inside out; usually not at all.
+    pub fragments: Vec<Fragment>,
+}
+
+/// Cuts the first writes of a connection to the server into pieces with pauses in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    pub packets: Packets,
+    /// Bytes of the first piece, the second and so on; the last entry is for all further ones,
+    /// and it is never 0. Before it 0 is an empty piece.
+    pub lengths: Vec<Span>,
+    /// Milliseconds after each piece, in the same way. No entries: no pauses.
+    pub delays: Vec<Span>,
+    /// At most this many pieces, the last with all that is left; 0: any number.
+    pub max_split: Span,
+}
+
+/// What a [`Fragment`] cuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Packets {
+    /// The first ClientHello, into TLS records. In one write, or each in its own even if the
+    /// pauses turn out to be 0.
+    Hello { in_one_write: bool },
+    /// These writes, counted from 1.
+    Writes { first: u32, last: u32 },
+}
+
+/// A random value for every use, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub low: u32,
+    pub high: u32,
 }
 
 /// The proxy protocol and its credentials.

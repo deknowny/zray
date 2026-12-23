@@ -1,7 +1,7 @@
 //! Proxy protocols: each turns a target into sans-IO machines. One file per protocol.
 
 mod address;
-mod late_end;
+pub(super) mod late_end;
 mod sealed;
 pub mod shadowsocks;
 pub mod trojan;

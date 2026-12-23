@@ -668,3 +668,53 @@ fn a_refusal_says_what_it_was() {
         assert_eq!(error.reason, Reason::HttpStatus(404), "{transport}");
     }
 }
+
+/// Some servers drop the rest of the answer at the end of a gRPC request.
+#[test]
+fn a_grpc_request_ends_after_a_quiet_answer() {
+    let mut layer = Alone::new("type=grpc&serviceName=p");
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut ends = |millis, app: &mut Duplex, answer: &[u8]| {
+        wire.down.push_slice(answer);
+        let env = &mut Env {
+            now: start + Duration::from_millis(millis),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        layer.advance(env, app, &mut wire).unwrap();
+        let mut sent = BytesMut::new();
+        while let Some(part) = wire.up.pop() {
+            sent.extend_from_slice(&part);
+        }
+        let mut frames = sent
+            .strip_prefix(&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..])
+            .unwrap_or(&sent);
+        let mut is_ended = false;
+        while let [_, high, low, kind, flags, _, _, _, _, rest @ ..] = frames {
+            is_ended |= *kind == 0 && flags & 1 != 0;
+            frames = &rest[usize::from(u16::from_be_bytes([*high, *low]))..];
+        }
+        (
+            is_ended,
+            layer
+                .wake_at()
+                .is_some_and(|at| at <= start + Duration::from_millis(millis + 2_000)),
+        )
+    };
+    app.up.push_slice(b"question");
+    app.up.finish();
+    assert_eq!(ends(0, &mut app, b""), (false, true));
+    let mut answer = BytesMut::new();
+    let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let head = Encoder::new().encode(&[field(":status", "200")]);
+    frame(&mut answer, 4, 0, 0, &[]);
+    frame(&mut answer, 1, 4, 1, &head);
+    frame(&mut answer, 0, 0, 1, b"\0\0\0\0\x06\x0a\x04word");
+    assert_eq!(ends(1_500, &mut app, &answer), (false, true));
+    assert_eq!(app.down.pop().unwrap()[..], *b"word");
+    // Taking it is a sign of life as well.
+    assert_eq!(ends(1_600, &mut app, b""), (false, true));
+    assert!(!ends(3_500, &mut app, b"").0);
+    assert!(ends(3_600, &mut app, b"").0);
+}

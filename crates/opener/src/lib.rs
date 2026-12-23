@@ -125,6 +125,8 @@ enum Phase {
     /// Until [`Link::dialing`].
     Waiting,
     Dialing,
+    /// TCP is up, the hello goes out in pieces with pauses.
+    Sending,
     /// TCP is up, the hello is on its way.
     Connected,
 }
@@ -261,6 +263,26 @@ impl Link {
         attempt.since = now;
         if !std::mem::replace(&mut self.tcp_up, true) {
             self.outputs.push_back(Output::TcpUp);
+        }
+    }
+
+    /// The hello of a connected attempt goes out in pieces: until [`Link::sent`] nobody can expect
+    /// an answer. Only the deadline ends this.
+    pub fn sending(&mut self, id: AttemptId) {
+        if let Some(attempt) = self.attempt(id)
+            && attempt.phase == Phase::Connected
+        {
+            attempt.phase = Phase::Sending;
+        }
+    }
+
+    /// The last piece is out: silence counts from now.
+    pub fn sent(&mut self, now: Instant, id: AttemptId) {
+        if let Some(attempt) = self.attempt(id)
+            && attempt.phase == Phase::Sending
+        {
+            attempt.phase = Phase::Connected;
+            attempt.since = now;
         }
     }
 
@@ -506,6 +528,7 @@ impl Link {
             let cause = match attempt.phase {
                 Phase::Waiting => continue,
                 Phase::Dialing => Cause::AddressSilent,
+                Phase::Sending => Cause::Other,
                 Phase::Connected => {
                     if self.is_overdue(&attempt, now) {
                         self.hello_lost(attempt.hello);
@@ -550,7 +573,7 @@ impl Link {
     const fn stage_of(phase: Phase) -> Stage {
         match phase {
             Phase::Waiting | Phase::Dialing => Stage::Connect,
-            Phase::Connected => Stage::Security,
+            Phase::Sending | Phase::Connected => Stage::Security,
         }
     }
 
@@ -561,7 +584,7 @@ impl Link {
     /// When the attempt is given up.
     fn end_of(&self, attempt: &Attempt) -> Option<Instant> {
         match attempt.phase {
-            Phase::Waiting => None,
+            Phase::Waiting | Phase::Sending => None,
             Phase::Dialing => Some(attempt.since + self.policy.connect),
             Phase::Connected => Some(attempt.since + self.policy.silence_max),
         }

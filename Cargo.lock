@@ -462,7 +462,7 @@ dependencies = [
 [[package]]
 name = "rock"
 version = "0.1.0"
-source = "git+https://github.com/deknowny/rock-crypto.git?rev=0cb9f45e#0cb9f45e6fccdf464b90d50c5cfd8deef9b51ce3"
+source = "git+https://github.com/deknowny/rock-crypto.git?rev=8900ac56#8900ac5676d72ab87fa55698019885c97d74e899"
 
 [[package]]
 name = "rustc-hash"

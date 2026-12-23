@@ -468,6 +468,57 @@ async fn a_short_silence_costs_old_streams_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs HYSTERIA_BIN"]
+async fn an_early_end_loses_nothing() {
+    use std::io::Write as _;
+    const LENGTH: usize = 100_000;
+    let server = Server::start("early-end", "").await;
+    let relay = Relay::start(server.port, 1).await;
+    relay.state.lock().unwrap().one_way = Duration::from_millis(25);
+    let client = through(&relay, &server, "");
+
+    // The application says its last before the answer has come.
+    let echo = Target::from(tcp_echo().await);
+    let mut tasks = tokio::task::JoinSet::new();
+    for seed in 0..20 {
+        let (client, echo) = (client.clone(), echo.clone());
+        tasks.spawn(async move {
+            let mut stream = client.connect_tcp(&echo, &opening()).await.unwrap();
+            let sent = pattern(LENGTH, seed);
+            stream.write_all(&sent).await.unwrap();
+            stream.shutdown().await.unwrap();
+            assert!(stream.write_all(b"more").await.is_err());
+            let started = Instant::now();
+            let mut back = Vec::new();
+            let reading = stream.read_to_end(&mut back);
+            let read = tokio::time::timeout(LIMIT, reading).await;
+            assert!(back.is_empty() || sent.starts_with(&back));
+            (back.len(), read.is_ok(), started.elapsed())
+        });
+    }
+    let results = tasks.join_all().await;
+    let line = format!("early end: {results:?}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    assert!(results.iter().all(|result| result.0 == LENGTH && result.1));
+
+    // It drops the stream at once: the target still gets everything, and the end.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = Target::from(listener.local_addr().unwrap());
+    let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
+    stream.write_all(&pattern(LENGTH, 7)).await.unwrap();
+    stream.shutdown().await.unwrap();
+    drop(stream);
+    let arrival = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        got
+    };
+    let got = tokio::time::timeout(LIMIT, arrival).await.expect("the end");
+    assert!(got == pattern(LENGTH, 7), "{} bytes", got.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
 async fn half_close_is_what_the_official_client_gets() {
     let server = Server::start("half-close", "").await;
     let target = late_answer().await;

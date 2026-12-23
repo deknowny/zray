@@ -20,7 +20,7 @@ webpki-roots = ["dep:webpki-roots"]
 [dependencies]
 # Our cryptographic primitives: X25519, ML-KEM-768, P-256/P-384, AES-GCM, ChaCha20-Poly1305,
 # SHA-2, HKDF, HMAC, ECDSA, Ed25519, RSA verification. No C, no ring/aws-lc.
-rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "0cb9f45e", default-features = false, features = ["asm", "std"] }
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "8900ac56", default-features = false, features = ["asm", "std"] }
 # The sans-IO contract: byte pipes, the time and randomness of one step.
 zray-machine = { path = "../machine" }
 bytes = { version = "1.11.1", default-features = false, features = ["std"] }

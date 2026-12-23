@@ -6,6 +6,7 @@
 //! never dropped silently. Decoration (advertising, comments, tracking) is recognised and
 //! listed in [`Link::ignored`].
 
+mod fragments;
 mod parameters;
 mod stream;
 mod subscription;

@@ -438,3 +438,50 @@ fn random_worlds_keep_the_promises() {
         assert_eq!(spent, tight.begun, "seed {seed}");
     }
 }
+
+/// A link may ask to send the hello slowly: until it is out the server owes nothing.
+#[test]
+fn a_hello_in_pieces_is_not_silence() {
+    let start = Instant::now();
+    let deadline = start + ms(30_000);
+    let begin = || {
+        let grant = Grant {
+            attempts: 3,
+            deadline,
+        };
+        let (network, notes) = (NetworkNotes::default(), LinkNotes::default());
+        let mut link = Link::new(Policy::default(), hellos(), &network, &notes, grant, UNIX);
+        link.advance(start);
+        let Some(Output::Dial { attempt, .. }) = link.poll_output() else {
+            panic!("the first attempt");
+        };
+        link.dialing(start, attempt);
+        link.connected(start + ms(50), attempt);
+        assert_eq!(link.poll_output(), Some(Output::TcpUp));
+        link.sending(attempt);
+        link.advance(start + ms(20_000));
+        assert_eq!(link.poll_output(), None);
+        assert_eq!(link.wake_at(), Some(deadline));
+        (link, attempt)
+    };
+    let (mut link, attempt) = begin();
+    link.sent(start + ms(20_000), attempt);
+    assert_eq!(link.wake_at(), Some(start + ms(21_200)));
+
+    let (mut link, attempt) = begin();
+    link.advance(deadline);
+    assert_eq!(link.poll_output(), Some(Output::Drop { attempt }));
+    let failed = link.poll_output();
+    assert!(
+        matches!(
+            failed,
+            Some(Output::Failed {
+                stage: Stage::Security,
+                reason: Reason::Timeout,
+                spent: 1,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+}

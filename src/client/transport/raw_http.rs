@@ -36,6 +36,7 @@ pub(super) fn plan(hosts: &[String], paths: &[String]) -> Result<Plan, DialError
     let turn = AtomicUsize::new(0);
     Ok(Plan::Layer {
         alpn: Alpn::Default,
+        repeat_on: &[],
         new: Box::new(move || {
             let turn = turn.fetch_add(1, Ordering::Relaxed);
             let request = requests[turn % requests.len()].clone();
