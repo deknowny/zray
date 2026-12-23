@@ -50,6 +50,8 @@ As a client, from a share link:
 - Not a server.
 - Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3, REALITY's ML-DSA-65 check.
 - No JSON configuration files.
+- No ordinary end without an answer where the server does not say if the target was reached: over VLESS,
+  Shadowsocks and Trojan an upload that nobody answers ends with an error, even if it arrived.
 
 ## What it is checked against
 

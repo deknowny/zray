@@ -14,14 +14,30 @@ pub const QUIET: Duration = Duration::from_secs(2);
 
 /// The end of the application's side on its way to the wire. Also for gRPC, which can tell the end
 /// apart, but not every server of it does.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LateEnd {
+    /// The quiet it waits for.
+    quiet: Duration,
     quiet_since: Option<Instant>,
     /// The incoming pipe as it was left the last time.
     heard: u64,
 }
 
+impl Default for LateEnd {
+    fn default() -> Self {
+        Self::after(QUIET)
+    }
+}
+
 impl LateEnd {
+    pub const fn after(quiet: Duration) -> Self {
+        Self {
+            quiet,
+            quiet_since: None,
+            heard: 0,
+        }
+    }
+
     /// Called last in every `advance`, when everything the application sent is on the wire.
     pub fn advance(&mut self, env: &Env<'_>, app: &Duplex, wire: &mut Duplex) {
         if !app.up.is_finished() || wire.up.is_ended() {
@@ -41,7 +57,7 @@ impl LateEnd {
         let is_busy = heard != self.heard || is_held;
         self.heard = heard;
         match self.quiet_since {
-            Some(since) if !is_busy => now >= since + QUIET,
+            Some(since) if !is_busy => now >= since + self.quiet,
             _ => {
                 self.quiet_since = Some(now);
                 false
@@ -50,7 +66,7 @@ impl LateEnd {
     }
 
     pub fn wake_at(&self) -> Option<Instant> {
-        self.quiet_since.map(|since| since + QUIET)
+        self.quiet_since.map(|since| since + self.quiet)
     }
 }
 
