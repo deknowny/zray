@@ -48,28 +48,55 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
 
 Xray 26.11.9 as an XHTTP server lets 1 MiB be on its way over one connection, all streams together. So one
 connection sends at most 1 MiB per round trip: about 140 Mbit/s with 60 ms, 84 with 100 ms, 42 with 200 ms.
-Only a line faster than that notices. Eight files of 512 KB with 60 ms, the slowest of them, over a real server
-(median of 20):
+Only a line faster than that notices. Downloads gain nothing from more connections, and one file goes over one
+connection in any case. A link that wants more connections says so in `xmux`; then nothing below applies.
 
-| Line | 1 connection | 2 | 3 |
-|---|---|---|---|
-| no limit | 0.378 s | 0.259 s | 0.257 s |
-| 400 Mbit/s | 0.395 s | 0.290 s | 0.283 s |
-| 200 Mbit/s | 0.415 s | 0.350 s | 0.349 s |
-| 100 Mbit/s | 0.521 s | 0.514 s | |
-| 30 Mbit/s | 1.301 s | 1.277 s | |
+Without `xmux` XHTTP opens a second connection, never a third, when the window and not the line is the limit: the
+window was used up, and the server took 95 % of it in at most 1.15 of the connection's shortest round trip. It opens
+in the background, and nobody waits for it. What runs stays where it is, so the next requests gain. From then on,
+until the network changes, it also opens when a fifth request joins four on the only connection.
 
-One file goes over one connection in any case, and downloads gain nothing from more. A link that wants more
-connections says so in `xmux`.
+- Only if the last handshake is a minute old. A network that falls silent takes both connections with it, and the
+  handshake after that should be the second within a minute, not the third.
+- Not for 10 minutes after a refused or silent connection. A refused second one does the first no harm.
+- Unused for 60 s it is closed.
 
-Tried for small requests beside eight uploads, at 30 and 100 Mbit/s and 60 to 200 ms, and left off. These numbers
-are from the simulator, one run of each case, not from a real network:
+Eight files of 512 KB up, again and again, on a connection older than a minute, no limit of the line, 60 ms, the
+slowest file (median of 40):
 
-- A second connection once the only one has no window left: the requests take 22 to 26 % less time. It costs one more
-  handshake and makes the worst of the next files worse, since the new connection starts with a small congestion
-  window: with a file every 100 ms (30 Mbit/s, 60 ms) 6.7 s instead of 1.4 s.
-- At most 32 KB unsent in the socket, so that small requests need not wait behind files already there: 12 to 17 % less,
-  not enough for an option that not every system has. With 128 KB 0 to 8 %.
+| Files | one connection | with the second |
+|---|---|---|
+| the first eight, which open it | 0.378 s | 0.378 s |
+| eight more at once | 0.311 s | 0.312 s |
+| and eight more at once | 0.314 s | 0.196 s |
+| eight more after 5 s instead | 0.380 s | 0.257 s |
+
+The second eight gain nothing when they follow at once: all of them went to the new connection, since the streams of
+the first eight still counted on the old one.
+
+`Limits::second` sets this. `Limited`, the default, is what is described above. `Never` leaves it out. `Crowded` opens
+it at the start already, when a fifth request waits for the first connection. Both handshakes come at once then. Eight files of 512 KB up right after the start with 60 ms, the slowest
+of them, over a real server (median of 20):
+
+| Line | without | with |
+|---|---|---|
+| no limit | 0.380 s | 0.258 s |
+| 400 Mbit/s | 0.397 s | 0.292 s |
+| 200 Mbit/s | 0.418 s | 0.353 s |
+| 100 Mbit/s | 0.522 s | 0.516 s |
+| 30 Mbit/s | 1.301 s | 1.278 s |
+| 10 Mbit/s | 3.530 s | 3.511 s |
+| 5 Mbit/s | 6.924 s | 6.894 s |
+
+Twelve small requests at the start take the same time with it (2 ms of difference at most, 60 and 200 ms, also at 5 and
+10 Mbit/s), and memory differs by 0.3 MB at most. It is off because of what follows when the network dies without a
+word 5 s after the start and punishes the third handshake within a minute: no answer for 80 s in 40 of 40 runs, and
+0.32 to 0.35 s without it. That punishment is an assumption about some networks, not something measured on one.
+
+Tried for small requests beside eight uploads, in the simulator only, one run of each case, and left off:
+
+- At most 32 KB unsent in the socket, so that small requests need not wait behind files already there: 12 to 17 % less
+  time, not enough for an option that not every system has. With 128 KB 0 to 8 %.
 - With that, also a part of the window kept for small requests: up to 4 points more, but one file of 20 MB can take
   4 % longer.
 
@@ -126,7 +153,29 @@ rules for silent connections below are all there is.
 
 - A new request on a connection that was silent for a second waits for the answer to a `PING`, up to
   three round trips (300 ms to 3 s). After one and a half another connection is opened beside it, and the
-  request takes whichever is ready first. Application data is never sent twice.
+  request takes whichever is ready first.
+- A request sent on a connection that had just answered may be lost with it. After a silence longer than the
+  usual round trip, four times its variation (RFC 6298) and 150 ms for one lost packet (at most 4.5 s) it is sent
+  again on another connection, if it may be (see below), and the response that brings data first counts. Headers alone do not: servers send them
+  before the target has said a word. Any answer of the server ends the silence, so a slow target does not
+  cause it. While only the target is silent the server is asked again after 1, 2 and 4 s, because the network
+  may die meanwhile. After that, and over gRPC after the first two `PING`s, nobody looks any more. One connection saves all who wait, and until some server has said a word no other
+  is opened for that. The silent connection and its streams stay.
+- Known limits. If the first connection took seconds to open, a request lost on it is sent again only after up
+  to 4.5 s: that long start counts as the usual round trip. A measurement that forgot it was tried and left
+  out, on a 12 KB/s network it took the application's own queue for a dead network.
+- An answer to a `PING`, or window that the server gives back, tells how much of the uploads has arrived and how
+  fast. What is still on its way adds its time to that silence. If that is more than 4.5 s nothing is sent
+  again: the line is slow, not dead. It cannot know a queue that others make on the same line, nor a line that
+  has just become slow. Until something is measured it counts with 12 KB/s.
+- `Limits::resend`, off by default, sends the start of TLS a second time, before any data of the application: a
+  whole first write that is a `ClientHello` without 0-RTT, and only while nothing came back. Requests are never repeated,
+  a `GET` neither: some links work only once. Everything else is sent once, and is lost with its connection,
+  unless the application said with `Opening::with_replayable_start` that its first write may come twice (off
+  by default). VLESS without encryption and Trojan can do it.
+  Nothing of this happens without `Limits::resend`. It costs connections on networks that lose packets: 60
+  runs in the simulator with 2 % loss took 82 to 89 instead of 60 to 62, with 5 % 79 to 93 instead of 64 to 68.
+  Without loss, also at 12 KB/s, it took none more.
 - While the first is still in doubt, the connection opened instead of it may be silent for 4.5 s: two silent
   connections mean a slow network rather than a dead one, and a third handshake would only make it slower.
   The price: if both die within 15 s and nobody says that the network changed, a request goes on to a third
@@ -149,10 +198,27 @@ rules for silent connections below are all there is.
     there were no clients;
   - a change of NAT or of anything else behind the own address;
   - any change under a VPN: the address of the tunnel stays.
-- A silent connection stays for 15 s and takes requests again if it answers. Its streams are not broken
-  sooner.
+- A silent connection stays for 20 s, but at least 15 s after the question, and takes requests again if it
+  answers. Its streams are not broken sooner. If another connection shows within that time that the network
+  was away and is back, it has as long again as the pause was, because TCP repeats what was lost less and less
+  often. After the application has said that the network changed it is 15 s in any case. `Limits::silence`
+  sets how long it stays while nobody hears anything. In the simulator a pause of 15 s cost 9 of 24 requests
+  with 15 s, and none with 20 s. 60 s saved more than 20 s only after a pause of 20 s or longer, and only
+  where the application waits longer than 30 s, while a request on a connection that is dead for good got its
+  error 40 s later. All this is the simulator's; 20 s has not been checked with real servers yet.
+- A new connection whose TCP handshake got no answer within 8 s is tried once more, up to a second later
+  (rolled, so that clients which lost the network together do not come back together), while a request that
+  waits for it has time and handshakes left, if the server has answered before on this network. All who wait
+  share that try, also more than one connection takes. If it fails as well they get its error, and only a new
+  request begins another connection, until the server is heard again. So a request survives about 12 s without
+  a network, but not 20 s. `Limits::tries` sets how many tries there are: with two it survives 20 s, at the
+  price of one more connection every time the network stays away longer. In the simulator a pause of
+  10 s cost 9 of 19 requests without it, and none now. A handshake that got stuck later is
+  not repeated. When the application says that the network changed, requests do not wait for a connection that
+  was still opening: they get a new one at once.
 - gRPC servers by default hang up on a client that sends `PING` more often than every five minutes while
-  no data goes. So gRPC asks an open silent connection after 330 s, not 45, and no transport sends more
-  than two `PING`s with requests before the server sends something. The numbers (5 minutes, 2 strikes)
+  no data goes. So gRPC asks an open silent connection after 330 s, not 45, and it sends no
+  more than two `PING`s with requests before the server sends something. The other transports send up to three
+  more while a request waits for its target. The numbers (5 minutes, 2 strikes)
   are the defaults in gRPC's public keepalive guide (grpc.io/docs/guides/keepalive and `doc/keepalive.md`);
   no reference server was tried.

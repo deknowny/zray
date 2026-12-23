@@ -56,7 +56,7 @@ impl StreamOutbound {
     pub(super) fn new(server: &StreamServer, platform: &Platform) -> Result<Self, DialError> {
         Ok(Self {
             protocol: protocol(server)?,
-            transport: match plan(server)? {
+            transport: match plan(server, &platform.limits)? {
                 Plan::Direct => Transport::Direct,
                 Plan::Layer {
                     alpn,
@@ -110,9 +110,12 @@ impl StreamOutbound {
                 Ok(Box::new(stream))
             }
             Transport::Shared { alpn, shared } => {
-                let stream = self
+                let mut stream = self
                     .shared_step(opening, shared.open(&self.connector, *alpn, opening))
                     .await?;
+                if self.may_resend(layer.as_ref()) {
+                    stream = stream.replayable();
+                }
                 Ok(Box::new(
                     LayerStream::new(layer, stream)
                         .reporting(opening)
@@ -120,6 +123,11 @@ impl StreamOutbound {
                 ))
             }
         }
+    }
+
+    /// Whether a first write that got lost may go over another connection.
+    fn may_resend(&self, layer: &dyn Layer) -> bool {
+        self.limits.resend && layer.is_replayable()
     }
 
     async fn open_packets(
@@ -287,7 +295,7 @@ mod tests {
     use zray_outbound::SystemDialer;
 
     use super::*;
-    use crate::client::outbound;
+    use crate::client::{ServerSettings, outbound};
     use crate::link::Link;
 
     type Seen = Arc<Mutex<Vec<bool>>>;
@@ -333,6 +341,28 @@ mod tests {
     async fn open(outbound: &Arc<dyn Outbound>, handshakes: u32) -> Result<(), DialError> {
         let opening = Opening::silent(Instant::now() + Duration::from_secs(10), handshakes);
         outbound.connect_tcp(&target(), &opening).await.map(drop)
+    }
+
+    #[test]
+    fn nothing_is_sent_again_unless_the_application_says_so() {
+        let link = Link::parse(
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:1?type=grpc&serviceName=p",
+        )
+        .unwrap();
+        let ServerSettings::Stream(server) = &link.settings else {
+            panic!("not a stream server");
+        };
+        let mut platform = Platform::new(Arc::new(SystemDialer));
+        assert!(
+            !platform.limits.resend,
+            "off unless the application says otherwise"
+        );
+        for resend in [true, false] {
+            platform.limits.resend = resend;
+            let outbound = StreamOutbound::new(server, &platform).unwrap();
+            let layer = outbound.protocol.tcp(&target()).unwrap();
+            assert_eq!(outbound.may_resend(layer.as_ref()), resend);
+        }
     }
 
     #[tokio::test]
