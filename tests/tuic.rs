@@ -4,8 +4,6 @@
 //! Needs `TUIC_SERVER_BIN`, `SING_BOX_BIN`, `SHOES_BIN` (a server without its program is skipped)
 //! and `openssl`; no internet. Run with `cargo test --test tuic -- --ignored --nocapture`.
 
-mod last_words;
-
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -241,6 +239,74 @@ async fn early_ends(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialE
     Ok(())
 }
 
+/// Dropped right after the last word: the target still gets everything.
+async fn last_words(client: &dyn Outbound) -> Result<(), DialError> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = Target::from(listener.local_addr().unwrap());
+    let mut stream = client.connect_tcp(&target, &opening()).await?;
+    stream.write_all(&vec![7; 100_000]).await.map_err(failed)?;
+    stream.shutdown().await.map_err(failed)?;
+    drop(stream);
+    let (mut arrival, _) = listener.accept().await.map_err(failed)?;
+    let mut got = Vec::new();
+    arrival.read_to_end(&mut got).await.map_err(failed)?;
+    assert_eq!(got.len(), 100_000, "bytes of a dropped stream");
+    Ok(())
+}
+
+/// Whether the server still carries our words once the target has ended its side. The stream
+/// stays open meanwhile, so what gets lost here is lost by the server.
+async fn carries_after_the_targets_end(client: &dyn Outbound) -> Result<bool, DialError> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = Target::from(listener.local_addr().unwrap());
+    let hearing = tokio::spawn(async move {
+        let (mut arrival, _) = listener.accept().await?;
+        arrival.shutdown().await?;
+        let mut got = [0; 5];
+        let heard = tokio::time::timeout(Duration::from_secs(3), arrival.read_exact(&mut got));
+        Ok::<_, std::io::Error>(matches!(heard.await, Ok(Ok(_))) && got == *b"hello")
+    });
+    let mut stream = client.connect_tcp(&target, &opening()).await?;
+    let ended = stream.read(&mut [0; 1]).await.map_err(failed)?;
+    assert_eq!(ended, 0);
+    // The server may have stopped listening, which is an answer, too.
+    let written = stream.write_all(b"hello").await;
+    let heard = hearing.await.unwrap().map_err(failed)?;
+    println!("after the target's end: written {written:?}, heard {heard}");
+    drop(stream);
+    Ok(heard)
+}
+
+/// The target has ended its side and reads slowly; the application says a lot, ends and drops the
+/// stream with much of that still unsent.
+async fn last_words_after_the_targets_end(client: &dyn Outbound) -> Result<(), DialError> {
+    const LENGTH: usize = 8 << 20;
+    if !carries_after_the_targets_end(client).await? {
+        println!("the server hears nothing after the target's end");
+        return Ok(());
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = Target::from(listener.local_addr().unwrap());
+    let hearing = tokio::spawn(async move {
+        let (mut arrival, _) = listener.accept().await?;
+        arrival.shutdown().await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut got = Vec::new();
+        arrival.read_to_end(&mut got).await?;
+        Ok::<_, std::io::Error>(got.len())
+    });
+    let mut stream = client.connect_tcp(&target, &opening()).await?;
+    let ended = stream.read(&mut [0; 1]).await.map_err(failed)?;
+    assert_eq!(ended, 0);
+    stream.write_all(&vec![7; LENGTH]).await.map_err(failed)?;
+    stream.shutdown().await.map_err(failed)?;
+    drop(stream);
+    let got = hearing.await.unwrap().map_err(failed)?;
+    println!("after the target's end {got} of {LENGTH}");
+    assert_eq!(got, LENGTH);
+    Ok(())
+}
+
 async fn half_close(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialError> {
     let mut stream = client.connect_tcp(&echo.into(), &opening()).await?;
     stream.write_all(&vec![7; 100_000]).await.map_err(failed)?;
@@ -310,13 +376,8 @@ async fn traffic(program: Program) {
         step(&server, "big", there_and_back(&*client, echo, BIG)).await;
         step(&server, "half-close", half_close(&*client, echo)).await;
         step(&server, "early ends", early_ends(&*client, echo)).await;
-        step(
-            &server,
-            "last words",
-            last_words::at_once(&*client, opening),
-        )
-        .await;
-        let last = last_words::after_the_targets_end(&*client, opening);
+        step(&server, "last words", last_words(&*client)).await;
+        let last = last_words_after_the_targets_end(&*client);
         step(&server, "last words after an end", last).await;
         step(&server, "a name", by_name(&*client, echo)).await;
         step(&server, "udp", datagrams(&*client, peers)).await;

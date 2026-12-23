@@ -134,6 +134,7 @@ impl Vless {
             Box::new(Exchange {
                 request: Head::new(request),
                 answered: false,
+                needs_data: target.is_some(),
             })
         };
         Ok(match &self.encryption {
@@ -225,6 +226,9 @@ fn await_bytes<'a>(
 struct Exchange {
     request: Head,
     answered: bool,
+    /// Nothing has come from the target yet. A server sends the header and an orderly end also when
+    /// it could not reach the target, and an upload must not look delivered then.
+    needs_data: bool,
 }
 
 impl Exchange {
@@ -237,7 +241,7 @@ impl Exchange {
             return Err(DialError::new(
                 Stage::Proxy,
                 Reason::Closed,
-                "the server closed the connection without an answer (it does so to unknown users)",
+                "closed without an answer: unknown user, unreachable target, or a target that said nothing",
             ));
         }
         let Some(&version) = from.peek(1).and_then(<[u8]>::first) else {
@@ -272,6 +276,14 @@ impl Layer for Exchange {
             app.up.forward(&mut wire.up);
         }
         if self.read_answer(&mut wire.down)? {
+            if self.needs_data && wire.down.is_finished() {
+                return Err(DialError::new(
+                    Stage::Proxy,
+                    Reason::Closed,
+                    "closed after an empty answer: unreachable target, or a target that said nothing",
+                ));
+            }
+            self.needs_data &= wire.down.is_empty();
             wire.down.forward(&mut app.down);
         }
         Ok(())
@@ -692,6 +704,9 @@ mod tests {
             (b"\x01", Reason::Protocol),
             (b"HTTP/1.1 400", Reason::Protocol),
             (b"\x00", Reason::Protocol),
+            // What Xray says when it could not reach the target.
+            (b"\x00\x00", Reason::Closed),
+            (b"\x00\x01a", Reason::Closed),
             (b"\x00\x05abc", Reason::Protocol),
         ] {
             let mut layer = vless(false).tcp(&target("192.0.2.1", 80)).unwrap();
@@ -704,6 +719,39 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.reason, reason, "{answer:?}");
         }
+    }
+
+    #[test]
+    fn one_byte_of_an_answer_makes_a_later_end_ordinary() {
+        let mut layer = vless(false).tcp(&target("192.0.2.1", 443)).unwrap();
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let mut advance = |after: u64, app: &mut Duplex, wire: &mut Duplex| {
+            with_env(Duration::from_secs(after), |env| {
+                layer.advance(env, app, wire)
+            })
+        };
+        wire.down.push_slice(&[0, 0, 7]);
+        advance(0, &mut app, &mut wire).unwrap();
+        assert_eq!(drain(&mut app.down), [7]);
+        // Idle for an hour, then the server closes, in the middle of an upload.
+        advance(3600, &mut app, &mut wire).unwrap();
+        app.up.push_slice(b"more");
+        wire.down.finish();
+        advance(3600, &mut app, &mut wire).unwrap();
+        assert!(app.down.is_finished() && !app.up.is_ended());
+    }
+
+    #[test]
+    fn a_udp_session_may_end_without_an_answer() {
+        let mut layer = vless(false).open(None).unwrap();
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        wire.down.push_slice(&[0, 0]);
+        wire.down.finish();
+        with_env(Duration::ZERO, |env| {
+            layer.advance(env, &mut app, &mut wire)
+        })
+        .unwrap();
+        assert!(app.down.is_finished());
     }
 
     #[test]
