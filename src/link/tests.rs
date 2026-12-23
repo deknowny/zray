@@ -196,6 +196,12 @@ fn one_value_under_two_names() {
     .unwrap();
     assert_eq!(same.server_name, "a.example");
     assert_eq!(same.pinned_sha256, [[0xab; 32]]);
+    let colons = ["AB"; 32].join(":");
+    let written = tls(&format!(
+        "sni=a.example&peer=A.Example&pcs={hash}&pinSHA256={colons}"
+    ))
+    .unwrap();
+    assert_eq!(written, same);
     let alone = tls(&format!("peer=b.example&pinSHA256={hash}")).unwrap();
     assert_eq!(alone.server_name, "b.example");
     assert_eq!(alone.pinned_sha256, [[0xab; 32]]);

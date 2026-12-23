@@ -54,7 +54,7 @@ impl StreamOutbound {
     pub(super) fn new(server: &StreamServer, platform: &Platform) -> Result<Self, DialError> {
         Ok(Self {
             protocol: protocol(server)?,
-            transport: match plan(server)? {
+            transport: match plan(server, platform.limits.early_second)? {
                 Plan::Direct => Transport::Direct,
                 Plan::Layer {
                     alpn,

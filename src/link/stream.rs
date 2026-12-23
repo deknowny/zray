@@ -302,13 +302,14 @@ pub(super) fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// One value under several names, some of which may repeat it.
+/// One value under several names, some of which may repeat it: in other case, and hashes with colons.
 fn same(parameters: &mut Parameters, names: &[&str]) -> Result<Option<String>, LinkError> {
-    let mut value = None;
+    let plain = |value: &str| value.replace(':', "").to_ascii_lowercase();
+    let mut value: Option<String> = None;
     for name in names {
         let other = parameters.take(name);
         if let (Some(value), Some(other)) = (&value, &other)
-            && value != other
+            && plain(value) != plain(other)
         {
             return Err(LinkError::bad(name, other));
         }

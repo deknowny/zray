@@ -63,7 +63,7 @@ fuzz_target!(|data: &[u8]| {
         "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443?encryption=none&security=tls&sni=front.test&{query}"
     ))
     .expect("a good link");
-    match plan(&server).expect("a transport") {
+    match plan(&server, true).expect("a transport") {
         Plan::Direct => {}
         Plan::Layer { new, .. } => drop(play(0, &mut *new(), b"question", answer)),
         Plan::Multiplexer { mut machine, .. } => {

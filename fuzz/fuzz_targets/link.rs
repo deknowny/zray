@@ -16,7 +16,7 @@ fuzz_target!(|data: &str| {
     let ServerSettings::Stream(server) = link.settings else {
         return;
     };
-    let _ = plan(&server);
+    let _ = plan(&server, true);
     if let Ok(protocol) = protocol(&server) {
         let target = Target::new(Host::parse("chat.example"), 443);
         let _ = protocol.tcp(&target);

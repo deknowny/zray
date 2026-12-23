@@ -20,7 +20,7 @@ use super::socket::Socket;
 use super::{Platform, pins};
 use crate::reality::{self, BrowserChoice};
 
-/// Deadlines of one connection attempt.
+/// Deadlines of one connection attempt, and how freely connections are opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Name resolution and TCP connect.
@@ -29,6 +29,12 @@ pub struct Limits {
     pub handshake: Duration,
     /// The transport's own setup (WebSocket upgrade, HTTP/2 settings, response headers).
     pub transport: Duration,
+    /// Shared connections may get a second one beside them in advance: over XHTTP when many
+    /// requests wait at the start. The first burst of uploads on a fast line gets faster, but if
+    /// the network dies without a word within a minute, the next handshake is the third, and some
+    /// networks may punish that. Without it the second one comes only when the server's window
+    /// holds uploads back and the last handshake is a minute old.
+    pub early_second: bool,
 }
 
 impl Default for Limits {
@@ -37,6 +43,7 @@ impl Default for Limits {
             connect: Duration::from_secs(8),
             handshake: Duration::from_secs(8),
             transport: Duration::from_secs(8),
+            early_second: false,
         }
     }
 }

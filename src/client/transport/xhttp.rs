@@ -20,7 +20,7 @@ use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState};
 
 use self::request::{BASE62, Body, DataPlace, Disguise, PaddingPlace, Place, Shape};
 use super::h2::Field;
-use super::h2::pool::{Sharing, Span};
+use super::h2::pool::{Second, Sharing, Span};
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
 use super::{Plan, browser};
@@ -36,7 +36,11 @@ const MAX_UNANSWERED: usize = 16;
 /// 8 KiB of headers that servers take by default.
 const MAX_IN_HEADERS: usize = 3 * 1024;
 
-pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Plan, DialError> {
+pub(super) fn plan(
+    settings: &XhttpSettings,
+    server: &StreamServer,
+    early_second: bool,
+) -> Result<Plan, DialError> {
     let mode = mode(settings.mode, &server.security)?;
     let options = Options::parse(settings.extra.as_ref())?;
     let disguise = &options.disguise;
@@ -59,6 +63,10 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
         upload_type: options.grpc_header.then_some("application/grpc"),
         disguise: options.disguise,
     };
+    let mut sharing = options.sharing;
+    if !early_second {
+        sharing.second = sharing.second.min(Second::Limited);
+    }
     let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel> {
         let upload_method = &shape.disguise.upload_method;
         if mode == XhttpMode::StreamOne {
@@ -96,7 +104,7 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
     };
     Ok(Plan::Multiplexer {
         alpn: Alpn::Only(&["h2", "http/1.1"]),
-        machine: Box::new(Tunnels::new(options.sharing, Box::new(new))),
+        machine: Box::new(Tunnels::new(sharing, Box::new(new))),
     })
 }
 
@@ -138,7 +146,11 @@ impl Default for Options {
             grpc_header: true,
             post_size: Span::new(1_000_000, 1_000_000),
             post_interval: Span::new(30, 30),
-            sharing: Sharing::default(),
+            // Only without `xmux`: whoever wrote it knows how many connections he wants.
+            sharing: Sharing {
+                second: Second::Crowded,
+                ..Sharing::default()
+            },
             disguise: Disguise::default(),
         }
     }

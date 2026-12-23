@@ -1,0 +1,35 @@
+# The program for a Mac, kept for three days.
+name: Binary
+on:
+  push:
+    branches: ["run/binary*"]
+permissions:
+  contents: read
+concurrency:
+  group: binary-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  # GitHub gave no macOS machine for a long time: zig links for a Mac on Linux.
+  mac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: rustup target add aarch64-apple-darwin
+      - run: pipx install cargo-zigbuild && pipx inject cargo-zigbuild ziglang
+      - run: |
+          PATH="$HOME/.local/bin:$PATH"
+          export CARGO_ZIGBUILD_PYTHON_PATH="$(pipx environment --value PIPX_LOCAL_VENVS)/cargo-zigbuild/bin/python"
+          cargo zigbuild --locked --release --bin zray --target aarch64-apple-darwin
+          file target/aarch64-apple-darwin/release/zray
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zray-mac
+          path: target/aarch64-apple-darwin/release/zray
+          retention-days: 3

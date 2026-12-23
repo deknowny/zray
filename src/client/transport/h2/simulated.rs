@@ -25,7 +25,7 @@ const MODES: [&str; 5] = [
     "type=grpc&serviceName=p",
 ];
 
-fn machine(transport: &str) -> Box<dyn Multiplexer> {
+fn machine(transport: &str, early_second: bool) -> Box<dyn Multiplexer> {
     let link = format!(
         "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
          ?encryption=none&security=tls&sni=front.test&{transport}#x"
@@ -33,7 +33,7 @@ fn machine(transport: &str) -> Box<dyn Multiplexer> {
     let ServerSettings::Stream(server) = Link::parse(&link).unwrap().settings else {
         panic!("not a stream server");
     };
-    match plan(&server).unwrap() {
+    match plan(&server, early_second).unwrap() {
         Plan::Multiplexer { machine, .. } => machine,
         _ => panic!("{transport} does not share connections"),
     }
@@ -201,7 +201,7 @@ struct Phone {
 impl Phone {
     fn new(transport: &str, tasks: &[(u64, usize)]) -> Self {
         Self {
-            machine: machine(transport),
+            machine: machine(transport, true),
             streams: Streams::default(),
             links: Links::default(),
             connections: BTreeMap::new(),
@@ -540,7 +540,7 @@ impl Alone {
     fn new(transport: &str) -> Self {
         let mut streams = Streams::default();
         Self {
-            machine: machine(transport),
+            machine: machine(transport, true),
             stream: streams.add(),
             streams,
             links: Links::default(),
@@ -633,7 +633,7 @@ fn a_goodbye_before_the_first_request_is_the_answer() {
     let mut goodbye = BytesMut::new();
     frame(&mut goodbye, 7, 0, 0, &[0; 8]);
     for transport in MODES {
-        let mut machine = machine(transport);
+        let mut machine = machine(transport, true);
         let (mut streams, mut links) = (Streams::default(), Links::default());
         let id = streams.add();
         let mut random = SeededRandom(1);
@@ -717,4 +717,78 @@ fn a_grpc_request_ends_after_a_quiet_answer() {
     assert_eq!(ends(1_600, &mut app, b""), (false, true));
     assert!(!ends(3_500, &mut app, b"").0);
     assert!(ends(3_600, &mut app, b"").0);
+}
+
+const STREAM_ONE: &str = MODES[0];
+/// More than the window the server gives a connection. There and back is 60 ms below, so one
+/// connection carries at most 1.09 MB/s.
+const FILE: usize = 200_000;
+
+fn uploads(world: &mut World<Phone>) -> u64 {
+    world.run(Duration::from_secs(120));
+    assert!(world.client.tasks.iter().all(|task| task.done.is_some()));
+    world.usage().connections
+}
+
+fn near(rate: Option<u64>) -> Path {
+    Path {
+        delay: Duration::from_millis(30),
+        rate,
+        ..Path::default()
+    }
+}
+
+/// The server's window is 1/16 of what Xray gives, and so are the lines: these are 30 and
+/// 100 Mbit/s. There the line is the limit, and a second connection would only take from the first.
+#[test]
+fn a_second_connection_comes_only_where_the_window_is_the_limit() {
+    for (rate, at, wanted) in [
+        (Some(234_000), 61_000, 1),
+        (Some(780_000), 61_000, 1),
+        (None, 61_000, 2),
+        // One more handshake would leave none for a network that falls silent.
+        (None, 2_000, 1),
+    ] {
+        for early in [false, true] {
+            let mut tasks = vec![(0, 300)];
+            tasks.extend([(at, FILE); 8]);
+            let mut world = world(1, STREAM_ONE, near(rate), &tasks);
+            world.client.machine = machine(STREAM_ONE, early);
+            assert_eq!(uploads(&mut world), wanted, "{rate:?}, {at}, {early}");
+        }
+    }
+}
+
+#[test]
+fn a_crowd_at_the_start_opens_two_connections_and_few_requests_one() {
+    let rate = Some(234_000);
+    for (count, early, wanted) in [(8, true, 2), (12, true, 2), (4, true, 1), (8, false, 1)] {
+        let mut world = world(1, STREAM_ONE, near(rate), &vec![(0, 300); count]);
+        world.client.machine = machine(STREAM_ONE, early);
+        assert_eq!(uploads(&mut world), wanted, "{count}, {early}");
+    }
+    // The link knows better.
+    let transport = format!("{STREAM_ONE}&extra=%7B%22xmux%22:%7B%22maxConcurrency%22:20%7D%7D");
+    let mut world = world(1, &transport, near(rate), &[(0, 300); 8]);
+    assert_eq!(uploads(&mut world), 1);
+}
+
+/// The second connection is refused: everybody goes on over the first, and nobody tries again.
+#[test]
+fn a_refused_second_connection_is_no_loss() {
+    let mut tasks = vec![(0, FILE); 8];
+    tasks.extend([(5_000, FILE); 8]);
+    let mut world = world(1, STREAM_ONE, near(None), &tasks);
+    world.client.allowed = 1;
+    assert_eq!(uploads(&mut world), 1);
+}
+
+/// It goes away when nobody needs it, and the first one stays.
+#[test]
+fn an_unused_second_connection_is_closed() {
+    let mut world = world(1, STREAM_ONE, near(None), &[(0, 300); 8]);
+    world.run(Duration::from_secs(50));
+    assert_eq!(world.client.connections.len(), 2);
+    world.run(Duration::from_secs(70));
+    assert_eq!(world.client.connections.len(), 1);
 }

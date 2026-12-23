@@ -55,6 +55,11 @@ const REPLACEMENT_PATIENCE: Duration = Duration::from_millis(4_500);
 /// Without an answer for one and a half round trips, but not less than this, another connection
 /// is opened to be there in case the answer never comes.
 const LEAST_SPARE_DELAY: Duration = Duration::from_millis(50);
+/// The server's window holds uploads back if, whenever it is used up, the server takes this share of
+/// it (percent) in little more than the shortest round trip (percent of that). When the line is the
+/// limit it takes longer: what is on its way waits in a queue.
+const TAKEN_SHARE: i64 = 95;
+const TAKEN_WITHIN: u32 = 115;
 /// `PING`s that go along with requests until the server sends headers or data. gRPC servers
 /// hang up on a client that asks for the third time without any.
 const MAX_ASKS: u32 = 2;
@@ -214,6 +219,14 @@ pub(crate) struct Connection {
     /// When our settings went out, until the server confirms them.
     hello_at: Option<Instant>,
     round_trip: Option<Duration>,
+    /// The shortest one so far, most likely without queues.
+    least_trip: Option<Duration>,
+    /// The most the server ever let us send ahead.
+    top_window: i64,
+    /// Since the window was used up: when that was and how much the server took.
+    full: Option<(Instant, i64)>,
+    /// The window was what held uploads back, and nobody was told yet.
+    was_limited: bool,
     /// The network under it changed: doubtful until it answers a new `PING`.
     is_suspect: bool,
     /// Opened because another one fell silent, and that one is still in doubt. When both are
@@ -267,6 +280,10 @@ impl Connection {
             asked_at: None,
             hello_at: Some(now),
             round_trip: None,
+            least_trip: None,
+            top_window: INITIAL_WINDOW,
+            full: None,
+            was_limited: false,
             is_suspect: false,
             is_replacement: false,
             must_ask: false,
@@ -466,12 +483,52 @@ impl Connection {
         }
         one.window -= data.len() as i64;
         self.window -= data.len() as i64;
+        if self.window <= 0 {
+            self.full.get_or_insert((self.now, 0));
+        }
         one.is_sent = is_last;
         let flags = if is_last { flag::END_STREAM } else { 0 };
         push_frame(wire, kind::DATA, flags, id, data);
         if self.is_quiet() {
             self.ask_along(wire);
         }
+    }
+
+    /// The server lets `more` go on the way.
+    fn taken(&mut self, more: i64) {
+        if self.window > self.top_window {
+            // Not what it took: the window itself has grown.
+            self.top_window = self.window;
+            self.full = None;
+            return;
+        }
+        let Some((since, taken)) = &mut self.full else {
+            return;
+        };
+        *taken += more;
+        if *taken * 100 >= self.top_window * TAKEN_SHARE {
+            let time = self.now.saturating_duration_since(*since);
+            let trip = self.least_trip.unwrap_or_default();
+            self.was_limited |= time * 100 <= trip * TAKEN_WITHIN;
+            self.full = None;
+        }
+    }
+
+    /// Whether the server's window, not the line, held several uploads back. Says so once.
+    pub(crate) fn take_limited(&mut self) -> bool {
+        let is_unsent = |one: &&Exchange| !one.is_sent && one.broken.is_none();
+        std::mem::take(&mut self.was_limited)
+            && self.exchanges.values().filter(is_unsent).nth(1).is_some()
+    }
+
+    /// Silent for too long, and not because we know that the network changed.
+    pub(crate) fn is_silent(&self) -> bool {
+        !self.is_suspect && self.is_doubtful()
+    }
+
+    /// The network under it changed, and it has not answered since.
+    pub(crate) const fn is_suspect(&self) -> bool {
+        self.is_suspect
     }
 
     /// Whether the request can take no more body: all sent, or the server does not want it.
@@ -754,6 +811,7 @@ impl Connection {
                         // Queues come and go: what was slow once is trusted to be fast slowly.
                         let before = self.round_trip.unwrap_or_default();
                         self.round_trip = Some(trip.max(before * 7 / 8));
+                        self.least_trip = Some(self.least_trip.map_or(trip, |one| one.min(trip)));
                         self.question = None;
                         self.is_suspect = false;
                     }
@@ -785,6 +843,7 @@ impl Connection {
                     if self.window > MAX_WINDOW {
                         return Err(protocol("a window without measure"));
                     }
+                    self.taken(more);
                 } else {
                     self.known(id)?;
                     if let Some(one) = self.exchanges.get_mut(&id) {
@@ -813,7 +872,9 @@ impl Connection {
         }
         if flags & flag::ACK != 0 {
             if let Some(sent) = self.hello_at.take() {
-                self.round_trip = Some(self.now.saturating_duration_since(sent));
+                let trip = self.now.saturating_duration_since(sent);
+                self.round_trip = Some(trip);
+                self.least_trip = Some(self.least_trip.map_or(trip, |one| one.min(trip)));
             }
             return Ok(());
         }

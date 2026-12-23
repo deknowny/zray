@@ -40,15 +40,15 @@ pub enum Plan {
     },
 }
 
-/// The plan for a server's transport.
-pub fn plan(server: &StreamServer) -> Result<Plan, DialError> {
+/// The plan for a server's transport. `early_second`: see [`super::Limits::early_second`].
+pub fn plan(server: &StreamServer, early_second: bool) -> Result<Plan, DialError> {
     match &server.transport {
         Transport::Raw => Ok(Plan::Direct),
         Transport::RawHttp { hosts, paths } => raw_http::plan(hosts, paths),
         Transport::WebSocket(settings) => websocket::plan(settings, server),
         Transport::HttpUpgrade { host, path } => httpupgrade::plan(host, path, server),
         Transport::Grpc(settings) => grpc::plan(settings, server),
-        Transport::Xhttp(settings) => xhttp::plan(settings, server),
+        Transport::Xhttp(settings) => xhttp::plan(settings, server, early_second),
         Transport::Http2 { hosts, path } => http2::plan(hosts, path, server),
     }
 }

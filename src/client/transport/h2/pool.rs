@@ -14,6 +14,36 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// instead of opening another.
 const MAX_UNHEARD: usize = 3;
 
+/// With so many requests waiting for the only connection, still opening, the next ones open the
+/// second. See [`Second::Crowded`].
+const CROWD: u32 = 4;
+/// A second connection nobody uses is closed after this long.
+const SECOND_IDLE: Duration = Duration::from_secs(60);
+/// No second connection for so long after the network or the server refused one or fell silent.
+const AFTER_TROUBLE: Duration = Duration::from_secs(600);
+/// The same when only nobody could pay for a handshake.
+const AFTER_BUDGET: Duration = Duration::from_secs(10);
+/// The same after any handshake. A network may punish the third one within a minute, and one may
+/// still be needed when it falls silent and takes both connections with it.
+const AFTER_HANDSHAKE: Duration = Duration::from_secs(60);
+/// A request waits for an opening connection no longer than this after another one, begun at the
+/// same time or later, is open.
+const HEAD_START: Duration = Duration::from_millis(50);
+
+/// When there are two connections instead of one. The server's window is for a whole connection,
+/// so two carry twice as much; never more than two. Every step includes the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Second {
+    /// As many as the other settings say.
+    Never,
+    /// When the window holds uploads back.
+    Limited,
+    /// Also in advance: when many are on the only one and the window held uploads back before on
+    /// this network, and when many wait for the first one to open, since later they cannot move.
+    /// The latter leaves no handshake in reserve for the first minute.
+    Crowded,
+}
+
 /// A setting given as a number or as a range to roll in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Span {
@@ -54,6 +84,7 @@ pub(crate) struct Sharing {
     pub seconds: Span,
     /// Silence before a `PING` while the connection is in use.
     pub keep_alive: Option<Duration>,
+    pub second: Second,
 }
 
 impl Default for Sharing {
@@ -66,6 +97,7 @@ impl Default for Sharing {
             requests: Span::new(600, 900),
             seconds: Span::new(1800, 3000),
             keep_alive: Some(Duration::from_secs(45)),
+            second: Second::Never,
         }
     }
 }
@@ -77,6 +109,10 @@ struct Member {
     failed: Option<DialError>,
     /// See [`Connection::is_replacement`].
     is_replacement: bool,
+    /// Opened beside another one for speed.
+    is_second: bool,
+    begun: Instant,
+    opened: Option<Instant>,
     users: u32,
     max_users: u32,
     reuses: u32,
@@ -116,7 +152,12 @@ impl Member {
 
     /// When an unused connection is closed.
     fn ends_at(&self) -> Instant {
-        let idle = self.idle_since + IDLE_TIMEOUT;
+        let limit = if self.is_second {
+            SECOND_IDLE
+        } else {
+            IDLE_TIMEOUT
+        };
+        let idle = self.idle_since + limit;
         self.until.map_or(idle, |until| until.min(idle))
     }
 }
@@ -128,6 +169,13 @@ pub(crate) struct Pool {
     /// Rolled at the first use.
     connections: Option<u32>,
     members: BTreeMap<LinkId, Member>,
+    /// On this network the server's window held uploads back.
+    is_limited: bool,
+    /// No second connection until then.
+    alone_until: Option<Instant>,
+    last_handshake: Option<Instant>,
+    /// See [`Pool::head_start_ends`]; `None` when it is over.
+    head_start: Option<Instant>,
 }
 
 impl Pool {
@@ -136,12 +184,17 @@ impl Pool {
             sharing,
             connections: None,
             members: BTreeMap::new(),
+            is_limited: false,
+            alone_until: None,
+            last_handshake: None,
+            head_start: None,
         }
     }
 
     /// Reads what came on every connection.
     pub(super) fn receive(&mut self, now: Instant, links: &mut Links) {
         self.receive_all(now, links);
+        self.watch_for_trouble(now);
         let late: Vec<LinkId> = self.late().collect();
         for (id, member) in &mut self.members {
             member.is_replacement &= late.iter().any(|other| other != id);
@@ -177,6 +230,7 @@ impl Pool {
                         let keep_alive = self.sharing.keep_alive;
                         let new = Connection::new(now, keep_alive, &mut entry.pipes);
                         member.connection = Some(new);
+                        member.opened = Some(now);
                     }
                     Some(other) => {
                         member.failed = Some(DialError::new(
@@ -220,12 +274,23 @@ impl Pool {
             };
             let Some(connection) = &mut member.connection else {
                 match &member.failed {
-                    None => return Ok(None),
+                    None => {
+                        let mut other = None;
+                        let begun = member.begun;
+                        if self.head_start_ends(begun).is_some_and(|at| env.now >= at)
+                            && self.join(env.now, &mut other)
+                        {
+                            self.leave(env.now, place);
+                            *place = other;
+                            continue;
+                        }
+                        return Ok(None);
+                    }
                     Some(error) => {
                         let error = error.clone();
                         self.leave(env.now, place);
-                        // There may be no second connection, but the first one works.
-                        if self.join(env.now, place) {
+                        // There may be no second connection, but the first one works, or still may.
+                        if self.join(env.now, place) || self.wait_for_opening(env.now, place) {
                             continue;
                         }
                         return Err(error);
@@ -307,6 +372,9 @@ impl Pool {
 
     /// The device moved to another network. New requests do not wait for what was open.
     pub(super) fn network_changed(&mut self, now: Instant) {
+        self.is_limited = false;
+        self.alone_until = None;
+        self.last_handshake = None;
         for member in self.members.values_mut() {
             match &mut member.connection {
                 Some(connection) => connection.question(true),
@@ -340,13 +408,26 @@ impl Pool {
             .members
             .iter_mut()
             .filter(|(_, member)| member.accepts(now))
-            .min_by_key(|(_, member)| member.users);
+            // Nobody waits for one that opens while another is open.
+            .min_by_key(|(_, member)| (member.connection.is_none(), member.users));
         if alive >= connections as usize
             && let Some((id, member)) = shared
         {
+            let (mut id, users) = (*id, member.users);
+            let is_opening = member.connection.is_none();
+            let is_worth = self.sharing.second >= Second::Crowded
+                && users >= CROWD
+                && (is_opening || self.is_limited);
+            if is_worth && self.may_have_second(now) && (is_opening || self.has_reserve(now)) {
+                let second = self.open_second(env, links);
+                if is_opening {
+                    id = second;
+                }
+            }
+            let member = self.members.get_mut(&id)?;
             member.users += 1;
             member.reuses -= 1;
-            return Some(*id);
+            return Some(id);
         }
         let is_unheard = |member: &&Member| {
             let connection = member.connection.as_ref();
@@ -362,6 +443,92 @@ impl Pool {
             member.reuses -= 1;
         }
         Some(id)
+    }
+
+    /// Whether there is one connection, a good or an opening one, and room for another.
+    fn may_have_second(&self, now: Instant) -> bool {
+        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
+        let is_well = |one: &Member| one.connection.as_ref().is_none_or(Connection::is_good);
+        self.sharing.second > Second::Never
+            && self.alone_until.is_none_or(|until| now >= until)
+            && alive.next().is_some_and(is_well)
+            && alive.next().is_none()
+    }
+
+    /// Whether a handshake now leaves one for a network that falls silent.
+    fn has_reserve(&self, now: Instant) -> bool {
+        self.last_handshake
+            .is_none_or(|at| now >= at + AFTER_HANDSHAKE)
+    }
+
+    fn open_second(&mut self, env: &mut Env<'_>, links: &mut Links) -> LinkId {
+        let id = self.open(env, links);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.is_second = true;
+        }
+        id
+    }
+
+    /// Opens the second connection for the next requests if the window holds uploads back on the
+    /// only one. What runs stays where it is.
+    pub(super) fn relieve(&mut self, env: &mut Env<'_>, links: &mut Links) {
+        if self.sharing.second == Second::Never {
+            return;
+        }
+        let mut is_new = false;
+        for connection in self
+            .members
+            .values_mut()
+            .filter_map(|one| one.connection.as_mut())
+        {
+            is_new |= connection.take_limited();
+        }
+        self.is_limited |= is_new;
+        if is_new && self.may_have_second(env.now) && self.has_reserve(env.now) {
+            self.open_second(env, links);
+        }
+    }
+
+    /// Where a handshake or an answer failed to come, one more handshake may do harm.
+    fn watch_for_trouble(&mut self, now: Instant) {
+        for member in self.members.values() {
+            let connection = member.connection.as_ref();
+            // Closed by the server while nobody used it, or left behind on another network.
+            let is_harmless = connection.is_some_and(|one| member.users == 0 || one.is_suspect());
+            let pause = match &member.failed {
+                Some(error) if error.reason == Reason::BudgetSpent => AFTER_BUDGET,
+                Some(_) if !is_harmless => AFTER_TROUBLE,
+                None if connection.is_some_and(Connection::is_silent) => AFTER_TROUBLE,
+                _ => continue,
+            };
+            self.alone_until = self.alone_until.max(Some(now + pause));
+        }
+    }
+
+    /// Until then those who wait for a connection begun at `begun` leave alone what opened since.
+    /// They never go to one that was open before: it may be the reason why another was begun.
+    fn head_start_ends(&self, begun: Instant) -> Option<Instant> {
+        let good = self.members.values().filter(|one| {
+            one.failed.is_none() && one.connection.as_ref().is_some_and(Connection::is_good)
+        });
+        good.filter_map(|one| one.opened)
+            .filter(|at| *at >= begun)
+            .min()
+            .map(|at| at + HEAD_START)
+    }
+
+    /// Takes a place on a connection that is still opening, if there is one.
+    fn wait_for_opening(&mut self, now: Instant, place: &mut Option<LinkId>) -> bool {
+        let mut opening = self
+            .members
+            .iter_mut()
+            .filter(|(_, one)| one.connection.is_none() && one.accepts(now));
+        if let Some((id, member)) = opening.next() {
+            member.users += 1;
+            member.reuses -= 1;
+            *place = Some(*id);
+        }
+        place.is_some()
     }
 
     /// Takes a place on a connection that needs no questions, if there is one.
@@ -381,6 +548,7 @@ impl Pool {
         let now = env.now;
         let is_replacement = self.late().next().is_some();
         let id = links.open();
+        self.last_handshake = Some(now);
         let seconds = self.sharing.seconds.roll(env);
         self.members.insert(
             id,
@@ -388,6 +556,9 @@ impl Pool {
                 connection: None,
                 failed: None,
                 is_replacement,
+                is_second: false,
+                begun: now,
+                opened: None,
                 users: 0,
                 max_users: self.sharing.concurrency.limit(env),
                 reuses: self.sharing.reuses.limit(env),
@@ -462,6 +633,24 @@ impl Pool {
 
     /// Returns flow control windows and closes what nobody needs.
     pub(super) fn settle(&mut self, now: Instant, links: &mut Links) {
+        let awaited = self
+            .members
+            .values()
+            .filter(|one| one.failed.is_none() && one.connection.is_none() && one.users > 0);
+        self.head_start = awaited
+            .filter_map(|one| self.head_start_ends(one.begun))
+            .filter(|at| *at > now)
+            .min();
+        // The second one is the only one now.
+        if !self
+            .members
+            .values()
+            .any(|one| !one.is_second && !one.is_retired(now))
+        {
+            for member in self.members.values_mut() {
+                member.is_second = false;
+            }
+        }
         self.members.retain(|id, member| {
             let is_needed = member.users > 0 || (!member.is_retired(now) && now < member.ends_at());
             if !is_needed {
@@ -486,6 +675,7 @@ impl Pool {
             let end = (member.users == 0).then(|| member.ends_at());
             own.into_iter().chain(end).min()
         };
-        self.members.values().filter_map(member_wakes).min()
+        let members = self.members.values().filter_map(member_wakes);
+        members.chain(self.head_start).min()
     }
 }

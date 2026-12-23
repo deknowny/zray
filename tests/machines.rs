@@ -238,7 +238,7 @@ fn damaged_shared_transports_never_hang_or_panic() {
             "encryption=none&security=tls&sni=front.test&{query}"
         ));
         for seed in 0..3_000 {
-            let Plan::Multiplexer { mut machine, .. } = plan(&server).unwrap() else {
+            let Plan::Multiplexer { mut machine, .. } = plan(&server, true).unwrap() else {
                 panic!("{query}: not shared");
             };
             play_shared(seed, &mut *machine, Some("h2"), b"question", &answer);
