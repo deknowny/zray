@@ -1,0 +1,82 @@
+# Hours of ordinary work over a breaking network: what the client keeps, loses and never frees (lab/soak.py).
+name: Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Hours, at most 5.5"
+        default: "5"
+  push:
+    branches: ["run/soak*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - run: cargo build --locked --release --bin zray
+      - run: mkdir clients && mv target/release/zray .tools/xray clients/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clients
+          path: clients
+          retention-days: 3
+
+  soak:
+    needs: build
+    name: soak ${{ matrix.part.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - { name: raw, seed: 1, links: "vision vless-tls-vision trojan vmess" }
+          - { name: streams, seed: 2, links: "ws-tls upgrade-tls vmess-ws grpc-tls" }
+          - { name: shared, seed: 3, links: "grpc-reality xhttp-tls xhttp-reality" }
+          - { name: rest, seed: 4, links: "ss-aes256 ss-2022 hy2 hy2-obfs" }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - run: chmod +x clients/*
+      - run: sudo modprobe sch_netem || sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+      - name: Work
+        env:
+          HOURS: ${{ inputs.hours || '5' }}
+          LINKS: ${{ matrix.part.links }}
+          SEED: ${{ matrix.part.seed }}
+        run: |
+          links=()
+          for link in $LINKS; do links+=(--link "$link"); done
+          sudo python3 -I lab/soak.py --zray clients/zray --xray clients/xray --out soak \
+            --hours "$HOURS" --seed "$SEED" "${links[@]}"
+      - if: ${{ !cancelled() }}
+        run: cat soak/soak.md >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-${{ matrix.part.name }}
+          path: soak
+          retention-days: 30

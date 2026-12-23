@@ -3,14 +3,16 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use zray_opener::NetworkNotes;
 use zray_outbound::{
@@ -422,9 +424,85 @@ async fn relay(
         }
         Some(request) => remote.write_all(&request).await?,
     }
-    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
-        .await
-        .map(drop)
+    let mut remote = Answering {
+        stream: remote,
+        is_deaf: false,
+        failure: None,
+    };
+    let copied =
+        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
+            .await;
+    if let Some(failure) = remote.failure {
+        // Dropped as it is, the client's socket would say that the answer was whole.
+        let _ = client.set_zero_linger();
+        eprintln!("zray: a connection broke before its end: {failure}");
+    }
+    copied.map(drop)
+}
+
+/// The server's side, of which only the answer counts: a server may refuse a long request with
+/// a whole answer and take no more of it. What it does not take is dropped, and how the answer
+/// ends tells how the connection does.
+struct Answering {
+    stream: BoxStream,
+    /// It takes nothing any more.
+    is_deaf: bool,
+    /// Why the answer has no end.
+    failure: Option<String>,
+}
+
+impl Answering {
+    fn sent<T>(&mut self, result: Poll<io::Result<T>>, dropped: T) -> Poll<io::Result<T>> {
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.is_deaf = true;
+            return Poll::Ready(Ok(dropped));
+        }
+        result
+    }
+}
+
+impl AsyncRead for Answering {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_read(cx, buffer);
+        if let Poll::Ready(Err(error)) = &result {
+            self.failure = Some(error.to_string());
+        }
+        result
+    }
+}
+
+impl AsyncWrite for Answering {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.is_deaf {
+            return Poll::Ready(Ok(bytes.len()));
+        }
+        let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.sent(result, bytes.len())
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_deaf {
+            return Poll::Ready(Ok(()));
+        }
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        self.sent(result, ())
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_deaf {
+            return Poll::Ready(Ok(()));
+        }
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.sent(result, ())
+    }
 }
 
 async fn refuse(client: &mut TcpStream, is_http: bool, error: &DialError) -> io::Result<()> {
@@ -607,6 +685,91 @@ mod tests {
         };
         local.network_changed();
         assert_eq!(*outbound.told.lock().unwrap(), [NetworkNotes::default()]);
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap());
+        let (near, far) = tokio::join!(near, listener.accept());
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    /// An answer cut short must not look whole.
+    #[tokio::test]
+    async fn a_broken_connection_does_not_end_as_a_whole_one() {
+        for is_broken in [false, true] {
+            let (mut application, client) = pair().await;
+            let (remote, mut server) = pair().await;
+            let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
+            application.shutdown().await.unwrap();
+            server.write_all(b"half").await.unwrap();
+            let mut answer = vec![0; b"HTTP/1.1 200 Connection established\r\n\r\nhalf".len()];
+            application.read_exact(&mut answer).await.unwrap();
+            assert!(answer.ends_with(b"half"));
+            if is_broken {
+                server.set_zero_linger().unwrap();
+            }
+            drop(server);
+            let end = application.read(&mut [0; 16]).await;
+            assert_eq!(relay.await.unwrap().is_err(), is_broken);
+            match end {
+                Ok(count) => assert!(!is_broken && count == 0),
+                Err(error) => {
+                    assert!(is_broken);
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                }
+            }
+        }
+    }
+
+    /// Answers and ends, but takes nothing.
+    struct Refusing(&'static [u8]);
+
+    impl AsyncRead for Refusing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let count = self.0.len().min(3);
+            let (now, later) = self.0.split_at(count);
+            buffer.put_slice(now);
+            self.0 = later;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Refusing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whole_answer_arrives_when_the_request_was_not_taken() {
+        let (mut application, client) = pair().await;
+        application.write_all(&[7; 5_000]).await.unwrap();
+        let refusing = Box::new(Refusing(b"too large, go away"));
+        let relay = tokio::spawn(relay(client, refusing, Some(Vec::new())));
+        let mut answer = Vec::new();
+        application.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.ends_with(b"\r\n\r\ntoo large, go away"));
+        // Still sending when the answer has ended.
+        application.write_all(&[7; 5_000]).await.unwrap();
+        application.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
     }
 
     #[test]
