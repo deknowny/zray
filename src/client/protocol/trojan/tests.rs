@@ -5,6 +5,7 @@ use zray_simnet::hostile::{End, play};
 use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Path, ServerId, Service, World};
 
+use super::super::late_end::QUIET;
 use super::*;
 
 /// SHA-224 of "password", in hex: `printf password | openssl dgst -sha224`.
@@ -178,5 +179,26 @@ fn nonsense_instead_of_datagrams_is_an_error() {
         pipe.push_slice(&bytes);
         while let Ok(Some(_)) = take_datagram(&mut pipe) {}
         assert!(pipe.room() > 0, "seed {seed}");
+    }
+}
+
+/// Some servers drop the rest of the answer when our side ends.
+#[test]
+fn the_end_of_the_question_waits_for_the_answer() {
+    let start = Instant::now();
+    let mut layer = layer();
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    app.up.push_slice(b"question");
+    app.up.finish();
+    for (after, is_over) in [(Duration::ZERO, false), (QUIET, true)] {
+        let mut env = Env {
+            now: start + after,
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(5),
+        };
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+        assert!(!wire.up.is_empty());
+        assert_eq!(wire.up.is_ended(), is_over);
+        assert_eq!(layer.wake_at(), (!is_over).then_some(start + QUIET));
     }
 }

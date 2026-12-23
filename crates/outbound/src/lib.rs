@@ -74,11 +74,18 @@ pub trait Outbound: Send + Sync + Debug {
     ) -> BoxFuture<'a, Result<UdpSession, DialError>>;
 
     /// The device moved to another network (Wi-Fi to mobile): shared connections that can move
-    /// do so. Starts no handshake. Nothing to do for a protocol that keeps no connection.
+    /// do so, and new requests do not wait for the others. Starts no handshake. Nothing to do for a
+    /// protocol that keeps no connection.
+    ///
+    /// An application on a phone must call it, once for a change: nothing else tells the library.
+    /// Only for a real change, another interface or another own address: systems send events without
+    /// one too, and an idle call costs a handshake or, on a bad network, a connection that lived.
+    /// See `docs/transports.md`, "What the application must tell".
     fn network_changed(&self) {}
 
     /// The process was suspended and runs again: a shared connection checks whether it is still
-    /// alive, so that the next opening does not wait on a dead one. Starts no handshake.
+    /// alive, so that the next opening does not wait on a dead one. Starts no handshake. This is for
+    /// the return from the background, not for a change of network.
     fn revive(&self) {}
 }
 
