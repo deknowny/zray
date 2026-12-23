@@ -1,5 +1,5 @@
-//! Share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `anytls://`, `hysteria2://`,
-//! `tuic://`) and subscriptions.
+//! Share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `anytls://`, `hysteria://`,
+//! `hysteria2://`, `tuic://`) and subscriptions.
 //!
 //! A link either becomes complete typed settings or a [`LinkError`] naming the parameter that is
 //! in the way: a parameter we do not know may change how the server must be spoken to, so it is
@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use uuid::Uuid;
 use zray_outbound::{
-    CongestionControl, Hysteria2Settings, PortRange, QuicTls, Target, TuicSettings, TuicUdpMode,
+    CongestionControl, Hysteria1Settings, Hysteria2Settings, PortRange, QuicTls, Target,
+    TuicSettings, TuicUdpMode,
 };
 
 use crate::client::ServerSettings;
@@ -120,6 +121,7 @@ impl Link {
             "vmess" => stream::vmess(rest),
             "ss" => stream::shadowsocks(rest),
             "anytls" => stream::anytls(&Uri::parse(rest)?),
+            "hysteria" => hysteria1(&Uri::parse(rest)?),
             "hysteria2" | "hy2" => hysteria2(&Uri::parse(rest)?),
             "tuic" => tuic(&Uri::parse(rest)?),
             other => Err(LinkError::UnknownScheme(shorten(other))),
@@ -127,7 +129,7 @@ impl Link {
     }
 }
 
-/// The TLS parameters both QUIC protocols share.
+/// The TLS parameters QUIC protocols share.
 fn quic_tls(parameters: &mut Parameters) -> Result<QuicTls, LinkError> {
     let pin_sha256 = match parameters
         .take("pinSHA256")
@@ -145,18 +147,61 @@ fn quic_tls(parameters: &mut Parameters) -> Result<QuicTls, LinkError> {
     })
 }
 
-fn hysteria2(uri: &Uri) -> Result<Link, LinkError> {
-    let mut parameters = Parameters::from_query(&uri.query)?;
-    let mut ports = match &uri.port {
-        Some(ports) => port_ranges("port", ports)?,
-        None => vec![PortRange {
+/// The ports of both Hysterias: one, or many to hop between.
+fn hopping_ports(uri: &Uri, parameters: &mut Parameters) -> Result<Vec<PortRange>, LinkError> {
+    if let Some(ports) = parameters.take("mport") {
+        return port_ranges("mport", &ports);
+    }
+    match &uri.port {
+        Some(ports) => port_ranges("port", ports),
+        None => Ok(vec![PortRange {
             first: 443,
             last: 443,
-        }],
-    };
-    if let Some(more) = parameters.take("mport") {
-        ports = port_ranges("mport", &more)?;
+        }]),
     }
+}
+
+fn hysteria1(uri: &Uri) -> Result<Link, LinkError> {
+    let mut parameters = Parameters::from_query(&uri.query)?;
+    let ports = hopping_ports(uri, &mut parameters)?;
+    if !uri.user.is_empty() {
+        return Err(LinkError::Malformed("user: hysteria:// has auth for it"));
+    }
+    // The others look like WeChat's video calls or like TCP.
+    if let Some(protocol) = parameters.take("protocol")
+        && protocol != "udp"
+    {
+        return Err(LinkError::unsupported("protocol", &protocol));
+    }
+    let password = parameters.take("obfsParam");
+    let xplus = match parameters.take("obfs").as_deref() {
+        None | Some("none") => None,
+        Some("xplus") => Some(password.ok_or(LinkError::Missing("obfsParam"))?),
+        Some(other) => return Err(LinkError::unsupported("obfs", other)),
+    };
+    let settings = Hysteria1Settings {
+        host: uri.host.clone(),
+        ports,
+        hop_interval: parameters
+            .number::<u64>("hopInterval")?
+            .map(Duration::from_secs),
+        auth: parameters.take("auth").unwrap_or_default(),
+        tls: quic_tls(&mut parameters)?,
+        xplus,
+        upload_bps: megabits(&mut parameters, "upmbps")?.ok_or(LinkError::Missing("upmbps"))?,
+        download_bps: megabits(&mut parameters, "downmbps")?
+            .ok_or(LinkError::Missing("downmbps"))?,
+    };
+    Ok(Link::new(
+        uri.name.clone(),
+        ServerSettings::Hysteria1(settings),
+        parameters.finish()?,
+    ))
+}
+
+fn hysteria2(uri: &Uri) -> Result<Link, LinkError> {
+    let mut parameters = Parameters::from_query(&uri.query)?;
+    let ports = hopping_ports(uri, &mut parameters)?;
     let salamander = match parameters.take("obfs").as_deref() {
         None | Some("none") => {
             parameters.take("obfs-password");

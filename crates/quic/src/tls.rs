@@ -29,6 +29,9 @@ use zray_browser_tls::verify::{
 
 use crate::keys;
 
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
+
 /// quic_transport_parameters (RFC 9001 §8.2).
 const TRANSPORT_PARAMETERS: u16 = 0x0039;
 

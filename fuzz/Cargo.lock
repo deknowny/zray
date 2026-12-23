@@ -1047,6 +1047,7 @@ dependencies = [
  "uuid",
  "zeroize",
  "zray-browser-tls",
+ "zray-hysteria1-tokio",
  "zray-hysteria2-tokio",
  "zray-machine",
  "zray-opener",
@@ -1079,8 +1080,10 @@ dependencies = [
  "libfuzzer-sys",
  "zray",
  "zray-http3",
+ "zray-hysteria1",
  "zray-hysteria2",
  "zray-machine",
+ "zray-quic",
  "zray-simnet",
  "zray-tuic",
 ]
@@ -1092,6 +1095,30 @@ dependencies = [
  "bytes",
  "thiserror",
  "zray-machine",
+]
+
+[[package]]
+name = "zray-hysteria1"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rock",
+ "zray-machine",
+]
+
+[[package]]
+name = "zray-hysteria1-tokio"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "zray-browser-tls",
+ "zray-hysteria1",
+ "zray-hysteria2",
+ "zray-machine",
+ "zray-outbound",
+ "zray-quic",
+ "zray-quic-chrome",
+ "zray-quic-tokio",
 ]
 
 [[package]]

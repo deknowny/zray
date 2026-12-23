@@ -1,0 +1,16 @@
+[package]
+name = "zray-hysteria1"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Hysteria 1 client as sans-IO state machines, written from the public protocol page"
+
+[dependencies]
+# Payloads travel between layers without copying.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# SHA-256 of the obfuscation.
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "8900ac56", default-features = false, features = ["asm", "std"] }
+# Time, randomness, pipes, packets in pieces and typed failures shared by every machine.
+zray-machine = { path = "../machine" }

@@ -17,8 +17,10 @@ zray = { path = ".." }
 zray-hysteria2 = { path = "../crates/hysteria2" }
 zray-http3 = { path = "../crates/http3" }
 zray-machine = { path = "../crates/machine" }
+zray-quic = { path = "../crates/quic", default-features = false, features = ["fuzzing"] }
 # Plays a server's bytes to one machine and notices what is not a panic: loops, silence, bombs.
 zray-simnet = { path = "../crates/simnet" }
+zray-hysteria1 = { path = "../crates/hysteria1" }
 zray-tuic = { path = "../crates/tuic" }
 
 [[bin]]
@@ -52,6 +54,13 @@ bench = false
 [[bin]]
 name = "http3"
 path = "fuzz_targets/http3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_tls"
+path = "fuzz_targets/quic_tls.rs"
 test = false
 doc = false
 bench = false

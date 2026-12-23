@@ -334,6 +334,7 @@ impl<S: Copy + Ord> Tcp<S> {
             }
         };
         self.send(quic, stream, entry);
+        entry.is_sending = !self.unsent.is_empty();
         if let Some(head) = &mut self.head {
             // The answer first; what follows it is already the target's.
             loop {

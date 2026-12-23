@@ -48,6 +48,12 @@ pub trait Protocol: Send + 'static {
         error
     }
 
+    /// Every known server goes on with the answer after our side of a stream has ended. Without
+    /// that the end is told late, when the answer has been quiet for a while.
+    fn answers_after_the_end(&self) -> bool {
+        false
+    }
+
     /// The code our side closes the connection with.
     fn close_code(&self) -> u32;
 }

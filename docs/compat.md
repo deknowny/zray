@@ -100,7 +100,17 @@ All steps pass, with these remarks:
   v2ray-core and shoes end the stream. With these transports and with Shadowsocks 2022 this client ends the
   connection itself: after 7 s of silence in an answer that went on after our end, after 30 s if all of it
   came before, counted from when our last bytes have arrived. An answer with longer pauses is cut there, and
-  the application sees an ordinary end. Without any answer 300 s of silence are an error, `proxy: timeout`.
+  the application sees an ordinary end. Without any answer 30 s of silence are an error, `proxy: timeout`.
+- Everywhere else the server ends the connection after our end, unless the path to it has died, with a change of
+  network for one: then nothing comes any more. This client gives such a connection up with `proxy: timeout`
+  after 30 s of silence, with an answer or without. An application that closed its connection altogether looks
+  the same to a local proxy as one that only finished sending, so it is waited for just as long; an answer that
+  begins later is lost. What HTTP/2 flow control still holds back of an upload gets 300 s; what waits in
+  the system's send buffer is not seen and counts as sent.
+- A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
+  WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and
+  XHTTP with TLS. Elsewhere Xray itself ends the connection earlier: after 1 s with Vision, XHTTP with REALITY and VMess
+  over WebSocket, after 3 s with gRPC and Trojan.
 - UDP of 7000 bytes is lost by v2ray-core here too, in both clients.
 
 ## Hysteria 2 (23.12.2026)
@@ -120,6 +130,21 @@ Remarks:
   newer clients have no UDP with older servers.
 - hysteria 2.8.0 crashed under the first connections. Its notes to 2.8.1, a day later, name that crash, so
   2.8.2 is tried instead.
+
+## Hysteria 1 (23.12.2026)
+
+`tests/hysteria1.rs`, against the last official server of that version, 1.3.5, and sing-box 1.14.10: TCP, a target by
+name, 30 streams at once, a half-close, UDP to two peers, with and without XPlus, 13 s of silence, a path that
+loses every 15th datagram, port hopping, and three refusals.
+
+- The official server cuts its UDP packets to the datagram size the client offers, not to what a packet has
+  room for. Offered Chrome's 65536, packets over about 1200 bytes came late or never. This client offers 1150,
+  the one place where its hello differs from Chrome's besides ALPN.
+- It returns no more than 4096 bytes of a UDP answer; the rest is lost. sing-box returns 7000 whole.
+- Both close the connection at once after a wrong password, and the reason may not arrive before that. The error is
+  `proxy: auth` either way. A wrong XPlus password looks like UDP that does not get through.
+- Both follow a client that hops: one stream lived through 35 s of hops every 10 s, from new sockets to other ports,
+  and no answer took longer than 35 ms on a path of 30 ms.
 
 ## What was learned
 
