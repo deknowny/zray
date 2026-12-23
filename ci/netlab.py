@@ -28,6 +28,8 @@ SMALL, LIST, PHOTO, VIDEO = 200, 60_000, 400_000, 2_000_000
 # hellos without the listed name; netem: qdisc arguments, both directions; fails: steps that cannot work;
 # either: steps that are printed but not judged. The limit of 16 KB counts what the server sends: for
 # a photo, which goes up, that is the handshake and the ACKs, and how many of those there are varies.
+# A call lasts 2 s and its packets are waited for 4 s: at 200 kbit it shares the queue with a video,
+# and in the outage half of it falls into the 4 s without a network.
 CASES = {
     "open": {},
     "ip-list, server listed": {"nft": [f"ip daddr {OTHER} drop"]},
@@ -40,8 +42,9 @@ CASES = {
                             "either": ("photo",), "may_hang": True},
     "mobile, 80 ms": {"netem": "delay 80ms 15ms distribution normal rate 8mbit limit 2000"},
     "loss 3 %": {"netem": "delay 40ms loss 3% rate 8mbit limit 2000"},
-    "edge, 200 kbit": {"netem": "delay 250ms rate 200kbit limit 200", "sizes": 0.05},
-    "outage for 4 s": {"netem": "delay 40ms rate 8mbit limit 2000", "outage": (1.0, 4.0)},
+    "edge, 200 kbit": {"netem": "delay 250ms rate 200kbit limit 200", "sizes": 0.05, "either": ("call",)},
+    "outage for 4 s": {"netem": "delay 40ms rate 8mbit limit 2000", "outage": (1.0, 4.0),
+                       "either": ("call",)},
 }
 
 
@@ -297,6 +300,16 @@ def program(where, name, args, folder, ready):
         log.close()
 
 
+def warm_up(zray, links, folder):
+    """A fresh Xray studies the site it hides behind for some seconds and keeps clients waiting."""
+    operator({})
+    for _ in range(4):
+        with program("phone", "zray", [zray, "run", "-links", str(links)], folder, 1080):
+            if step("message", 1)["state"] == "ok":
+                return
+    raise SystemExit("the server does not answer on an open network")
+
+
 def outage(spec):
     after, length = spec["outage"]
     time.sleep(after)
@@ -326,11 +339,13 @@ def main():
                 "-cert", str(folder / "site.crt"), "-key", str(folder / "site.key")]
         with program("world", "site", site, folder, 8443), \
              program("world", "xray", [options.xray, "run", "-c", str(folder / "server.json")], folder, 443):
+            links = folder / "links.txt"
+            links.write_text(client_link(LISTED, public))
+            warm_up(options.zray, links, folder)
             for name, case in CASES.items():
                 if options.only and options.only not in name:
                     continue
                 operator(case)
-                links = folder / "links.txt"
                 links.write_text(client_link(case.get("server", LISTED), public))
                 with program("phone", "zray", [options.zray, "run", "-links", str(links)], folder, 1080):
                     # Steps are independent: run them together, as a messenger does.
