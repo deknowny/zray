@@ -56,13 +56,12 @@ steps, aes-128-gcm with the first one. The servers above, each with all these ki
 
 | server | link | step | this client | Xray 26.11.9 |
 |---|---|---|---|---|
-| Xray 1.8.10, 25.1.1, 25.8.3, 26.2.6, 26.7.28 | Shadowsocks 2022 | our end closed first | all bytes return, the end does not come in 8 s | passes |
+| Xray 1.8.10, 25.1.1, 25.8.3, 26.2.6, 26.7.28 | Shadowsocks 2022 | our end closed first | all bytes return, the end does not come in 8 s | passes (see below) |
 | shoes 0.3.8 | Trojan, Shadowsocks | UDP | no answer | no answer |
 | v2ray-core, both | all | UDP of 7000 bytes | lost or another answer | lost or another answer |
 | shadowsocks-libev | aes-256-gcm | UDP of 7000 bytes | no answer | no answer |
 
-UDP up to 1200 bytes passes on v2ray-core and shadowsocks-libev. In one of two runs shadowsocks-libev
-returned 98304 of 100000 bytes after our end; not explained.
+UDP up to 1200 bytes passes on v2ray-core and shadowsocks-libev.
 
 ## What was learned
 
@@ -75,6 +74,14 @@ returned 98304 of 100000 bytes after our end; not explained.
   second handshake and needs a budget of more than one (`client::HANDSHAKES`).
 - **New Xray and a hello without ML-KEM.** From 26.9.30 on the reference's own edge and qq are
   refused. Ours pass because for these names we send Chrome's hello, not a real Edge's or QQ's.
+- **Some servers drop the answer when told of our end at once.** shadowsocks-libev, trojan and
+  sometimes trojan-go lost part or all of 100 000 bytes when this client passed the application's
+  half-close on within milliseconds. Now, with Trojan and Shadowsocks, it does so after 2 s of silence
+  in the answer, and five runs of five on each of the three return everything (`lab/closing.py`). The
+  reference as a client says nothing to the server and ends the connection itself after about 2 s.
+- **Older Xray keeps a Shadowsocks 2022 connection open after our end**: 26.2.6 for 300 s, 26.9.30 for
+  about 1 s. The table shows this for the older servers but does not count it as ours: every byte
+  arrives.
 - **A wrong key and an unsuitable server look the same** to the client: `reality_rejected`. A wrong
   user is told apart: `proxy: closed` after a finished handshake.
 - **A wrong password often looks like silence.** Xray and v2ray-core (VMess, Shadowsocks before 2022),
