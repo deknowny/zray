@@ -23,7 +23,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 import urllib.parse
 import urllib.request
@@ -56,7 +55,22 @@ GROUPS = {
     "vmess": [("vmess", "chrome", True)],
     "ss": [("ss-aes128", "", False), ("ss-aes256", "", True), ("ss-chacha", "", True)],
     "ss-2022": [("ss-2022", "", True)],
+    "streams": [(kind, "chrome", True) for kind in ("ws-tls", "grpc-tls", "upgrade-tls", "grpc-reality", "vmess-ws")],
+    "xhttp": [("xhttp-tls", "chrome", True), ("xhttp-reality", "chrome", True)],
+    # Over UDP; the reference client here is sing-box.
+    "hy2": [("hy2", "", True)],
+    "hy2-obfs": [("hy2-obfs", "", True)],
 }
+MASK = "salamander-test"  # the obfuscation password of `hy2-obfs`
+# The first word of a kind (VMess: the second) is its transport: what an Xray configuration and a link call it.
+TRANSPORTS = {
+    "ws": ("ws", "wsSettings", {"path": "/w"}, {"type": "ws", "path": "/w"}),
+    "grpc": ("grpc", "grpcSettings", {"serviceName": "name"}, {"type": "grpc", "serviceName": "name"}),
+    "upgrade": ("httpupgrade", "httpupgradeSettings", {"path": "/u"}, {"type": "httpupgrade", "path": "/u"}),
+    "xhttp": ("xhttp", "xhttpSettings", {"path": "/x"}, {"type": "xhttp", "path": "/x", "mode": "auto"}),
+}
+# These cannot say that our end closed while the answer goes on (docs/transports.md).
+NO_HALF_CLOSE = {"ws-tls", "upgrade-tls", "xhttp-tls"}
 PORTS = iter(range(20000, 32000))  # below the ports the system gives to outgoing connections
 
 
@@ -71,16 +85,25 @@ def free_port():
     raise SystemExit("no free ports")
 
 
-APT = threading.Lock()
+def install(servers):
+    """Packages of the system, all at once: the mirrors can be slow."""
+    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["family"])})
+    if not names or "GITHUB_ACTIONS" not in os.environ:
+        return
+    for _ in range(2):
+        try:
+            done = subprocess.run(["sudo", "-n", "apt-get", "install", "-yq", "--no-install-recommends", *names],
+                                  capture_output=True, text=True, timeout=240)
+            if not done.returncode:
+                return
+            print(done.stderr[-500:])
+        except subprocess.TimeoutExpired:
+            print(f"apt-get: no end in 240 s, {' '.join(names)}")
 
 
 def fetch(server, cache):
     """The program of a release, checked against its sum, or a package of the system."""
     if "apt" in server:
-        if not shutil.which(server["family"]) and "GITHUB_ACTIONS" in os.environ:
-            with APT:
-                subprocess.run(["sudo", "-n", "apt-get", "install", "-yq", server["apt"]],
-                               check=False, capture_output=True, timeout=120)
         return shutil.which(server["family"])
     path = cache / server["id"]
     if path.exists():
@@ -102,7 +125,8 @@ def fetch(server, cache):
         raise SystemExit(f"{server['id']}: SHA-256 is {actual}, expected {server['sha256']}")
     url, family = server["url"], server["family"]
     if url.endswith(".zip"):
-        data = zipfile.ZipFile(io.BytesIO(data)).read(family)
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        data = archive.read(next(x for x in archive.namelist() if x.rsplit("/", 1)[-1] == family))
     elif ".tar." in url:
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             item = next(x for x in archive if x.isfile() and x.name.rsplit("/", 1)[-1] == family)
@@ -116,8 +140,28 @@ def fetch(server, cache):
     return path
 
 
+def is_hy2(kind):
+    return kind.startswith("hy2")
+
+
 def is_vision(kind):
     return "vision" in kind
+
+
+def is_tls(kind):
+    return "tls" in kind or kind == "trojan"
+
+
+def transport(kind):
+    """The entry of TRANSPORTS, or None for plain TCP."""
+    return TRANSPORTS.get(kind.removeprefix("vmess-").split("-")[0])
+
+
+def xray_stream(kind):
+    if not (found := transport(kind)):
+        return {"network": "tcp"}
+    network, name, settings, _ = found
+    return {"network": network, name: settings}
 
 
 # Server configurations: `ports` maps a kind of listener to its port.
@@ -128,14 +172,15 @@ def xray_server(ports, stand):
         if kind in METHODS:
             return out | {"protocol": "shadowsocks", "settings": {
                 "method": METHODS[kind], "password": password(kind), "network": "tcp,udp"}}
-        if kind == "vmess":
-            return out | {"protocol": "vmess", "settings": {"clients": [{"id": USER}]}}
-        tls = {"network": "tcp", "security": "tls", "tlsSettings": {
+        stream = xray_stream(kind)
+        if "vmess" in kind:
+            return out | {"protocol": "vmess", "settings": {"clients": [{"id": USER}]}, "streamSettings": stream}
+        tls = stream | {"security": "tls", "tlsSettings": {
             "certificates": [{"certificateFile": stand.cert, "keyFile": stand.key}]}}
         if kind == "trojan":
             return out | {"protocol": "trojan", "settings": {"clients": [{"password": USER}]}, "streamSettings": tls}
         user = {"id": USER} | ({"flow": FLOW} if is_vision(kind) else {})
-        reality = {"network": "tcp", "security": "reality", "realitySettings": {
+        reality = stream | {"security": "reality", "realitySettings": {
             "dest": f"127.0.0.1:{stand.site(kind)}", "serverNames": [NAME], "privateKey": PRIVATE,
             "shortIds": [SHORT_ID]}}
         return out | {"protocol": "vless", "settings": {"clients": [user], "decryption": "none"},
@@ -145,12 +190,38 @@ def xray_server(ports, stand):
             "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
 
 
+def sing_box_mask(kind):
+    return {"obfs": {"type": "salamander", "password": MASK}} if kind == "hy2-obfs" else {}
+
+
+def sing_box_client(kind, port, listen, stand, user=USER):
+    """The reference for Hysteria2."""
+    return {"log": {"level": "info"},
+            "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": listen}],
+            "outbounds": [{"type": "hysteria2", "server": "127.0.0.1", "server_port": port, "password": user,
+                           "tls": {"enabled": True, "server_name": NAME, "alpn": ["h3"],
+                                   "certificate_path": stand.cert}} | sing_box_mask(kind)]}
+
+
+def hysteria_server(ports, stand):
+    (kind, port), = ports.items()
+    mask = {"obfs": {"type": "salamander", "salamander": {"password": MASK}}} if kind == "hy2-obfs" else {}
+    return {"listen": f"127.0.0.1:{port}", "tls": {"cert": stand.cert, "key": stand.key},
+            "auth": {"type": "password", "password": USER}} | mask
+
+
 def sing_box_server(ports, stand):
     def inbound(kind, port):
         out = {"tag": kind, "listen": "127.0.0.1", "listen_port": port}
         if kind in METHODS:
             return out | {"type": "shadowsocks", "method": METHODS[kind], "password": password(kind)}
-        if kind == "vmess":
+        if is_hy2(kind):
+            return out | {"type": "hysteria2", "users": [{"password": USER}], "tls": {
+                "enabled": True, "alpn": ["h3"], "certificate_path": stand.cert, "key_path": stand.key}} | sing_box_mask(kind)
+        if found := transport(kind):
+            name, _, settings, _ = found
+            out["transport"] = {"type": name} | ({"service_name": "name"} if name == "grpc" else settings)
+        if "vmess" in kind:
             return out | {"type": "vmess", "users": [{"uuid": USER, "alterId": 0}]}
         tls = {"enabled": True, "server_name": NAME, "certificate_path": stand.cert, "key_path": stand.key}
         if kind == "trojan":
@@ -169,10 +240,15 @@ def mihomo_server(ports, stand):
         out = {"name": kind, "listen": "127.0.0.1", "port": port}
         if kind in METHODS:
             return out | {"type": "shadowsocks", "cipher": METHODS[kind], "password": password(kind), "udp": True}
-        if kind == "vmess":
+        if found := transport(kind):
+            out |= {"grpc-service-name": "name"} if found[0] == "grpc" else {"ws-path": found[2]["path"]}
+        if "vmess" in kind:
             return out | {"type": "vmess", "users": [{"username": "u", "uuid": USER, "alterId": 0}]}
         # It reads files only from its own folder, but takes the text itself.
         tls = {"certificate": pathlib.Path(stand.cert).read_text(), "private-key": pathlib.Path(stand.key).read_text()}
+        if is_hy2(kind):
+            mask = {"obfs": "salamander", "obfs-password": MASK} if kind == "hy2-obfs" else {}
+            return out | {"type": "hysteria2", "users": {"u": USER}, "alpn": ["h3"]} | tls | mask
         if kind == "trojan":
             return out | {"type": "trojan", "users": [{"username": "u", "password": USER}]} | tls
         user = {"username": "u", "uuid": USER} | ({"flow": FLOW} if is_vision(kind) else {})
@@ -183,20 +259,30 @@ def mihomo_server(ports, stand):
 
 
 def shoes_server(ports, stand):
+    def carried(kind, inner):
+        if not (found := transport(kind)):
+            return inner
+        if found[0] == "ws":
+            return {"type": "websocket", "targets": [{"matching_path": "/w", "protocol": inner}]}
+        return {"type": "xhttp", "path": "/x", "mode": "auto", "protocol": inner}
+
     def protocol(kind):
         if kind in METHODS:
             return {"type": "shadowsocks", "cipher": METHODS[kind], "password": password(kind), "udp_enabled": True}
-        if kind == "vmess":
-            return {"type": "vmess", "cipher": "any", "user_id": USER, "udp_enabled": True}
+        if "vmess" in kind:
+            return carried(kind, {"type": "vmess", "cipher": "any", "user_id": USER, "udp_enabled": True})
         inner = {"type": "vless", "user_id": USER, "udp_enabled": True}
         if kind == "trojan":
             inner = {"type": "trojan", "password": USER, "udp_enabled": True}
         # It refuses an address as the borrowed site.
-        target = {"cert": stand.cert, "key": stand.key} if kind in ("trojan", "vless-tls-vision") else {
+        target = {"cert": stand.cert, "key": stand.key} if is_tls(kind) else {
             "private_key": PRIVATE, "short_ids": [SHORT_ID], "dest": f"localhost:{stand.site(kind)}"}
-        target |= {"protocol": inner} | ({"vision": True} if is_vision(kind) else {})
+        target |= {"protocol": carried(kind, inner)} | ({"vision": True} if is_vision(kind) else {})
         return {"type": "tls", "reality_targets" if "dest" in target else "tls_targets": {NAME: target}}
-    return [{"address": f"127.0.0.1:{port}", "protocol": protocol(kind)} for kind, port in ports.items()]
+    return [{"address": f"127.0.0.1:{port}", "transport": "quic", "protocol": {
+                "type": "hysteria2", "password": USER, "udp_enabled": True},
+             "quic_settings": {"cert": stand.cert, "key": stand.key, "alpn_protocols": ["h3"]}} if is_hy2(kind) else
+            {"address": f"127.0.0.1:{port}", "protocol": protocol(kind)} for kind, port in ports.items()]
 
 
 def ss_rust_server(ports, stand):
@@ -217,7 +303,52 @@ def trojan_server(ports, stand):
             "ssl": {"cert": stand.cert, "key": stand.key, "sni": NAME, "alpn": ["h2", "http/1.1"]}}
 
 
+# Web servers that hold the certificate and pass each path on to a proxy server without TLS: `ports` maps a
+# kind to the port of the web server and the port behind it.
+
+def nginx_front(ports, stand):
+    def server(kind, port, behind):
+        location = {
+            "ws-tls": f"proxy_pass http://127.0.0.1:{behind}; proxy_http_version 1.1; "
+                      'proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; '
+                      "proxy_set_header Host $host; proxy_read_timeout 300s;",
+            "grpc-tls": f"grpc_pass grpc://127.0.0.1:{behind}; grpc_read_timeout 300s; grpc_send_timeout 300s;"}
+        body = location["ws-tls" if kind in ("ws-tls", "upgrade-tls") else "grpc-tls"]
+        return (f"server {{ listen 127.0.0.1:{port} ssl http2; server_name {NAME}; ssl_certificate {stand.cert}; "
+                f"ssl_certificate_key {stand.key}; client_max_body_size 0; client_body_timeout 300s; "
+                f"location / {{ {body} }} }}\n")
+    places = " ".join(f"{name}_temp_path {name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+    return ("daemon off; pid nginx.pid; error_log stderr info;\nevents {}\n"
+            f"http {{ access_log off; {places}\n"
+            + "".join(server(kind, *pair) for kind, pair in ports.items()) + "}\n")
+
+
+def haproxy_front(ports, stand):
+    both = pathlib.Path(stand.cert).with_name("both.pem")
+    both.write_text(pathlib.Path(stand.cert).read_text() + pathlib.Path(stand.key).read_text())
+    text = ("defaults\n  mode http\n  timeout connect 5s\n  timeout client 300s\n  timeout server 300s\n"
+            "  timeout tunnel 300s\n")
+    for kind, (port, behind) in ports.items():
+        h2 = "" if kind in ("ws-tls", "upgrade-tls") else " proto h2"
+        text += (f"listen {kind}\n  bind 127.0.0.1:{port} ssl crt {both} alpn h2,http/1.1\n"
+                 f"  server s 127.0.0.1:{behind}{h2}\n")
+    return text
+
+
+def caddy_front(ports, stand):
+    text = "{\n  admin off\n  auto_https off\n}\n"
+    for kind, (port, behind) in ports.items():
+        scheme = "" if kind in ("ws-tls", "upgrade-tls") else "h2c://"
+        text += (f"https://{NAME}:{port} {{\n  bind 127.0.0.1\n  tls {stand.cert} {stand.key}\n"
+                 f"  reverse_proxy {scheme}127.0.0.1:{behind} {{\n    flush_interval -1\n  }}\n}}\n")
+    return text
+
+
 FAMILIES = {
+    "hysteria": (hysteria_server, lambda program, config, home: [program, "server", "-c", config, "--disable-update-check"]),
+    "nginx": (nginx_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
+    "haproxy": (haproxy_front, lambda program, config, home: [program, "-db", "-f", config]),
+    "caddy": (caddy_front, lambda program, config, home: [program, "run", "--adapter", "caddyfile", "--config", config]),
     "xray": (xray_server, lambda program, config, home: [program, "run", "-c", config]),
     "sing-box": (sing_box_server, lambda program, config, home: [program, "run", "-c", config, "-D", home]),
     "mihomo": (mihomo_server, lambda program, config, home: [program, "-f", config, "-d", home]),
@@ -231,8 +362,16 @@ FAMILIES = {
 
 
 # What a family has, when not everything; a kind of its own per process for those with one port.
+EVERYWHERE = [link[0] for name, links in GROUPS.items()
+              if name not in ("streams", "xhttp", "hy2", "hy2-obfs") for link in links]
 KINDS = {
-    "v2ray": ["trojan", "vmess", "ss-aes128", "ss-aes256", "ss-chacha"],
+    **dict.fromkeys(("nginx", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
+    "xray": EVERYWHERE + [link[0] for name in ("streams", "xhttp") for link in GROUPS[name]],
+    "hysteria": ["hy2", "hy2-obfs"],
+    "sing-box": EVERYWHERE + ["hy2", "hy2-obfs", "ws-tls", "grpc-tls", "upgrade-tls", "grpc-reality", "vmess-ws"],
+    "mihomo": EVERYWHERE + ["hy2", "hy2-obfs", "ws-tls", "grpc-tls", "grpc-reality", "vmess-ws"],
+    "shoes": EVERYWHERE + ["hy2", "ws-tls", "vmess-ws", "xhttp-tls", "xhttp-reality"],
+    "v2ray": ["trojan", "vmess", "ss-aes128", "ss-aes256", "ss-chacha", "ws-tls", "grpc-tls", "vmess-ws"],
     "ssserver": list(METHODS), "ss-server": ["ss-aes256"], "trojan": ["trojan"], "trojan-go": ["trojan"],
 }
 
@@ -249,39 +388,44 @@ def password(kind, user=USER):
 
 def share_link(kind, port, fp, stand, user=USER, key=PUBLIC):
     at = f"127.0.0.1:{port}"
+    if is_hy2(kind):
+        mask = f"&obfs=salamander&obfs-password={MASK}" if kind == "hy2-obfs" else ""
+        return f"hysteria2://{user}@{at}/?sni={NAME}&pinSHA256={stand.pin}{mask}#x"
     if kind in METHODS:
         return f"ss://{METHODS[kind]}:{urllib.parse.quote(password(kind, user), safe='')}@{at}#x"
-    if kind == "vmess":
+    if "vmess" in kind:
         body = {"v": "2", "ps": "x", "add": "127.0.0.1", "port": str(port), "id": user, "aid": "0",
                 "scy": "auto", "net": "tcp", "type": "none", "tls": ""}
+        if kind == "vmess-ws":
+            body |= {"net": "ws", "path": "/w"}
         return "vmess://" + base64.b64encode(json.dumps(body).encode()).decode()
     if kind == "trojan":
         return f"trojan://{user}@{at}?type=tcp&security=tls&sni={NAME}&fp={fp}&pcs={stand.pin}#x"
-    if "tls" in kind:
-        return (f"vless://{user}@{at}?encryption=none&type=tcp&security=tls&sni={NAME}&fp={fp}"
-                f"&pcs={stand.pin}&flow={FLOW}#x")
     flow = f"&flow={FLOW}" if is_vision(kind) else ""
-    return (f"vless://{user}@127.0.0.1:{port}?encryption=none&type=tcp&security=reality&sni={NAME}"
-            f"&pbk={key}&sid={SHORT_ID}&fp={fp}{flow}#x")
+    found = transport(kind)
+    head = f"vless://{user}@{at}?encryption=none&" + urllib.parse.urlencode(found[3] if found else {"type": "tcp"})
+    if is_tls(kind):
+        return f"{head}&security=tls&sni={NAME}&fp={fp}&pcs={stand.pin}{flow}#x"
+    return f"{head}&security=reality&sni={NAME}&pbk={key}&sid={SHORT_ID}&fp={fp}{flow}#x"
 
 
 def xray_client(kind, port, fp, listen, stand, user=USER, key=PUBLIC):
     server = {"address": "127.0.0.1", "port": port}
-    stream = {"network": "raw"}
+    stream = xray_stream(kind)
     if kind in METHODS:
         out = {"protocol": "shadowsocks", "settings": {"servers": [
             server | {"method": METHODS[kind], "password": password(kind, user)}]}}
     elif kind == "trojan":
         out = {"protocol": "trojan", "settings": {"servers": [server | {"password": user}]}}
-    elif kind == "vmess":
+    elif "vmess" in kind:
         out = {"protocol": "vmess", "settings": {"vnext": [server | {"users": [{"id": user, "security": "auto"}]}]}}
     else:
         account = {"id": user, "encryption": "none"} | ({"flow": FLOW} if is_vision(kind) else {})
         out = {"protocol": "vless", "settings": {"vnext": [server | {"users": [account]}]}}
         stream |= {"security": "reality", "realitySettings": {
             "serverName": NAME, "publicKey": key, "shortId": SHORT_ID, "fingerprint": fp}}
-    if kind in ("trojan", "vless-tls-vision"):
-        stream = {"network": "raw", "security": "tls", "tlsSettings": {
+    if is_tls(kind):
+        stream = xray_stream(kind) | {"security": "tls", "tlsSettings": {
             "serverName": NAME, "fingerprint": fp, "pinnedPeerCertSha256": stand.pin}}
     return {"log": {"loglevel": "info"},
             "inbounds": [{"listen": "127.0.0.1", "port": listen, "protocol": "socks",
@@ -290,7 +434,8 @@ def xray_client(kind, port, fp, listen, stand, user=USER, key=PUBLIC):
 
 
 class Process:
-    """A program with its log; it is ready when `port` answers."""
+    """A program with its log; it is ready when `port` answers. Without a port (UDP): when it still runs
+    after a moment."""
 
     def __init__(self, name, command, port, folder):
         self.name, self.command, self.port = name, [str(x) for x in command], port
@@ -303,6 +448,11 @@ class Process:
         for _ in range(200):
             await asyncio.sleep(0.05)
             if self.child.poll() is not None:
+                break
+            if self.port is None:
+                await asyncio.sleep(1.5)
+                if self.child.poll() is None:
+                    return self
                 break
             try:
                 _, writer = await asyncio.open_connection("127.0.0.1", self.port)
@@ -476,7 +626,7 @@ async def datagrams(port, stand):
             except TimeoutError:
                 raise Failed(f"no answer to {size} bytes") from None
             if answer != head + payload:
-                raise Failed(f"another answer to {size} bytes")
+                raise Failed(f"another answer to {size} bytes: {len(answer) - len(head)} bytes")
     finally:
         transport.close()
         control.close()
@@ -523,6 +673,10 @@ class Cell:
         if self.core == "zray":
             path.write_text(share_link(self.kind, self.port, self.fp, self.lab.stand, **changes) + "\n")
             command = [self.lab.zray, "run", "-links", path, "-listen", f"127.0.0.1:{listen}"]
+        elif is_hy2(self.kind):
+            path = path.with_suffix(".json")
+            path.write_text(json.dumps(sing_box_client(self.kind, self.port, listen, self.lab.stand, **changes)))
+            command = [self.lab.sing_box, "run", "-c", path, "-D", self.folder]
         else:
             path = path.with_suffix(".json")
             path.write_text(json.dumps(xray_client(self.kind, self.port, self.fp, listen, self.lab.stand, **changes)))
@@ -558,10 +712,13 @@ class Cell:
                 idle.cancel()
             self.full = False
         if self.full:
-            self.result["half-close"] = await verdict(half_close(port, stand))
+            got = await verdict(half_close(port, stand))
+            if got == ALL_BUT_THE_END and self.kind in NO_HALF_CLOSE:
+                got = "ok (all bytes; the transport cannot tell our end)"
+            self.result["half-close"] = got
             self.result["udp"] = await verdict(datagrams(port, stand), 30)
             self.result["wrong user"] = await self.refusal("user", user=STRANGER)
-            if self.kind in ("vision", "plain"):
+            if self.kind in ("vision", "plain") or self.kind.endswith("-reality"):
                 self.result["wrong key"] = await self.refusal("key", key=WRONG_PUBLIC)
             self.result["idle"] = await idle
 
@@ -603,6 +760,7 @@ class Lab:
     def __init__(self, options, folder):
         self.options, self.folder = options, folder
         self.zray, self.xray = os.environ.get("ZRAY"), os.environ.get("XRAY") or shutil.which("xray")
+        self.sing_box = shutil.which("sing-box")
         self.idle = options.idle
         self.notes = []  # why the reference failed
         self.busy, self.short = asyncio.Semaphore(3), asyncio.Semaphore(6)
@@ -612,6 +770,7 @@ class Lab:
         kinds = KINDS.get(server["family"])
         for links in GROUPS.values():
             links = [x for x in links if (kinds is None or x[0] in kinds)
+                     and x[0].split("-")[0] not in server.get("lacks", [])
                      and (not self.options.link or any(t in f"{x[0]}-{x[1]}" for t in self.options.link))]
             if links:
                 yield links
@@ -621,14 +780,30 @@ class Lab:
         folder.mkdir()
         ports = {kind: free_port() for kind in dict.fromkeys(x[0] for x in links)}
         config, command = FAMILIES[server["family"]]
+        behind = None
+        if "behind" in server:
+            inner = xray_server({kind: free_port() for kind in ports}, self.stand)
+            for inbound in inner["inbounds"]:
+                del inbound["streamSettings"]["security"], inbound["streamSettings"]["tlsSettings"]
+            path = folder / "behind.json"
+            path.write_text(json.dumps(inner))
+            inside = [inbound["port"] for inbound in inner["inbounds"]]
+            behind = Process("behind", [server["behind"], "run", "-c", path], inside[0], folder)
+            config = config({kind: (port, place) for (kind, port), place in zip(ports.items(), inside)}, self.stand)
+        else:
+            config = json.dumps(config(ports, self.stand))
         path = folder / "server.json"
-        path.write_text(json.dumps(config(ports, self.stand)))
-        process = Process("server", command(program, path, folder), next(iter(ports.values())), folder)
-        cores = [core for core, program in (("zray", self.zray), ("xray", self.xray)) if program]
+        path.write_text(config)
+        process = Process("server", command(program, path, folder),
+                          None if is_hy2(links[0][0]) else next(iter(ports.values())), folder)
+        reference = self.sing_box if is_hy2(links[0][0]) else self.xray
+        cores = [core for core, program in (("zray", self.zray), ("xray", reference)) if program]
         cells = [Cell(self, core, server, *link, ports[link[0]], folder) for link in links for core in cores
                  # The reference has no TLS 1.3 under this name, and REALITY needs it.
                  if (core, link[1]) != ("xray", "android")]
         try:
+            if behind:
+                await behind.start()
             await process.start()
             await asyncio.gather(*(cell.work() for cell in cells))
             process.stop()
@@ -639,22 +814,31 @@ class Lab:
             error = str(caught)
         finally:
             process.stop()
+            if behind:
+                behind.stop()
             for cell in cells:
                 if cell.client:
                     cell.client.stop()
-        return {"server": server, "error": error, "log": process.tail(1500), "cells": cells}
+        return {"server": server, "error": error, "log": process.tail(4000), "cells": cells}
 
 
 ALL_BUT_THE_END = "100000 of 100000 bytes after our end, and no end from the server"
 # These keep a Shadowsocks 2022 connection for 300 s after our end (lab/closing.py). Every byte has
 # come by then, and the reference only looks better: it ends the connection itself after 2 s.
-KEEP_OPEN = {"xray-1.8.10", "xray-25.1.1", "xray-25.8.3", "xray-26.2.6", "xray-26.7.28"}
+KEEP_OPEN = {"xray-1.8.10", "xray-25.1.1", "xray-25.3.6", "xray-25.8.3", "xray-26.2.6", "xray-26.7.28"}
 
 
 def is_the_servers(server, kind, step, verdict):
     """A difference that belongs to the server: shown in the table, not ours to mend."""
-    return (server["id"] in KEEP_OPEN and (kind, step) == ("ss-2022", "half-close")
-            and verdict == ALL_BUT_THE_END)
+    # It loses the first byte that comes right after its 101 (lab/first_byte.py). 1.14.10 does not,
+    # and goes the same way through this client, so a loss of ours would still be seen there.
+    if (server["id"], kind, step, verdict) == ("sing-box-1.12.12", "upgrade-tls", "udp", "no answer to 1 bytes"):
+        return True
+    if step != "half-close" or verdict != ALL_BUT_THE_END:
+        return False
+    # The same bytes make Xray, v2ray-core and shoes end a VMess stream over WebSocket.
+    return (kind == "ss-2022" and server["id"] in KEEP_OPEN
+            or kind == "vmess-ws" and server["family"] in ("sing-box", "mihomo"))
 
 
 def is_ok(verdict):
@@ -689,6 +873,20 @@ def report(results):
     return "\n".join(lines), ours
 
 
+def get_programs(servers, local, cache):
+    """The program of each server; servers with another one `behind` get its program there."""
+    install(servers)
+    with ThreadPoolExecutor(6) as pool:
+        programs = list(pool.map(lambda x: local.get(x["id"]) or fetch(x, cache), servers))
+    known = {x["id"]: x for x in json.loads((HERE / "servers.json").read_text())}
+    for server, program in zip(servers, programs):
+        if "behind" in server:  # from here on the program, not its name
+            server["behind"] = fetch(known[server["behind"]], cache)
+        if not program:
+            print(f"{server['id']}: skipped, no program")
+    return dict(zip((x["id"] for x in servers), programs))
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", action="append", default=[], help="only servers whose id contains TEXT")
@@ -711,14 +909,18 @@ async def main():
     cache = pathlib.Path(options.cache)
     if not local:
         cache.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(6) as pool:
-        programs = list(pool.map(lambda x: local.get(x["id"]) or fetch(x, cache), servers))
-    for server, program in zip(servers, programs):
-        if not program:
-            print(f"{server['id']}: skipped, no program")
-    print(f"{len(servers)} servers ready after {time.monotonic() - started:.0f} s", flush=True)
     with tempfile.TemporaryDirectory(prefix="zray-compat-") as folder:
         lab = Lab(options, pathlib.Path(folder))
+        jobs = [(server, links) for server in servers for links in lab.parts(server)]
+        if options.part:
+            part, parts = map(int, options.part.split("/"))
+            jobs = jobs[part - 1::parts]
+        servers = [x for x in servers if any(server is x for server, _ in jobs)]
+        programs = get_programs(servers, local, cache)
+        if not local and any(is_hy2(links[0][0]) for _, links in jobs):
+            known = json.loads((HERE / "servers.json").read_text())
+            lab.sing_box = fetch(next(x for x in known if x["family"] == "sing-box"), cache)
+        print(f"{len(servers)} servers ready after {time.monotonic() - started:.0f} s", flush=True)
         lab.stand = await Stand().start(lab.folder)
         slots = asyncio.Semaphore(24)  # mostly silent; `busy` and `short` bound the load
 
@@ -726,13 +928,11 @@ async def main():
             async with slots:
                 return await lab.test(server, program, links)
 
-        jobs = [(server, program, links) for server, program in zip(servers, programs) if program
-                for links in lab.parts(server)]
-        if options.part:
-            part, parts = map(int, options.part.split("/"))
-            jobs = jobs[part - 1::parts]
-        results = await asyncio.gather(*(one(*job) for job in jobs))
+        results = await asyncio.gather(*(
+            one(server, programs[server["id"]], links) for server, links in jobs if programs[server["id"]]))
     table, ours = report(results)
+    if "GITHUB_ACTIONS" in os.environ:  # there every program can be had: a missing one is a hole in the table
+        ours += [f"{server['id']}: no program" for server in servers if not programs[server["id"]]]
     print(table)
     for result in results:
         if any(line.startswith(result["server"]["id"] + " ") for line in ours):
