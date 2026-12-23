@@ -18,6 +18,10 @@ pub trait Protocol: Send + 'static {
     /// Asks for a TCP connection. The application may write at once.
     fn open_tcp(&mut self, streams: &mut Streams, target: Target) -> StreamId;
 
+    /// How many bytes of the stream `advance` has taken from the application that QUIC has not
+    /// taken yet. A stream dropped meanwhile is kept until there are none.
+    fn unsent(&self, stream: StreamId) -> usize;
+
     fn open_udp(&mut self) -> SessionId;
     /// The datagrams of a session.
     fn udp(&mut self, session: SessionId) -> Option<&mut PacketDuplex>;

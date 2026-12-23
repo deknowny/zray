@@ -1,11 +1,14 @@
 //! The client against a server over bad networks, in virtual time.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use quinn_proto::congestion::{self, ControllerFactory, CubicConfig};
 use zray_machine::{PortRange, Reason, Stage};
 
+use crate::bbr::BbrConfig;
 use crate::spare::{Choice, choose};
 use crate::testing::{Conditions, Setup, World, numbered, pattern};
 use crate::{Event, Read, Write};
@@ -783,4 +786,159 @@ fn a_bad_network_does_not_make_a_crowd_of_handshakes() {
         );
         assert!(loss > 0 || now.1 == 1);
     }
+}
+
+/// How an upload went.
+struct Upload {
+    time: Duration,
+    /// Datagrams.
+    sent: u64,
+    overflowed: u64,
+    /// The longest smoothed one.
+    round_trip: Duration,
+}
+
+fn upload(
+    congestion: Arc<dyn ControllerFactory + Send + Sync>,
+    conditions: Conditions,
+    len: usize,
+) -> Upload {
+    let mut world = World::new(Setup {
+        conditions,
+        congestion: Some(congestion),
+        ..Setup::default()
+    });
+    world.mute();
+    world.connect();
+    let (start, before) = (world.now, world.sent.0);
+    let mut round_trip = Duration::ZERO;
+    world.echo(&pattern(len), 300 * SECOND, |world, _| {
+        round_trip = round_trip.max(world.client.rtt());
+    });
+    Upload {
+        time: world.now - start,
+        sent: world.sent.0 - before,
+        overflowed: world.overflowed,
+        round_trip,
+    }
+}
+
+/// 10 Mbit/s and 50 ms there and back.
+fn narrow(queue: u64, loss: u32, jitter: u64) -> Conditions {
+    Conditions {
+        loss,
+        delay: Duration::from_millis(25),
+        jitter: Duration::from_millis(jitter),
+        narrow: Some((1_250_000, Duration::from_millis(queue))),
+        ordered: true,
+        ..Conditions::default()
+    }
+}
+
+/// Seen in the logs of passed tests, too.
+fn tell(line: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("bbr: {line}\n").as_bytes());
+}
+
+#[test]
+fn bbr_fills_a_narrow_path_and_not_its_queue() {
+    const LEN: usize = 10_000_000;
+    // The path; then the bounds: the share of it that is used, the share of the datagrams that
+    // overflow the queue, the longest round trip in milliseconds.
+    let reordering = Conditions {
+        ordered: false,
+        ..narrow(200, 0, 5)
+    };
+    let cases = [
+        (narrow(200, 0, 0), 0.9, 0.0, 150),
+        (narrow(20, 0, 0), 0.9, 0.03, 75),
+        (narrow(200, 10, 0), 0.9, 0.0, 150),
+        (narrow(20, 20, 10), 0.8, 0.08, 1000),
+        (narrow(200, 100, 0), 0.7, 0.02, 1000),
+        (narrow(200, 200, 0), 0.4, 0.02, 1000),
+        (narrow(200, 0, 20), 0.85, 0.02, 1000),
+        (reordering, 0.3, 0.05, 1000),
+    ];
+    let mut failed = Vec::new();
+    for (conditions, least_used, most_overflowed, longest) in cases {
+        tell(&format!("{conditions:?}"));
+        let controllers: [(&str, Arc<dyn ControllerFactory + Send + Sync>); 3] = [
+            ("quinn", Arc::new(congestion::BbrConfig::default())),
+            ("cubic", Arc::new(CubicConfig::default())),
+            ("ours", Arc::new(BbrConfig { seed: 1 })),
+        ];
+        for (name, controller) in controllers {
+            let upload = upload(controller, conditions, LEN);
+            let used = LEN as f64 / upload.time.as_secs_f64() / 1_250_000.0;
+            let overflowed = upload.overflowed as f64 / upload.sent as f64;
+            let (sent, round_trip) = (upload.sent, upload.round_trip.as_millis());
+            tell(&format!(
+                "  {name}: {used:.2} used, {sent} sent, {overflowed:.3} overflowed, {round_trip} ms"
+            ));
+            let is_good =
+                used >= least_used && overflowed <= most_overflowed && round_trip <= longest;
+            if name == "ours" && !is_good {
+                failed.push(conditions);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn bbr_follows_a_path_that_changes() {
+    let mut world = World::new(Setup {
+        conditions: narrow(100, 0, 0),
+        congestion: Some(Arc::new(BbrConfig { seed: 1 })),
+        ..Setup::default()
+    });
+    world.mute();
+    world.connect();
+    let start = world.now;
+    let mut marks = Vec::new();
+    // Ten seconds of 10 Mbit/s, ten of 2, then 10 again: 25.6 s at best.
+    world.echo(&pattern(22_000_000), 60 * SECOND, |world, _| {
+        let second = (world.now - start).as_secs();
+        let rate = if (10..20).contains(&second) {
+            250_000
+        } else {
+            1_250_000
+        };
+        world.conditions.narrow = Some((rate, Duration::from_millis(100)));
+        if marks.len() as u64 <= second {
+            marks.push((world.sent.0, world.overflowed));
+        }
+    });
+    let time = world.now - start;
+    tell(&format!(
+        "a changing path: {time:?}, sent and overflowed by the second {marks:?}"
+    ));
+    assert!(time < 29 * SECOND);
+    let (sent, overflowed) = (world.sent.0 as f64, world.overflowed as f64);
+    assert!(overflowed / sent < 0.05, "{overflowed} of {sent}");
+}
+
+#[test]
+fn bbr_does_not_stop_a_call_to_measure() {
+    let mut world = World::new(Setup {
+        congestion: Some(Arc::new(BbrConfig { seed: 1 })),
+        ..Setup::default()
+    });
+    world.connect();
+    let start = world.now;
+    let mut longest = Duration::ZERO;
+    // 50 packets a second for 30 seconds, like a voice.
+    for _ in 0..1500 {
+        let (now, sent) = (world.now, world.sent.0);
+        world.client.send_datagram(pattern(200).into()).unwrap();
+        assert!(world.run_until(SECOND, |world| world.sent.0 > sent));
+        longest = longest.max(world.now - now);
+        let next = now + Duration::from_millis(20);
+        world.run_for(next.saturating_duration_since(world.now));
+    }
+    tell(&format!(
+        "the longest wait of a call {longest:?}, {:?}",
+        world.now - start
+    ));
+    assert!(longest < Duration::from_millis(5));
 }

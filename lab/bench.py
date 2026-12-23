@@ -519,7 +519,98 @@ async def scenario_dead(lab, core, wait):
     return out
 
 
-ALONE = ("clean", "media", "burst")
+async def scenario_first_write(lab, core, wait):
+    """The shared connection dies silently under a download, nobody is told; then a new request. Its
+    first bytes are a real TLS ClientHello or an open GET: a client may send the first again by itself.
+    `arrived` counts the requests the target got: 2 means that one was carried out twice."""
+    folder = lab.folder
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(os.path.join(folder, "c.pem"), os.path.join(folder, "k.pem"))
+    browser = ssl.create_default_context(cafile=os.path.join(folder, "c.pem"))
+
+    async def once(kind, before, tls):
+        arrived = 0
+
+        async def count(reader, writer):
+            """In front of the target: sees the first bytes as they came out of the proxy."""
+            nonlocal arrived
+            lines = []
+            try:
+                first = await reader.read(65536)
+                if not first:
+                    return
+                arrived += 1
+                back, onward = await asyncio.open_connection("127.0.0.1", inner)
+                onward.write(first)
+
+                async def carry(source, sink):
+                    while data := await source.read(65536):
+                        sink.write(data)
+                        await sink.drain()
+                    sink.close()
+
+                lines = [asyncio.create_task(carry(reader, onward)), asyncio.create_task(carry(back, writer))]
+                await asyncio.gather(*lines)
+            except OSError:
+                pass
+            finally:
+                for line in lines:
+                    line.cancel()
+                writer.close()
+
+        site = await asyncio.start_server(target, "127.0.0.1", 0, ssl=server if tls else None)
+        inner = site.sockets[0].getsockname()[1]
+        outer = await asyncio.start_server(count, "127.0.0.1", 0)
+        port = outer.sockets[0].getsockname()[1]
+        link = await Link(kind, lab.server_ports[kind]).start()
+        link.delay = 0.03
+        child, socks = await lab.client(core, [link], kind)
+        reader, held = await open_app(socks, lab.app_port)
+        held.write(b"GET /drip HTTP/1.1\r\n\r\n")
+        await reader.readexactly(1000)
+        for _ in range(before - 1):
+            assert (await get(lab, socks, 1000, wait))["ok"], "the network is still fine here"
+        link.change_network()
+        start, writer = time.monotonic(), None
+        result = {"answer": None}
+
+        async def ask():
+            nonlocal writer
+            answer, writer = await open_app(socks, port)
+            if tls:
+                await writer.start_tls(browser, server_hostname=NAME)
+            writer.write(b"GET /1000 HTTP/1.1\r\nHost: t\r\n\r\n")
+            await answer.readuntil(b"\r\n\r\n")
+            await answer.readexactly(1000)
+            result["answer"] = round(time.monotonic() - start, 2)
+
+        try:
+            await asyncio.wait_for(ask(), wait)
+        except TimeoutError:
+            result["end"] = "none"
+        except (OSError, asyncio.IncompleteReadError) as error:
+            result["end"] = f"{type(error).__name__} after {time.monotonic() - start:.2f} s"
+        await asyncio.sleep(3)  # a second copy may come later than the answer
+        result["arrived"] = arrived
+        for each_writer in (held, writer):
+            if each_writer:
+                each_writer.close()
+        lab.stop(child)
+        site.close()
+        outer.close()
+        return result
+
+    out = {}
+    for _ in range(int(os.environ.get("REPEATS", "5"))):
+        for kind in ("xhttp", "vision"):
+            for before in (1, 3):
+                for tls in (True, False):
+                    name = f"{kind}/{before} before/{'ClientHello' if tls else 'GET'}"
+                    out.setdefault(name, []).append(await once(kind, before, tls))
+    return out
+
+
+ALONE = ("clean", "media", "burst", "first_write")
 
 
 async def each(cases, case):

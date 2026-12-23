@@ -51,6 +51,7 @@ pub struct Opening {
     allowed: u32,
     spent: Arc<AtomicU32>,
     observer: Arc<dyn Observer>,
+    has_replayable_start: bool,
 }
 
 impl fmt::Debug for Opening {
@@ -74,7 +75,24 @@ impl Opening {
             allowed: handshakes,
             spent: Arc::default(),
             observer,
+            has_replayable_start: false,
         }
+    }
+
+    /// The target may get the application's first write twice, on two connections of which one
+    /// is dropped, and nothing bad comes of it: the application says so. Then a transport that
+    /// shares connections may send it again when the connection that took it falls silent. As
+    /// with TCP Fast Open (RFC 7413, section 6), only the application can know.
+    #[must_use]
+    pub fn with_replayable_start(mut self) -> Self {
+        self.has_replayable_start = true;
+        self
+    }
+
+    /// See [`Opening::with_replayable_start`].
+    #[must_use]
+    pub const fn has_replayable_start(&self) -> bool {
+        self.has_replayable_start
     }
 
     /// An opening nobody listens to.
