@@ -38,6 +38,30 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
   with the response that was already on its way.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
 
+## What the application must tell
+
+The library does not watch the device. An application on a phone calls two functions of `Outbound`:
+
+- `network_changed()` once for every change of network. The system tells the application: `NWPathMonitor`
+  on iOS, `ConnectivityManager` on Android. Both also report when nothing changed, so compare with what
+  was there before and call only for another interface or another own address. Put empty `NetworkNotes`
+  into `Platform::network` first: the notes are about the former network.
+- `revive()` when the process runs again after a suspension. It asks whether the connections are alive and
+  does not replace `network_changed()`: if both happened, call both.
+
+A call by mistake is not free, though it starts no handshake itself. Over HTTP/2 new requests no longer wait
+for the open connections, so the next one may open another. Hysteria2 goes on from a new socket and gives up
+the connection if the server does not answer within 1 to 3 s, which on a bad network may end one that lived.
+
+Without the call only silence shows that the connections are dead. In `ci/netlab.py` (XHTTP, 80 ms there and
+back, an application that waits 5 s and tries again after one more) a message right after a change of address
+took 6.25 s, and with the call 0.29 s, or 0.46 to 0.57 s beside a download. The 6 s are the application's own
+patience: with another it is another number.
+
+No call helps when the own address and the interface stay and the connections are dead all the same: a change
+of NAT, another network with the same address, any change under a VPN. There is nothing to tell then, and the
+rules for silent connections below are all there is.
+
 ## Silent connections (HTTP/2)
 
 - A new request on a connection that was silent for a second waits for the answer to a `PING`, up to
@@ -58,12 +82,9 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
   Nothing is sent. Another own address, or one that was away and is back, counts as a change; what comes and
   goes on the other version of IP does not. A new IPv6 address of the same network counts only when the old
   one is gone. If the server has a name, the loss of the used version of IP counts too, when the own address
-  is gone and the other version has a route. The notes about which hellos the network cuts are forgotten at a change. The library does
-  none of this: an application on a phone is told by the system and calls `network_changed`.
-  In `ci/netlab.py` (XHTTP, 80 ms there and back, an application that waits 5 s and tries again after one
-  more) a message right after a change of address got through in 0.29 s on an idle connection and in 0.46 to
-  0.57 s beside a download, instead of 6.25 s. What `zray run` cannot see that way, so that only the silence
-  shows it:
+  is gone and the other version has a route. The notes about which hellos the network cuts are forgotten at a
+  change. The library does none of this, see "What the application must tell". What `zray run` cannot see that
+  way, so that only the silence shows it:
   - another network that gives the same address, if the old one was away for less than a second or while
     there were no clients;
   - a change of NAT or of anything else behind the own address;

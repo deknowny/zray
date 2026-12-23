@@ -17,6 +17,7 @@ use zray_machine::{
     DialError, Duplex, Env, Layer, Packet, PacketDuplex, PacketLayer, Pipe, Reason, Stage, Target,
 };
 
+use super::late_end::LateEnd;
 use super::{ProxyProtocol, Udp, address};
 use crate::client::head::Head;
 use crate::client::settings::TrojanSettings;
@@ -64,6 +65,7 @@ impl ProxyProtocol for Trojan {
         Ok(Box::new(Stream {
             head: self.request(COMMAND_TCP, target)?,
             is_answered: false,
+            end: LateEnd::default(),
         }))
     }
 
@@ -78,6 +80,7 @@ impl ProxyProtocol for Trojan {
 struct Stream {
     head: Head,
     is_answered: bool,
+    end: LateEnd,
 }
 
 impl Layer for Stream {
@@ -88,7 +91,11 @@ impl Layer for Stream {
         wire: &mut Duplex,
     ) -> Result<(), DialError> {
         if self.head.send(env, &mut app.up, &mut wire.up) {
-            app.up.forward(&mut wire.up);
+            while wire.up.room() > 0
+                && let Some(data) = app.up.pop()
+            {
+                wire.up.push(data);
+            }
         }
         self.is_answered |= !wire.down.is_empty();
         if !self.is_answered && wire.down.is_ended() {
@@ -100,11 +107,12 @@ impl Layer for Stream {
             ));
         }
         wire.down.forward(&mut app.down);
+        self.end.advance(env, app, wire);
         Ok(())
     }
 
     fn wake_at(&self) -> Option<Instant> {
-        self.head.wake_at()
+        self.head.wake_at().or(self.end.wake_at())
     }
 }
 

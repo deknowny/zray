@@ -6,6 +6,7 @@ use zray_simnet::hostile::{End, play};
 use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Path, ServerId, Service, World};
 
+use super::super::late_end::QUIET;
 use super::*;
 
 const METHODS: [ShadowsocksMethod; 7] = [
@@ -368,6 +369,9 @@ fn writes_of_every_size_are_cut_into_chunks() {
             server.inner.up = Pipe::new(usize::MAX);
             with_env(|env| {
                 client.advance(env, &mut app, &mut wire).unwrap();
+                // The end is told late, see `late_end`.
+                env.now += QUIET;
+                client.advance(env, &mut app, &mut wire).unwrap();
                 assert!(wire.up.is_ended());
                 server.receive(env, &mut wire.up).unwrap();
             });
@@ -520,5 +524,28 @@ fn datagrams_of_2022_belong_to_a_session_and_pass_once() {
             let another = datagram_2022(&master, ids, &[3; 8], b"answer");
             assert!(codec.open(env, &another).is_err(), "another session");
         });
+    }
+}
+
+/// Some servers drop the rest of the answer when our side ends.
+#[test]
+fn the_end_of_the_question_waits_for_the_answer() {
+    let start = Instant::now();
+    let sealed = METHODS.map(layer);
+    for mut layer in sealed.into_iter().chain([layer(ShadowsocksMethod::None)]) {
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(b"question");
+        app.up.finish();
+        for (after, is_over) in [(Duration::ZERO, false), (QUIET, true)] {
+            let mut env = Env {
+                now: start + after,
+                unix_time: NOW,
+                random: &mut SeededRandom(5),
+            };
+            layer.advance(&mut env, &mut app, &mut wire).unwrap();
+            assert!(!wire.up.is_empty());
+            assert_eq!(wire.up.is_ended(), is_over);
+            assert_eq!(layer.wake_at(), (!is_over).then_some(start + QUIET));
+        }
     }
 }

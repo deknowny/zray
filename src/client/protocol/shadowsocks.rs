@@ -36,6 +36,7 @@ use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, Packet, Pipe, Reason, Stage, Target,
 };
 
+use super::late_end::LateEnd;
 use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN};
 use super::{ProxyProtocol, Udp, address};
 use crate::client::head::Head;
@@ -274,6 +275,7 @@ impl ProxyProtocol for Shadowsocks {
         Ok(match &self.master {
             None => Box::new(Open {
                 head: Head::new(destination),
+                end: LateEnd::default(),
             }),
             Some(master) => Box::new(Sealed {
                 up: Up {
@@ -285,6 +287,7 @@ impl ProxyProtocol for Shadowsocks {
                 },
                 down: Down::new(),
                 master: master.clone(),
+                end: LateEnd::default(),
             }),
         })
     }
@@ -304,6 +307,7 @@ impl ProxyProtocol for Shadowsocks {
 /// The method `none`.
 struct Open {
     head: Head,
+    end: LateEnd,
 }
 
 impl Layer for Open {
@@ -314,14 +318,19 @@ impl Layer for Open {
         wire: &mut Duplex,
     ) -> Result<(), DialError> {
         if self.head.send(env, &mut app.up, &mut wire.up) {
-            app.up.forward(&mut wire.up);
+            while wire.up.room() > 0
+                && let Some(data) = app.up.pop()
+            {
+                wire.up.push(data);
+            }
         }
         wire.down.forward(&mut app.down);
+        self.end.advance(env, app, wire);
         Ok(())
     }
 
     fn wake_at(&self) -> Option<Instant> {
-        self.head.wake_at()
+        self.head.wake_at().or(self.end.wake_at())
     }
 }
 
@@ -330,6 +339,7 @@ struct Sealed {
     master: Master,
     up: Up,
     down: Down,
+    end: LateEnd,
 }
 
 struct Up {
@@ -417,9 +427,6 @@ impl Up {
             let mut out = BytesMut::new();
             seal_chunks(key, &data, &mut out);
             wire.push(out);
-        }
-        if app.is_finished() {
-            wire.finish();
         }
     }
 }
@@ -523,16 +530,17 @@ impl Layer for Sealed {
     ) -> Result<(), DialError> {
         self.up
             .advance(&self.master, env, &mut app.up, &mut wire.up);
-        if app.down.is_ended() {
-            return Ok(());
+        if !app.down.is_ended() {
+            let asked = &self.up.salt;
+            self.down
+                .advance(&self.master, asked, env, &mut app.down, &mut wire.down)?;
         }
-        let asked = &self.up.salt;
-        self.down
-            .advance(&self.master, asked, env, &mut app.down, &mut wire.down)
+        self.end.advance(env, app, wire);
+        Ok(())
     }
 
     fn wake_at(&self) -> Option<Instant> {
-        self.up.head.wake_at()
+        self.up.head.wake_at().or(self.end.wake_at())
     }
 }
 
