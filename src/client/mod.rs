@@ -6,6 +6,7 @@
 //! protocol  (VLESS, Trojan, VMess, Shadowsocks)   client::protocol::*    sans-IO
 //! transport (raw, ws, grpc, httpupgrade, xhttp)   client::transport::*   sans-IO
 //! security  (none, TLS, REALITY)                  client::security       tokio, for now
+//! cutting   (only if the link asks for it)        client::fragment       sans-IO
 //! socket    (TCP through the host's Dialer)       zray_outbound::Dialer
 //! ```
 //!
@@ -15,12 +16,14 @@
 
 mod checked;
 pub mod driver;
+pub mod fragment;
 pub mod head;
 mod pins;
 pub mod probe;
 pub mod protocol;
 pub mod security;
 pub mod settings;
+pub mod socket;
 pub mod socks_dialer;
 pub mod stream;
 pub mod transport;

@@ -24,6 +24,9 @@ const DECORATION: &[&str] = &[
     "appclientid",
     "testname",
     "nation",
+    "serverport",
+    "serverdescription",
+    "survivedpasses",
 ];
 
 /// Named values with bookkeeping of what was used.

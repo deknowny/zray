@@ -8,14 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use zray_browser_tls::{ClientConfig, Profile, TlsStream};
 use zray_opener::{AttemptId, Grant, Hello, Lesson, Link, LinkNotes, NetworkNotes, Output, Policy};
 use zray_outbound::{
     BoxFuture, DialError, Dialer, Opening, Progress, Reason, Stage, Target, connect_tcp,
 };
 
-use super::settings::Security;
+use super::settings::{Fragment, Security};
+use super::socket::Socket;
 use super::{Platform, pins};
 use crate::reality::{self, BrowserChoice};
 
@@ -52,8 +53,8 @@ pub enum Alpn {
 /// The byte stream above the security layer.
 #[derive(Debug)]
 pub enum SecureStream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Plain(Socket),
+    Tls(Box<TlsStream<Socket>>),
 }
 
 impl SecureStream {
@@ -132,6 +133,7 @@ pub struct Connector {
     dialer: Arc<dyn Dialer>,
     limits: Limits,
     layer: Layer,
+    fragments: Vec<Fragment>,
     /// What may be sent to the server, the link's own first; none without TLS.
     hellos: Vec<Hello>,
     /// What the connections of this server learnt about hellos, and those of all servers.
@@ -185,15 +187,28 @@ struct Attempt<'a> {
     connected: bool,
     /// Held while this one probes for the others.
     probe: Option<SemaphorePermit<'a>>,
+    /// Tells when a hello that goes in pieces is out.
+    sent: Option<oneshot::Receiver<()>>,
     step: BoxFuture<'a, Result<Step<'a>, DialError>>,
 }
 
-/// The first attempt whose step ends, and how. Waits for ever without attempts.
-async fn first_done<'a>(attempts: &mut [Attempt<'a>]) -> (usize, Result<Step<'a>, DialError>) {
+/// The first attempt whose step ends, and how; `None`: the last piece of its hello is out. Waits
+/// for ever without attempts.
+async fn first_done<'a>(
+    attempts: &mut [Attempt<'a>],
+) -> (usize, Option<Result<Step<'a>, DialError>>) {
     std::future::poll_fn(|cx| {
         for (index, attempt) in attempts.iter_mut().enumerate() {
+            if let Some(sent) = &mut attempt.sent
+                && let Poll::Ready(result) = Pin::new(sent).poll(cx)
+            {
+                attempt.sent = None;
+                if result.is_ok() {
+                    return Poll::Ready((index, None));
+                }
+            }
             if let Poll::Ready(result) = attempt.step.as_mut().poll(cx) {
-                return Poll::Ready((index, result));
+                return Poll::Ready((index, Some(result)));
             }
         }
         Poll::Pending
@@ -287,6 +302,7 @@ impl Connector {
             dialer: platform.dialer.clone(),
             limits: platform.limits,
             layer,
+            fragments: Vec::new(),
             hellos,
             link_notes: Mutex::default(),
             network_notes: platform.network.clone(),
@@ -295,6 +311,13 @@ impl Connector {
                 outcome: Mutex::default(),
             },
         })
+    }
+
+    /// Cuts the first bytes of every connection.
+    #[must_use]
+    pub fn with_fragments(mut self, fragments: Vec<Fragment>) -> Self {
+        self.fragments = fragments;
+        self
     }
 
     /// The server's address as configured.
@@ -372,6 +395,7 @@ impl Connector {
                             hello,
                             connected: false,
                             probe: None,
+                            sent: None,
                             step,
                         });
                     }
@@ -427,6 +451,10 @@ impl Connector {
             else {
                 continue;
             };
+            let Some(result) = result else {
+                link.sent(Instant::now(), attempts[index].id);
+                continue;
+            };
             let Attempt {
                 id, hello, probe, ..
             } = attempts.swap_remove(index);
@@ -446,14 +474,25 @@ impl Connector {
                         hello,
                         connected: false,
                         probe: turn.filter(|_| found.is_none()),
+                        sent: None,
                         step: Box::pin(self.dial(opening)),
                     });
                 }
                 Ok(Step::Connected(tcp)) => {
                     link.connected(Instant::now(), id);
                     opening.report(Progress::Connected);
+                    // Silence begins when the server has the whole hello.
+                    let (told, sent) = if self.fragments.is_empty() || self.hellos.is_empty() {
+                        (None, None)
+                    } else {
+                        link.sending(id);
+                        let (told, sent) = oneshot::channel();
+                        (Some(told), Some(sent))
+                    };
                     let step = Box::pin(async move {
-                        let connection = self.secure(tcp, alpn, self.is_short(hello)).await?;
+                        let socket = Socket::new(tcp, &self.fragments, told)
+                            .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
+                        let connection = self.secure(socket, alpn, self.is_short(hello)).await?;
                         Ok(Step::Secured(connection))
                     });
                     attempts.push(Attempt {
@@ -461,6 +500,7 @@ impl Connector {
                         hello,
                         connected: true,
                         probe,
+                        sent,
                         step,
                     });
                 }
@@ -517,14 +557,14 @@ impl Connector {
 
     async fn secure(
         &self,
-        tcp: TcpStream,
+        socket: Socket,
         alpn: Alpn,
         short: bool,
     ) -> Result<Connection, DialError> {
         let mut stream = match &self.layer {
             Layer::None => {
                 return Ok(Connection {
-                    stream: SecureStream::Plain(tcp),
+                    stream: SecureStream::Plain(socket),
                     alpn: None,
                 });
             }
@@ -537,11 +577,11 @@ impl Connector {
                 if let Alpn::Only(protocols) = alpn {
                     config.alpn = Some(protocols.iter().map(|&p| p.to_owned()).collect());
                 }
-                let result = zray_browser_tls::connect(tcp, server_name, &config).await;
+                let result = zray_browser_tls::connect(socket, server_name, &config).await;
                 result.map_err(|error| tls_error(&error, Reason::Certificate))?
             }
             Layer::Reality(client) => client
-                .connect(tcp, !short)
+                .connect(socket, !short)
                 .await
                 .map_err(|error| tls_error(&error, Reason::RealityRejected))?,
         };

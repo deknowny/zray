@@ -85,8 +85,7 @@ pub(super) fn refused(status: u16) -> DialError {
 }
 
 /// The request a browser opens a WebSocket with, in Chrome's order. It does not offer
-/// compression: what passes here is encrypted already. An empty `key`: not a real WebSocket,
-/// and HTTPUpgrade servers insist on seeing that.
+/// compression: what passes here is encrypted already. An empty `key`: not a real WebSocket.
 pub(super) fn upgrade(scheme: &str, host: &str, path: &str, key: &str, early: &str) -> String {
     let agent = browser::user_agent();
     let mut request = format!(

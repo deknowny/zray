@@ -230,7 +230,24 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
         false,
     ));
     let custom = "type=grpc&mode=multi&serviceName=/my/x/One%7CTwo";
+    // The hello in records of 60 and of 20 to 39 bytes, the first write in five pieces.
+    let ws_in_pieces = concat!(
+        "type=ws&path=/w&fm=",
+        "%7B%22tcp%22:%5B%7B%22type%22:%22fragment%22,%22settings%22:%7B%22packets%22:%22tlshello%22,%22lengths%22:%5B%2260%22,%2220-40%22%5D,%22delays%22:%5B%220%22%5D%7D%7D,%7B%22type%22:%22fragment%22,%22settings%22:%7B%22packets%22:%221-1%22,%22lengths%22:%5B%2290%22,%225%22%5D,%22delays%22:%5B%222%22%5D,%22maxSplit%22:%225%22%7D%7D%5D%7D",
+    );
+    let grpc_in_pieces = concat!(
+        "type=grpc&serviceName=name&fm=",
+        "%7B%22tcp%22:%5B%7B%22type%22:%22fragment%22,%22settings%22:%7B%22packets%22:%22tlshello%22,%22lengths%22:%5B%2260%22,%2220-40%22%5D,%22delays%22:%5B%220%22%5D%7D%7D,%7B%22type%22:%22fragment%22,%22settings%22:%7B%22packets%22:%221-1%22,%22lengths%22:%5B%2290%22,%225%22%5D,%22delays%22:%5B%222%22%5D,%22maxSplit%22:%225%22%7D%7D%5D%7D",
+    );
     kinds.extend([
+        ("ws in pieces", Guard::Tls, ws.clone(), ws_in_pieces, false),
+        (
+            "grpc reality in pieces",
+            Guard::Reality,
+            grpc("name"),
+            grpc_in_pieces,
+            true,
+        ),
         (
             "grpc multi",
             Guard::Tls,

@@ -19,6 +19,7 @@ use zray_outbound::{DialError, Opening, Progress, Reason, Stage, Target};
 use zray_quic::spare::Health;
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
 
+use crate::ending::Ending;
 use crate::pool::Member;
 
 /// Datagrams made or taken under one lock, so that streams get their turn.
@@ -55,6 +56,8 @@ pub(crate) struct State {
     client: Client<zray_quic::StreamId>,
     streams: Streams,
     stream_wakers: BTreeMap<StreamId, Wakers>,
+    /// Streams whose application has said its last.
+    endings: BTreeMap<StreamId, Ending>,
     packet_wakers: HashMap<SessionId, Waker>,
     /// What we may send at, once the server says what it takes.
     rate: Rate,
@@ -140,7 +143,10 @@ impl State {
             }
         }
         if self.secured && self.error.is_none() {
-            let result = self.client.advance(env, &mut self.quic, &mut self.streams);
+            let mut result = self.client.advance(env, &mut self.quic, &mut self.streams);
+            if result.is_ok() && self.advance_endings(env.now) {
+                result = self.client.advance(env, &mut self.quic, &mut self.streams);
+            }
             if let Err(error) = result {
                 self.end(error);
             } else if !self.settled
@@ -158,6 +164,29 @@ impl State {
         }
         self.wake();
         out.len() == BATCH
+    }
+
+    /// True: the client has to look at its streams again.
+    fn advance_endings(&mut self, now: Instant) -> bool {
+        let before = self.endings.len();
+        let streams = &mut self.streams;
+        self.endings.retain(|id, ending| {
+            let Some(entry) = streams.get_mut(*id) else {
+                return false;
+            };
+            let is_done = ending.advance(now, entry);
+            if is_done && ending.is_dropped() && matches!(entry.state, StreamState::Failed(_)) {
+                // The client has let go of it already.
+                streams.remove(*id);
+            }
+            !is_done
+        });
+        self.endings.len() != before
+    }
+
+    fn wake_at(&mut self) -> Option<Instant> {
+        let ending = self.endings.values().map(Ending::wake_at).min();
+        self.quic.wake_at().into_iter().chain(ending).min()
     }
 
     /// Wakes those who can go on.
@@ -230,7 +259,7 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
             let more = with_env(|env| state.run(env, &mut out));
             (
                 more,
-                state.quic.wake_at(),
+                state.wake_at(),
                 state.error.is_some(),
                 state.settled || state.error.is_some(),
                 std::mem::take(&mut state.steps),
@@ -298,6 +327,7 @@ impl Connection {
                 client: parts.client,
                 streams: Streams::default(),
                 stream_wakers: BTreeMap::new(),
+                endings: BTreeMap::new(),
                 packet_wakers: HashMap::new(),
                 rate: parts.rate,
                 upload: parts.upload,
@@ -481,6 +511,7 @@ impl Connection {
         data: &[u8],
     ) -> Poll<Result<usize, DialError>> {
         let mut state = self.shared.lock();
+        let state = &mut *state;
         if let Some(error) = &state.error {
             return Poll::Ready(Err(error.clone()));
         }
@@ -490,7 +521,7 @@ impl Connection {
         if let StreamState::Failed(error) = &entry.state {
             return Poll::Ready(Err(error.clone()));
         }
-        if entry.pipes.up.is_ended() {
+        if entry.pipes.up.is_ended() || state.endings.contains_key(&id) {
             return Poll::Ready(Err(gone()));
         }
         let count = data.len().min(entry.pipes.up.room());
@@ -503,21 +534,30 @@ impl Connection {
         Poll::Ready(Ok(count))
     }
 
-    /// Our side ends after what was written.
+    /// Our side ends after what was written, see [`Ending`].
     pub(crate) fn finish(&self, id: StreamId) {
-        if let Some(entry) = self.shared.lock().streams.get_mut(id) {
-            entry.pipes.up.finish();
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        if let Some(entry) = state.streams.get_mut(id)
+            && !entry.pipes.up.is_ended()
+        {
+            let ending = || Ending::new(Instant::now());
+            state.endings.entry(id).or_insert_with(ending);
         }
         self.shared.work.notify_one();
     }
 
     pub(crate) fn abandon(&self, id: StreamId) {
         let mut state = self.shared.lock();
+        let state = &mut *state;
         state.stream_wakers.remove(&id);
         if let Some(entry) = state.streams.get_mut(id) {
             if matches!(entry.state, StreamState::Failed(_)) {
                 // The client has let go of it already.
                 state.streams.remove(id);
+                state.endings.remove(&id);
+            } else if let Some(ending) = state.endings.get_mut(&id) {
+                ending.drop_stream(Instant::now(), entry);
             } else {
                 entry.abandoned = true;
             }

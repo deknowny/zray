@@ -12,7 +12,8 @@ use zray_machine::{Duplex, Env};
 /// Longer than a mobile network usually pauses in the middle of an answer.
 pub const QUIET: Duration = Duration::from_secs(2);
 
-/// The end of the application's side on its way to the wire.
+/// The end of the application's side on its way to the wire. Also for gRPC, which can tell the end
+/// apart, but not every server of it does.
 #[derive(Debug, Default)]
 pub struct LateEnd {
     quiet_since: Option<Instant>,
@@ -26,16 +27,25 @@ impl LateEnd {
         if !app.up.is_finished() || wire.up.is_ended() {
             return;
         }
-        let heard = wire.down.version();
         // An application that reads slowly holds the rest of the answer back.
-        let is_busy = heard != self.heard || !app.down.is_empty();
-        self.heard = heard;
-        let since = *self.quiet_since.get_or_insert(env.now);
-        if wire.down.is_ended() || (!is_busy && env.now >= since + QUIET) {
+        let is_held = !app.down.is_empty();
+        if wire.down.is_ended() || self.is_quiet(env.now, wire.down.version(), is_held) {
             wire.up.finish();
             self.quiet_since = None;
-        } else if is_busy {
-            self.quiet_since = Some(env.now);
+        }
+    }
+
+    /// Asked again and again after the application's end: whether the answer has been quiet for
+    /// long enough. `heard` changes with everything that arrives; `is_held`: some of it waits.
+    pub fn is_quiet(&mut self, now: Instant, heard: u64, is_held: bool) -> bool {
+        let is_busy = heard != self.heard || is_held;
+        self.heard = heard;
+        match self.quiet_since {
+            Some(since) if !is_busy => now >= since + QUIET,
+            _ => {
+                self.quiet_since = Some(now);
+                false
+            }
         }
     }
 

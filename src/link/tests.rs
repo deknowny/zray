@@ -94,6 +94,14 @@ fn websocket_takes_early_data_out_of_the_path() {
         (ws.path.as_str(), ws.early_data, ws.host.as_str()),
         ("/chat?a=1", 2560, "site.example")
     );
+    // A broken number is no early data, and the server does not see it.
+    let glued = stream(&format!(
+        "vless://{USER}@cdn.example:443?type=ws&security=tls&path=%2Fchat%3Fed%3D2560fp%3Dchrome%26a%3D1"
+    ));
+    let Transport::WebSocket(glued) = &glued.transport else {
+        panic!("ws");
+    };
+    assert_eq!((glued.path.as_str(), glued.early_data), ("/chat?a=1", 0));
     // Without sni the HTTP host is the name.
     assert_eq!(server.security.server_name(), Some("site.example"));
 }
@@ -160,7 +168,8 @@ fn certificate_checks_are_off_only_when_the_link_says_so() {
 fn vmess_json() {
     let json = format!(
         r#"{{"v":"2","ps":"n","add":"cdn.example","port":443,"id":"{USER}","aid":"0","scy":"auto",
-        "net":"ws","type":"none","host":"h.example","path":"/p","tls":"tls","sni":"","alpn":"","fp":""}}"#
+        "net":"ws","type":"none","host":"h.example","path":"/p","tls":"tls","sni":"","alpn":"","fp":"",
+        "serverPort":0,"nation":""}}"#
     );
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(json);
@@ -326,4 +335,154 @@ fn unverified_links_are_marked_and_checked_without_permission() {
         platform.allow_unverified = true;
         assert!(!outbound(&platform).contains("Checked"), "{text}");
     }
+}
+
+/// A VLESS link over TLS with this `fm`.
+fn with_masks(masks: &str) -> Result<Link, LinkError> {
+    let masks = masks.replace('"', "%22");
+    Link::parse(&format!(
+        "vless://{USER}@192.0.2.1:443?security=tls&sni=front.test&fm={masks}"
+    ))
+}
+
+#[test]
+fn fragments_are_read_in_order() {
+    use crate::client::settings::{Fragment, Packets, Span};
+
+    let link = with_masks(
+        r#"{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","lengths":["0","70-90",5],"delays":["0"],"maxSplit":"0"}},{"type":"fragment","settings":{"packets":"1-3","lengths":["200"],"maxSplit":"4-6"}}],"udp":[]}"#,
+    );
+    let ServerSettings::Stream(server) = link.unwrap().settings else {
+        panic!("stream");
+    };
+    let span = |low, high| Span { low, high };
+    assert_eq!(
+        server.fragments,
+        [
+            Fragment {
+                packets: Packets::Hello { in_one_write: true },
+                lengths: vec![span(0, 0), span(70, 89), span(5, 5)],
+                delays: vec![span(0, 0)],
+                max_split: span(0, 0),
+            },
+            Fragment {
+                packets: Packets::Writes { first: 1, last: 3 },
+                lengths: vec![span(200, 200)],
+                delays: vec![],
+                max_split: span(4, 5),
+            },
+        ]
+    );
+    for (delays, expected) in [
+        ("[]", true),
+        ("[0]", true),
+        (r#"["0-0"]"#, true),
+        (r#"["0","0"]"#, false),
+        (r#"["0-1"]"#, false),
+        ("[7]", false),
+    ] {
+        let link = with_masks(&format!(
+            r#"{{"tcp":[{{"type":"fragment","settings":{{"packets":"tlshello","lengths":[9],"delays":{delays}}}}}]}}"#
+        ));
+        let ServerSettings::Stream(server) = link.unwrap().settings else {
+            panic!("stream");
+        };
+        let in_one_write = expected;
+        assert_eq!(
+            server.fragments[0].packets,
+            Packets::Hello { in_one_write },
+            "{delays}"
+        );
+    }
+    for nothing in ["null", "{}", r#"{"tcp":[]}"#, r#"{"tcp":null,"udp":[]}"#] {
+        let ServerSettings::Stream(server) = with_masks(nothing).unwrap().settings else {
+            panic!("stream");
+        };
+        assert_eq!(server.fragments, []);
+    }
+}
+
+#[test]
+fn masks_that_are_not_understood_are_refused_by_name() {
+    let settings =
+        |rest: &str| format!(r#"{{"tcp":[{{"type":"fragment","settings":{{{rest}}}}}]}}"#);
+    for (masks, kind, name) in [
+        ("[1".to_owned(), "bad_value", "fm"),
+        (
+            r#"{"udp":[{"type":"salamander"}]}"#.to_owned(),
+            "unsupported",
+            "fm udp",
+        ),
+        (
+            r#"{"tcp":[{"type":"sudoku"}]}"#.to_owned(),
+            "unsupported",
+            "fm type",
+        ),
+        (
+            r#"{"tcp":[{"type":"fragment"}]}"#.to_owned(),
+            "bad_value",
+            "fm settings",
+        ),
+        (
+            settings(r#""packets":"1-1","lengths":["9"],"other":1"#),
+            "unsupported",
+            "fm other",
+        ),
+        (settings(r#""packets":"1-1""#), "bad_value", "fm lengths"),
+        (
+            settings(r#""packets":"1-1","lengths":["9","0"]"#),
+            "bad_value",
+            "fm lengths",
+        ),
+        (
+            settings(r#""packets":"1-1","lengths":["0-5"]"#),
+            "bad_value",
+            "fm lengths",
+        ),
+        (
+            settings(r#""packets":"1-1","lengths":["9-5"]"#),
+            "bad_value",
+            "fm lengths",
+        ),
+        (
+            settings(r#""packets":"1-1","lengths":"9""#),
+            "bad_value",
+            "fm lengths",
+        ),
+        (
+            settings(r#""packets":"1-1","lengths":["9"],"delays":["-1"]"#),
+            "bad_value",
+            "fm delays",
+        ),
+        (
+            settings(r#""packets":"1-1","lengths":["9"],"maxSplit":"x""#),
+            "bad_value",
+            "fm maxSplit",
+        ),
+        (settings(r#""lengths":["9"]"#), "bad_value", "fm packets"),
+        (
+            settings(r#""packets":"0-1","lengths":["9"]"#),
+            "bad_value",
+            "fm packets",
+        ),
+        (
+            settings(r#""packets":"3-1","lengths":["9"]"#),
+            "bad_value",
+            "fm packets",
+        ),
+    ] {
+        let error = with_masks(&masks).unwrap_err();
+        assert!(error.kind().starts_with(kind), "{masks}: {}", error.kind());
+        assert!(
+            error.to_string().contains(&format!("{name:?}")),
+            "{masks}: {error}"
+        );
+    }
+    // Not over QUIC.
+    let masks = settings(r#""packets":"1-1","lengths":["9"]"#).replace('"', "%22");
+    let link = format!("hysteria2://a@192.0.2.1:443?sni=front.test&fm={masks}");
+    assert_eq!(
+        Link::parse(&link).unwrap_err().kind(),
+        "unsupported_parameter"
+    );
 }

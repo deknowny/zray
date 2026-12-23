@@ -29,8 +29,15 @@ pub struct StreamOutbound {
 
 enum Transport {
     Direct,
-    Layer { alpn: Alpn, new: NewLayer },
-    Shared { alpn: Alpn, shared: Shared },
+    Layer {
+        alpn: Alpn,
+        repeat_on: &'static [u16],
+        new: NewLayer,
+    },
+    Shared {
+        alpn: Alpn,
+        shared: Shared,
+    },
 }
 
 impl fmt::Debug for StreamOutbound {
@@ -49,17 +56,24 @@ impl StreamOutbound {
             protocol: protocol(server)?,
             transport: match plan(server)? {
                 Plan::Direct => Transport::Direct,
-                Plan::Layer { alpn, new } => Transport::Layer { alpn, new },
+                Plan::Layer {
+                    alpn,
+                    repeat_on,
+                    new,
+                } => Transport::Layer {
+                    alpn,
+                    repeat_on,
+                    new,
+                },
                 Plan::Multiplexer { alpn, machine } => Transport::Shared {
                     alpn,
                     shared: Shared::new(machine),
                 },
             },
-            connector: Arc::new(Connector::new(
-                server.server.clone(),
-                &server.security,
-                platform,
-            )?),
+            connector: Arc::new(
+                Connector::new(server.server.clone(), &server.security, platform)?
+                    .with_fragments(server.fragments.clone()),
+            ),
             dialer: platform.dialer.clone(),
             limits: platform.limits,
         })
@@ -77,7 +91,7 @@ impl StreamOutbound {
                     LayerStream::new(layer, connection.stream).reporting(opening),
                 ))
             }
-            Transport::Layer { alpn, new } => {
+            Transport::Layer { alpn, new, .. } => {
                 let connection = self.connector.connect(*alpn, opening).await?;
                 let stack = Box::new(Stack::new(layer, new()));
                 let mut stream = LayerStream::new(stack, connection.stream).reporting(opening);
@@ -103,7 +117,7 @@ impl StreamOutbound {
                 let connection = self.connector.connect(Alpn::Default, opening).await?;
                 Ok(packet_session(layer, connection.stream, opening))
             }
-            Transport::Layer { alpn, new } => {
+            Transport::Layer { alpn, new, .. } => {
                 let connection = self.connector.connect(*alpn, opening).await?;
                 let mut stream = LayerStream::new(new(), connection.stream);
                 self.transport_step(opening, stream.opened()).await?;
@@ -115,6 +129,28 @@ impl StreamOutbound {
                     .await?;
                 Ok(packet_session(layer, stream, opening))
             }
+        }
+    }
+
+    /// Whether the transport would ask differently on one more connection, and there may be one.
+    fn may_repeat(&self, error: &DialError, opening: &Opening) -> bool {
+        let (Transport::Layer { repeat_on, .. }, Reason::HttpStatus(status)) =
+            (&self.transport, &error.reason)
+        else {
+            return false;
+        };
+        repeat_on.contains(status) && opening.left() > 0 && Instant::now() < opening.deadline
+    }
+
+    async fn open_udp_once(
+        &self,
+        first: &Target,
+        resume: [u8; 8],
+        opening: &Opening,
+    ) -> Result<UdpSession, DialError> {
+        match self.protocol.udp(first, resume)? {
+            Udp::Stream(layer) => self.open_packets(layer, opening).await,
+            Udp::Datagrams(codec) => self.open_datagrams(codec, opening).await,
         }
     }
 
@@ -187,7 +223,14 @@ impl Outbound for StreamOutbound {
         target: &'a Target,
         opening: &'a Opening,
     ) -> BoxFuture<'a, Result<BoxStream, DialError>> {
-        Box::pin(async move { self.open_layer(self.protocol.tcp(target)?, opening).await })
+        Box::pin(async move {
+            match self.open_layer(self.protocol.tcp(target)?, opening).await {
+                Err(error) if self.may_repeat(&error, opening) => {
+                    self.open_layer(self.protocol.tcp(target)?, opening).await
+                }
+                result => result,
+            }
+        })
     }
 
     fn open_udp<'a>(
@@ -197,9 +240,11 @@ impl Outbound for StreamOutbound {
         opening: &'a Opening,
     ) -> BoxFuture<'a, Result<UdpSession, DialError>> {
         Box::pin(async move {
-            match self.protocol.udp(first, resume)? {
-                Udp::Stream(layer) => self.open_packets(layer, opening).await,
-                Udp::Datagrams(codec) => self.open_datagrams(codec, opening).await,
+            match self.open_udp_once(first, resume, opening).await {
+                Err(error) if self.may_repeat(&error, opening) => {
+                    self.open_udp_once(first, resume, opening).await
+                }
+                result => result,
             }
         })
     }
@@ -213,6 +258,125 @@ impl Outbound for StreamOutbound {
     fn revive(&self) {
         if let Transport::Shared { shared, .. } = &self.transport {
             shared.revive();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zray_outbound::SystemDialer;
+
+    use super::*;
+    use crate::client::outbound;
+    use crate::link::Link;
+
+    type Seen = Arc<Mutex<Vec<bool>>>;
+    /// By whether the request has a key, and how many came before it.
+    type Answer = fn(bool, usize) -> &'static str;
+
+    /// An HTTPUpgrade server, and which of the requests it saw had a key.
+    async fn server(answer: Answer) -> (Arc<dyn Outbound>, Seen) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Seen::default();
+        let requests = seen.clone();
+        tokio::spawn(async move {
+            // An accepted connection stays open.
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let has_key = String::from_utf8(head)
+                    .unwrap()
+                    .contains("\r\nSec-WebSocket-Key: ");
+                let before = requests.lock().unwrap().len();
+                requests.lock().unwrap().push(has_key);
+                let head = format!("HTTP/1.1 {}\r\n\r\n", answer(has_key, before));
+                stream.write_all(head.as_bytes()).await.unwrap();
+                open.push(stream);
+            }
+        });
+        let link = Link::parse(&format!(
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:{port}?type=httpupgrade&path=/u"
+        ))
+        .unwrap();
+        let platform = Platform::new(Arc::new(SystemDialer));
+        (outbound(&link.settings, &platform).unwrap(), seen)
+    }
+
+    fn target() -> Target {
+        Target::new(Host::Domain("a.example".into()), 443)
+    }
+
+    async fn open(outbound: &Arc<dyn Outbound>, handshakes: u32) -> Result<(), DialError> {
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), handshakes);
+        outbound.connect_tcp(&target(), &opening).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_wants_the_key_gets_it_and_is_remembered() {
+        let answer = |has_key, _| if has_key { "101 a" } else { "400 a" };
+        let (outbound, seen) = server(answer).await;
+        open(&outbound, 3).await.unwrap();
+        open(&outbound, 3).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [false, true, true]);
+
+        // UDP finds it out as well; without a handshake to spare it is the next opening's.
+        let (outbound, seen) = server(answer).await;
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 3);
+        outbound
+            .open_udp(&target(), [0; 8], &opening)
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
+
+        let (outbound, seen) = server(answer).await;
+        let error = open(&outbound, 1).await.unwrap_err();
+        assert_eq!(error.reason, Reason::HttpStatus(400));
+        open(&outbound, 1).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn no_key_where_none_is_wanted() {
+        let (outbound, seen) = server(|has_key, _| if has_key { "400 a" } else { "101 a" }).await;
+        open(&outbound, 3).await.unwrap();
+        open(&outbound, 3).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [false, false]);
+    }
+
+    #[tokio::test]
+    async fn an_accidental_refusal_does_not_leave_the_key_on() {
+        let answer = |has_key, before| match (has_key, before) {
+            (false, 0) => "400 a",
+            (false, _) => "101 a",
+            (true, _) => "404 a",
+        };
+        let (outbound, seen) = server(answer).await;
+        for status in [400, 404] {
+            let error = open(&outbound, 1).await.unwrap_err();
+            assert_eq!(error.reason, Reason::HttpStatus(status));
+        }
+        open(&outbound, 1).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_repeated_once_and_a_wrong_path_never() {
+        let cases: [(Answer, &[bool]); 2] =
+            [(|_, _| "400 a", &[false, true]), (|_, _| "404 a", &[false])];
+        for (answer, expected) in cases {
+            let (outbound, seen) = server(answer).await;
+            let error = open(&outbound, 3).await.unwrap_err();
+            assert!(matches!(error.reason, Reason::HttpStatus(400 | 404)));
+            assert_eq!(*seen.lock().unwrap(), expected);
         }
     }
 }

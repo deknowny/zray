@@ -315,8 +315,19 @@ impl Local {
     /// Relays datagrams for as long as the client keeps its TCP connection.
     async fn udp(&self, mut control: TcpStream) -> io::Result<()> {
         let client_ip = control.peer_addr()?.ip();
-        let socket = Arc::new(UdpSocket::bind((control.local_addr()?.ip(), 0)).await?);
-        socks_answer(&mut control, 0, Some(socket.local_addr()?)).await?;
+        let ip = control.local_addr()?.ip();
+        let bound = UdpSocket::bind((ip, 0))
+            .await
+            .and_then(|socket| Ok((socket.local_addr()?, socket)));
+        let (address, socket) = match bound {
+            Ok((address, socket)) => (address, Arc::new(socket)),
+            Err(error) => {
+                // Out of ports or descriptors: an answer, not a connection that just ends.
+                socks_answer(&mut control, 1, None).await?;
+                return Err(error);
+            }
+        };
+        socks_answer(&mut control, 0, Some(address)).await?;
         let mut byte = [0];
         tokio::select! {
             result = self.datagrams(socket, client_ip) => result,

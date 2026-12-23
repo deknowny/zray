@@ -38,7 +38,7 @@ impl Random for SystemRandom {
 }
 
 /// This moment.
-fn env_now(random: &mut SystemRandom) -> Env<'_> {
+pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
     Env {
         now: Instant::now(),
         unix_time: SystemTime::now()

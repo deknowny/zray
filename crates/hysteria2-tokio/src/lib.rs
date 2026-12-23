@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod connection;
+mod ending;
 mod outbound;
 mod pool;
 mod stream;

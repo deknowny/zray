@@ -613,6 +613,7 @@ mod tests {
             }),
             transport,
             security,
+            fragments: Vec::new(),
         };
         let mut vless = VlessSettings {
             user: uuid::Uuid::from_bytes(USER),

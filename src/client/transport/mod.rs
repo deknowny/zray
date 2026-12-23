@@ -26,7 +26,13 @@ pub enum Plan {
     /// The protocol speaks on the secured connection itself; Vision may step below its TLS.
     Direct,
     /// Every proxied connection gets its own, with this layer in between.
-    Layer { alpn: Alpn, new: NewLayer },
+    /// After one of the statuses in `repeat_on` a new layer asks differently: worth one more
+    /// connection.
+    Layer {
+        alpn: Alpn,
+        repeat_on: &'static [u16],
+        new: NewLayer,
+    },
     /// Proxied connections are streams of one multiplexer.
     Multiplexer {
         alpn: Alpn,

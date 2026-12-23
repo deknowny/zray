@@ -34,6 +34,7 @@ pub(super) fn plan(settings: &WebSocketSettings, server: &StreamServer) -> Resul
     let settings = settings.clone();
     Ok(Plan::Layer {
         alpn: Alpn::Only(&["http/1.1"]),
+        repeat_on: &[],
         new: Box::new(move || Box::new(WebSocket::new(scheme, settings.clone()))),
     })
 }

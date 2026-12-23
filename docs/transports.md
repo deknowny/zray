@@ -36,7 +36,40 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
 - WebSocket, HTTPUpgrade and XHTTP's `packet-up` do not pass on the end of the application's data.
   WebSocket has no half-close, and Xray behind HTTPUpgrade answers one by breaking the connection,
   with the response that was already on its way.
+- gRPC tells the end of the application's data after the answer has been quiet for 2 s, or when the call is over.
+  HTTP/2 can say it at once, but sing-box 1.8.8 then drops the rest of the answer. Xray 26.11.9 as a client waits
+  2 s as well and ends the whole call then; this client only its own half.
+- HTTPUpgrade asks without `Sec-WebSocket-Key` first: sing-box refuses a request that has it. A web server
+  in front may refuse one that has not. After status 400 or 426 the opening asks once more with the key,
+  on a new connection and within its budget, and the next connections send the key for 10 minutes.
+  A failed request with the key ends that at once. The limit is for a server that takes the key for a real
+  WebSocket: it answers 101, so nothing fails in the transport.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
+
+## The first bytes in pieces (`fm`)
+
+Links made for Xray may carry `fm`, its `finalmask` in JSON. This client does masks of the type `fragment` in
+`tcp` and refuses everything else in `fm` by name: other types, `udp`, unknown fields, negative numbers, ranges
+that run backwards, and all of it for Hysteria2 and XHTTP over HTTP/3.
+
+What the settings mean was measured on Xray 26.11.9 (23.12.2026) with a server that writes down sizes and times:
+
+- The masks work below TLS and REALITY, in the order of the list: each cuts what the one before it wrote.
+- `packets`: `tlshello` puts the first ClientHello into several TLS records; the second one, after a
+  HelloRetryRequest, stays whole. `1-3` cuts the first to the third write into the socket, `1` only the first.
+- `lengths`: bytes of the first piece, the second and so on; the last entry is for all further pieces.
+- `delays`: milliseconds after each piece, also after the last one. Records of `tlshello`
+  are one write if the only entry is 0 or there is none; with `0`, `0` or `0-5` each is a write of its own, which
+  the next mask sees.
+- `maxSplit`: at most so many pieces, the last with all that is left; empty pieces count. 0 is no limit.
+- `5-9` is a random value for every use, and 9 is never drawn.
+
+**An empty first record breaks the RFC.** `lengths` that begin with `0` ask `tlshello` for a TLS record with nothing
+in it, which RFC 8446 (section 5.1) forbids for handshake records. OpenSSL takes it, servers in Go, Xray among them,
+answer with an alert. This client sends it because the link asks for it.
+
+The hello itself stays the same, so REALITY works with it. Silence of the server counts from the last piece. The
+pauses are part of the time an opening has: a link with long ones ends with a timeout.
 
 ## What the application must tell
 
