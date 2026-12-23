@@ -5,43 +5,29 @@
 //! first request has no key, a refusal is followed by one with it, and the server's next connections
 //! have the key too, for a while.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zray_machine::{DialError, Duplex, Env, Layer, Reason};
 
-use super::h1::{self, Preamble};
+use super::h1::{self, BAD_REQUEST, OtherWay, Preamble};
 use super::{Plan, browser};
 use crate::client::security::Alpn;
 use crate::client::settings::StreamServer;
-
-/// Statuses that find fault with the request itself (Bad Request, Upgrade Required), not with
-/// the path or the user.
-const BAD_REQUEST: &[u16] = &[400, 426];
-
-/// The refusal that brought the key may have been an accident, and a server that speaks frames to
-/// a request with a key shows no error here. So the key is not kept for ever.
-const KEY_KEPT: Duration = Duration::from_secs(10 * 60);
-
-/// Until when new connections to the server send the key.
-type KeyUntil = Arc<Mutex<Option<Instant>>>;
 
 pub(super) fn plan(host: &str, path: &str, server: &StreamServer) -> Result<Plan, DialError> {
     h1::check("host", host)?;
     h1::check("path", path)?;
     let scheme = browser::scheme(server);
     let (host, path) = (host.to_owned(), path.to_owned());
-    let key_until = KeyUntil::default();
+    let with_key = OtherWay::default();
     Ok(Plan::Layer {
         alpn: Alpn::Only(&["http/1.1"]),
         repeat_on: BAD_REQUEST,
         new: Box::new(move || {
             let (host, path) = (host.clone(), path.clone());
             Box::new(Upgrade {
-                request: Box::new(move |key| h1::upgrade(scheme, &host, &path, key, "")),
-                key_until: key_until.clone(),
+                request: Box::new(move |key| h1::upgrade(scheme, &host, &path, key, false, "")),
+                with_key: with_key.clone(),
                 has_key: false,
                 preamble: None,
             })
@@ -52,14 +38,11 @@ pub(super) fn plan(host: &str, path: &str, server: &StreamServer) -> Result<Plan
 struct Upgrade {
     /// The request with this key, or without one if it is empty.
     request: Box<dyn Fn(&str) -> String + Send>,
-    key_until: KeyUntil,
+    /// A server that speaks frames to a request with a key shows no error here.
+    with_key: OtherWay,
     /// Decided with the request.
     has_key: bool,
     preamble: Option<Preamble>,
-}
-
-fn locked(until: &Mutex<Option<Instant>>) -> MutexGuard<'_, Option<Instant>> {
-    until.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Layer for Upgrade {
@@ -70,7 +53,7 @@ impl Layer for Upgrade {
         wire: &mut Duplex,
     ) -> Result<(), DialError> {
         if self.preamble.is_none() {
-            self.has_key = locked(&self.key_until).is_some_and(|until| env.now < until);
+            self.has_key = self.with_key.is_taken(env.now);
         }
         let preamble = self.preamble.get_or_insert_with(|| {
             let key = if self.has_key {
@@ -84,11 +67,11 @@ impl Layer for Upgrade {
         if let Err(error) = &result {
             if self.has_key {
                 // It did not help: forgotten at once, whatever the failure.
-                *locked(&self.key_until) = None;
+                self.with_key.leave();
             } else if let Reason::HttpStatus(status) = error.reason
                 && BAD_REQUEST.contains(&status)
             {
-                *locked(&self.key_until) = Some(env.now + KEY_KEPT);
+                self.with_key.take(env.now);
             }
         }
         result
@@ -101,6 +84,8 @@ impl Layer for Upgrade {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use zray_machine::SeededRandom;
 
     use super::*;
@@ -145,13 +130,13 @@ mod tests {
         let refused = "HTTP/1.1 400 a\r\n\r\n";
         let (has_key, result) = connect(&plan, start, refused);
         assert!(!has_key && result.is_err());
-        let last = start + KEY_KEPT - Duration::from_secs(1);
+        let last = start + h1::KEPT - Duration::from_secs(1);
         for now in [start, last] {
             let (has_key, result) = connect(&plan, now, frames);
             assert!(has_key && result.is_ok());
         }
         // Using it did not prolong it.
-        let later = start + KEY_KEPT;
+        let later = start + h1::KEPT;
         let (has_key, result) = connect(&plan, later, "HTTP/1.1 101 a\r\n\r\n");
         assert!(!has_key && result.is_ok());
         // A server that does want the key says so again.
