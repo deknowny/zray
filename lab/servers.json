@@ -21,6 +21,7 @@
   {"id": "trojan-gfw", "family": "trojan", "seen": "packages of Ubuntu", "apt": "trojan"},
   {"id": "trojan-go-0.10.6", "family": "trojan-go", "seen": "its publisher gives no sum: this is the one first downloaded", "url": "https://github.com/p4gefau1t/trojan-go/releases/download/v0.10.6/trojan-go-linux-amd64.zip", "sha256": "764480722783a6d76ed8401f6d2f1d87d8df7e60bf261f69c67eb94b77e732af"},
   {"id": "nginx", "family": "nginx", "seen": "in front of Xray 26.11.9; packages of Ubuntu", "apt": "nginx", "behind": "xray-26.11.9"},
+  {"id": "cdn", "family": "cdn", "seen": "nginx that takes requests whole, in front of Xray 26.11.9", "apt": "nginx", "behind": "xray-26.11.9"},
   {"id": "haproxy", "family": "haproxy", "seen": "in front of Xray 26.11.9; packages of Ubuntu", "apt": "haproxy", "behind": "xray-26.11.9"},
   {"id": "caddy", "family": "caddy", "seen": "in front of Xray 26.11.9; packages of Ubuntu", "apt": "caddy", "behind": "xray-26.11.9"},
   {"id": "hysteria-2.14.1", "family": "hysteria", "seen": "the latest", "url": "https://github.com/apernet/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64", "sha256": "365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"},

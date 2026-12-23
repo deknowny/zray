@@ -68,6 +68,7 @@ TRANSPORTS = {
     "grpc": ("grpc", "grpcSettings", {"serviceName": "name"}, {"type": "grpc", "serviceName": "name"}),
     "upgrade": ("httpupgrade", "httpupgradeSettings", {"path": "/u"}, {"type": "httpupgrade", "path": "/u"}),
     "xhttp": ("xhttp", "xhttpSettings", {"path": "/x"}, {"type": "xhttp", "path": "/x", "mode": "auto"}),
+    "h2": ("http", "httpSettings", {"path": "/h"}, {"type": "http", "path": "/h"}),  # Xray has it no more
 }
 # These cannot say that our end closed while the answer goes on (docs/transports.md).
 NO_HALF_CLOSE = {"ws-tls", "upgrade-tls", "xhttp-tls"}
@@ -87,7 +88,7 @@ def free_port():
 
 def install(servers):
     """Packages of the system, all at once: the mirrors can be slow."""
-    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["family"])})
+    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["apt"])})
     if not names or "GITHUB_ACTIONS" not in os.environ:
         return
     for _ in range(2):
@@ -104,7 +105,7 @@ def install(servers):
 def fetch(server, cache):
     """The program of a release, checked against its sum, or a package of the system."""
     if "apt" in server:
-        return shutil.which(server["family"])
+        return shutil.which(server["apt"])
     path = cache / server["id"]
     if path.exists():
         return path
@@ -142,6 +143,11 @@ def fetch(server, cache):
 
 def is_hy2(kind):
     return kind.startswith("hy2")
+
+
+def is_only_sing_box(kind):
+    """Kinds the reference Xray does not speak: sing-box is the reference, and the server."""
+    return is_hy2(kind) or kind in ("tuic", "anytls")
 
 
 def is_vision(kind):
@@ -195,7 +201,12 @@ def sing_box_mask(kind):
 
 
 def sing_box_client(kind, port, listen, stand, user=USER):
-    """The reference for Hysteria2."""
+    """The reference for Hysteria2, TUIC and AnyTLS."""
+    if not is_hy2(kind):
+        tls = {"enabled": True, "server_name": NAME, "certificate_path": stand.cert} | ({"alpn": ["h3"]} if kind == "tuic" else {})
+        out = {"type": kind, "server": "127.0.0.1", "server_port": port, "password": user, "tls": tls}
+        return {"log": {"level": "info"}, "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": listen}],
+                "outbounds": [out | ({"uuid": user, "congestion_control": "bbr"} if kind == "tuic" else {})]}
     return {"log": {"level": "info"},
             "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": listen}],
             "outbounds": [{"type": "hysteria2", "server": "127.0.0.1", "server_port": port, "password": user,
@@ -218,6 +229,10 @@ def sing_box_server(ports, stand):
         if is_hy2(kind):
             return out | {"type": "hysteria2", "users": [{"password": USER}], "tls": {
                 "enabled": True, "alpn": ["h3"], "certificate_path": stand.cert, "key_path": stand.key}} | sing_box_mask(kind)
+        if kind in ("tuic", "anytls"):
+            user = {"uuid": USER} if kind == "tuic" else {}
+            tls = {"enabled": True, "certificate_path": stand.cert, "key_path": stand.key} | ({"alpn": ["h3"]} if kind == "tuic" else {})
+            return out | {"type": kind, "users": [user | {"password": USER}], "tls": tls} | ({"congestion_control": "bbr"} if user else {})
         if found := transport(kind):
             name, _, settings, _ = found
             out["transport"] = {"type": name} | ({"service_name": "name"} if name == "grpc" else settings)
@@ -323,6 +338,20 @@ def nginx_front(ports, stand):
             + "".join(server(kind, *pair) for kind, pair in ports.items()) + "}\n")
 
 
+def cdn_front(ports, stand):
+    """nginx set up the way a CDN treats a site: every request is taken whole before the origin sees it, the
+    origin is asked over HTTP/1.1 except for gRPC, and 100 s without an answer end the request."""
+    text = nginx_front(ports, stand)
+    for kind, (port, behind) in ports.items():
+        if kind == "xhttp-tls":
+            text = text.replace(
+                f"grpc_pass grpc://127.0.0.1:{behind}; grpc_read_timeout 300s; grpc_send_timeout 300s;",
+                f"proxy_pass http://127.0.0.1:{behind}; proxy_http_version 1.1; proxy_set_header Connection \"\"; "
+                "proxy_set_header Host $host; proxy_request_buffering on;")
+    return text.replace("_read_timeout 300s", "_read_timeout 100s").replace(
+        "proxy_request_buffering on;", "proxy_request_buffering on; proxy_read_timeout 100s;")
+
+
 def haproxy_front(ports, stand):
     both = pathlib.Path(stand.cert).with_name("both.pem")
     both.write_text(pathlib.Path(stand.cert).read_text() + pathlib.Path(stand.key).read_text())
@@ -347,6 +376,7 @@ def caddy_front(ports, stand):
 FAMILIES = {
     "hysteria": (hysteria_server, lambda program, config, home: [program, "server", "-c", config, "--disable-update-check"]),
     "nginx": (nginx_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
+    "cdn": (cdn_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
     "haproxy": (haproxy_front, lambda program, config, home: [program, "-db", "-f", config]),
     "caddy": (caddy_front, lambda program, config, home: [program, "run", "--adapter", "caddyfile", "--config", config]),
     "xray": (xray_server, lambda program, config, home: [program, "run", "-c", config]),
@@ -365,7 +395,7 @@ FAMILIES = {
 EVERYWHERE = [link[0] for name, links in GROUPS.items()
               if name not in ("streams", "xhttp", "hy2", "hy2-obfs") for link in links]
 KINDS = {
-    **dict.fromkeys(("nginx", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
+    **dict.fromkeys(("nginx", "cdn", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
     "xray": EVERYWHERE + [link[0] for name in ("streams", "xhttp") for link in GROUPS[name]],
     "hysteria": ["hy2", "hy2-obfs"],
     "sing-box": EVERYWHERE + ["hy2", "hy2-obfs", "ws-tls", "grpc-tls", "upgrade-tls", "grpc-reality", "vmess-ws"],
@@ -391,6 +421,10 @@ def share_link(kind, port, fp, stand, user=USER, key=PUBLIC):
     if is_hy2(kind):
         mask = f"&obfs=salamander&obfs-password={MASK}" if kind == "hy2-obfs" else ""
         return f"hysteria2://{user}@{at}/?sni={NAME}&pinSHA256={stand.pin}{mask}#x"
+    if kind == "tuic":
+        return f"tuic://{user}:{user}@{at}?sni={NAME}&alpn=h3&congestion_control=bbr&insecure=1#x"
+    if kind == "anytls":
+        return f"anytls://{user}@{at}/?sni={NAME}&insecure=1#x"
     if kind in METHODS:
         return f"ss://{METHODS[kind]}:{urllib.parse.quote(password(kind, user), safe='')}@{at}#x"
     if "vmess" in kind:
@@ -657,6 +691,18 @@ async def verdict(step, limit=WAIT):
         return str(error) or type(error).__name__
 
 
+def check_connections(config):
+    """The reference, told to check its shared connections every 10 s."""
+    stream = config["outbounds"][0]["streamSettings"]
+    if "grpcSettings" in stream:
+        stream["grpcSettings"] = stream["grpcSettings"] | {"idle_timeout": 10, "health_check_timeout": 10}
+    if "xhttpSettings" in stream:
+        stream["xhttpSettings"] = stream["xhttpSettings"] | {"extra": {"xmux": {
+            # One value given, the others lose their defaults, so here they are, as its documentation has them.
+            "maxConcurrency": "16-32", "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 10}}}
+    return config
+
+
 class Cell:
     """One client against one listener of one server."""
 
@@ -673,13 +719,16 @@ class Cell:
         if self.core == "zray":
             path.write_text(share_link(self.kind, self.port, self.fp, self.lab.stand, **changes) + "\n")
             command = [self.lab.zray, "run", "-links", path, "-listen", f"127.0.0.1:{listen}"]
-        elif is_hy2(self.kind):
+            if "insecure=1" in path.read_text():
+                command.append("-allow-unverified")
+        elif is_only_sing_box(self.kind):
             path = path.with_suffix(".json")
             path.write_text(json.dumps(sing_box_client(self.kind, self.port, listen, self.lab.stand, **changes)))
             command = [self.lab.sing_box, "run", "-c", path, "-D", self.folder]
         else:
             path = path.with_suffix(".json")
-            path.write_text(json.dumps(xray_client(self.kind, self.port, self.fp, listen, self.lab.stand, **changes)))
+            config = xray_client(self.kind, self.port, self.fp, listen, self.lab.stand, **changes)
+            path.write_text(json.dumps(check_connections(config) if self.core == "xray-alive" else config))
             command = [self.lab.xray, "run", "-c", path]
         return await Process(name, command, listen, self.folder).start()
 
