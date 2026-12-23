@@ -51,7 +51,7 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const MOST_PATIENCE: Duration = Duration::from_secs(3);
 /// For a connection opened instead of a silent one that is still in doubt. On a jammed 12 KB/s
 /// network such a one was silent for more than 3 s and less than 4 s, and alive.
-const REPLACEMENT_PATIENCE: Duration = Duration::from_millis(4_500);
+thread_local! { pub(super) static TRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(4_500) }; }
 /// Without an answer for one and a half round trips, but not less than this, another connection
 /// is opened to be there in case the answer never comes.
 const LEAST_SPARE_DELAY: Duration = Duration::from_millis(50);
@@ -360,7 +360,7 @@ impl Connection {
 
     fn patience(&self) -> Duration {
         if self.is_replacement {
-            return REPLACEMENT_PATIENCE;
+            return Duration::from_millis(TRIED.get());
         }
         self.round_trip.map_or(PATIENCE, |trip| {
             (trip * 3).clamp(LEAST_PATIENCE, (trip * 2).clamp(PATIENCE, MOST_PATIENCE))

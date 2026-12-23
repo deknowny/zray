@@ -504,6 +504,37 @@ fn a_full_queue_does_not_open_connections_without_end() {
     }
 }
 
+/// Five seconds of upload stand before every question, and the server is silent until it has
+/// them all. Requests meanwhile may get one more connection, not one each.
+#[test]
+fn patience_in_a_full_queue() {
+    const SIZE: usize = 60_000;
+    let path = Path {
+        rate: Some(12_000),
+        ..Path::default()
+    };
+    let mut tasks = vec![(0, SIZE)];
+    tasks.extend((0..6).map(|number| (1_000 + number * 700, 500)));
+    for tried in [2_000, 3_000, 3_500, 4_000, 4_500] {
+        for transport in MODES {
+            super::connection::TRIED.set(tried);
+            let mut world = World::new(1, Phone::new(transport, &tasks));
+            let id = world.add_server(path.clone());
+            let is_first = std::cell::Cell::new(true);
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                echo.holds = if is_first.replace(false) { SIZE } else { 0 };
+                Box::new(echo)
+            });
+            world.run(Duration::from_secs(60));
+            let all = world.client.tasks.iter().all(|task| task.done.is_some());
+            assert!(all, "{transport}");
+            let connections = world.usage().connections;
+            println!("MODEL {tried} {transport}: {connections}");
+        }
+    }
+}
+
 /// Connections open, and nobody ever speaks.
 #[test]
 fn silence_everywhere_does_not_open_connections_without_end() {

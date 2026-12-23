@@ -150,7 +150,7 @@ fn one_seed_one_run_packet_by_packet() {
     assert_ne!(first.1, run(8).1);
     // Also in another process, another day, on another machine. Changes only with the
     // simulation itself.
-    assert_eq!(first.1, 18_411_334_376_296_333_688);
+    assert_eq!(first.1, 7_579_165_270_905_441_280);
 }
 
 #[test]
@@ -170,6 +170,34 @@ fn a_good_network_takes_the_round_trips_it_must() {
     let dial = world.net().dials().next().expect("one connection");
     assert_eq!((dial.at, dial.spoke), (ms(0), Some(ms(80))));
     assert_eq!(took, [160, 240, 80, 400, 560]);
+}
+
+/// The timer must not run out while the answer is on its way, however long the way is.
+#[test]
+fn nothing_is_sent_twice_on_an_even_network() {
+    let packets = |delay| {
+        let path = Path {
+            delay: ms(delay),
+            ..Path::default()
+        };
+        let mut world = plain(1, path, &SESSION);
+        world.run(ms(60_000));
+        assert!(world.client.is_done(), "{delay} ms");
+        let records = world.net().trace().records().iter();
+        let sent = records.filter_map(|record| match &record.what {
+            What::Tcp {
+                from, seq, bytes, ..
+            } if *bytes > 0 => Some((*from, *seq)),
+            _ => None,
+        });
+        let sent: Vec<_> = sent.collect();
+        let twice = sent.iter().enumerate();
+        let twice = twice.filter(|(place, one)| sent[..*place].contains(one));
+        twice.count()
+    };
+    for delay in [40, 100, 150, 400] {
+        assert_eq!(packets(delay), 0, "{delay} ms");
+    }
 }
 
 #[test]

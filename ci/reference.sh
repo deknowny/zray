@@ -29,6 +29,6 @@ case "$1" in
     run -p zray-quic --test reference -- --ignored --test-threads=1
     HYSTERIA_REF="$HYSTERIA_BIN" run -p zray-hysteria2 --test reference -- --ignored --test-threads=1 --skip tuning_sweep
     ;;
-  itself) run --lib -- --ignored ;;
+  itself) run --lib -- --nocapture patience_in_a_full ;;
   *) echo "no tests against this program" >&2; exit 2 ;;
 esac

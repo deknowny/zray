@@ -165,6 +165,46 @@ fn certificate_checks_are_off_only_when_the_link_says_so() {
 }
 
 #[test]
+fn vmess_json_with_tls_false_has_no_tls() {
+    use base64::Engine;
+    let json = format!(
+        r#"{{"add":"192.0.2.1","port":80,"id":"{USER}","net":"ws","path":"/p","tls":false}}"#
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    assert_eq!(
+        stream(&format!("vmess://{encoded}")).security,
+        Security::None
+    );
+}
+
+#[test]
+fn one_value_under_two_names() {
+    let tls = |query: &str| {
+        let link = Link::parse(&format!("trojan://pw@192.0.2.1:443?{query}"))?;
+        let ServerSettings::Stream(server) = link.settings else {
+            panic!("a stream server");
+        };
+        let Security::Tls(tls) = server.security else {
+            panic!("trojan is TLS by default");
+        };
+        Ok::<_, LinkError>(tls)
+    };
+    let hash = "ab".repeat(32);
+    let same = tls(&format!(
+        "sni=a.example&peer=a.example&pcs={hash}&pinSHA256={hash}"
+    ))
+    .unwrap();
+    assert_eq!(same.server_name, "a.example");
+    assert_eq!(same.pinned_sha256, [[0xab; 32]]);
+    let alone = tls(&format!("peer=b.example&pinSHA256={hash}")).unwrap();
+    assert_eq!(alone.server_name, "b.example");
+    assert_eq!(alone.pinned_sha256, [[0xab; 32]]);
+    assert!(tls("sni=a.example&peer=b.example").is_err());
+    let other = "cd".repeat(32);
+    assert!(tls(&format!("pcs={hash}&pinSHA256={other}")).is_err());
+}
+
+#[test]
 fn vmess_json() {
     let json = format!(
         r#"{{"v":"2","ps":"n","add":"cdn.example","port":443,"id":"{USER}","aid":"0","scy":"auto",
