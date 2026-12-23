@@ -127,6 +127,7 @@ pub(super) fn vmess(rest: &str) -> Result<Link, LinkError> {
         let value = match value {
             Value::String(text) => text.clone(),
             Value::Null => String::new(),
+            Value::Bool(false) if name == "security" => String::new(),
             Value::Array(items) => items
                 .iter()
                 .filter_map(Value::as_str)
@@ -301,6 +302,21 @@ pub(super) fn is_empty(value: &Value) -> bool {
     }
 }
 
+/// One value under several names, some of which may repeat it.
+fn same(parameters: &mut Parameters, names: &[&str]) -> Result<Option<String>, LinkError> {
+    let mut value = None;
+    for name in names {
+        let other = parameters.take(name);
+        if let (Some(value), Some(other)) = (&value, &other)
+            && value != other
+        {
+            return Err(LinkError::bad(name, other));
+        }
+        value = value.or(other);
+    }
+    Ok(value)
+}
+
 fn security(
     parameters: &mut Parameters,
     default: &str,
@@ -310,9 +326,7 @@ fn security(
     let kind = parameters
         .take("security")
         .unwrap_or_else(|| default.to_owned());
-    let server_name = ["sni", "peer", "servername"]
-        .into_iter()
-        .find_map(|name| parameters.take(name))
+    let server_name = same(parameters, &["sni", "peer", "servername"])?
         .or_else(|| hosts.first().cloned())
         .unwrap_or_else(|| match &server.host {
             Host::Ip(ip) => ip.to_string(),
@@ -336,7 +350,17 @@ fn security(
     match kind.as_str() {
         "none" => {
             // Links keep TLS leftovers after security=none; there is no TLS to apply them to.
-            for name in ["pbk", "sid", "spx", "pqv", "pcs", "vcn", "ech", "echfq"] {
+            for name in [
+                "pbk",
+                "sid",
+                "spx",
+                "pqv",
+                "pcs",
+                "pinSHA256",
+                "vcn",
+                "ech",
+                "echfq",
+            ] {
                 parameters.ignore(name);
             }
             Ok(Security::None)
@@ -354,15 +378,18 @@ fn security(
             for name in ["pbk", "sid", "spx", "pqv", "echfq"] {
                 parameters.ignore(name);
             }
+            // Hysteria's name for the same hash.
+            let pins = same(parameters, &["pcs", "pinSHA256"])?.unwrap_or_default();
             Ok(Security::Tls(TlsSettings {
                 server_name,
                 alpn,
                 fingerprint,
                 post_quantum: true,
                 insecure,
-                pinned_sha256: parameters
-                    .list("pcs")
-                    .iter()
+                pinned_sha256: pins
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|pin| !pin.is_empty())
                     .map(|pin| sha256_pin("pcs", pin))
                     .collect::<Result<_, _>>()?,
                 verify_names: parameters.list("vcn"),
@@ -370,7 +397,7 @@ fn security(
         }
         "reality" => {
             // REALITY has its own proof of the server and its own ALPN.
-            for name in ["pcs", "vcn", "ech", "echfq"] {
+            for name in ["pcs", "pinSHA256", "vcn", "ech", "echfq"] {
                 parameters.ignore(name);
             }
             if fingerprint == "unsafe" {
