@@ -169,13 +169,13 @@ impl State {
     /// True: the protocol has to look at its streams again.
     fn advance_endings(&mut self, now: Instant) -> bool {
         let mut is_news = false;
-        let streams = &mut self.streams;
+        let (streams, protocol) = (&mut self.streams, &self.protocol);
         self.endings.retain(|id, ending| {
             let Some(entry) = streams.get_mut(*id) else {
                 return false;
             };
             let was_ended = entry.pipes.up.is_ended();
-            let is_done = ending.advance(now, entry);
+            let is_done = ending.advance(now, entry, protocol.unsent(*id));
             is_news |= is_done || entry.pipes.up.is_ended() != was_ended;
             if is_done && ending.is_dropped() && matches!(entry.state, StreamState::Failed(_)) {
                 // The protocol has let go of it already.

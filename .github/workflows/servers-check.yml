@@ -1,0 +1,126 @@
+# This client and a reference one against releases of every server in lab/servers.json.
+# A link that fails here and works in the reference client makes the run red.
+name: Servers check
+
+on:
+  push:
+    branches: ["run/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: servers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - run: cargo build --locked --release --bin zray
+      - run: mkdir clients && mv target/release/zray .tools/xray clients/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clients
+          path: clients
+          retention-days: 3
+
+  servers:
+    needs: build
+    name: servers ${{ matrix.part }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/zray-compat
+          # Each part keeps the programs it runs.
+          key: servers-${{ matrix.part }}-${{ hashFiles('lab/servers.json') }}
+          restore-keys: servers-${{ matrix.part }}-
+      - run: chmod +x clients/*
+      - name: The matrix
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
+          python3 -I lab/alone.py xhttp-reality grpc-reality > "table-$PART.md" 2>&1 && code=0 || code=$?
+          cat > cert.pem <<'END'
+          -----BEGIN CERTIFICATE-----
+          MIID5DCCAkygAwIBAgIUGrKHBSISAyRhNjOEr3xFq9C5xxswDQYJKoZIhvcNAQEL
+          BQAwEjEQMA4GA1UEAwwHcmVzdWx0czAeFw0yNjEyMjMxNDUyNDhaFw0zNjEyMjAx
+          NDUyNDhaMBIxEDAOBgNVBAMMB3Jlc3VsdHMwggGiMA0GCSqGSIb3DQEBAQUAA4IB
+          jwAwggGKAoIBgQCrz0BdZQxtEwiUU6fcOiwtNMrLOsJWhzV4uP/I3TBJK14m2EwL
+          XMbk4if8d+txDzdNnjUENh6vXmW9tG6xcQZkAjgj5iloUc+bFUfXtSuRctSWP4nB
+          QD9+FeerArzim960+zNzKuqcRCT8YI6uVQRGe7/5YGjkPfY6F+1W2y6V15eh65CG
+          SP2yBXbhUWYJ22BI+I0woDlRH1QGQjH9ke7KDd//5lhE3j9lhNgKqzexlBQssXm/
+          46Lf+z3xnIudZZNrgg8xlfFvkxNpb7D5bVmcLc4F49mUuSq9HNCwyZQyxDxv/cag
+          d7dZnCtBudfDM0ZG3CPKgtNZpVqCnJG2aLudn1hNVxBACUTbxdUmJ77iWhosTyVR
+          l1aHMbtH+igxgSOKz4ZniwJK1AF6bHdPufMtT8ahKZAptzBGSKYteqXEj2x7eo1E
+          /MFMCeelDrNMFKvgA+n7oCxbw/+vYQO3D0vGaepfbpQjhp4qUidrtYwDAS3j5ggU
+          khDoK1psWzRsJ90CAwEAAaMyMDAwHQYDVR0OBBYEFL2f2g8WB11iJL+Tx3/2CNBe
+          pqh7MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBABS6y0XBAAA2
+          2XpNp9Snj1eTl2zmFi1n2N2B0TkN+B0N02b2PcK8vMdi+4dpy1eJjbwylOdyYlOK
+          YCxvAPXC0qIrBGe4Fakacy0jOb1aso44tXs13O6h5M8J+q2fEIW30eiMttRYqnql
+          qYuGeTZeZE+zekELQZOaE34FrX4OSvLubmsiE83bj+nRDEULeoejER/iXf0J62sh
+          Id4VEtwr2cyMNfOm+jtl+8wAIO20hfGmNXZu4G9QKfk6xWuYro7KgMZV/Ff5T2Xq
+          4TM1NbITm9xb8pSn9nN+3n4Si+S0zPt9poT+0VA9gmY8bFDkGZzoBbK17g9penUF
+          7XsxKAsDsISvBYEL4znmGNOk3Z/XJ6bis4uGpws7RYJaBUJ7BLhcYXrO1gf3xTlO
+          n2LqzUg0fpeUk1Ydsbm9buoHYadhh3Lqla/hgOsJ6/FBsMnzbfRBd6U9tV9dfgO/
+          YTSp2hBVipBC5Vyik2pdiUv1t2bpK+Om1zN/ZkoGW4ZRe4xtVO2F6w==
+          -----END CERTIFICATE-----
+          END
+          tar cz "table-$PART.md" | openssl cms -encrypt -binary -aes256 -outform DER -out "table-$PART.bin" cert.pem
+          exit $code
+      - if: ${{ !cancelled() }}
+        env:
+          STATUS: ${{ job.status }}
+        run: if [ "$STATUS" = success ]; then echo passed; else echo "not passed"; fi >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: table-${{ matrix.part }}
+          path: table-${{ matrix.part }}.bin
+          retention-days: 30
+
+  closing:
+    # A measurement, not a check: who ends a connection after the application closed its side.
+    if: false
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - run: chmod +x clients/*
+      - run: |
+          export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
+          python3 -I lab/closing.py ss-2022:xray-26.2.6 ss-2022:xray-26.9.30 \
+            trojan:xray-26.11.9 ss-aes256:ss-rust-1.25.0
+          python3 -I lab/closing.py --times 5 --limit 30 \
+            trojan:trojan-gfw trojan:trojan-go-0.10.6 ss-aes256:ss-libev

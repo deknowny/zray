@@ -19,11 +19,12 @@ use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Opening,
-    Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamId, StreamState,
-    Streams, Target,
+    Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry, StreamId,
+    StreamState, Streams, Target,
 };
 use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
 
+use super::harmless::{MAX_START, is_harmless};
 use super::parting::Parting;
 use super::security::{Alpn, Connector, SecureStream};
 
@@ -56,6 +57,8 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn write_raw(&mut self) {}
     /// Reads do.
     fn read_raw(&mut self) {}
+    /// The application's data came, or more of it: whether everything so far may be sent twice.
+    fn set_replayable(&mut self, _is_replayable: bool) {}
     /// Nothing written is known to be still on its way to the server.
     fn has_arrived(&self) -> bool {
         true
@@ -263,6 +266,10 @@ pub struct LayerStream<S> {
     timer: Timer,
     wakers: Arc<BothWakers>,
     failed: Option<DialError>,
+    /// The application has written something.
+    has_written: bool,
+    /// It says that this may be sent twice.
+    has_replayable_start: bool,
     /// Hears of the first byte from the target, once.
     waiting: Option<Opening>,
     /// Makes the end where the server would not.
@@ -288,6 +295,8 @@ impl<S: Below> LayerStream<S> {
             timer: Timer::default(),
             wakers: Arc::default(),
             failed: None,
+            has_written: false,
+            has_replayable_start: false,
             waiting: None,
             parting: None,
         }
@@ -304,6 +313,7 @@ impl<S: Below> LayerStream<S> {
     #[must_use]
     pub fn reporting(mut self, opening: &Opening) -> Self {
         self.waiting = Some(opening.clone());
+        self.has_replayable_start = opening.has_replayable_start();
         self
     }
 
@@ -432,6 +442,12 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         let count = this.app.up.room().min(data.len());
         if count == 0 && !data.is_empty() {
             return Poll::Pending;
+        }
+        if count > 0 {
+            let is_first = !std::mem::replace(&mut this.has_written, true);
+            let may_repeat = || this.has_replayable_start || is_harmless(data);
+            let is_replayable = is_first && count == data.len() && may_repeat();
+            this.wire.io.set_replayable(is_replayable);
         }
         this.app.up.push_slice(&data[..count]);
         this.drive();
@@ -816,6 +832,12 @@ pub struct SharedStream {
 }
 
 impl Below for SharedStream {
+    fn set_replayable(&mut self, is_replayable: bool) {
+        if !is_replayable && let Some(entry) = locked(&self.state).streams.get_mut(self.id) {
+            entry.replay = None;
+        }
+    }
+
     fn has_arrived(&self) -> bool {
         let state = &mut *locked(&self.state);
         state
@@ -863,11 +885,21 @@ impl AsyncRead for SharedStream {
 }
 
 impl SharedStream {
+    /// Keeps what is sent, to send it again if the connection falls silent, until
+    /// [`Below::set_replayable`] forbids it.
+    #[must_use]
+    pub fn replayable(self) -> Self {
+        if let Some(entry) = locked(&self.state).streams.get_mut(self.id) {
+            entry.replay = Some(BytesMut::new());
+        }
+        self
+    }
+
     /// Runs `with` on the stream's upward pipe unless the stream failed.
     fn poll_up<T>(
         &self,
         cx: &mut Context<'_>,
-        with: impl FnOnce(&mut zray_machine::Pipe) -> Poll<T>,
+        with: impl FnOnce(&mut StreamEntry) -> Poll<T>,
     ) -> Poll<io::Result<T>> {
         BothWakers::store(&self.wakers.writer, cx.waker());
         let state = &mut *locked(&self.state);
@@ -878,7 +910,7 @@ impl SharedStream {
             return Poll::Ready(Err(error.clone().into_io()));
         }
         let before = entry.pipes.up.version();
-        let result = with(&mut entry.pipes.up);
+        let result = with(entry);
         // Only for a reason: the task wakes the callers in turn.
         if entry.pipes.up.version() != before {
             state.wake_task();
@@ -893,12 +925,19 @@ impl AsyncWrite for SharedStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_up(cx, |up| {
+        self.poll_up(cx, |entry| {
+            let up = &mut entry.pipes.up;
             let count = up.room().min(data.len());
             if count == 0 && !data.is_empty() {
                 return Poll::Pending;
             }
             up.push_slice(&data[..count]);
+            if let Some(replay) = &mut entry.replay {
+                replay.extend_from_slice(&data[..count]);
+                if replay.len() > MAX_START {
+                    entry.replay = None;
+                }
+            }
             Poll::Ready(count)
         })
     }
@@ -909,8 +948,8 @@ impl AsyncWrite for SharedStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_up(cx, |up| {
-            up.finish();
+        self.poll_up(cx, |entry| {
+            entry.pipes.up.finish();
             Poll::Ready(())
         })
     }
@@ -1085,10 +1124,12 @@ pub(crate) async fn within<T>(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use zray_machine::Transparent;
     use zray_outbound::SystemDialer;
 
+    use super::super::harmless::tests::{hello, record};
     use super::*;
     use crate::client::Platform;
     use crate::client::settings::Security;
@@ -1183,6 +1224,48 @@ mod tests {
         // The budgets are gone, and nobody else pays.
         let third = shared.open(&connector, Alpn::Default, &nothing).await;
         assert_eq!(third.err().unwrap().reason, Reason::BudgetSpent);
+    }
+
+    /// What is kept to be sent again after an application wrote `parts`.
+    async fn kept(parts: &[&[u8]], opening: Opening) -> Option<Vec<u8>> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(OneEach::default()));
+        let connector = connector(&listener);
+        let stream = shared.open(&connector, Alpn::Default, &opening).await;
+        let stream = stream.unwrap().replayable();
+        let mut stream = LayerStream::new(Box::new(Transparent), stream).reporting(&opening);
+        for part in parts {
+            stream.write_all(part).await.unwrap();
+        }
+        let id = stream.wire.io.id;
+        let mut state = locked(&shared.state);
+        let entry = state.streams.get_mut(id).unwrap();
+        entry.replay.as_ref().map(|kept| kept.to_vec())
+    }
+
+    #[tokio::test]
+    async fn only_a_harmless_first_write_is_kept() {
+        let opening = || Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let hello = &record(&hello(&[(0, b"name")]))[..];
+        assert_eq!(kept(&[hello], opening()).await.as_deref(), Some(hello));
+        let nots: [&[&[u8]]; 6] = [
+            &[&hello[..10], &hello[10..]],
+            &[hello, hello],
+            &[b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"],
+            &[b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n"],
+            &[b"POST / HTTP/1.1\r\nHost: a\r\n\r\n"],
+            &[b"own data"],
+        ];
+        for parts in nots {
+            assert_eq!(kept(parts, opening()).await, None, "{parts:?}");
+        }
+        // The application may say that its own data can come twice. There is a limit, and only
+        // the first write counts.
+        let allowed = || opening().with_replayable_start();
+        let own: &[u8] = b"own data";
+        assert_eq!(kept(&[own], allowed()).await.as_deref(), Some(own));
+        assert_eq!(kept(&[own, own], allowed()).await, None);
+        assert_eq!(kept(&[&[1; MAX_START + 1]], allowed()).await, None);
     }
 
     /// A connection opened beside a silent one is for the stream that waits. The others work and

@@ -1,50 +1,54 @@
-//! Proxied connections as HTTP/2 requests.
+//! Proxied connections as HTTP requests.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use bytes::BytesMut;
 use zray_machine::{
-    DialError, Env, LinkId, Links, Multiplexer, Pipe, Reason, Stage, StreamEntry, StreamId,
-    StreamState, Streams,
+    DialError, Env, LinkId, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState, Streams,
 };
 
+use super::super::carrier::{Carrier, Reply};
 use super::Field;
-use super::connection::{Answer, value};
+use super::connection::value;
 use super::pool::{Pool, Sharing};
+use super::rescue::Rescued;
 
 /// One proxied connection of a transport.
-pub(crate) trait Tunnel: Send {
+pub(crate) trait Tunnel<C: Carrier>: Send {
     /// One step: about one frame, so that all tunnels get their turn. `true`: something moved.
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError>;
 
     /// The end: give back requests and places.
-    fn close(&mut self, scene: &mut Scene<'_, '_>);
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>);
 
     fn wake_at(&self) -> Option<Instant> {
         None
     }
+
+    /// The request whose response carries the download, once it is sent.
+    fn request(&self) -> Option<Request>;
 }
 
 /// What a tunnel works with.
-pub(crate) struct Scene<'a, 'e> {
+pub(crate) struct Scene<'a, 'e, C: Carrier> {
     pub env: &'a mut Env<'e>,
-    pub pool: &'a mut Pool,
-    pub links: &'a mut Links,
+    pub pool: &'a mut Pool<C>,
+    pub links: &'a mut C::Lines,
 }
 
 /// A request in progress.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
     pub link: LinkId,
-    pub id: u32,
+    pub id: u64,
 }
 
-impl Scene<'_, '_> {
+impl<C: Carrier> Scene<'_, '_, C> {
     /// Sends a request on a connection that is [`Pool::ready`].
     pub(crate) fn request(&mut self, link: LinkId, fields: &[Field], is_last: bool) -> Request {
         self.pool.count(link);
@@ -76,24 +80,28 @@ impl Scene<'_, '_> {
             .is_none_or(|(connection, _)| connection.is_sent(request.id))
     }
 
-    /// The response's headers, checked: anything but 200 is an error.
-    pub(crate) fn answer(&mut self, request: Request) -> Result<Option<&Answer>, DialError> {
-        let answer = self
-            .pool
-            .get(self.links, request.link)
-            .and_then(|(connection, _)| connection.exchange(request.id))
-            .and_then(|exchange| exchange.answer.as_ref());
-        let Some(answer) = answer else {
-            return Ok(None);
+    /// What the server has said so far. `None`: the request or its connection is gone.
+    pub(crate) fn reply(&mut self, request: Request) -> Option<Reply<'_>> {
+        let (connection, _) = self.pool.get(self.links, request.link)?;
+        connection.reply(request.id)
+    }
+
+    /// Whether the response's headers are here. Anything but 200 is an error.
+    pub(crate) fn is_answered(&mut self, request: Request) -> Result<bool, DialError> {
+        let Some(reply) = self.reply(request) else {
+            return Ok(false);
         };
-        if answer.status != 200 {
+        let Some(status) = reply.status else {
+            return Ok(false);
+        };
+        if status != 200 {
             return Err(DialError::new(
                 Stage::Transport,
-                Reason::HttpStatus(answer.status),
+                Reason::HttpStatus(status),
                 "is the path, the host and the mode right?",
             ));
         }
-        if let Some(coding) = value(&answer.fields, "content-encoding")
+        if let Some(coding) = value(reply.fields, "content-encoding")
             && coding != "identity"
         {
             return Err(DialError::new(
@@ -102,26 +110,22 @@ impl Scene<'_, '_> {
                 format!("somebody on the way compresses the response: {coding:?}"),
             ));
         }
-        Ok(Some(answer))
+        Ok(true)
     }
 
     /// The next piece of the response's body. `Ok(None)`: nothing yet, or the end
     /// ([`Scene::is_received`]).
     pub(crate) fn receive(&mut self, request: Request) -> Result<Option<BytesMut>, DialError> {
-        self.answer(request)?;
-        let broken = match self
-            .pool
-            .get(self.links, request.link)
-            .and_then(|(connection, _)| connection.exchange(request.id))
-        {
-            Some(exchange) => {
-                if let Some(data) = exchange.body.pop() {
+        self.is_answered(request)?;
+        let broken = match self.reply(request) {
+            Some(reply) => {
+                if let Some(data) = reply.body.pop() {
                     return Ok(Some(data));
                 }
-                if exchange.body.is_ended() {
+                if reply.body.is_ended() {
                     return Ok(None);
                 }
-                exchange.broken.clone()
+                reply.broken.cloned()
             }
             None => None,
         };
@@ -133,10 +137,8 @@ impl Scene<'_, '_> {
 
     /// The response is over and its body taken.
     pub(crate) fn is_received(&mut self, request: Request) -> bool {
-        self.pool
-            .get(self.links, request.link)
-            .and_then(|(connection, _)| connection.exchange(request.id))
-            .is_some_and(|exchange| exchange.body.is_finished())
+        self.reply(request)
+            .is_some_and(|reply| reply.body.is_finished())
     }
 
     /// Moves the response's body to the application, the end included.
@@ -172,20 +174,20 @@ impl Scene<'_, '_> {
 }
 
 /// Makes a tunnel for a new proxied connection.
-pub(crate) type NewTunnel = Box<dyn Fn(&mut Env<'_>) -> Box<dyn Tunnel> + Send>;
+pub(crate) type NewTunnel<C> = Box<dyn Fn(&mut Env<'_>) -> Box<dyn Tunnel<C>> + Send>;
 
-/// The multiplexer.
-pub(crate) struct Tunnels {
-    pool: Pool,
-    new: NewTunnel,
+/// The multiplexer. What the driver calls is where the kind of connection is.
+pub(crate) struct Tunnels<C: Carrier> {
+    pool: Pool<C>,
+    new: NewTunnel<C>,
     /// `None`: failed, and the application did not notice yet.
-    tunnels: BTreeMap<StreamId, Option<Box<dyn Tunnel>>>,
+    tunnels: BTreeMap<StreamId, Option<Rescued<C>>>,
     /// Who was served first the last time.
     turn: StreamId,
 }
 
-impl Tunnels {
-    pub(crate) fn new(sharing: Sharing, new: NewTunnel) -> Self {
+impl<C: Carrier> Tunnels<C> {
+    pub(crate) fn new(sharing: Sharing, new: NewTunnel<C>) -> Self {
         Self {
             pool: Pool::new(sharing),
             new,
@@ -193,17 +195,16 @@ impl Tunnels {
             turn: StreamId(0),
         }
     }
-}
 
-impl Multiplexer for Tunnels {
-    fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+    /// One round over everything.
+    pub(crate) fn run(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
         self.pool.receive(env.now, links);
         let mut gone = Vec::new();
         for (id, entry) in streams.iter_mut() {
             let tunnel = self
                 .tunnels
                 .entry(id)
-                .or_insert_with(|| Some((self.new)(env)));
+                .or_insert_with(|| Some(Rescued::new((self.new)(env))));
             if entry.abandoned {
                 if let Some(tunnel) = tunnel {
                     tunnel.close(&mut Scene {
@@ -249,7 +250,7 @@ impl Multiplexer for Tunnels {
                     pool: &mut self.pool,
                     links,
                 };
-                match tunnel.advance(scene, entry) {
+                match tunnel.advance(scene, entry, &self.new) {
                     Ok(progress) => moved |= progress,
                     Err(error) => {
                         tunnel.close(scene);
@@ -259,18 +260,21 @@ impl Multiplexer for Tunnels {
                 }
             }
         }
+        self.pool.relieve(env, links);
         self.pool.settle(env.now, links);
     }
 
-    fn network_changed(&mut self, now: Instant) {
+    /// The device moved to another network.
+    pub(crate) fn leave_network(&mut self, now: Instant) {
         self.pool.network_changed(now);
     }
 
-    fn revive(&mut self, _now: Instant) {
+    /// The process slept.
+    pub(crate) fn wake_up(&mut self) {
         self.pool.revive();
     }
 
-    fn wake_at(&self) -> Option<Instant> {
+    pub(crate) fn next_wake(&self) -> Option<Instant> {
         let tunnels = self.tunnels.values().flatten();
         tunnels
             .filter_map(|tunnel| tunnel.wake_at())
