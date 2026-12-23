@@ -28,13 +28,7 @@ pub enum Network {
 }
 
 /// Host component of an Xray-compatible destination.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub enum Host {
-    /// IPv4 or IPv6 address.
-    Ip(IpAddr),
-    /// Domain name as supplied by config or protocol metadata.
-    Domain(String),
-}
+pub use zray_outbound::Host;
 
 /// Destination endpoint requested by an inbound or outbound protocol.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

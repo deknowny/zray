@@ -21,8 +21,8 @@ const NAMES: [(&str, Hello); 11] = [
     ("360", Hello::Kin(Profile::Chrome)),
     ("android", Hello::Kin(Profile::Chrome)),
     ("chrome", Hello::Kin(Profile::Chrome)),
-    ("edge", Hello::Kin(Profile::Chrome)),
-    ("firefox", Hello::StandIn(Profile::Chrome)),
+    ("edge", Hello::Kin(Profile::Edge)),
+    ("firefox", Hello::Kin(Profile::Firefox)),
     ("ios", Hello::Kin(Profile::Safari)),
     ("qq", Hello::Kin(Profile::Chrome)),
     ("random", Hello::StandIn(Profile::Chrome)),
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn names_lead_to_the_available_hellos() {
-        for name in ["chrome", "android", "edge", "360", "qq"] {
+        for name in ["chrome", "android", "360", "qq"] {
             let expected = BrowserChoice {
                 name,
                 profile: Profile::Chrome,
@@ -108,7 +108,15 @@ mod tests {
             };
             assert_eq!(choose(name), expected);
         }
-        for name in ["firefox", "random", "randomized", "randomizednoalpn"] {
+        for (name, profile) in [("edge", Profile::Edge), ("firefox", Profile::Firefox)] {
+            let expected = BrowserChoice {
+                name,
+                profile,
+                stand_in: false,
+            };
+            assert_eq!(choose(name), expected);
+        }
+        for name in ["random", "randomized", "randomizednoalpn"] {
             let expected = BrowserChoice {
                 name,
                 profile: Profile::Chrome,

@@ -7,11 +7,13 @@
 
 pub mod buf;
 pub mod cli;
+pub mod client;
 pub mod config;
 pub mod core;
 pub mod dns;
 pub mod error;
 pub mod io;
+pub mod link;
 pub mod net;
 pub mod observability;
 pub mod proxy;

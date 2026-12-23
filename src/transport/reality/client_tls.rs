@@ -23,8 +23,9 @@ use super::{AuthKey, Client, ClientHello, PrivateKey, verify_certificate_public_
 /// The REALITY client stream: the browser TLS stream.
 pub type RealityClientStream<S> = zray_browser_tls::TlsStream<S>;
 
-/// The REALITY client version carried in the sealed metadata.
-const ZRAY_REALITY_VERSION: [u8; 3] = [1, 8, 24];
+/// The client version in the sealed metadata: that of the official client whose exchange we were
+/// compared with. A server may demand a minimum and answers an older client as the real site.
+const REALITY_CLIENT_VERSION: [u8; 3] = [26, 11, 9];
 
 /// Seals REALITY's metadata into the hello's session ID.
 struct RealitySeal {
@@ -45,7 +46,7 @@ impl HelloMutator for RealitySeal {
             .seal_client_hello_at(
                 client_hello,
                 &PrivateKey::from_bytes(*x25519_private),
-                ZRAY_REALITY_VERSION,
+                REALITY_CLIENT_VERSION,
                 unix_time,
             )
             .map(|_| ())
@@ -96,7 +97,7 @@ impl ServerCertVerifier for RealityVerifier {
 
 /// The browser TLS configuration for a REALITY client: its fingerprint's profile, the
 /// REALITY seal and verifier, no resumption (REALITY servers issue no tickets).
-fn config(client: &Client) -> Result<ClientConfig> {
+fn config(client: &Client, post_quantum: bool) -> Result<ClientConfig> {
     let browser = client.browser()?;
     if browser.stand_in {
         warn!(
@@ -110,11 +111,26 @@ fn config(client: &Client) -> Result<ClientConfig> {
             client: client.clone(),
         }),
     );
+    config.post_quantum = post_quantum;
     config.sessions = None;
     config.hello_mutator = Some(Arc::new(RealitySeal {
         client: client.clone(),
     }));
     Ok(config)
+}
+
+/// The handshake with the TLS layer's own error (the outer error: unusable settings).
+pub(crate) async fn handshake<S>(
+    stream: S,
+    client: &Client,
+    server_name: &str,
+    post_quantum: bool,
+) -> Result<std::result::Result<RealityClientStream<S>, zray_browser_tls::Error>>
+where
+    S: StreamIo + 'static,
+{
+    let config = config(client, post_quantum)?;
+    Ok(zray_browser_tls::connect(stream, server_name, &config).await)
 }
 
 /// REALITY client handshake over `stream` to `server_name`.
@@ -126,9 +142,8 @@ pub async fn connect<S>(
 where
     S: StreamIo + 'static,
 {
-    let config = config(client)?;
-    zray_browser_tls::connect(stream, server_name, &config)
-        .await
+    handshake(stream, client, server_name, true)
+        .await?
         .map_err(|error| {
             warn!(%error, "reality tls handshake failed");
             match error {

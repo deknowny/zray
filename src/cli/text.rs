@@ -7,6 +7,7 @@ pub const OVERVIEW: &str = "\
 zray carries connections over VLESS and REALITY. It reads Xray-compatible JSON settings.
 
   zray run -c client.json    start with the settings in client.json
+  zray check links.txt       tell which share links of a file work
   zray uuid                  make a user ID
   zray x25519                make a REALITY key pair
   zray version               tell which zray this is
@@ -20,6 +21,7 @@ Exit code: 0 when the command did its job, 1 when it failed; the reason goes to 
 /// Help for `run`.
 pub const RUN: &str = "\
 zray run [-c FILE] [-format auto|json] [-test | -dump]
+zray run -links FILE [-index N] [-listen IP:PORT] [-user U -password P] [-allow-unverified]
 
 Starts zray and keeps it running until it is interrupted.
 
@@ -30,6 +32,14 @@ Starts zray and keeps it running until it is interrupted.
 
 One settings file per run. Without -c, zray takes config.json from the current folder;
 if there is none, it reads standard input.
+
+With -links: a local SOCKS5 and HTTP proxy through one share link, without a settings file.
+
+  -links FILE             links, one per line, or a base64 subscription
+  -index N                which link to use, from 0 (default 0)
+  -listen IP:PORT         where to listen (default 127.0.0.1:1080)
+  -user U, -password P    what clients must give; required beyond this computer
+  -allow-unverified       use a link that turns the certificate check off (insecure=1)
 
 Try the settings first, then start:
   zray run -test -c client.json
@@ -87,6 +97,7 @@ pub const SETTINGS_ACCEPTED: &str = "zray: the settings are valid";
 pub fn help_for(command: &str) -> Option<&'static str> {
     Some(match command {
         "run" => RUN,
+        "check" => super::check::HELP,
         "uuid" => UUID,
         "x25519" => X25519,
         "version" => VERSION,
@@ -109,7 +120,7 @@ mod tests {
             .lines()
             .filter_map(|line| line.strip_prefix("  zray ")?.split_whitespace().next())
             .collect();
-        assert_eq!(listed, ["run", "uuid", "x25519", "version"]);
+        assert_eq!(listed, ["run", "check", "uuid", "x25519", "version"]);
         for command in listed {
             let page = help_for(command).unwrap();
             assert!(page.starts_with(&format!("zray {command}")), "{command}");

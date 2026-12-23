@@ -1,0 +1,18 @@
+[package]
+name = "zray-pilot-lab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "The pilot over real connections, behind SOCKS5, for lab/bench.py"
+
+# A test tool, kept out of the library: it plays the part of the messenger's engine.
+
+[dependencies]
+zray = { path = "../.." }
+zray-machine = { path = "../machine" }
+zray-outbound = { path = "../outbound" }
+zray-pilot = { path = "../pilot" }
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt", "macros", "net", "time", "sync", "signal", "io-util"] }

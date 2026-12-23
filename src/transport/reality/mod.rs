@@ -23,6 +23,7 @@ pub use certificate::{
 };
 pub use client_hello::{ClientHello, ClientHelloMut};
 pub use client_tls::RealityClientStream;
+pub(crate) use client_tls::handshake as client_handshake;
 pub use constants::{
     AEAD_NONCE_LEN, AUTH_KEY_SALT_LEN, CLIENT_RANDOM_LEN, MAX_SHORT_ID_LEN, METADATA_PLAINTEXT_LEN,
     SEALED_METADATA_LEN, X25519_KEY_LEN,
