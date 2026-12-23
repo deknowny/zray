@@ -102,7 +102,10 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
 
 /// `auto` is what Xray's client takes for it, because servers and CDNs are set up for that: some
 /// let nothing but `packet-up` through.
-fn mode(mode: XhttpMode, security: &Security) -> Result<XhttpMode, DialError> {
+pub(in crate::client) fn mode(
+    mode: XhttpMode,
+    security: &Security,
+) -> Result<XhttpMode, DialError> {
     let auto = match security {
         Security::Reality(_) => XhttpMode::StreamOne,
         Security::Tls(tls) if tls.alpn == ["h3"] => {
@@ -545,6 +548,8 @@ impl Tunnel for PacketUp {
         }
         entry.pipes.up.forward(&mut self.waiting);
         let sent = self.upload(scene, download.link)?;
+        entry.is_sending =
+            !self.waiting.is_empty() || self.sending.is_some() || !self.unanswered.is_empty();
         Ok(sent || received)
     }
 

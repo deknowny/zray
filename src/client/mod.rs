@@ -18,6 +18,7 @@ mod checked;
 pub mod driver;
 pub mod fragment;
 pub mod head;
+mod parting;
 mod pins;
 pub mod probe;
 pub mod protocol;
