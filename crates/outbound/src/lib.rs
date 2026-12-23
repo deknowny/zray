@@ -1,4 +1,4 @@
-//! The tokio side of the contract between Z-Ray's core and its outbound protocols. The
+//! The tokio side of the contract between zray's core and its outbound protocols. The
 //! protocols themselves are sans-IO machines (`zray-machine`); this is what a caller holds.
 //!
 //! A share link becomes typed settings, settings become an [`Outbound`], and an outbound opens

@@ -7,7 +7,7 @@ name: CI
 on:
   push:
     # The excluded ones start only the workflow of their name.
-    branches: [main, "run/**", "!run/servers*", "!run/browser-watch*"]
+    branches: [main, "run/**", "!run/servers*", "!run/soak*", "!run/browser-watch*"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -62,7 +62,7 @@ jobs:
         env:
           PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
           # Pull requests from forks get no secrets.
-          PRIVATE_NAMES_REQUIRED: ${{ github.repository == 'deknowny/zray-core' && github.event.pull_request.head.repo.fork != true }}
+          PRIVATE_NAMES_REQUIRED: ${{ contains(fromJSON('["deknowny/zray", "deknowny/zray-core"]'), github.repository) && github.event.pull_request.head.repo.fork != true }}
 
   plan:
     runs-on: ubuntu-latest

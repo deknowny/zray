@@ -1,7 +1,10 @@
 //! Many streams over connections the machine asks for.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Instant;
+
+use bytes::BytesMut;
 
 use crate::{DialError, Duplex, Env};
 
@@ -45,15 +48,42 @@ pub enum StreamState {
 }
 
 /// A stream's entry.
-#[derive(Debug)]
 pub struct StreamEntry {
     pub pipes: Duplex,
     pub state: StreamState,
     /// The application dropped the stream: free what it holds and [`Streams::remove`] it.
     pub abandoned: bool,
+    /// All the stream has sent so far, while the target may get it twice; set by the driver.
+    /// `None`: it may not, or the server has answered.
+    pub replay: Option<BytesMut>,
     /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
     /// protocol that hears of it sets this.
     pub is_sending: bool,
+}
+
+impl fmt::Debug for StreamEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamEntry")
+            .field("pipes", &self.pipes)
+            .field("state", &self.state)
+            .field("abandoned", &self.abandoned)
+            .field("replay", &self.replay.as_ref().map(BytesMut::len))
+            .field("is_sending", &self.is_sending)
+            .finish()
+    }
+}
+
+impl Default for StreamEntry {
+    fn default() -> Self {
+        Self {
+            pipes: Duplex::default(),
+            state: StreamState::Opening,
+            abandoned: false,
+            replay: None,
+            is_sending: false,
+        }
+    }
 }
 
 /// The streams of a multiplexer.
@@ -68,15 +98,7 @@ impl Streams {
     pub fn add(&mut self) -> StreamId {
         let id = StreamId(self.next);
         self.next += 1;
-        self.entries.insert(
-            id,
-            StreamEntry {
-                pipes: Duplex::default(),
-                state: StreamState::Opening,
-                abandoned: false,
-                is_sending: false,
-            },
-        );
+        self.entries.insert(id, StreamEntry::default());
         id
     }
 

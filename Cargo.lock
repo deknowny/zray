@@ -1104,6 +1104,7 @@ dependencies = [
  "base64",
  "bytes",
  "hex",
+ "miniz_oxide",
  "rock",
  "serde",
  "serde_json",
