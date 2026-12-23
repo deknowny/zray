@@ -19,12 +19,14 @@ use serde_json::{Map, Value};
 use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState};
 
 use self::request::{BASE62, Body, DataPlace, Disguise, PaddingPlace, Place, Shape};
+use super::carrier::Carrier;
 use super::h2::Field;
+use super::h2::connection::Connection;
 use super::h2::pool::{Sharing, Span};
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
 use super::{Plan, browser};
-use crate::client::security::Alpn;
+use crate::client::security::{Alpn, Limits, Second};
 use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
 
@@ -40,7 +42,11 @@ const MAX_REQUEST_PADDING: u32 = 64 * 1024;
 /// The most seconds between `PING`s.
 const MAX_KEEP_ALIVE: f64 = 24.0 * 3600.0;
 
-pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Plan, DialError> {
+pub(super) fn plan(
+    settings: &XhttpSettings,
+    server: &StreamServer,
+    limits: &Limits,
+) -> Result<Plan, DialError> {
     let mode = mode(settings.mode, &server.security)?;
     let options = Options::parse(settings.extra.as_ref())?;
     let disguise = &options.disguise;
@@ -63,7 +69,31 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
         upload_type: options.grpc_header.then_some("application/grpc"),
         disguise: options.disguise,
     };
-    let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel> {
+    let mut sharing = options.sharing;
+    sharing.second = sharing.second.min(limits.second);
+    sharing.tries = limits.tries;
+    sharing.silence = limits.silence;
+    let tunnels: Tunnels<Connection> = tunnels(
+        mode,
+        shape,
+        (options.post_size, options.post_interval),
+        sharing,
+    );
+    Ok(Plan::Multiplexer {
+        alpn: Alpn::Only(&["h2", "http/1.1"]),
+        machine: Box::new(tunnels),
+    })
+}
+
+/// Over connections of either version. `posts`: the size of a `packet-up` request and the pause
+/// after it.
+fn tunnels<C: Carrier>(
+    mode: XhttpMode,
+    shape: Shape,
+    posts: (Span, Span),
+    sharing: Sharing,
+) -> Tunnels<C> {
+    let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel<C>> {
         let upload_method = &shape.disguise.upload_method;
         if mode == XhttpMode::StreamOne {
             let fields = shape.fields(env, upload_method, None, None, Body::Stream);
@@ -82,8 +112,8 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
             Box::new(PacketUp {
                 shape: shape.clone(),
                 session,
-                size: options.post_size,
-                interval: options.post_interval,
+                size: posts.0,
+                interval: posts.1,
                 headers: download,
                 place: None,
                 download: None,
@@ -99,10 +129,7 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
             })
         }
     };
-    Ok(Plan::Multiplexer {
-        alpn: Alpn::Only(&["h2", "http/1.1"]),
-        machine: Box::new(Tunnels::new(options.sharing, Box::new(new))),
-    })
+    Tunnels::new(sharing, Box::new(new))
 }
 
 /// `auto` is what Xray's client takes for it, because servers and CDNs are set up for that: some
@@ -146,7 +173,11 @@ impl Default for Options {
             grpc_header: true,
             post_size: Span::new(1_000_000, 1_000_000),
             post_interval: Span::new(30, 30),
-            sharing: Sharing::default(),
+            // Only without `xmux`: whoever wrote it knows how many connections he wants.
+            sharing: Sharing {
+                second: Second::Crowded,
+                ..Sharing::default()
+            },
             disguise: Disguise::default(),
         }
     }
@@ -472,10 +503,10 @@ struct StreamUp {
     requests: Option<(Request, Request)>,
 }
 
-impl Tunnel for StreamUp {
+impl<C: Carrier> Tunnel<C> for StreamUp {
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
         let (download, upload) = match self.requests {
@@ -500,12 +531,16 @@ impl Tunnel for StreamUp {
         Ok(sent || received)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_>) {
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         if let Some((download, upload)) = self.requests.take() {
             scene.forget(upload);
             scene.forget(download);
         }
         scene.pool.leave(scene.env.now, &mut self.place);
+    }
+
+    fn request(&self) -> Option<Request> {
+        self.requests.map(|(download, _)| download)
     }
 }
 
@@ -533,10 +568,10 @@ struct PacketUp {
     wake_at: Option<Instant>,
 }
 
-impl Tunnel for PacketUp {
+impl<C: Carrier> Tunnel<C> for PacketUp {
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
         let download = match self.download {
@@ -564,7 +599,7 @@ impl Tunnel for PacketUp {
         Ok(sent || received)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_>) {
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         let sending = self.sending.take().map(|(request, _)| request);
         let requests = self.unanswered.drain(..).chain(sending);
         for request in requests.chain(self.download.take()) {
@@ -580,10 +615,18 @@ impl Tunnel for PacketUp {
     fn wake_at(&self) -> Option<Instant> {
         self.wake_at
     }
+
+    fn request(&self) -> Option<Request> {
+        self.download
+    }
 }
 
 impl PacketUp {
-    fn upload(&mut self, scene: &mut Scene<'_, '_>, first: LinkId) -> Result<bool, DialError> {
+    fn upload<C: Carrier>(
+        &mut self,
+        scene: &mut Scene<'_, '_, C>,
+        first: LinkId,
+    ) -> Result<bool, DialError> {
         for _ in 0..self.unanswered.len() {
             let Some(request) = self.unanswered.pop_front() else {
                 break;
@@ -665,9 +708,9 @@ impl PacketUp {
     /// The download's connection while it takes requests, then others. How many requests a
     /// connection carries is only our wish: an upload does not end because nobody pays for one
     /// more handshake, and does not wait for it, unless the first connection fell silent.
-    fn upload_link(
+    fn upload_link<C: Carrier>(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         first: LinkId,
     ) -> Result<Option<LinkId>, DialError> {
         let now = scene.env.now;

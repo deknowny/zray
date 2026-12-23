@@ -31,6 +31,12 @@ pub trait Layer: Send {
     fn is_open(&self) -> bool {
         true
     }
+
+    /// What the layer sends first may reach the server twice, on two connections: the server
+    /// takes both, and only the target could mind. Not so if the server remembers what it saw.
+    fn is_replayable(&self) -> bool {
+        false
+    }
 }
 
 impl<L: Layer + ?Sized> Layer for Box<L> {
@@ -49,6 +55,10 @@ impl<L: Layer + ?Sized> Layer for Box<L> {
 
     fn is_open(&self) -> bool {
         (**self).is_open()
+    }
+
+    fn is_replayable(&self) -> bool {
+        (**self).is_replayable()
     }
 }
 

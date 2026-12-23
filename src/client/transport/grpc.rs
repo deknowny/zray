@@ -10,12 +10,12 @@ use bytes::{BufMut, BytesMut};
 use zray_machine::{DialError, LinkId, Pipe, Reason, Stage, StreamEntry, StreamState};
 
 use super::h2::Field;
-use super::h2::connection::{MAX_DATA, value};
+use super::h2::connection::{Connection, MAX_DATA, value};
 use super::h2::pool::Sharing;
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::{Plan, browser};
 use crate::client::protocol::late_end::LateEnd;
-use crate::client::security::Alpn;
+use crate::client::security::{Alpn, Limits};
 use crate::client::settings::{GrpcSettings, StreamServer};
 
 /// gRPC servers by default hang up on a client that asks more often than every five minutes
@@ -25,7 +25,11 @@ const KEEP_ALIVE: Duration = Duration::from_secs(330);
 /// A message's prefix (5), the field's tag (1) and its length (3 at most here).
 const MAX_OVERHEAD: usize = 9;
 
-pub(super) fn plan(settings: &GrpcSettings, server: &StreamServer) -> Result<Plan, DialError> {
+pub(super) fn plan(
+    settings: &GrpcSettings,
+    server: &StreamServer,
+    limits: &Limits,
+) -> Result<Plan, DialError> {
     let authority = if settings.authority.is_empty() {
         browser::authority(server)
     } else {
@@ -42,7 +46,7 @@ pub(super) fn plan(settings: &GrpcSettings, server: &StreamServer) -> Result<Pla
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
     .into();
-    let new = move |_: &mut zray_machine::Env<'_>| -> Box<dyn Tunnel> {
+    let new = move |_: &mut zray_machine::Env<'_>| -> Box<dyn Tunnel<Connection>> {
         Box::new(Call {
             fields: fields.clone(),
             place: None,
@@ -54,6 +58,9 @@ pub(super) fn plan(settings: &GrpcSettings, server: &StreamServer) -> Result<Pla
     };
     let sharing = Sharing {
         keep_alive: Some(KEEP_ALIVE),
+        counts_pings: true,
+        tries: limits.tries,
+        silence: limits.silence,
         ..Sharing::default()
     };
     Ok(Plan::Multiplexer {
@@ -103,10 +110,10 @@ struct Call {
     reader: Reader,
 }
 
-impl Tunnel for Call {
+impl Tunnel<Connection> for Call {
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, Connection>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
         let request = match self.request {
@@ -158,7 +165,7 @@ impl Tunnel for Call {
         Ok(moved)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_>) {
+    fn close(&mut self, scene: &mut Scene<'_, '_, Connection>) {
         if let Some(request) = self.request.take() {
             scene.forget(request);
         }
@@ -168,20 +175,23 @@ impl Tunnel for Call {
     fn wake_at(&self) -> Option<Instant> {
         self.end.wake_at().filter(|_| !self.framed.is_ended())
     }
+
+    fn request(&self) -> Option<Request> {
+        self.request
+    }
 }
 
 impl Call {
     /// The call is over: with a reason, if it was not a good one.
-    fn finish(&self, scene: &mut Scene<'_, '_>, request: Request) -> Result<(), DialError> {
-        let exchange = scene
-            .pool
-            .get(scene.links, request.link)
-            .and_then(|(connection, _)| connection.exchange(request.id));
-        let status = exchange.and_then(|exchange| {
-            let answer = exchange.answer.as_ref().map(|answer| &answer.fields[..]);
+    fn finish(
+        &self,
+        scene: &mut Scene<'_, '_, Connection>,
+        request: Request,
+    ) -> Result<(), DialError> {
+        let status = scene.reply(request).and_then(|reply| {
             let find = |name| {
-                value(&exchange.trailers, name)
-                    .or_else(|| value(answer.unwrap_or_default(), name))
+                value(reply.trailers, name)
+                    .or_else(|| value(reply.fields, name))
                     .map(str::to_owned)
             };
             find("grpc-status").map(|status| (status, find("grpc-message").unwrap_or_default()))
