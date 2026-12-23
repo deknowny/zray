@@ -78,8 +78,13 @@ fn http3_responses() {
         let _ = qpack::decode(input);
         let mut reader = ResponseReader::default();
         for part in input.chunks(1 + number(random, 20)) {
-            if !matches!(reader.push(part), Ok(None)) {
-                break;
+            reader.push(Bytes::copy_from_slice(part));
+            loop {
+                match reader.next_part() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
             }
         }
     });

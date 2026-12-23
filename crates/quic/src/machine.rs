@@ -185,7 +185,10 @@ pub struct Quic {
     revive_until: Option<Instant>,
     /// The sign of life is worth waiting for: nothing else says that the server is there.
     silent: bool,
+    /// When the server was heard last, on the present network.
     heard_at: Option<Instant>,
+    /// What comes to older sockets says nothing about the present network.
+    trusted_socket: u64,
     /// Streams with a request of ours and no word of an answer yet.
     unanswered: BTreeSet<StreamId>,
     /// Streams that had an answer before.
@@ -299,6 +302,7 @@ impl Quic {
             revive_until: None,
             silent: false,
             heard_at: None,
+            trusted_socket: 0,
             unanswered: BTreeSet::new(),
             warm: BTreeSet::new(),
             flight: Vec::new(),
@@ -313,25 +317,32 @@ impl Quic {
         })
     }
 
-    /// Takes a datagram that came from the server's address (the driver checks it).
+    /// Takes a datagram that came from the server's address (the driver checks it) to the
+    /// present socket.
     pub fn receive(&mut self, env: &mut Env<'_>, datagram: BytesMut) {
+        self.receive_on(env, self.path.socket, datagram);
+    }
+
+    /// The same for the socket with that number, see [`Path::socket`].
+    pub fn receive_on(&mut self, env: &mut Env<'_>, socket: u64, datagram: BytesMut) {
+        let is_late = socket < self.trusted_socket;
         let packet = match &mut self.mask {
             Some(mask) => mask.unwrap(env, datagram),
             None => Some(datagram),
         };
         let Some(packet) = packet else { return };
         if self.connected || self.closed {
-            self.take(env, packet);
+            self.take(env, packet, is_late);
             return;
         }
         if !is_initial(&packet) && self.early.len() < MOST_EARLY {
             self.early.push(packet.clone());
         }
-        if self.take(env, packet) {
+        if self.take(env, packet, is_late) {
             // It may have brought the keys for what overtook it. Packets known already are
             // ignored, and those still without keys wait for the next.
             for packet in self.early.clone() {
-                self.take(env, packet);
+                self.take(env, packet, is_late);
             }
         }
         if self.connected {
@@ -339,8 +350,9 @@ impl Quic {
         }
     }
 
-    /// Hands a packet to quinn. True: it could be decrypted.
-    fn take(&mut self, env: &mut Env<'_>, packet: BytesMut) -> bool {
+    /// Hands a packet to quinn. True: it could be decrypted. `is_late`: it came the way of a
+    /// network that we have left.
+    fn take(&mut self, env: &mut Env<'_>, packet: BytesMut, is_late: bool) -> bool {
         let mut understood = false;
         // A client has nothing to answer to strays, so what quinn would reply is dropped.
         let mut reply = Vec::new();
@@ -359,9 +371,11 @@ impl Quic {
                     self.nudged = 0;
                     self.events.push_back(Event::Heard);
                 }
-                self.revive_until = None;
-                self.trust();
-                self.heard_at = Some(env.now);
+                if !is_late {
+                    self.revive_until = None;
+                    self.trust();
+                    self.heard_at = Some(env.now);
+                }
                 understood = true;
             }
         }
@@ -548,6 +562,8 @@ impl Quic {
         let limit = self.revive_limit();
         self.connection.path_changed(env.now);
         self.move_to_new_socket(env);
+        self.trusted_socket = self.path.socket;
+        self.heard_at = None;
         self.revive_until = self.connected.then(|| env.now + limit);
         self.trust();
         self.silent = self.connected;
@@ -577,16 +593,20 @@ impl Quic {
     /// over then: with one packet in five lost, a server that lives is silent as long now and
     /// again, and other streams would die with the connection.
     pub fn check(&mut self, env: &mut Env<'_>) {
+        self.check_at(env.now);
+    }
+
+    pub(crate) fn check_at(&mut self, now: Instant) {
         if self.closed || !self.connected {
             return;
         }
         self.connection.ping();
         // A second call must not give a silent server more time.
         if self.checked_at.is_none() {
-            self.checked_at = Some(env.now);
-            self.check_until = Some(env.now + self.revive_limit());
+            self.checked_at = Some(now);
+            self.check_until = Some(now + self.revive_limit());
         }
-        let lately = self.heard_at.is_some_and(|at| env.now < at + LATELY);
+        let lately = self.heard_at.is_some_and(|at| now < at + LATELY);
         self.silent |= !lately;
     }
 
@@ -654,6 +674,28 @@ impl Quic {
     #[must_use]
     pub const fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// When the last genuine packet came; after a change of network, on the new one.
+    #[must_use]
+    pub const fn heard_at(&self) -> Option<Instant> {
+        self.heard_at
+    }
+
+    pub(crate) const fn is_connecting(&self) -> bool {
+        !self.connected
+    }
+
+    /// A check is under way, and the server has not been heard since.
+    pub(crate) const fn is_asked(&self) -> bool {
+        self.checked_at.is_some()
+    }
+
+    /// The protocol the server chose.
+    #[must_use]
+    pub fn alpn(&self) -> Option<String> {
+        let data = self.connection.crypto_session().handshake_data()?;
+        data.downcast::<String>().ok().map(|name| *name)
     }
 
     /// The smoothed round-trip time.

@@ -11,7 +11,7 @@ use zray_machine::{
 
 use crate::auth::{self, Accepted};
 use crate::frame::{self, FrameError};
-use crate::http3::{self, Http3Error, ResponseReader};
+use crate::http3::{self, Http3Error, Part, ResponseReader};
 use crate::quic::{Quic, Read};
 use crate::udp::{self, Reassembler};
 
@@ -246,13 +246,14 @@ impl<S: Copy + Ord> Client<S> {
             }
         }
         loop {
-            let data = match quic.read(stream, HEAD_READ) {
-                Read::Data(data) => data,
+            match quic.read(stream, HEAD_READ) {
+                Read::Data(data) => reader.push(data),
                 Read::Blocked => return Ok(()),
                 Read::End => return Err(http_error(Http3Error::Ended)),
                 Read::Reset => return Err(closed("the server reset the authentication")),
-            };
-            let Some(response) = reader.push(&data).map_err(http_error)? else {
+            }
+            // The head comes first, and nothing after it is of interest.
+            let Some(Part::Head(response)) = reader.next_part().map_err(http_error)? else {
                 continue;
             };
             let accepted = auth::accepted(&response).map_err(|status| {

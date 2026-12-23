@@ -42,6 +42,12 @@ pub trait Protocol: Send + 'static {
         None
     }
 
+    /// The server has closed the connection, or it broke. A protocol that knows what its server
+    /// means by that says so.
+    fn explain(&self, error: DialError) -> DialError {
+        error
+    }
+
     /// The code our side closes the connection with.
     fn close_code(&self) -> u32;
 }

@@ -216,6 +216,10 @@ const CHROME_TRUST_ANCHOR_IDS: &[u8] = &[
     0x04, 0xd6, 0x79, 0x09, 0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0f,
 ];
 
+/// The version of [`CHROME`]. Whatever else speaks for the same browser, such as HTTP headers,
+/// takes it from here.
+pub const CHROME_VERSION: u32 = 159;
+
 /// Chrome 159: GREASE, the three TLS 1.3 suites, then ECDHE/RSA legacy suites; every
 /// extension but the GREASE pair permuted per connection.
 pub static CHROME: Template = Template {

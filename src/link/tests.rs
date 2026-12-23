@@ -408,9 +408,6 @@ fn unverified_links_are_marked_and_checked_without_permission() {
         assert_eq!(link.unverified, unverified, "{text}");
         let checked = link.settings.with_certificate_check();
         assert!(!checked.is_unverified(), "{text}");
-        if matches!(link.settings, ServerSettings::Tuic(_)) {
-            continue;
-        }
         platform.allow_unverified = false;
         let outbound = |platform: &Platform| format!("{:?}", outbound(&link.settings, platform));
         assert_eq!(

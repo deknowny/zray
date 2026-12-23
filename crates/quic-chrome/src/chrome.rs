@@ -7,9 +7,9 @@
 use std::net::IpAddr;
 
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig, VarInt};
-use zray_machine::Env;
-
-use crate::varint;
+use zray_browser_tls::keyshare::Share;
+use zray_machine::{Env, varint};
+use zray_quic::Hello;
 
 pub const SUITES: [u16; 3] = [0x1301, 0x1302, 0x1303];
 /// X25519MLKEM768, X25519, P-256, P-384.
@@ -75,6 +75,8 @@ pub fn transport_config(overhead: u16) -> TransportConfig {
 }
 
 const SERVER_NAME: u16 = 0;
+const ALPN_EXTENSION: u16 = 0x10;
+const APPLICATION_SETTINGS: u16 = 0x44cd;
 const KEY_SHARE: u16 = 0x33;
 const COOKIE: u16 = 0x2c;
 const TRANSPORT_PARAMETERS: u16 = 0x39;
@@ -98,11 +100,11 @@ impl ChromeHello {
     #[must_use]
     pub fn new(env: &mut Env<'_>, server_name: Option<&str>) -> Self {
         let mut extensions = vec![
-            (0x10, listed(ALPN)),
+            (ALPN_EXTENSION, listed(ALPN)),
             (0x2b, vec![2, 3, 4]),
             (0x1b, vec![2, 0, 2]),
             (0xfe0d, ech_grease(env)),
-            (0x44cd, listed(ALPN)),
+            (APPLICATION_SETTINGS, listed(ALPN)),
             (0x2d, vec![1, 1]),
             (TRANSPORT_PARAMETERS, Vec::new()),
             (KEY_SHARE, Vec::new()),
@@ -145,6 +147,25 @@ impl ChromeHello {
             parameters,
             protocols: vec!["h3".to_owned()],
         }
+    }
+
+    /// Offers other protocols than HTTP/3, for servers that insist on theirs. Chrome's settings
+    /// for HTTP/3 go only with that. Names have 1 to 255 bytes.
+    #[must_use]
+    pub fn offering(mut self, protocols: &[String]) -> Self {
+        let mut names = Vec::new();
+        for name in protocols {
+            names.push(name.len() as u8);
+            names.extend_from_slice(name.as_bytes());
+        }
+        self.extensions.retain_mut(|(id, body)| {
+            if *id == ALPN_EXTENSION {
+                *body = listed(&names);
+            }
+            *id != APPLICATION_SETTINGS || protocols.iter().any(|name| name == "h3")
+        });
+        self.protocols = protocols.to_vec();
+        self
     }
 
     /// ALPN as names, to compare the server's choice with.
@@ -274,6 +295,45 @@ fn grease_parameter(env: &mut Env<'_>) -> (u64, Vec<u8>) {
 pub(crate) fn shuffle<T>(env: &mut Env<'_>, items: &mut [T]) {
     for last in (1..items.len()).rev() {
         items.swap(last, env.range(0, last as u32) as usize);
+    }
+}
+
+impl Hello for ChromeHello {
+    fn suites(&self) -> &[u16] {
+        &SUITES
+    }
+
+    fn groups(&self) -> &[u16] {
+        &GROUPS
+    }
+
+    fn share_groups(&self) -> &[u16] {
+        &SHARE_GROUPS
+    }
+
+    fn schemes(&self) -> &[u16] {
+        &SCHEMES
+    }
+
+    fn certificate_compression(&self) -> &[u16] {
+        &CERTIFICATE_COMPRESSION
+    }
+
+    fn alpn(&self) -> &[String] {
+        self.protocols()
+    }
+
+    fn encode(
+        &self,
+        shares: &[Share],
+        cookie: Option<&[u8]>,
+        transport_parameters: &[u8],
+    ) -> Vec<u8> {
+        let shares: Vec<_> = shares
+            .iter()
+            .map(|share| (share.group, &share.public[..]))
+            .collect();
+        ChromeHello::encode(self, &shares, cookie, transport_parameters)
     }
 }
 
@@ -432,5 +492,27 @@ mod tests {
         let (shape, _) = shape(&hello);
         assert!(!shape.extensions.contains_key(&SERVER_NAME));
         assert_eq!(shape.parameters[&SOURCE_CONNECTION_ID], [6, 7]);
+    }
+
+    #[test]
+    fn other_protocols_take_the_place_of_http3() {
+        let hello = |protocols: &[&str]| {
+            let env = &mut Env {
+                now: Instant::now(),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            let protocols: Vec<String> = protocols.iter().map(ToString::to_string).collect();
+            let hello = ChromeHello::new(env, Some("front.test"));
+            (hello.clone(), hello.offering(&protocols))
+        };
+        let shape = |hello: &ChromeHello| shape(&hello.encode(&[], None, &[])).0;
+        let (chrome, same) = hello(&["h3"]);
+        assert_eq!(shape(&chrome), shape(&same));
+        let (_, other) = hello(&["one", "h2"]);
+        assert_eq!(other.protocols(), ["one", "h2"]);
+        let other = shape(&other).extensions;
+        assert_eq!(other[&ALPN_EXTENSION], b"\x00\x07\x03one\x02h2");
+        assert!(!other.contains_key(&APPLICATION_SETTINGS));
     }
 }

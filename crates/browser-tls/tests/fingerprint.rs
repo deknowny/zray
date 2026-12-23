@@ -888,3 +888,11 @@ fn ip_address_has_no_sni_and_custom_alpn_drops_alps() {
         .1;
     assert_eq!(hex::encode(alpn), "000908687474702f312e31");
 }
+
+#[test]
+fn the_chrome_version_is_that_of_the_capture() {
+    use zray_browser_tls::profile::{CHROME, CHROME_VERSION};
+    assert_eq!(CHROME.name, format!("chrome{CHROME_VERSION}"));
+    let captured = CHROME.captured_from.unwrap();
+    assert!(captured.starts_with(&format!("Chrome {CHROME_VERSION}.")));
+}

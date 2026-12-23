@@ -94,7 +94,12 @@ pub fn outbound(
             platform.certificates.clone(),
             platform.allow_unverified,
         )?)),
-        ServerSettings::Tuic(_) => Err(unsupported("tuic")),
+        ServerSettings::Tuic(settings) => Ok(Arc::new(zray_tuic_tokio::Tuic::new(
+            settings.clone(),
+            platform.dialer.clone(),
+            platform.certificates.clone(),
+            platform.allow_unverified,
+        )?)),
     }
 }
 

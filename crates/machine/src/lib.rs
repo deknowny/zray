@@ -10,6 +10,8 @@
 //!   (VLESS, Trojan, WebSocket, TLS). [`Stack`] puts one layer on another.
 //! - [`PacketLayer`]: the same for datagrams carried by a byte stream.
 //! - [`Multiplexer`]: many streams over connections it asks for (gRPC, HTTP/2, XHTTP).
+//! - [`quic`]: the streams and datagrams of a QUIC connection.
+//! - [`varint`]: QUIC's integers, which the protocols on it use too.
 //! - [`Opening`], [`Progress`]: what the caller lets an opening cost and what it hears.
 //! - [`DialError`]: what failed, for a person and for a machine.
 
@@ -17,16 +19,22 @@
 
 mod env;
 mod error;
+mod fragments;
 mod layer;
 mod multiplexer;
 mod opening;
 mod packets;
 mod pipe;
+pub mod quic;
 mod settings;
 mod target;
+pub mod varint;
 
 pub use env::{Env, Random, SeededRandom};
 pub use error::{DialError, Reason, Stage};
+pub use fragments::{
+    Fragment, Fragments, MAX_BYTES as MAX_FRAGMENT_BYTES, MAX_WAITING as MAX_FRAGMENTED_PACKETS,
+};
 pub use layer::{DatagramCodec, Layer, PacketLayer, Stack, Transparent};
 pub use multiplexer::{
     LinkEntry, LinkId, LinkState, Links, Multiplexer, StreamEntry, StreamId, StreamState, Streams,
