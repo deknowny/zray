@@ -195,6 +195,47 @@ fn ports_hop_on_time_and_streams_live() {
     assert_eq!(world.echo(b"still here", SECOND, |_, _| {}), b"still here");
 }
 
+/// What was under way to the old address when the network changed is no sign that the new one
+/// works.
+#[test]
+fn late_packets_say_nothing_about_the_new_network() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    let stream = world.client.open_bi().unwrap();
+    assert_eq!(world.client.write(stream, b"question"), Write::Accepted(8));
+    // The answer has left the server and has not arrived.
+    world.run_for(world.conditions.delay * 3 / 2);
+    world.with_env(|client, env| client.network_changed(env));
+    world.conditions.blocked = true;
+    world.run_for(world.conditions.delay);
+    assert_eq!(world.client.heard_at(), None);
+    assert!(matches!(world.client.read(stream, 100), Read::Data(_)));
+    world.run_for(4 * SECOND);
+    assert_eq!(world.failure().unwrap().reason, Reason::Timeout);
+
+    let mut world = World::new(Setup::default());
+    world.connect();
+    world.with_env(|client, env| client.network_changed(env));
+    let changed = world.now;
+    world.run_for(SECOND);
+    assert!(world.client.heard_at().unwrap() > changed);
+}
+
+#[test]
+fn what_came_before_the_end_is_still_read() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    let stream = world.client.open_bi().unwrap();
+    assert_eq!(world.client.write(stream, b"question"), Write::Accepted(8));
+    world.run_for(SECOND);
+    world.with_env(|client, env| client.close(env, 0_u32.into()));
+    assert_eq!(
+        world.client.read(stream, 100),
+        Read::Data("question".into())
+    );
+    assert_eq!(world.client.read(stream, 100), Read::Blocked);
+}
+
 #[test]
 fn an_idle_connection_is_kept_and_a_dead_one_noticed() {
     let mut world = World::new(Setup::default());

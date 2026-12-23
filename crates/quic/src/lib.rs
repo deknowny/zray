@@ -14,6 +14,7 @@ mod pace;
 #[cfg(feature = "tokio")]
 mod sockets;
 pub mod spare;
+mod streams;
 mod tls;
 
 #[cfg(test)]

@@ -133,8 +133,8 @@ impl State {
                     self.secured = true;
                     self.steps.push(Progress::Secured);
                 }
-                Event::Closed(error) => {
-                    self.error.get_or_insert(error);
+                Event::Closed(error) if self.error.is_none() => {
+                    self.error = Some(self.protocol.explain(error));
                 }
                 // The protocol looks at its streams itself.
                 _ => {}
@@ -251,8 +251,8 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
                 // What came during the sleep goes first, or it would spoil the timing.
                 with_env(|env| {
                     state.quic.advance(env);
-                    while let Some(datagram) = sockets.try_receive() {
-                        state.quic.receive(env, datagram);
+                    while let Some((socket, datagram)) = sockets.try_receive() {
+                        state.quic.receive_on(env, socket, datagram);
                     }
                     state.quic.revive(env);
                 });
@@ -287,7 +287,7 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
         }
         let wake_at = wake_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         tokio::select! {
-            datagram = sockets.receive() => take(&shared, &mut sockets, datagram),
+            first = sockets.receive() => take(&shared, &mut sockets, first),
             () = tokio::time::sleep_until(wake_at.into()) => {}
             () = shared.work.notified() => {}
         }
@@ -295,12 +295,12 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
 }
 
 /// Hands over `first` and whatever else has come.
-fn take(shared: &Shared, sockets: &mut Sockets, first: BytesMut) {
+fn take(shared: &Shared, sockets: &mut Sockets, first: (u64, BytesMut)) {
     let mut state = shared.lock();
     let mut next = Some(first);
     let mut count = 0;
-    while let Some(datagram) = next {
-        with_env(|env| state.quic.receive(env, datagram));
+    while let Some((socket, datagram)) = next {
+        with_env(|env| state.quic.receive_on(env, socket, datagram));
         count += 1;
         next = if count < BATCH {
             sockets.try_receive()

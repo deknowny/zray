@@ -1119,6 +1119,7 @@ dependencies = [
  "zray-opener",
  "zray-outbound",
  "zray-simnet",
+ "zray-tuic-tokio",
 ]
 
 [[package]]
@@ -1144,6 +1145,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zray-http3"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "thiserror",
+ "zray-machine",
+]
+
+[[package]]
 name = "zray-hysteria2"
 version = "0.1.0"
 dependencies = [
@@ -1152,8 +1162,10 @@ dependencies = [
  "rcgen",
  "thiserror",
  "zray-browser-tls",
+ "zray-http3",
  "zray-machine",
  "zray-quic",
+ "zray-quic-chrome",
 ]
 
 [[package]]
@@ -1227,12 +1239,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zray-quic-chrome"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "quinn-proto",
+ "zray-browser-tls",
+ "zray-machine",
+ "zray-quic",
+]
+
+[[package]]
 name = "zray-quic-tokio"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "tokio",
  "zray-browser-tls",
+ "zray-http3",
+ "zray-hysteria2",
  "zray-machine",
  "zray-outbound",
  "zray-quic",
@@ -1244,4 +1269,25 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "zray-machine",
+]
+
+[[package]]
+name = "zray-tuic"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "zray-machine",
+]
+
+[[package]]
+name = "zray-tuic-tokio"
+version = "0.1.0"
+dependencies = [
+ "zray-browser-tls",
+ "zray-machine",
+ "zray-outbound",
+ "zray-quic",
+ "zray-quic-chrome",
+ "zray-quic-tokio",
+ "zray-tuic",
 ]

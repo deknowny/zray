@@ -1,12 +1,13 @@
 //! The headers a browser's own script would send: the TLS below introduces itself as Chrome,
 //! so do the requests inside.
 
+use zray_browser_tls::profile::CHROME_VERSION as VERSION;
 use zray_machine::{Host, Target};
 
 use super::super::settings::{Security, StreamServer};
 
-/// The version whose ClientHello the TLS profile has.
-const VERSION: u32 = 153;
+// The brands below cannot be computed: look at what the new Chrome sends, then change this too.
+const _: () = assert!(VERSION == 159, "sec-ch-ua is that of another Chrome");
 
 pub(super) fn user_agent() -> String {
     format!(
@@ -16,10 +17,10 @@ pub(super) fn user_agent() -> String {
 }
 
 /// `sec-ch-ua`. Chromium shuffles the list and invents a brand by its version number; this is
-/// what 153 makes of itself.
+/// what 159 sends, seen on macOS with a local listener.
 fn brands() -> String {
     format!(
-        "\"Google Chrome\";v=\"{VERSION}\", \"Not_A Brand\";v=\"8\", \"Chromium\";v=\"{VERSION}\""
+        "\"Google Chrome\";v=\"{VERSION}\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"{VERSION}\""
     )
 }
 

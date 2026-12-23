@@ -17,22 +17,29 @@ case "$1" in
     run --test transports -- --ignored --test-threads=1 every_transport an_answer
     run --test protocols -- --ignored --test-threads=1 sing_box
     run --test anytls -- --ignored --test-threads=1 sing_box
+    run --test tuic -- --ignored --nocapture --test-threads=1 sing_box
     ;;
   shoes)
     need SHOES_BIN
     run --no-fail-fast --test shoes -- --ignored --test-threads=1
     run --test transports -- --ignored --test-threads=1 every_transport an_answer
     run --test protocols -- --ignored --test-threads=1 shoes
+    run --test tuic -- --ignored --nocapture --test-threads=1 shoes
     ;;
   hysteria)
     need HYSTERIA_BIN
     run --test hysteria2 -- --ignored --test-threads=1
     run -p zray-quic --test reference -- --ignored --test-threads=1
+    run -p zray-quic-tokio --test shared -- --ignored --test-threads=1
     HYSTERIA_REF="$HYSTERIA_BIN" run -p zray-hysteria2 --test reference -- --ignored --test-threads=1 --skip tuning_sweep
     ;;
   anytls)
     need ANYTLS_BIN
     run --test anytls -- --ignored --test-threads=1 official
+    ;;
+  tuic-server)
+    need TUIC_SERVER_BIN
+    run --test tuic -- --ignored --nocapture --test-threads=1 official
     ;;
   itself) run --lib -- --ignored ;;
   *) echo "no tests against this program" >&2; exit 2 ;;

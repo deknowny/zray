@@ -9,7 +9,7 @@ use bytes::{Bytes, BytesMut};
 use libfuzzer_sys::fuzz_target;
 use zray_hysteria2::client::{Client, Credentials, SessionId};
 use zray_hysteria2::qpack::NeverIndex;
-use zray_hysteria2::quic::{Quic, Read, Stopped};
+use zray_hysteria2::quic::{Quic, QuicStreams, Read, Stopped};
 use zray_hysteria2::salamander::Salamander;
 use zray_hysteria2::{frame, http3, varint};
 use zray_machine::{Env, Host, Packet, SeededRandom, StreamId, StreamState, Streams, Target};
@@ -61,7 +61,7 @@ impl Server {
     }
 }
 
-impl Quic for Server {
+impl QuicStreams for Server {
     type Stream = u32;
 
     fn open_bi(&mut self) -> Option<u32> {
@@ -101,7 +101,9 @@ impl Quic for Server {
     fn finish(&mut self, _: u32) {}
     fn reset(&mut self, _: u32, _: u32) {}
     fn stop(&mut self, _: u32, _: u32) {}
+}
 
+impl Quic for Server {
     fn max_datagram_size(&mut self) -> Option<usize> {
         Some(1_200)
     }

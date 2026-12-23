@@ -11,7 +11,7 @@ description = "Hysteria 2 client as sans-IO state machines, written from the pub
 [features]
 default = ["quic"]
 # Runs on zray-quic: the traits of src/over_quic.rs.
-quic = ["dep:zray-quic", "dep:zray-browser-tls"]
+quic = ["dep:zray-quic", "dep:zray-quic-chrome"]
 
 [dependencies]
 # Payloads travel between layers without copying.
@@ -22,10 +22,12 @@ thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
 zray-machine = { path = "../machine" }
 # The interface of congestion controllers. No crypto backend enabled: no ring, no rustls.
 quinn-proto = { version = "0.11.19", default-features = false }
+# The login is an HTTP/3 request; QPACK and QUIC's integers are there too.
+zray-http3 = { path = "../http3" }
 # The QUIC machine with TLS 1.3 on rock; no sockets of its own here.
 zray-quic = { path = "../quic", default-features = false, optional = true }
-# Key shares in the hello's interface.
-zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"], optional = true }
+# Chrome's hello and first datagrams.
+zray-quic-chrome = { path = "../quic-chrome", optional = true }
 
 [dev-dependencies]
 # Certificate verification in the tests.
