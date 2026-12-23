@@ -6,6 +6,7 @@
 
 mod ports;
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -112,9 +113,9 @@ enum Guard {
 struct Keys {
     pin: String,
     private: PrivateKey,
-    /// The sites REALITY borrows: one for Xray, one for shoes. `s_server` talks to one visitor
-    /// at a time.
-    sites: [u16; 2],
+    /// The sites REALITY borrows, one for every server: `s_server` talks to one visitor at a
+    /// time.
+    sites: RefCell<Vec<u16>>,
 }
 
 impl Keys {
@@ -126,6 +127,27 @@ impl Keys {
                 let key = URL_SAFE_NO_PAD.encode(self.private.public_key().as_bytes());
                 format!("security=reality&sni=front.test&pbk={key}&sid=c0de&fp=chrome")
             }
+        }
+    }
+
+    fn site(&self) -> u16 {
+        let port = free_port();
+        self.sites.borrow_mut().push(port);
+        port
+    }
+
+    /// Starts the sites asked for since the last time.
+    async fn open_sites(&self, dir: &Path, processes: &mut Vec<Process>) {
+        for port in self.sites.take() {
+            let site = format!("127.0.0.1:{port}");
+            processes.push(start(
+                &format!("site{port}"),
+                Command::new("openssl")
+                    .args(["s_server", "-www", "-tls1_3", "-alpn", "h2,http/1.1"])
+                    .args(["-cert", "cert.pem", "-key", "key.pem", "-accept", &site]),
+                dir,
+            ));
+            assert!(listens(port).await);
         }
     }
 
@@ -200,6 +222,13 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
         let link = format!("type=xhttp&path=/x&mode=packet-up&extra={}", escape(&extra));
         kinds.push((name, Guard::Tls, stream, link.leak(), false));
     }
+    kinds.push((
+        "xhttp alpn=http/1.1",
+        Guard::Tls,
+        xhttp,
+        "type=xhttp&path=/x&alpn=http%2F1.1",
+        false,
+    ));
     let custom = "type=grpc&mode=multi&serviceName=/my/x/One%7CTwo";
     kinds.extend([
         (
@@ -268,7 +297,7 @@ fn xray(dir: &Path, keys: &Keys) -> (Value, Vec<(u16, Row)>) {
             Guard::Reality => {
                 stream["security"] = "reality".into();
                 stream["realitySettings"] = json!({
-                    "target": format!("127.0.0.1:{}", keys.sites[0]),
+                    "target": format!("127.0.0.1:{}", keys.site()),
                     "serverNames": ["front.test"],
                     "privateKey": keys.private(),
                     "shortIds": ["c0de"],
@@ -408,7 +437,7 @@ fn shoes(keys: &Keys) -> (String, Vec<(u16, Row)>) {
             Guard::Reality => format!(
                 "    reality_targets:\n      \"front.test\":\n        private_key: \"{}\"\n        short_ids: [\"c0de\"]\n        dest: \"localhost:{}\"\n",
                 keys.private(),
-                keys.sites[1]
+                keys.site()
             ),
             _ => "    tls_targets:\n      \"front.test\":\n        cert: cert.pem\n        key: key.pem\n"
                 .to_owned(),
@@ -446,24 +475,14 @@ impl Stand {
         let keys = Keys {
             pin: certificate(dir),
             private: PrivateKey::from_bytes([0x42; 32]),
-            sites: [free_port(), free_port()],
+            sites: RefCell::default(),
         };
         let mut processes = Vec::new();
-        for (name, port) in ["site", "site-shoes"].into_iter().zip(keys.sites) {
-            let site = format!("127.0.0.1:{port}");
-            processes.push(start(
-                name,
-                Command::new("openssl")
-                    .args(["s_server", "-www", "-tls1_3", "-alpn", "h2,http/1.1"])
-                    .args(["-cert", "cert.pem", "-key", "key.pem", "-accept", &site]),
-                dir,
-            ));
-            assert!(listens(port).await);
-        }
         let mut started = Vec::new();
         let [xray_bin, sing_box_bin, shoes_bin] = programs;
         if let Some(program) = xray_bin {
             let (config, rows) = xray(dir, &keys);
+            keys.open_sites(dir, &mut processes).await;
             std::fs::write(dir.join("xray.json"), config.to_string()).unwrap();
             let mut command = Command::new(program);
             processes.push(start("xray", command.args(["run", "-c", "xray.json"]), dir));
@@ -482,6 +501,7 @@ impl Stand {
         }
         if let Some(program) = shoes_bin {
             let (config, rows) = shoes(&keys);
+            keys.open_sites(dir, &mut processes).await;
             std::fs::write(dir.join("shoes.yaml"), config).unwrap();
             let mut command = Command::new(program);
             let args = ["--threads", "2", "--no-reload", "shoes.yaml"];

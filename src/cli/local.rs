@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -12,11 +12,12 @@ use bytes::Bytes;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use zray_opener::NetworkNotes;
 use zray_outbound::{
-    BoxStream, DialError, Host, Opening, Outbound, Reason, SystemDialer, Target, UdpSender,
-    UdpSession,
+    BoxStream, DialError, Host, Opening, Outbound, Reason, Target, UdpSender, UdpSession,
 };
 
+use super::network::WatchingDialer;
 use crate::client::{HANDSHAKES, Platform, outbound};
 use crate::error::{Result, ZrayError};
 use crate::link::parse_subscription;
@@ -25,6 +26,8 @@ use crate::link::parse_subscription;
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 /// How long opening a connection through the link may take.
 const OPENING_LIMIT: Duration = Duration::from_secs(15);
+/// How often the network is looked at while there are clients.
+const NETWORK_INTERVAL: Duration = Duration::from_secs(1);
 /// The longest HTTP request head.
 const MAX_HEAD: usize = 64 * 1024;
 
@@ -97,6 +100,8 @@ const DOWN_BUFFER: usize = 64 * 1024;
 /// What every connection needs.
 struct Local {
     outbound: Arc<dyn Outbound>,
+    /// What the outbound learned about the present network.
+    notes: Arc<Mutex<NetworkNotes>>,
     credentials: Option<(String, String)>,
 }
 
@@ -109,7 +114,8 @@ pub(super) async fn run(options: LocalOptions) -> Result<()> {
         .ok_or(usage("no link with this index"))?;
     let failed = |error: String| ZrayError::io("link", io::Error::other(error));
     let link = link.map_err(|error| failed(error.to_string()))?;
-    let mut platform = Platform::new(Arc::new(SystemDialer));
+    let dialer = WatchingDialer::new();
+    let mut platform = Platform::new(Arc::new(dialer.clone()));
     platform.allow_unverified = options.allow_unverified;
     let outbound =
         outbound(&link.settings, &platform).map_err(|error| failed(error.to_string()))?;
@@ -122,19 +128,33 @@ pub(super) async fn run(options: LocalOptions) -> Result<()> {
     eprintln!("zray: SOCKS5 and HTTP proxy on {address}");
     let local = Local {
         outbound,
+        notes: platform.network,
         credentials: options.user.zip(options.password),
     };
     tokio::select! {
-        () = serve(listener, Arc::new(local)) => Ok(()),
+        () = serve(listener, Arc::new(local), dialer) => Ok(()),
         signal = tokio::signal::ctrl_c() => {
             signal.map_err(|source| ZrayError::io("signal", source))
         }
     }
 }
 
-async fn serve(listener: TcpListener, local: Arc<Local>) {
+async fn serve(listener: TcpListener, local: Arc<Local>, dialer: WatchingDialer) {
     loop {
-        match listener.accept().await {
+        // Every client holds `local`: without clients nothing wakes the program.
+        let has_clients = Arc::strong_count(&local) > 1;
+        let accepted = tokio::select! {
+            accepted = listener.accept() => Some(accepted),
+            () = tokio::time::sleep(NETWORK_INTERVAL), if has_clients => None,
+        };
+        // Before the new client's request, so that it does not go to a dead connection.
+        if dialer.take_change() {
+            local.network_changed();
+        }
+        let Some(accepted) = accepted else {
+            continue;
+        };
+        match accepted {
             Ok((stream, _)) => {
                 let local = local.clone();
                 tokio::spawn(async move {
@@ -172,6 +192,12 @@ enum Request {
 }
 
 impl Local {
+    fn network_changed(&self) {
+        // First, because connections that ask again may already learn about the new network.
+        *self.notes.lock().unwrap_or_else(PoisonError::into_inner) = NetworkNotes::default();
+        self.outbound.network_changed();
+    }
+
     async fn client(&self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
         let request = tokio::time::timeout(REQUEST_LIMIT, self.request(&mut stream)).await??;
@@ -521,7 +547,56 @@ fn parse_authority(text: &str, default_port: Option<u16>) -> Option<Target> {
 
 #[cfg(test)]
 mod tests {
+    use zray_opener::Lesson;
+    use zray_outbound::BoxFuture;
+
     use super::*;
+
+    /// Says what the notes were when it was told.
+    #[derive(Debug, Default)]
+    struct Told {
+        notes: Arc<Mutex<NetworkNotes>>,
+        told: Mutex<Vec<NetworkNotes>>,
+    }
+
+    impl Outbound for Told {
+        fn connect_tcp<'a>(
+            &'a self,
+            _target: &'a Target,
+            _opening: &'a Opening,
+        ) -> BoxFuture<'a, std::result::Result<BoxStream, DialError>> {
+            unreachable!()
+        }
+
+        fn open_udp<'a>(
+            &'a self,
+            _first: &'a Target,
+            _resume: [u8; 8],
+            _opening: &'a Opening,
+        ) -> BoxFuture<'a, std::result::Result<UdpSession, DialError>> {
+            unreachable!()
+        }
+
+        fn network_changed(&self) {
+            let notes = self.notes.lock().unwrap().clone();
+            self.told.lock().unwrap().push(notes);
+        }
+    }
+
+    #[test]
+    fn another_network_starts_without_notes() {
+        let outbound = Arc::new(Told::default());
+        let notes = outbound.notes.clone();
+        notes.lock().unwrap().learn(&Lesson::BigHellosCut, 1);
+        assert_ne!(*notes.lock().unwrap(), NetworkNotes::default());
+        let local = Local {
+            outbound: outbound.clone(),
+            notes,
+            credentials: None,
+        };
+        local.network_changed();
+        assert_eq!(*outbound.told.lock().unwrap(), [NetworkNotes::default()]);
+    }
 
     #[test]
     fn addresses_survive_the_round_trip() {

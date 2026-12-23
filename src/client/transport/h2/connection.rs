@@ -49,6 +49,12 @@ const LEAST_PATIENCE: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Whatever the round trip was measured to be: the process may have slept meanwhile.
 const MOST_PATIENCE: Duration = Duration::from_secs(3);
+/// For a connection opened instead of a silent one that is still in doubt. On a jammed 12 KB/s
+/// network such a one was silent for more than 3 s and less than 4 s, and alive.
+const REPLACEMENT_PATIENCE: Duration = Duration::from_millis(4_500);
+/// Without an answer for one and a half round trips, but not less than this, another connection
+/// is opened to be there in case the answer never comes.
+const LEAST_SPARE_DELAY: Duration = Duration::from_millis(50);
 /// `PING`s that go along with requests until the server sends headers or data. gRPC servers
 /// hang up on a client that asks for the third time without any.
 const MAX_ASKS: u32 = 2;
@@ -162,6 +168,8 @@ struct Question {
     deadline: Option<Instant>,
     /// New requests wait for the answer even if the connection spoke a moment ago.
     must_wait: bool,
+    /// Another connection was opened because the answer is late.
+    has_spare: bool,
 }
 
 /// What [`Connection::check`] found.
@@ -170,6 +178,8 @@ pub(crate) enum Health {
     Good,
     /// Asked; the answer or its absence comes soon.
     Asked,
+    /// Asked, and the answer should have been here.
+    Late,
     /// Silent for too long. It may come back.
     Doubtful,
 }
@@ -206,6 +216,9 @@ pub(crate) struct Connection {
     round_trip: Option<Duration>,
     /// The network under it changed: doubtful until it answers a new `PING`.
     is_suspect: bool,
+    /// Opened because another one fell silent, and that one is still in doubt. When both are
+    /// silent the network is rather slow than dead: this one gets the longest patience.
+    pub(super) is_replacement: bool,
     /// Send a `PING` at the next occasion.
     must_ask: bool,
     /// The time of the last [`Connection::receive`].
@@ -245,6 +258,7 @@ impl Connection {
                 sent: now,
                 deadline: Some(now + PING_TIMEOUT),
                 must_wait: false,
+                has_spare: false,
             }),
             is_unheard: true,
             unsent: 0,
@@ -254,6 +268,7 @@ impl Connection {
             hello_at: Some(now),
             round_trip: None,
             is_suspect: false,
+            is_replacement: false,
             must_ask: false,
             now,
             keep_alive,
@@ -291,7 +306,30 @@ impl Connection {
             }
             self.send_ping(false, wire);
         }
-        Health::Asked
+        if self.spare_at().is_some_and(|at| self.now >= at) {
+            Health::Late
+        } else {
+            Health::Asked
+        }
+    }
+
+    /// Takes a request now, without questions.
+    pub(crate) fn is_good(&self) -> bool {
+        let must_wait = self.question.as_ref().is_some_and(|one| one.must_wait);
+        self.has_place() && !self.is_doubtful() && !self.is_quiet() && !must_wait
+    }
+
+    /// Whether another connection should be opened because of the present question. Once.
+    pub(crate) fn wants_spare(&mut self) -> bool {
+        let question = self.question.as_mut();
+        question.is_some_and(|one| !std::mem::replace(&mut one.has_spare, true))
+    }
+
+    fn spare_at(&self) -> Option<Instant> {
+        let delay = self.round_trip.map_or(LEAST_PATIENCE, |trip| {
+            (trip * 3 / 2).max(LEAST_SPARE_DELAY).min(self.patience())
+        });
+        self.question.as_ref().map(|one| one.sent + delay)
     }
 
     /// Silent for longer than an answer takes.
@@ -315,7 +353,15 @@ impl Connection {
         self.now.saturating_duration_since(self.last_heard) >= QUIET_AFTER
     }
 
+    /// Asked, and the answer should have been here.
+    pub(crate) fn is_late(&self) -> bool {
+        self.is_doubtful() || self.spare_at().is_some_and(|at| self.now >= at)
+    }
+
     fn patience(&self) -> Duration {
+        if self.is_replacement {
+            return REPLACEMENT_PATIENCE;
+        }
         self.round_trip.map_or(PATIENCE, |trip| {
             (trip * 3).clamp(LEAST_PATIENCE, (trip * 2).clamp(PATIENCE, MOST_PATIENCE))
         })
@@ -336,6 +382,7 @@ impl Connection {
             sent: self.now,
             deadline: Some(self.now + PING_TIMEOUT),
             must_wait,
+            has_spare: false,
         });
     }
 
@@ -389,6 +436,7 @@ impl Connection {
                 sent: self.now,
                 deadline: None,
                 must_wait: false,
+                has_spare: false,
             });
         }
         id
@@ -519,9 +567,9 @@ impl Connection {
 
     pub(crate) fn wake_at(&self) -> Option<Instant> {
         let deadline = self.question.as_ref().and_then(|one| one.deadline);
-        let doubt_at = self.doubt_at().filter(|at| *at > self.now);
+        let steps = [self.spare_at(), self.doubt_at()].into_iter().flatten();
         let end = deadline.or_else(|| self.keep_alive_at());
-        doubt_at.into_iter().chain(end).min()
+        steps.filter(|at| *at > self.now).chain(end).min()
     }
 
     /// One step of reading; `false`: more bytes are needed.
@@ -703,7 +751,9 @@ impl Connection {
                         && number.is_some_and(|number| payload == number.to_be_bytes())
                     {
                         let trip = self.now.saturating_duration_since(question.sent);
-                        self.round_trip = Some(trip);
+                        // Queues come and go: what was slow once is trusted to be fast slowly.
+                        let before = self.round_trip.unwrap_or_default();
+                        self.round_trip = Some(trip.max(before * 7 / 8));
                         self.question = None;
                         self.is_suspect = false;
                     }
@@ -1038,6 +1088,11 @@ mod tests {
         let ping = wire.up.pop().unwrap();
         assert_eq!(ping[3], kind::PING);
         assert!(wire.up.is_empty());
+        assert_eq!(connection.wake_at(), Some(later + LEAST_PATIENCE));
+        let late = later + LEAST_PATIENCE;
+        connection.receive(late, &mut wire).unwrap();
+        assert_eq!(connection.check(&mut wire), Health::Late);
+        assert!(connection.wants_spare() && !connection.wants_spare());
         assert_eq!(connection.wake_at(), Some(later + PATIENCE));
 
         connection.receive(later + PATIENCE, &mut wire).unwrap();

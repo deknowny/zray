@@ -13,6 +13,7 @@ mod machine;
 mod pace;
 #[cfg(feature = "tokio")]
 mod sockets;
+pub mod spare;
 mod tls;
 
 #[cfg(test)]

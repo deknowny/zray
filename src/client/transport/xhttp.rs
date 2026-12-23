@@ -108,9 +108,6 @@ fn mode(mode: XhttpMode, security: &Security) -> Result<XhttpMode, DialError> {
         Security::Tls(tls) if tls.alpn == ["h3"] => {
             return Err(unsupported("xhttp over HTTP/3 (alpn=h3)"));
         }
-        Security::Tls(tls) if tls.alpn == ["http/1.1"] => {
-            return Err(unsupported("xhttp over HTTP/1.1 (alpn=http/1.1)"));
-        }
         Security::Tls(_) => XhttpMode::PacketUp,
         Security::None => return Err(unsupported("xhttp without TLS (HTTP/1.1)")),
     };

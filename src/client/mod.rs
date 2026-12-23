@@ -51,8 +51,9 @@ pub struct Platform {
     /// device moves to another network: only it can tell one from another.
     pub network: Arc<Mutex<NetworkNotes>>,
     /// Do not check the certificate of servers whose link turns the check off (`insecure=1`,
-    /// [`ServerSettings::is_unverified`]). Off unless the person using them agreed: then such a
-    /// server is checked like any other, and a bad certificate is [`Reason::Unverified`].
+    /// [`ServerSettings::is_unverified`]). Turn it on only if the person using them agreed.
+    /// Without it such a server is checked like any other, and a bad certificate is
+    /// [`Reason::Unverified`].
     pub allow_unverified: bool,
 }
 

@@ -55,7 +55,7 @@ CI runs official builds with pinned checksums on the same machine:
   half-close, UDP, many connections at once, and a wrong user or path. Hysteria: also losses, port
   hops and a change of network. [`docs/compat.md`](docs/compat.md) lists older releases tried by hand.
 - `ci/netlab.py`: white lists of addresses and names, closed UDP, silence after 16 KB, delay, loss, a
-  narrow link and an outage, made by the Linux kernel between network namespaces.
+  narrow link, an outage and a change of address, made by the Linux kernel between network namespaces.
 - Parsers are fuzzed; TLS is checked against RFC 8448 and local servers.
 
 ```sh
