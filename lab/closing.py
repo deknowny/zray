@@ -3,7 +3,8 @@
     python3 -I lab/closing.py KIND:SERVER ...      e.g. ss-2022:xray-26.2.6 trojan:trojan-gfw
 
 For this client and the reference: bytes and the end as the application and as the target saw them,
-and TCP flags between the client and the server (tcpdump, when it may run). Waits up to 330 s.
+and TCP flags between the client and the server (tcpdump, when it may run). `--times N` repeats every
+pair, for losses that depend on timing. Waits up to `--limit` seconds.
 """
 import argparse
 import asyncio
@@ -19,11 +20,11 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import compat  # noqa: E402
 
-LIMIT, SIZE = 330, 100_000
+SIZE = 100_000
 
 
-async def watch(lab, core, server, program, kind):
-    name = f"{server['id']}-{kind}-{core}"
+async def watch(lab, core, server, program, kind, turn, limit):
+    name = f"{server['id']}-{kind}-{core}-{turn}"
     folder = lab.folder / name
     folder.mkdir()
     port, start, target = compat.free_port(), time.monotonic(), {"bytes": 0, "end": None}
@@ -64,12 +65,12 @@ async def watch(lab, core, server, program, kind):
         writer.write_eof()
         got, last, end = 0, None, None
         try:
-            async with asyncio.timeout(LIMIT):
+            async with asyncio.timeout(limit):
                 while data := await reader.read(65536):
                     got, last = got + len(data), now()
             end = now()
         except TimeoutError:
-            end = f"none in {LIMIT} s"
+            end = f"none in {limit} s"
         except OSError as error:
             end = f"{error} at {now()}"
         writer.close()
@@ -96,6 +97,8 @@ async def watch(lab, core, server, program, kind):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pair", nargs="+", metavar="KIND:SERVER")
+    parser.add_argument("--times", type=int, default=1)
+    parser.add_argument("--limit", type=int, default=330)
     options = parser.parse_args()
     servers = {x["id"]: x for x in json.loads((compat.HERE / "servers.json").read_text())}
     pairs = [(kind, servers[name]) for kind, name in (pair.split(":") for pair in options.pair)]
@@ -104,8 +107,9 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="zray-closing-") as folder:
         lab = compat.Lab(argparse.Namespace(idle=0, link=[]), pathlib.Path(folder))
         lab.stand = await compat.Stand().start(lab.folder)
-        jobs = [watch(lab, core, server, compat.fetch(server, cache), kind)
-                for kind, server in pairs for core, program in (("zray", lab.zray), ("xray", lab.xray)) if program]
+        programs = {server["id"]: compat.fetch(server, cache) for _, server in pairs}
+        jobs = [watch(lab, core, server, programs[server["id"]], kind, turn, options.limit)
+                for turn in range(options.times) for kind, server in pairs for core, program in (("zray", lab.zray), ("xray", lab.xray)) if program]
         results = await asyncio.gather(*jobs, return_exceptions=True)
     for result in results:
         print(result if isinstance(result, str) else f"failed: {result!r}")

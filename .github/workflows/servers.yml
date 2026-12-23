@@ -96,4 +96,6 @@ jobs:
       - run: |
           export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
           python3 -I lab/closing.py ss-2022:xray-26.2.6 ss-2022:xray-26.9.30 \
-            trojan:trojan-gfw trojan:trojan-go-0.10.6 trojan:xray-26.11.9 ss-aes256:ss-libev ss-aes256:ss-rust-1.25.0
+            trojan:xray-26.11.9 ss-aes256:ss-rust-1.25.0
+          python3 -I lab/closing.py --times 5 --limit 30 \
+            trojan:trojan-gfw trojan:trojan-go-0.10.6 ss-aes256:ss-libev

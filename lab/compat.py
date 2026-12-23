@@ -645,6 +645,18 @@ class Lab:
         return {"server": server, "error": error, "log": process.tail(1500), "cells": cells}
 
 
+ALL_BUT_THE_END = "100000 of 100000 bytes after our end, and no end from the server"
+# These keep a Shadowsocks 2022 connection for 300 s after our end (lab/closing.py). Every byte has
+# come by then, and the reference only looks better: it ends the connection itself after 2 s.
+KEEP_OPEN = {"xray-1.8.10", "xray-25.1.1", "xray-25.8.3", "xray-26.2.6", "xray-26.7.28"}
+
+
+def is_the_servers(server, kind, step, verdict):
+    """A difference that belongs to the server: shown in the table, not ours to mend."""
+    return (server["id"] in KEEP_OPEN and (kind, step) == ("ss-2022", "half-close")
+            and verdict == ALL_BUT_THE_END)
+
+
 def is_ok(verdict):
     return verdict.startswith("ok")
 
@@ -670,7 +682,8 @@ def report(results):
                     continue
                 note = a if b is None or (b and is_ok(b)) else f"{a}; reference: {b}"
                 row.append(re.sub(r"[|\n]", " ", note or f"reference: {b}")[:160])
-                if a and not is_ok(a) and (b is None or is_ok(b)):
+                if (a and not is_ok(a) and (b is None or is_ok(b))
+                        and not is_the_servers(server, kind, step, a)):
                     ours.append(f"{server['id']} {kind} {fp}, {step}: {a}")
             lines.append(f"| {server['id']} | {server['seen']} | {kind} | {fp} | " + " | ".join(row) + " |")
     return "\n".join(lines), ours
