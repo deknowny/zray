@@ -4,6 +4,8 @@
 //! Needs `HYSTERIA1_BIN`, `SING_BOX_BIN` (a server without its program is skipped) and `openssl`;
 //! no internet. Run with `cargo test --test hysteria1 -- --ignored --nocapture`.
 
+mod last_words;
+
 use std::fmt::Display;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -284,6 +286,14 @@ async fn traffic(program: Program, has_mask: bool) {
     step(&server, "small", there_and_back(&*client, echo, 300)).await;
     step(&server, "big", there_and_back(&*client, echo, BIG)).await;
     step(&server, "half-close", half_close(&*client, echo)).await;
+    step(
+        &server,
+        "last words",
+        last_words::at_once(&*client, opening),
+    )
+    .await;
+    let last = last_words::after_the_targets_end(&*client, opening);
+    step(&server, "last words after an end", last).await;
     step(&server, "a name", by_name(&*client, echo)).await;
     step(&server, "udp", datagrams(&*client, peers, largest)).await;
     let mut many = tokio::task::JoinSet::new();

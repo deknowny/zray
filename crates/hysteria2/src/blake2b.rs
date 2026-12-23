@@ -1,4 +1,5 @@
-//! BLAKE2b (RFC 7693), unkeyed. `rock` has no BLAKE2; when it does, this file goes.
+//! BLAKE2b, unkeyed, after the C code of RFC 7693, see `NOTICE`. `rock` has no BLAKE2; when it does,
+//! this file goes.
 
 const IV: [u64; 8] = [
     0x6a09_e667_f3bc_c908,

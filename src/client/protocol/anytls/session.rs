@@ -8,7 +8,7 @@ use zray_machine::{
     DialError, Duplex, Env, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState,
 };
 
-use super::super::late_end::{LateEnd, QUIET};
+use super::super::late_end::LateEnd;
 use super::padding::Scheme;
 use super::{HEADER, WASTE, put_header};
 
@@ -44,6 +44,10 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// The end of our side closes the stream for the server, the answer included. A target that has
 /// not said a word is given this long to begin.
 const THINKING: Duration = Duration::from_secs(30);
+
+/// And this long a pause in its answer. The price: a target that ends its answer only after our
+/// end hears of it that much later.
+pub const PAUSE: Duration = Duration::from_secs(7);
 
 /// The proxied connection a session carries.
 #[derive(Debug)]
@@ -173,7 +177,7 @@ impl Session {
             is_accepted: false,
             has_answer: false,
             ended_at: None,
-            end: LateEnd::default(),
+            end: LateEnd::after(PAUSE),
             is_told: false,
         });
     }
@@ -207,7 +211,7 @@ impl Session {
                 .then(|| self.heard_at + Self::silence(tenant)),
         };
         let end = tenant.ended_at.filter(|_| !tenant.is_told).map(|at| {
-            let quiet = tenant.end.wake_at().unwrap_or(at + QUIET);
+            let quiet = tenant.end.wake_at().unwrap_or(at + PAUSE);
             if tenant.has_answer {
                 quiet
             } else {
@@ -348,7 +352,11 @@ impl Session {
 
     /// The stream is over on both sides.
     fn release(&mut self, now: Instant, entry: Option<&mut StreamEntry>) {
-        if let Some(entry) = entry {
+        let is_silent = |tenant: &Tenant| tenant.is_told && !tenant.has_answer;
+        if self.tenant.as_ref().is_some_and(is_silent) {
+            let detail = "the server went silent after our end";
+            fail(entry, DialError::new(Stage::Proxy, Reason::Timeout, detail));
+        } else if let Some(entry) = entry {
             entry.pipes.down.finish();
             entry.pipes.up.skip(usize::MAX);
         }
