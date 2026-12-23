@@ -7,6 +7,8 @@
 //! then the client's flight in one write: ChangeCipherSpec, and in one record [EncryptedExtensions
 //! with ALPS] [empty Certificate] Finished, exactly as Chrome sends it.
 
+mod tls12;
+
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -269,6 +271,23 @@ struct Negotiated {
     record_limit: Option<usize>,
 }
 
+/// The protocol in the server's ALPN extension.
+fn chosen_alpn(data: &[u8], offered: &[String]) -> Result<String, Error> {
+    let mut reader = Reader::new(data);
+    let mut list = Reader::new(reader.block16()?);
+    reader.finish()?;
+    let protocol = list.block8()?;
+    list.finish()?;
+    offered
+        .iter()
+        .find(|offered| offered.as_bytes() == protocol)
+        .cloned()
+        .ok_or(Error::protocol(
+            Alert::IllegalParameter,
+            "server chose an ALPN protocol we did not offer",
+        ))
+}
+
 fn parse_encrypted_extensions(
     message: &[u8],
     offered_alpn: &[String],
@@ -282,20 +301,7 @@ fn parse_encrypted_extensions(
     for (kind, data) in extensions(data)? {
         match kind {
             ext::ALPN => {
-                let mut reader = Reader::new(data);
-                let mut list = Reader::new(reader.block16()?);
-                reader.finish()?;
-                let protocol = list.block8()?;
-                list.finish()?;
-                let protocol = String::from_utf8(protocol.to_vec())
-                    .map_err(|_| Error::decode("ALPN protocol"))?;
-                if !offered_alpn.contains(&protocol) {
-                    return Err(Error::protocol(
-                        Alert::IllegalParameter,
-                        "server chose an ALPN protocol we did not offer",
-                    ));
-                }
-                negotiated.alpn = Some(protocol);
+                negotiated.alpn = Some(chosen_alpn(data, offered_alpn)?);
             }
             ext::APPLICATION_SETTINGS | ext::APPLICATION_SETTINGS_OLD => {
                 if offered_alps != Some(kind) {
@@ -384,6 +390,8 @@ enum Step {
         retried: Option<CipherSuite>,
     },
     Encrypted(Box<Encrypted>),
+    /// The server speaks TLS 1.2.
+    Tls12(Box<tls12::State>),
     Done(Box<Parts>),
     /// Failed, or its result was taken.
     Over,
@@ -554,10 +562,10 @@ impl Handshake {
             let Some((header, body)) = self.next_record()? else {
                 return Ok(());
             };
-            if matches!(self.step, Step::ServerHello { .. }) {
-                self.plain_record(&header, &body, at, random)?;
-            } else {
-                self.encrypted_record(&header, body, at)?;
+            match self.step {
+                Step::ServerHello { .. } => self.plain_record(&header, &body, at, random)?,
+                Step::Tls12(_) => self.tls12_record(&header, body, at, random)?,
+                _ => self.encrypted_record(&header, body, at)?,
             }
         }
         Ok(())
@@ -588,6 +596,8 @@ impl Handshake {
         match header.content_type {
             record::HANDSHAKE => self.plain.push(body),
             record::CHANGE_CIPHER_SPEC => {}
+            // A warning: TLS 1.2 servers send unrecognized_name before their ServerHello.
+            record::ALERT if matches!(body, [1, 1..=255]) => return Ok(()),
             record::ALERT => return Err(Error::PeerAlert(body.get(1).copied().unwrap_or(0))),
             _ => {
                 return Err(Error::protocol(
@@ -605,6 +615,9 @@ impl Handshake {
                     Alert::UnexpectedMessage,
                     "expected ServerHello",
                 ));
+            }
+            if tls12::is_server_hello(&message)? {
+                return self.start_tls12(&message, retried.is_some(), at, random);
             }
             let server_hello = parse_server_hello(&message)?;
             let session_id = &self.first_hello[offsets::SESSION_ID..offsets::SESSION_ID + 32];

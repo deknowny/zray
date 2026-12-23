@@ -10,7 +10,9 @@
 //!   no GREASE, one fixed order, three key shares, ECH GREASE of a computed length.
 //! - [`Profile::AndroidWebView`]: Android System WebView 153, described from observed hellos; the
 //!   fixtures are synthetic. The template is the one captured from Edge 159, permuted per
-//!   connection; on resumption the same plus a PSK. JA4 t13d1516h2_8daaf6152771_806a8c22fdea.
+//!   connection; on resumption the same plus a PSK. Chromium's build of WebView 160 was captured in
+//!   an emulator and sends the same but for ECH GREASE, which
+//!   Google's builds 149 and 153 were seen to send. JA4 t13d1516h2_8daaf6152771_806a8c22fdea.
 //! - [`Profile::TelegramAndroid`]: the FakeTLS hello of Telegram for Android (512 bytes, fixed
 //!   order, ALPS 0x4469). For MTProxy only.
 //! - [`Profile::Safari`]: Safari 27.3 on macOS 27.3, captured with a local
@@ -24,6 +26,8 @@
 //!
 //! A template lists the cipher suites and extensions in the browser's order with GREASE
 //! placeholders; [`crate::hello`] fills in names, keys and GREASE values per connection.
+
+use crate::{Error, rng};
 
 /// Placeholder for a GREASE value (RFC 8701); each connection draws its own `0x?a?a`.
 pub const GREASE: u16 = 0x0a0a;
@@ -522,6 +526,16 @@ impl Profile {
         } else {
             Self::AndroidWebView
         }
+    }
+
+    /// The browsers whose hello was captured.
+    pub const CAPTURED: [Self; 4] = [Self::Chrome, Self::Edge, Self::Firefox, Self::Safari];
+
+    /// One of the captured browsers, for links that ask for a random one. A person does not change
+    /// the browser with every connection: draw once and keep the answer for the server.
+    pub fn random(source: &mut dyn rng::Source) -> Result<Self, Error> {
+        let last = Self::CAPTURED.len() as u64 - 1;
+        Ok(Self::CAPTURED[rng::range(source, 0, last)? as usize])
     }
 
     /// Whether a current browser sends this very hello. The short variant (`post_quantum: false`)

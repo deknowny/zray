@@ -82,6 +82,21 @@ pub fn split_inner(mut inner: Vec<u8>) -> Result<(Vec<u8>, u8), Error> {
     ))
 }
 
+/// Whether an alert is the end of the stream; a fatal one is an error. TLS 1.2 also has warnings,
+/// which mean nothing here.
+pub(crate) fn alert_ends(content: &[u8], tls13: bool) -> Result<bool, Error> {
+    let &[level, description] = content else {
+        return Err(Error::decode("alert"));
+    };
+    if description == Alert::CloseNotify as u8 {
+        Ok(true)
+    } else if level == 1 && !tls13 {
+        Ok(false)
+    } else {
+        Err(Error::PeerAlert(description))
+    }
+}
+
 /// Reassembles handshake messages across records.
 #[derive(Debug, Default)]
 pub struct HandshakeBuffer {

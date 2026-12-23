@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::ring::{cipher_suite, kx_group};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use zray_browser_tls::verify::WebPkiVerifier;
@@ -43,7 +45,25 @@ impl World {
 }
 
 fn setup(profile: Profile, p384_only: bool) -> (ClientConfig, Arc<ServerConfig>) {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    setup_with(
+        profile,
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        &rustls::version::TLS13,
+        |provider| {
+            if p384_only {
+                provider.kx_groups = vec![kx_group::SECP384R1];
+            }
+        },
+    )
+}
+
+fn setup_with(
+    profile: Profile,
+    algorithm: &'static rcgen::SignatureAlgorithm,
+    version: &'static rustls::SupportedProtocolVersion,
+    adjust: impl FnOnce(&mut CryptoProvider),
+) -> (ClientConfig, Arc<ServerConfig>) {
+    let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
     let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
         .unwrap()
         .self_signed(&key)
@@ -51,11 +71,9 @@ fn setup(profile: Profile, p384_only: bool) -> (ClientConfig, Arc<ServerConfig>)
     let der = certificate.der().to_vec();
     #[allow(deprecated)] // the groups are chosen here
     let mut provider = rustls::crypto::ring::default_provider();
-    if p384_only {
-        provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP384R1];
-    }
+    adjust(&mut provider);
     let mut server = ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
@@ -286,4 +304,121 @@ fn the_certificate_is_checked_at_the_given_time() {
         result.err()
     });
     assert_eq!(refusal.unwrap().reason, Reason::Certificate);
+}
+
+fn tls12(profile: Profile) -> (ClientConfig, Arc<ServerConfig>) {
+    let p256 = &rcgen::PKCS_ECDSA_P256_SHA256;
+    setup_with(profile, p256, &rustls::version::TLS12, |_| {})
+}
+
+#[test]
+fn a_tls12_server_with_every_suite_curve_and_key() {
+    let data: Vec<u8> = (0..40_000u32).map(|index| (index * 7) as u8).collect();
+    let suites = [
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    ];
+    let groups = [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    let keys = [
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+    ];
+    for profile in [Profile::Chrome, Profile::Firefox, Profile::Safari] {
+        for suite in suites {
+            for group in groups {
+                for key in keys {
+                    let (config, server) =
+                        setup_with(profile, key, &rustls::version::TLS12, |provider| {
+                            provider.cipher_suites = vec![suite];
+                            provider.kx_groups = vec![group];
+                        });
+                    let tls = echo(&config, &server, 1400, &data);
+                    assert!(!tls.is_tls13() && !tls.is_resumed());
+                }
+            }
+        }
+    }
+    let (config, server) = tls12(Profile::Chrome);
+    echo(&config, &server, 1, &data[..500]);
+    let (config, server) = setup(Profile::Chrome, false);
+    assert!(echo(&config, &server, 1400, &data).is_tls13());
+}
+
+/// Runs a TLS 1.2 handshake whose first server flight went through `change`; whether the client
+/// ended up open.
+fn opens_after(seed: u64, change: impl FnOnce(&mut Vec<u8>)) -> bool {
+    let (config, server) = tls12(Profile::Chrome);
+    let mut world = World::new(seed);
+    let mut tls = Tls::new("localhost", config);
+    let mut server = ServerConnection::new(server).unwrap();
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    world.advance(&mut tls, &mut app, &mut wire).unwrap();
+    let mut change = Some(change);
+    for _ in 0..4 {
+        while let Some(chunk) = wire.up.pop() {
+            if server.read_tls(&mut &chunk[..]).is_err() || server.process_new_packets().is_err() {
+                return tls.is_open();
+            }
+        }
+        let mut flight = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut flight).unwrap();
+        }
+        if let Some(change) = change.take() {
+            change(&mut flight);
+        }
+        wire.down.push_slice(&flight);
+        if world.advance(&mut tls, &mut app, &mut wire).is_err() {
+            break;
+        }
+    }
+    tls.is_open()
+}
+
+#[test]
+fn a_damaged_tls12_flight_never_opens() {
+    assert!(opens_after(0, |_| {}));
+    for seed in 0..150usize {
+        let opened = opens_after(seed as u64, |flight| {
+            // Everything but the version in a record's header counts.
+            let mut headers = Vec::new();
+            let mut at = 0;
+            while at < flight.len() {
+                headers.push(at);
+                at += 5 + usize::from(u16::from_be_bytes([flight[at + 3], flight[at + 4]]));
+            }
+            let mut at = seed * 7919 % flight.len();
+            while headers
+                .iter()
+                .any(|header| (1..3).contains(&at.wrapping_sub(*header)))
+            {
+                at += 1;
+            }
+            flight[at] ^= 1 << (seed % 8);
+        });
+        assert!(!opened, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_forced_downgrade_is_noticed() {
+    let (config, server) = tls12(Profile::Chrome);
+    let mut world = World::new(1);
+    let mut tls = Tls::new("localhost", config);
+    let mut server = ServerConnection::new(server).unwrap();
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    world.advance(&mut tls, &mut app, &mut wire).unwrap();
+    let hello = wire.up.pop().unwrap();
+    server.read_tls(&mut &hello[..]).unwrap();
+    server.process_new_packets().unwrap();
+    let mut flight = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut flight).unwrap();
+    }
+    // The last bytes of the ServerHello's random.
+    flight[5 + 4 + 2 + 24..][..8].copy_from_slice(b"DOWNGRD\x01");
+    wire.down.push_slice(&flight);
+    let error = world.advance(&mut tls, &mut app, &mut wire).unwrap_err();
+    assert!(error.to_string().contains("older TLS"), "{error}");
 }

@@ -19,6 +19,11 @@ const HOSTS: &[&str] = &[
     "www.wikipedia.org",
     "www.apple.com",
     "github.com",
+    "www.mozilla.org",
+    // Known for delegated credentials, which only the Firefox hello offers.
+    "www.facebook.com",
+    // TLS 1.2 only, with an RSA key.
+    "tls-v1-2.badssl.com:1012",
 ];
 
 fn hosts() -> Vec<String> {
@@ -83,7 +88,12 @@ async fn real_servers_full_and_resumed() {
     if offline() {
         return;
     }
-    for profile in [Profile::AndroidWebView, Profile::Chrome, Profile::Safari] {
+    for profile in [
+        Profile::Chrome,
+        Profile::Edge,
+        Profile::Firefox,
+        Profile::Safari,
+    ] {
         let config = ClientConfig::new(profile, Arc::new(WebPkiVerifier::mozilla()));
         for target in hosts() {
             let host = target.split(':').next().unwrap().to_owned();

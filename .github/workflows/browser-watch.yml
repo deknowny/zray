@@ -1,0 +1,125 @@
+# Once a week: do current browsers still send the hellos our profiles copy? A difference opens an issue.
+# Checked: Chrome and Firefox on Linux, Edge on Windows, Chromium's WebView and browser on Android.
+# Safari is not checked yet: its capture (browsers.py) has not run on a CI machine.
+name: browser-watch
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: browser-watch
+defaults:
+  run:
+    shell: bash
+    working-directory: tools/browser-watch
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: newest stable browsers
+        run: |
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get install -y --allow-downgrades /tmp/chrome.deb > /dev/null
+          mkdir /tmp/firefox
+          curl -fsSL "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US" | tar -xJ -C /tmp/firefox --strip-components=1
+          echo /tmp/firefox >> "$GITHUB_PATH"
+      - run: python3 browsers.py "$RUNNER_TEMP/out" chrome firefox
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: hello-linux
+          path: |
+            ${{ runner.temp }}/out/*/hello-*.bin
+            ${{ runner.temp }}/out/*/version.txt
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: python browsers.py "$RUNNER_TEMP/out" edge
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: hello-windows
+          path: |
+            ${{ runner.temp }}/out/*/hello-*.bin
+            ${{ runner.temp }}/out/*/version.txt
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      IMAGE: system-images;android-37.2;default;x86_64
+      ANDROID_AVD_HOME: /home/runner/avd
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          mkdir -p "$ANDROID_AVD_HOME"
+          BIN="$ANDROID_HOME/cmdline-tools/latest/bin"
+          (yes || true) | "$BIN/sdkmanager" --licenses > /dev/null
+          "$BIN/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null
+          echo no | "$BIN/avdmanager" create avd -n capture -k "$IMAGE" -d pixel_6
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd capture -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          sleep 10
+          pgrep -f 'avd capture' > /dev/null || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+      - name: boot
+        timeout-minutes: 7
+        run: |
+          timeout 120 adb wait-for-device
+          until [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; do pgrep -f 'avd capture' > /dev/null; sleep 3; done
+          sleep 15
+      - run: python3 android.py "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: hello-android
+          path: |
+            ${{ runner.temp }}/out/*/hello-*.bin
+            ${{ runner.temp }}/out/*/version.txt
+
+  report:
+    needs: [linux, windows, android]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: hello-*
+          path: ${{ runner.temp }}/captures
+          merge-multiple: true
+      - name: compare
+        id: compare
+        continue-on-error: true
+        run: python3 -I compare.py "$RUNNER_TEMP/captures" "$RUNNER_TEMP/reports" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: issues
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          python3 -I report.py "$RUNNER_TEMP/reports"
+      # A browser that could not be captured, or differs, leaves the run red.
+      - if: ${{ steps.compare.outcome == 'failure' || contains(needs.*.result, 'failure') }}
+        run: exit 1
