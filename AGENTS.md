@@ -4,7 +4,7 @@ Rules for everybody who changes zray, people and agents alike.
 
 ## What it is
 
-A proxy client in Rust of its own, compatible with Xray on the wire: a server and a destination in, a
+A proxy client in Rust, compatible with Xray on the wire: a server and a destination in, a
 reliable stream or datagrams out. A library, and the `zray` command with a local SOCKS port.
 Not a VPN: no TUN, system proxy, routes by site, GeoIP or FakeDNS. The code knows nothing about the
 programs that use the library.
