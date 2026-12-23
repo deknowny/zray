@@ -4,7 +4,7 @@ Rules for everybody who changes zray, people and agents alike.
 
 ## What it is
 
-A proxy client in Rust of its own, compatible with Xray on the wire: a server and a destination in, a
+A proxy client in Rust, compatible with Xray on the wire: a server and a destination in, a
 reliable stream or datagrams out. A library, and the `zray` command with a local SOCKS port.
 Not a VPN: no TUN, system proxy, routes by site, GeoIP or FakeDNS. The code knows nothing about the
 programs that use the library.
@@ -14,7 +14,9 @@ and "faster" need numbers and the way they were measured.
 
 ## Other people's code
 
-The MIT license must be true for every file.
+The license of every file must be true. New files are under MIT. Files marked MPL-2.0 descend from a port
+of Xray-core: do not copy from them into new files, and take the mark off only together with the code,
+after the replacement was compared with the original. `NOTICE` lists them.
 
 - Write from RFCs, protocol descriptions and captures of exchanges. Do not open the sources of Xray,
   REALITY, uTLS, sing-box, hysteria or tuic while writing the same part, and do not add them here.
