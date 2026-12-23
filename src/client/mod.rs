@@ -88,6 +88,12 @@ pub fn outbound(
         ServerSettings::Stream(server) => {
             Ok(Arc::new(stream::StreamOutbound::new(server, platform)?))
         }
+        ServerSettings::Hysteria1(settings) => Ok(Arc::new(zray_hysteria1_tokio::Hysteria1::new(
+            settings.clone(),
+            platform.dialer.clone(),
+            platform.certificates.clone(),
+            platform.allow_unverified,
+        )?)),
         ServerSettings::Hysteria2(settings) => Ok(Arc::new(zray_hysteria2_tokio::Hysteria2::new(
             settings.clone(),
             platform.dialer.clone(),

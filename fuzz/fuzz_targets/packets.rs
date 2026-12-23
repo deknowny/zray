@@ -2,13 +2,14 @@
 //! what went in.
 //!
 //! The input is a list of pieces for the collector of `zray-machine`, five bytes each; all of it
-//! together is also a datagram of a TUIC server.
+//! together is also a datagram of a TUIC server and of a Hysteria 1 server.
 #![no_main]
 
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
+use zray_hysteria1::message;
 use zray_machine::{Fragment, Fragments, MAX_FRAGMENT_BYTES, MAX_FRAGMENTED_PACKETS};
 use zray_tuic::command::Reassembler;
 
@@ -41,4 +42,11 @@ fuzz_target!(|data: &[u8]| {
     if let Some((_, packet)) = reassembler.push(now, Bytes::copy_from_slice(data)) {
         assert!(packet.payload.len() < data.len());
     }
+    let mut reassembler = message::Reassembler::default();
+    if let Some((_, packet)) = reassembler.push(now, Bytes::copy_from_slice(data)) {
+        assert!(packet.payload.len() < data.len());
+    }
+    let mut rest = data;
+    while message::take_answer_to_request(&mut rest).is_some() {}
+    let _ = message::take_hello_answer(&mut &data[..]);
 });

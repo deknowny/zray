@@ -88,6 +88,7 @@ pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Pl
                 place: None,
                 download: None,
                 upload_place: None,
+                former_places: Vec::new(),
                 is_alone: false,
                 waiting: Pipe::new(MAX_WAITING),
                 sending: None,
@@ -519,6 +520,8 @@ struct PacketUp {
     download: Option<Request>,
     /// Where the `POST`s go once the first connection has carried enough requests.
     upload_place: Option<LinkId>,
+    /// Worn out ones that still owe answers to `POST`s: given back, they would be closed.
+    former_places: Vec<LinkId>,
     /// There was no other connection to be had.
     is_alone: bool,
     waiting: Pipe,
@@ -567,6 +570,9 @@ impl Tunnel for PacketUp {
         for request in requests.chain(self.download.take()) {
             scene.forget(request);
         }
+        for place in self.former_places.drain(..) {
+            scene.pool.leave(scene.env.now, &mut Some(place));
+        }
         scene.pool.leave(scene.env.now, &mut self.upload_place);
         scene.pool.leave(scene.env.now, &mut self.place);
     }
@@ -590,6 +596,14 @@ impl PacketUp {
                 self.unanswered.pop_back();
             }
         }
+        let unanswered = &self.unanswered;
+        self.former_places.retain(|place| {
+            let is_owed = unanswered.iter().any(|request| request.link == *place);
+            if !is_owed {
+                scene.pool.leave(scene.env.now, &mut Some(*place));
+            }
+            is_owed
+        });
         if let Some((request, body)) = &mut self.sending {
             let moved = scene.send_from(*request, body);
             if scene.is_sent(*request) {
@@ -664,7 +678,7 @@ impl PacketUp {
             .upload_place
             .is_some_and(|link| scene.pool.is_retired(now, link))
         {
-            scene.pool.leave(now, &mut self.upload_place);
+            self.former_places.extend(self.upload_place.take());
         }
         let has_room = scene.pool.has_room(first);
         if self.is_alone && has_room {

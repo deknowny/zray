@@ -23,8 +23,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use dialer::{Dialer, SystemDialer, connect_tcp};
 pub use zray_machine::{
-    CongestionControl, DialError, Host, Hysteria2Settings, Observer, Opening, PortRange, Progress,
-    QuicTls, Reason, Stage, Target, TuicSettings, TuicUdpMode,
+    CongestionControl, DialError, Host, Hysteria1Settings, Hysteria2Settings, Observer, Opening,
+    PortRange, Progress, QuicTls, Reason, Stage, Target, TuicSettings, TuicUdpMode,
 };
 
 /// A boxed future, so that the traits here stay object safe.

@@ -52,7 +52,7 @@ pub struct StreamEntry {
     /// The application dropped the stream: free what it holds and [`Streams::remove`] it.
     pub abandoned: bool,
     /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
-    /// protocol that hears of it sets this.
+    /// protocol that hears of it sets this; one on QUIC, while QUIC has not taken them all.
     pub is_sending: bool,
 }
 

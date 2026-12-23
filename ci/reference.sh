@@ -18,6 +18,7 @@ case "$1" in
     run --test protocols -- --ignored --test-threads=1 sing_box
     run --test anytls -- --ignored --test-threads=1 sing_box
     run --test tuic -- --ignored --nocapture --test-threads=1 sing_box
+    run --test hysteria1 -- --ignored --nocapture --test-threads=1 sing_box
     ;;
   shoes)
     need SHOES_BIN
@@ -36,6 +37,10 @@ case "$1" in
   anytls)
     need ANYTLS_BIN
     run --test anytls -- --ignored --test-threads=1 official
+    ;;
+  hysteria1)
+    need HYSTERIA1_BIN
+    run --test hysteria1 -- --ignored --nocapture --test-threads=1 official
     ;;
   tuic-server)
     need TUIC_SERVER_BIN

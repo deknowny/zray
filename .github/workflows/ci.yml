@@ -1,7 +1,7 @@
 # Pull requests and main get every check. A push to run/NAME gets format, clippy and the tests on one
 # Linux: the machines are few and shared. More for one push: a line `with: arm xray fuzz` in the commit's
-# message (arm macos windows mobile xray sing-box shoes hysteria anytls tuic-server itself networks
-# fuzz, or `all`).
+# message (arm macos windows mobile xray sing-box shoes hysteria hysteria1 anytls
+# tuic-server itself networks fuzz, or `all`).
 name: CI
 
 on:
@@ -194,7 +194,7 @@ jobs:
           .tools/cargo-fuzz build --target x86_64-unknown-linux-gnu
           # The log is public, and a crash prints the input that causes it: only the place and
           # the reason are shown.
-          for target in link client packets hysteria2 http3; do
+          for target in link client packets hysteria2 http3 quic_tls; do
             echo "== $target"
             if ! .tools/cargo-fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=8192 -timeout=5 > fuzz.log 2>&1; then
               echo "::error::$target failed"

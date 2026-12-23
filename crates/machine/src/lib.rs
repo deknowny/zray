@@ -43,6 +43,7 @@ pub use opening::{Observer, Opening, Progress};
 pub use packets::{Packet, PacketDuplex, PacketPipe, SessionId};
 pub use pipe::{Duplex, Pipe};
 pub use settings::{
-    CongestionControl, Hysteria2Settings, PortRange, QuicTls, TuicSettings, TuicUdpMode,
+    CongestionControl, Hysteria1Settings, Hysteria2Settings, PortRange, QuicTls, TuicSettings,
+    TuicUdpMode,
 };
 pub use target::{Host, Target};
