@@ -2,21 +2,28 @@
 
 use zray_machine::{DialError, Env, LinkId, StreamEntry, StreamState};
 
+use super::carrier::Carrier;
 use super::h2::Field;
+use super::h2::connection::Connection;
 use super::h2::pool::Sharing;
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::{Plan, browser};
-use crate::client::security::Alpn;
+use crate::client::security::{Alpn, Limits};
 use crate::client::settings::StreamServer;
 
-pub(super) fn plan(hosts: &[String], path: &str, server: &StreamServer) -> Result<Plan, DialError> {
+pub(super) fn plan(
+    hosts: &[String],
+    path: &str,
+    server: &StreamServer,
+    limits: &Limits,
+) -> Result<Plan, DialError> {
     let hosts = if hosts.is_empty() {
         vec![browser::authority(server)]
     } else {
         hosts.to_vec()
     };
     let (path, scheme) = (path.to_owned(), browser::scheme(server));
-    let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel> {
+    let new = move |env: &mut Env<'_>| -> Box<dyn Tunnel<Connection>> {
         let host = &hosts[env.range(0, hosts.len() as u32 - 1) as usize];
         let mut fields: Vec<Field> = [
             (":method", "PUT"),
@@ -31,7 +38,14 @@ pub(super) fn plan(hosts: &[String], path: &str, server: &StreamServer) -> Resul
     };
     Ok(Plan::Multiplexer {
         alpn: Alpn::Default,
-        machine: Box::new(Tunnels::new(Sharing::default(), Box::new(new))),
+        machine: Box::new(Tunnels::new(
+            Sharing {
+                tries: limits.tries,
+                silence: limits.silence,
+                ..Sharing::default()
+            },
+            Box::new(new),
+        )),
     })
 }
 
@@ -52,10 +66,10 @@ impl OneRequest {
     }
 }
 
-impl Tunnel for OneRequest {
+impl<C: Carrier> Tunnel<C> for OneRequest {
     fn advance(
         &mut self,
-        scene: &mut Scene<'_, '_>,
+        scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
         let request = match self.request {
@@ -76,10 +90,14 @@ impl Tunnel for OneRequest {
         Ok(sent || received)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_>) {
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         if let Some(request) = self.request.take() {
             scene.forget(request);
         }
         scene.pool.leave(scene.env.now, &mut self.place);
+    }
+
+    fn request(&self) -> Option<Request> {
+        self.request
     }
 }

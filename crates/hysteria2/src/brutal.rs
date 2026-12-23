@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use quinn_proto::RttEstimator;
-use quinn_proto::congestion::{Controller, ControllerFactory};
+use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
 /// With fewer bytes than this the share of losses is noise.
 const ENOUGH: u64 = 64 * 1024;
@@ -203,6 +203,15 @@ impl Controller for Brutal {
         let pace = agreed as f64 / self.delivered_share();
         let window = pace * round_trip.as_secs_f64() * self.tuning.round_trips;
         (window as u64).max(LEAST_PACKETS * self.mtu)
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        if self.rate.agreed.load(Ordering::Relaxed) == 0 {
+            return self.ordinary.metrics();
+        }
+        let mut metrics = ControllerMetrics::default();
+        metrics.congestion_window = self.window();
+        metrics
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {

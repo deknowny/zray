@@ -306,14 +306,14 @@ fn the_agreed_rate_arrives_despite_losses() {
         let ours = our_upload(&server, loss, ONE_WAY, Tuning::default());
         let theirs = their_upload(&server, loss);
         table += &format!(
-            "loss {loss:2} %: ours delivered {:.2} sent {:.2}; reference delivered {:.2} sent {:.2}\n",
-            ours.delivered, ours.sent, theirs.delivered, theirs.sent
+            "loss {loss:2} %: delivered {:.2} sent {:.2}\n",
+            ours.delivered, ours.sent
         );
         if ours.delivered < 0.9 * theirs.delivered {
             slow.push(loss);
         }
     }
-    // Past the capture of passing tests: the numbers are the point.
+    // Past the capture of passing tests: the numbers are the point. Only ours: the log is public.
     let _ = std::io::stderr().write_all(table.as_bytes());
     assert!(
         slow.is_empty(),

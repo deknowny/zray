@@ -20,7 +20,24 @@ use super::socket::Socket;
 use super::{Platform, pins};
 use crate::reality::{self, BrowserChoice};
 
-/// Deadlines of one connection attempt.
+/// When XHTTP has two connections instead of one, unless the link has `xmux`. The server's window
+/// is for a whole connection, so two carry twice as much; never more than two. Every step includes
+/// the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Second {
+    /// Only in place of a silent or worn out one.
+    Never,
+    /// When the server's window holds uploads back, also in advance where it did before on this
+    /// network, and only a minute after the last handshake: some networks may punish the third
+    /// one within a minute, and one may be needed when both connections fall silent.
+    #[default]
+    Limited,
+    /// Also when many requests wait for the first one to open. The first burst of uploads on a
+    /// fast line gets faster, but for the first minute no handshake is left in reserve.
+    Crowded,
+}
+
+/// Deadlines of one connection attempt, and how freely connections are opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Name resolution and TCP connect.
@@ -29,6 +46,24 @@ pub struct Limits {
     pub handshake: Duration,
     /// The transport's own setup (WebSocket upgrade, HTTP/2 settings, response headers).
     pub transport: Duration,
+    /// Whether XHTTP uploads get a second connection.
+    pub second: Second,
+    /// Whether a TLS `ClientHello` that stays without an answer, or a first write the application
+    /// allowed, is sent again over another connection. On networks that lose packets this opens
+    /// more connections, so it is off by default.
+    pub resend: bool,
+    /// How many more times in a row HTTP/2 and gRPC try to connect for the requests that wait,
+    /// after a server that has answered before does not even answer to TCP. With one a request
+    /// lives through about 12 s without a network, with two about 20 s, and with none through less
+    /// than eight. All who wait share a try, and an answer of the server gives them back.
+    pub tries: u32,
+    /// How long an HTTP/2 or gRPC connection may be silent while requests wait on it and nothing
+    /// says that the network works. Then it is closed, and they fail. Longer than the default,
+    /// they live through longer pauses of the network, but on a connection that is dead for good
+    /// they learn it that much later. Once another connection hears the server, or the application
+    /// says that the network changed, it is 15 s, and never less than that after a question. More
+    /// than a day counts as a day.
+    pub silence: Duration,
 }
 
 impl Default for Limits {
@@ -37,6 +72,10 @@ impl Default for Limits {
             connect: Duration::from_secs(8),
             handshake: Duration::from_secs(8),
             transport: Duration::from_secs(8),
+            second: Second::default(),
+            resend: false,
+            tries: 1,
+            silence: Duration::from_secs(60),
         }
     }
 }

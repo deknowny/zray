@@ -32,6 +32,11 @@ RFC 9000, QUIC, by J. Iyengar and M. Thomson (editors): reading a variable-lengt
     crates/machine/src/varint.rs
 Copyright (c) 2021 IETF Trust and the persons identified as authors of the code. All rights reserved.
 
+draft-ietf-ccwg-bbr-04, BBR Congestion Control, by N. Cardwell, I. Swett and J. Beshay (editors): the
+algorithm of BBR, after the draft's pseudocode, with the changes named in the file.
+    crates/quic/src/bbr.rs
+Copyright (c) 2025 IETF Trust and the persons identified as authors of the code. All rights reserved.
+
 The license of these parts, the Revised BSD License:
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided
