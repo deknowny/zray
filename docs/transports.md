@@ -21,29 +21,57 @@ public settings pages, and what this client does about it.
 - Xray offers `h2` and `http/1.1` for gRPC whatever `alpn` the link has; links with
   `alpn=http/1.1` and gRPC exist and work.
 
-Refused by name: XHTTP over HTTP/1.1 (without TLS, or `alpn=http/1.1`) and over HTTP/3 (`alpn=h3`),
+Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it) and over HTTP/3 (`alpn=h3`),
 `downloadSettings`, and any word or value of `extra` this client does not know.
+
+- XHTTP over TLS: Xray offers `h2` and `http/1.1` and then speaks HTTP/1.1 only if the link says exactly
+  `alpn=http/1.1`, whatever the server chose; with a server that chose `h2` it fails. This client speaks
+  what the server chose.
 
 ## Decisions
 
 - A stream counts as open when the request has left, not when the response has come: some servers
   answer only after the first bytes of the body.
-- After 10 s of silence a connection gets a PING before a new request; without an answer in 3 s
-  another connection is used. A request after a pause does not wait for TCP to notice a break.
 - A connection the server closed before the first request is the server's answer: no second try.
-- WebSocket, HTTPUpgrade and XHTTP's `packet-up` do not pass on the end of the application's data. WebSocket has no
-  half-close, and Xray behind HTTPUpgrade answers one by breaking the connection, with the response
-  that was already on its way.
+- WebSocket, HTTPUpgrade and XHTTP's `packet-up` do not pass on the end of the application's data.
+  WebSocket has no half-close, and Xray behind HTTPUpgrade answers one by breaking the connection,
+  with the response that was already on its way.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
 
 ## Silent connections (HTTP/2)
 
 - A new request on a connection that was silent for a second waits for the answer to a `PING`, up to
-  three round trips (300 ms to 3 s). Without an answer it goes to another connection. Application data
-  is never sent twice.
+  three round trips (300 ms to 3 s). After one and a half another connection is opened beside it, and the
+  request takes whichever is ready first. Application data is never sent twice.
+- While the first is still in doubt, the connection opened instead of it may be silent for 4.5 s: two silent
+  connections mean a slow network rather than a dead one, and a third handshake would only make it slower.
+  The price: if both die within 15 s and nobody says that the network changed, a request goes on to a third
+  after 4.5 s, not after a fraction of a second. With 3 s a jammed 12 KB/s network got a third connection
+  in the simulator, with 4 s it did not.
+- Tried and left off: a second connection as soon as the only one is in use. In the simulator (80 ms there and
+  back) a request right after a silent change of network took 0.24 s instead of 6.24 s, and eight uploads at
+  once 1.2 s instead of 1.5 s, for one more handshake. But when both connections were in use at the change and
+  the network punished the third handshake within a minute, there was no answer for that minute, where one
+  connection had it after 6.24 s. An application that says that the network changed has the gain without it.
+- `zray run` finds out by itself that the network changed: at every new client, and every second while there
+  are clients, it asks the system which own address leads to the server's address of the last connection.
+  Nothing is sent. Another own address, or one that was away and is back, counts as a change; what comes and
+  goes on the other version of IP does not. A new IPv6 address of the same network counts only when the old
+  one is gone. If the server has a name, the loss of the used version of IP counts too, when the own address
+  is gone and the other version has a route. The notes about which hellos the network cuts are forgotten at a change. The library does
+  none of this: an application on a phone is told by the system and calls `network_changed`.
+  In `ci/netlab.py` (XHTTP, 80 ms there and back, an application that waits 5 s and tries again after one
+  more) a message right after a change of address got through in 0.29 s on an idle connection and in 0.46 to
+  0.57 s beside a download, instead of 6.25 s. What `zray run` cannot see that way, so that only the silence
+  shows it:
+  - another network that gives the same address, if the old one was away for less than a second or while
+    there were no clients;
+  - a change of NAT or of anything else behind the own address;
+  - any change under a VPN: the address of the tunnel stays.
 - A silent connection stays for 15 s and takes requests again if it answers. Its streams are not broken
   sooner.
 - gRPC servers by default hang up on a client that sends `PING` more often than every five minutes while
   no data goes. So gRPC asks an open silent connection after 330 s, not 45, and no transport sends more
-  than two `PING`s with requests before the server sends something. This comes from gRPC's public
-  keepalive guide and was not compared with a reference server.
+  than two `PING`s with requests before the server sends something. The numbers (5 minutes, 2 strikes)
+  are the defaults in gRPC's public keepalive guide (grpc.io/docs/guides/keepalive and `doc/keepalive.md`);
+  no reference server was tried.

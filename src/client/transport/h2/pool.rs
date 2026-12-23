@@ -75,6 +75,8 @@ struct Member {
     /// `None` while connecting.
     connection: Option<Connection>,
     failed: Option<DialError>,
+    /// See [`Connection::is_replacement`].
+    is_replacement: bool,
     users: u32,
     max_users: u32,
     reuses: u32,
@@ -139,6 +141,27 @@ impl Pool {
 
     /// Reads what came on every connection.
     pub(super) fn receive(&mut self, now: Instant, links: &mut Links) {
+        self.receive_all(now, links);
+        let late: Vec<LinkId> = self.late().collect();
+        for (id, member) in &mut self.members {
+            member.is_replacement &= late.iter().any(|other| other != id);
+            if let Some(connection) = &mut member.connection {
+                connection.is_replacement = member.is_replacement;
+            }
+        }
+    }
+
+    /// Connections that owe an answer.
+    fn late(&self) -> impl Iterator<Item = LinkId> {
+        let is_late = |member: &Member| {
+            let connection = member.connection.as_ref();
+            member.failed.is_none() && connection.is_some_and(Connection::is_late)
+        };
+        let late = self.members.iter().filter(move |(_, one)| is_late(one));
+        late.map(|(id, _)| *id)
+    }
+
+    fn receive_all(&mut self, now: Instant, links: &mut Links) {
         for (id, member) in &mut self.members {
             let Some(entry) = links.get_mut(*id) else {
                 continue;
@@ -201,6 +224,10 @@ impl Pool {
                     Some(error) => {
                         let error = error.clone();
                         self.leave(env.now, place);
+                        // There may be no second connection, but the first one works.
+                        if self.join(env.now, place) {
+                            continue;
+                        }
                         return Err(error);
                     }
                 }
@@ -211,6 +238,31 @@ impl Pool {
                 match connection.check(&mut entry.pipes) {
                     Health::Good => return Ok(Some(id)),
                     Health::Asked => {
+                        self.ask_all(links);
+                        return Ok(None);
+                    }
+                    // Another is opened beside it, and the request takes whichever is ready.
+                    Health::Late => {
+                        let wants_spare = connection.wants_spare();
+                        let mut other = None;
+                        if self.join(env.now, &mut other) {
+                            self.leave(env.now, place);
+                            *place = other;
+                            continue;
+                        }
+                        // While an earlier one is still in doubt, the network is rather slow than
+                        // dead: this one gets its whole patience.
+                        let is_enough = |one: &Member| {
+                            one.failed.is_none() && (one.connection.is_none() || one.is_doubtful())
+                        };
+                        if wants_spare && !self.members.values().any(is_enough) {
+                            // One for all who wait, whichever connection they asked.
+                            let asked = self.members.values_mut();
+                            for one in asked.filter_map(|one| one.connection.as_mut()) {
+                                one.wants_spare();
+                            }
+                            self.open(env, links);
+                        }
                         self.ask_all(links);
                         return Ok(None);
                     }
@@ -304,6 +356,30 @@ impl Pool {
         if self.members.values().filter(is_unheard).count() >= MAX_UNHEARD {
             return None;
         }
+        let id = self.open(env, links);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.users += 1;
+            member.reuses -= 1;
+        }
+        Some(id)
+    }
+
+    /// Takes a place on a connection that needs no questions, if there is one.
+    fn join(&mut self, now: Instant, place: &mut Option<LinkId>) -> bool {
+        let good = self.members.iter_mut().filter(|(_, member)| {
+            member.accepts(now) && member.connection.as_ref().is_some_and(Connection::is_good)
+        });
+        if let Some((id, member)) = good.min_by_key(|(_, member)| member.users) {
+            member.users += 1;
+            member.reuses -= 1;
+            *place = Some(*id);
+        }
+        place.is_some()
+    }
+
+    fn open(&mut self, env: &mut Env<'_>, links: &mut Links) -> LinkId {
+        let now = env.now;
+        let is_replacement = self.late().next().is_some();
         let id = links.open();
         let seconds = self.sharing.seconds.roll(env);
         self.members.insert(
@@ -311,15 +387,16 @@ impl Pool {
             Member {
                 connection: None,
                 failed: None,
-                users: 1,
+                is_replacement,
+                users: 0,
                 max_users: self.sharing.concurrency.limit(env),
-                reuses: self.sharing.reuses.limit(env) - 1,
+                reuses: self.sharing.reuses.limit(env),
                 requests: self.sharing.requests.limit(env),
                 until: (seconds > 0).then(|| now + Duration::from_secs(u64::from(seconds))),
                 idle_since: now,
             },
         );
-        Some(id)
+        id
     }
 
     /// Gives the place back.

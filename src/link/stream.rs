@@ -321,12 +321,6 @@ fn security(
         .into_iter()
         .try_fold(false, |any, name| Ok(any | parameters.flag(name)?))?;
     let alpn = parameters.list("alpn");
-    if let Some(other) = alpn
-        .iter()
-        .find(|name| !matches!(name.as_str(), "h2" | "http/1.1" | "h3"))
-    {
-        return Err(LinkError::bad("alpn", other));
-    }
     // Go's cipher list and curve switches: the browser's hello has its own.
     for name in ["cs", "support-x25519mlkem768"] {
         parameters.ignore(name);
@@ -342,6 +336,12 @@ fn security(
         "tls" => {
             if let Some(ech) = parameters.take("ech") {
                 return Err(LinkError::unsupported("ech", &ech));
+            }
+            if let Some(other) = alpn
+                .iter()
+                .find(|name| !matches!(name.as_str(), "h2" | "http/1.1" | "h3"))
+            {
+                return Err(LinkError::bad("alpn", other));
             }
             for name in ["pbk", "sid", "spx", "pqv", "echfq"] {
                 parameters.ignore(name);

@@ -5,9 +5,11 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Sleep;
 use zray_hysteria2::client::SessionId;
 use zray_machine::StreamId;
 use zray_outbound::{
@@ -16,6 +18,8 @@ use zray_outbound::{
 
 use crate::connection::Connection;
 
+/// Limit of the server's connection to a target.
+const TARGET: Duration = Duration::from_secs(15);
 /// The largest UDP payload there is over IPv4.
 const MAX_PAYLOAD: usize = 65_507;
 
@@ -24,21 +28,38 @@ pub(crate) struct HyStream {
     id: StreamId,
     /// Hears about the target's first bytes.
     opening: Option<Opening>,
+    /// The server must have reached the target by then.
+    target_by: Option<Pin<Box<Sleep>>>,
 }
 
 impl HyStream {
     pub(crate) fn new(connection: Arc<Connection>, target: &Target, opening: &Opening) -> Self {
+        let limit = opening.remaining(Instant::now(), TARGET);
         let id = connection.open_stream(target);
         Self {
             connection,
             id,
             opening: Some(opening.clone()),
+            target_by: Some(Box::pin(tokio::time::sleep(limit))),
         }
     }
 
-    /// Waits until the server has reached the target.
-    pub(crate) async fn opened(&self) -> Result<(), DialError> {
-        poll_fn(|cx| self.connection.poll_open(self.id, cx)).await
+    /// Waits until the server has shown that it still lives. False: try another connection.
+    pub(crate) async fn alive(&self) -> Result<bool, DialError> {
+        poll_fn(|cx| self.connection.poll_alive(self.id, cx)).await
+    }
+
+    fn poll_target_limit(&mut self, cx: &mut Context<'_>) -> Poll<DialError> {
+        let Some(limit) = &mut self.target_by else {
+            return Poll::Pending;
+        };
+        ready!(limit.as_mut().poll(cx));
+        self.target_by = None;
+        if self.connection.is_opening(self.id) {
+            let detail = "the server did not reach the target in time";
+            return Poll::Ready(DialError::new(Stage::Target, Reason::Timeout, detail));
+        }
+        Poll::Pending
     }
 }
 
@@ -57,8 +78,11 @@ impl AsyncRead for HyStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let data = ready!(self.connection.poll_read(self.id, cx, buf.remaining()))
-            .map_err(DialError::into_io)?;
+        let Poll::Ready(read) = self.connection.poll_read(self.id, cx, buf.remaining()) else {
+            return self.poll_target_limit(cx).map(|error| Err(error.into_io()));
+        };
+        self.target_by = None;
+        let data = read.map_err(DialError::into_io)?;
         if !data.is_empty()
             && let Some(opening) = self.opening.take()
         {

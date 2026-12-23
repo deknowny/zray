@@ -3,7 +3,7 @@
 //!
 //! A share link becomes typed settings, settings become an [`Outbound`], and an outbound opens
 //! TCP streams and UDP sessions to a [`Target`] through a proxy server. VLESS, VMess, Trojan and
-//! Shadowsocks (crate `zray`) and Hysteria2 and TUIC (crate `zray-quic`) implement the same
+//! Shadowsocks (crate `zray`) and Hysteria2 (crate `zray-hysteria2-tokio`) implement the same
 //! trait, so callers never look at the protocol. Every failure is a [`DialError`]: at which
 //! stage it happened and a machine-readable reason.
 //!
@@ -51,9 +51,9 @@ pub type BoxStream = Box<dyn Stream>;
 pub trait Outbound: Send + Sync + Debug {
     /// Opens a TCP connection to `target` through the proxy.
     ///
-    /// Protocols that answer only with the target's first bytes (VLESS, Trojan, VMess,
-    /// Shadowsocks) return once the request is written; a refused request then shows up as the
-    /// first read's error.
+    /// VLESS, Trojan, VMess and Shadowsocks, whose servers answer only with the target's first
+    /// bytes, and Hysteria2, to save a round trip, return before the server's answer; a refused
+    /// request then shows up as the first read's error.
     fn connect_tcp<'a>(
         &'a self,
         target: &'a Target,

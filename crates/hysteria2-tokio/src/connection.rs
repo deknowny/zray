@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,7 +16,10 @@ use zray_hysteria2::brutal::Rate;
 use zray_hysteria2::client::{CLOSE_CODE, Client, SessionId};
 use zray_machine::{Env, Packet, Random, StreamEntry, StreamId, StreamState, Streams};
 use zray_outbound::{DialError, Opening, Progress, Reason, Stage, Target};
+use zray_quic::spare::Health;
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
+
+use crate::pool::Member;
 
 /// Datagrams made or taken under one lock, so that streams get their turn.
 const BATCH: usize = 32;
@@ -41,7 +45,7 @@ pub(crate) fn with_env<T>(act: impl FnOnce(&mut Env<'_>) -> T) -> T {
 
 #[derive(Default)]
 struct Wakers {
-    open: Option<Waker>,
+    alive: Option<Waker>,
     read: Option<Waker>,
     write: Option<Waker>,
 }
@@ -61,6 +65,8 @@ pub(crate) struct State {
     woken: bool,
     /// The connection is over, and why.
     error: Option<DialError>,
+    /// Those who wait for a sign of life.
+    alive_wakers: Vec<Waker>,
     /// Hears the steps of the handshake.
     opening: Option<Opening>,
     steps: Vec<Progress>,
@@ -157,17 +163,22 @@ impl State {
     /// Wakes those who can go on.
     fn wake(&mut self) {
         let over = self.error.is_some();
+        let in_doubt = self.quic.is_in_doubt();
+        if over || in_doubt || !self.quic.is_silent() {
+            self.alive_wakers.drain(..).for_each(Waker::wake);
+        }
+        let is_alive = !self.quic.is_silent();
         for (id, wakers) in &mut self.stream_wakers {
-            let (open, read, write) = match self.streams.get_mut(*id) {
+            let (alive, read, write) = match self.streams.get_mut(*id) {
                 Some(entry) if !over => (
-                    entry.state != StreamState::Opening,
+                    is_alive || in_doubt || entry.state != StreamState::Opening,
                     readable(entry),
                     writable(entry),
                 ),
                 _ => (true, true, true),
             };
             for (ready, waker) in [
-                (open, &mut wakers.open),
+                (alive, &mut wakers.alive),
                 (read, &mut wakers.read),
                 (write, &mut wakers.write),
             ] {
@@ -294,6 +305,7 @@ impl Connection {
                 settled: false,
                 woken: false,
                 error: None,
+                alive_wakers: Vec::new(),
                 opening: Some(opening.clone()),
                 steps: Vec::new(),
             }),
@@ -333,10 +345,6 @@ impl Connection {
         }
     }
 
-    pub(crate) fn error(&self) -> Option<DialError> {
-        self.shared.lock().error.clone()
-    }
-
     pub(crate) fn network_changed(&self) {
         with_env(|env| self.shared.lock().quic.network_changed(env));
         self.shared.work.notify_one();
@@ -365,21 +373,71 @@ impl Connection {
         id
     }
 
-    /// Ready when the server has reached the target or could not.
-    pub(crate) fn poll_open(&self, id: StreamId, cx: &Context<'_>) -> Poll<Result<(), DialError>> {
+    /// Waits until the connection is not in doubt any more, or over.
+    pub(crate) async fn heard(&self) {
+        self.wait(|state| (!state.quic.is_in_doubt()).then_some(()))
+            .await;
+    }
+
+    /// Waits for the sign of life that [`Connection::open_session`] asked for. False: it did not
+    /// come in time.
+    pub(crate) async fn alive(&self) -> bool {
+        self.wait(|state| {
+            if state.quic.is_in_doubt() {
+                return Some(false);
+            }
+            (!state.quic.is_silent()).then_some(true)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// `None`: the connection is over.
+    async fn wait<T>(&self, ready: impl Fn(&State) -> Option<T>) -> Option<T> {
+        poll_fn(|cx| {
+            let mut state = self.shared.lock();
+            if state.error.is_some() {
+                return Poll::Ready(None);
+            }
+            let ready = ready(&state);
+            if ready.is_some() {
+                return Poll::Ready(ready);
+            }
+            state.alive_wakers.push(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Ready when the server has shown that it lives since [`Connection::open_stream`]. False:
+    /// the stream is better off on another connection, because this one is over or in doubt.
+    pub(crate) fn poll_alive(
+        &self,
+        id: StreamId,
+        cx: &Context<'_>,
+    ) -> Poll<Result<bool, DialError>> {
         let mut state = self.shared.lock();
-        if let Some(error) = &state.error {
-            return Poll::Ready(Err(error.clone()));
+        if state.error.is_some() {
+            return Poll::Ready(Ok(false));
         }
         match state.streams.get_mut(id).map(|entry| entry.state.clone()) {
-            Some(StreamState::Open) => Poll::Ready(Ok(())),
+            Some(StreamState::Open) => Poll::Ready(Ok(true)),
             Some(StreamState::Failed(error)) => Poll::Ready(Err(error)),
+            Some(StreamState::Opening) if state.quic.is_in_doubt() => Poll::Ready(Ok(false)),
+            Some(StreamState::Opening) if !state.quic.is_silent() => Poll::Ready(Ok(true)),
             Some(StreamState::Opening) => {
-                state.wait(id, |wakers| &mut wakers.open, cx);
+                state.wait(id, |wakers| &mut wakers.alive, cx);
                 Poll::Pending
             }
             None => Poll::Ready(Err(gone())),
         }
+    }
+
+    /// Whether the server has not said yet that it reached the target.
+    pub(crate) fn is_opening(&self, id: StreamId) -> bool {
+        let mut state = self.shared.lock();
+        let entry = state.streams.get_mut(id);
+        entry.is_some_and(|entry| entry.state == StreamState::Opening)
     }
 
     /// Bytes from the target, at most `limit`; empty at the end. What has arrived is given
@@ -536,4 +594,12 @@ impl State {
 
 fn gone() -> DialError {
     DialError::new(Stage::Proxy, Reason::Closed, "the stream is closed")
+}
+
+impl Member for Connection {
+    fn health(&self) -> Option<Health> {
+        let state = self.shared.lock();
+        let is_over = state.error.is_some();
+        (!is_over).then(|| state.quic.health(Instant::now()))
+    }
 }

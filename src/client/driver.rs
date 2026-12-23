@@ -1122,4 +1122,21 @@ mod tests {
         let third = shared.open(&connector, Alpn::Default, &nothing).await;
         assert_eq!(third.err().unwrap().reason, Reason::BudgetSpent);
     }
+
+    /// A connection opened beside a silent one is for the stream that waits. The others work and
+    /// may need what they have left later.
+    #[tokio::test]
+    async fn a_stream_that_waits_pays_before_one_that_is_open() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let connector = connector(&listener);
+        let shared = Shared::new(Box::new(OneEach::default()));
+        let opening =
+            |handshakes| Opening::silent(Instant::now() + Duration::from_secs(10), handshakes);
+        let (working, waiting) = (opening(5), opening(1));
+        let first = shared.open(&connector, Alpn::Default, &working).await;
+        let _first = first.unwrap();
+        let second = shared.open(&connector, Alpn::Default, &waiting).await;
+        let _second = second.unwrap();
+        assert_eq!((working.spent(), waiting.spent()), (1, 1));
+    }
 }

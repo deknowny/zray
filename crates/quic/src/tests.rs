@@ -1,12 +1,14 @@
 //! The client against a server over bad networks, in virtual time.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use zray_machine::{PortRange, Reason, Stage};
 
-use crate::Event;
+use crate::spare::{Choice, choose};
 use crate::testing::{Conditions, Setup, World, numbered, pattern};
+use crate::{Event, Read, Write};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -325,4 +327,400 @@ fn a_mask_that_waits_for_the_second_packet_gets_it_at_once() {
     }
     // Both halves of the hello, before any timer.
     assert_eq!(sent, 2);
+}
+
+/// How long a handshake and a first request take over a network that loses much, with nudges
+/// and without. A handshake that is given up counts as ten seconds, a request as sixty.
+#[test]
+fn openings_over_bad_networks() {
+    use std::io::Write as _;
+    const RUNS: u64 = 150;
+    let ms = Duration::from_millis;
+    for (loss, delay) in [(100, 25), (200, 25), (300, 25), (300, 75)] {
+        let [before, now] = [0, crate::machine::NUDGES].map(|nudges| {
+            let mut handshakes = Vec::new();
+            let mut requests = Vec::new();
+            for seed in 1..=RUNS {
+                let mut world = World::new(Setup {
+                    seed,
+                    conditions: Conditions {
+                        loss,
+                        delay: ms(delay),
+                        ..Conditions::default()
+                    },
+                    held: true,
+                    ..Setup::default()
+                });
+                world.client.nudges = nudges;
+                if world.run_until(10 * SECOND, World::is_connected) {
+                    handshakes.push(world.elapsed());
+                    requests.push(world.ask(60 * SECOND).unwrap_or(60 * SECOND));
+                } else {
+                    handshakes.push(10 * SECOND);
+                }
+            }
+            let shares = [handshakes, requests].map(|mut times| {
+                times.sort();
+                [50, 90, 98, 100].map(|share| times[(times.len() - 1) * share / 100])
+            });
+            let line = format!(
+                "tail: loss {} % rtt {} nudges {nudges}: 50/90/98/100 %: handshake {:?}, request {:?}\n",
+                loss / 10,
+                2 * delay,
+                shares[0],
+                shares[1],
+            );
+            // Past the capture of passing tests.
+            let _ = std::io::stderr().write_all(line.as_bytes());
+            shares
+        });
+        if loss >= 200 {
+            // The slowest two of a hundred. A handshake also hangs on the server's own timer
+            // when its hello is lost, which nobody can hurry: there the two are about equal.
+            assert!(now[0][2] <= before[0][2] * 3 / 2);
+            assert!(now[1][2] * 3 / 2 < before[1][2]);
+        }
+        assert!(now[1][3] < 60 * SECOND, "a connection died");
+    }
+}
+
+#[test]
+fn a_good_network_sees_no_copies_and_no_pings() {
+    for held in [false, true] {
+        let sent = [0, crate::machine::NUDGES].map(|nudges| {
+            let mut world = World::new(Setup {
+                held,
+                ..Setup::default()
+            });
+            world.client.nudges = nudges;
+            world.connect();
+            assert!(world.ask(SECOND).is_some());
+            world.run_for(SECOND);
+            world.sent
+        });
+        assert_eq!(sent[0], sent[1]);
+    }
+}
+
+/// Service messages that nobody answers, one in ten seconds, on a stream that had an answer.
+#[test]
+fn messages_without_an_answer_cost_few_pings() {
+    const MESSAGES: u64 = 6;
+    let [without, with] = [0, crate::machine::NUDGES].map(|nudges| {
+        let mut world = World::new(Setup {
+            keep_alive: false,
+            ..Setup::default()
+        });
+        world.client.nudges = nudges;
+        world.connect();
+        let stream = world.client.open_bi().unwrap();
+        assert!(world.ask_on(stream, SECOND).is_some());
+        world.run_for(SECOND);
+        world.mute();
+        let before = world.sent.0;
+        for _ in 0..MESSAGES {
+            assert!(world.ask_on(stream, 10 * SECOND).is_none());
+        }
+        world.sent.0 - before
+    });
+    let line = format!("pings: {MESSAGES} messages took {without} datagrams, with nudges {with}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    assert!(with <= without + 4 * MESSAGES);
+}
+
+/// The usual case of a messenger: one stream for all requests.
+#[test]
+fn requests_on_a_warm_stream_over_a_bad_network() {
+    let [before, now] = [0, crate::machine::NUDGES].map(|nudges| {
+        let mut times = Vec::new();
+        for seed in 1..=20 {
+            let mut world = World::new(Setup {
+                seed,
+                ..Setup::default()
+            });
+            world.client.nudges = nudges;
+            world.connect();
+            let stream = world.client.open_bi().unwrap();
+            world.ask_on(stream, SECOND).unwrap();
+            world.conditions.loss = 200;
+            for _ in 0..20 {
+                times.push(world.ask_on(stream, 60 * SECOND).unwrap_or(60 * SECOND));
+                world.run_for(5 * SECOND);
+            }
+        }
+        times.sort();
+        [50, 90, 98, 100].map(|share| times[(times.len() - 1) * share / 100])
+    });
+    let line = format!("warm: 50/90/98/100 %: before {before:?}, now {now:?}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    assert!(now[2] <= before[2]);
+}
+
+/// Only a server heard lately may be relied on at once.
+#[test]
+fn a_sign_of_life_is_awaited_only_after_a_pause() {
+    let must_wait = |world: &mut World| {
+        world.with_env(|client, env| {
+            client.check(env);
+            client.is_silent()
+        })
+    };
+    let mut world = World::new(Setup {
+        keep_alive: false,
+        ..Setup::default()
+    });
+    world.connect();
+    assert!(world.ask(SECOND).is_some());
+    assert!(!must_wait(&mut world));
+    world.run_for(5 * SECOND);
+    assert!(must_wait(&mut world));
+    world.run_for(SECOND / 2);
+    assert!(!world.client.is_silent());
+
+    // The server is gone: the first question is not waited for, the next one is.
+    world.conditions.blocked = true;
+    assert!(!must_wait(&mut world));
+    world.run_for(SECOND * 7 / 10);
+    assert!(must_wait(&mut world));
+    world.run_for(SECOND);
+    assert!(world.client.is_in_doubt());
+
+    // After a sleep the clock may not know how long ago the server was heard.
+    let mut world = World::new(Setup::default());
+    world.connect();
+    assert!(world.ask(SECOND).is_some());
+    world.with_env(|client, env| client.revive(env));
+    assert!(must_wait(&mut world));
+}
+
+/// Requests one after another over one connection that is checked before each. How often a
+/// server that lives is silent past the limit, and how often the connection is lost.
+#[test]
+fn losses_do_not_kill_a_connection() {
+    const REQUESTS: usize = 1000;
+    for loss in [0, 100, 200, 300] {
+        let (mut requests, mut doubts, mut deaths, mut seed) = (0, 0, 0, 0);
+        while requests < REQUESTS {
+            seed += 1;
+            let mut world = World::new(Setup {
+                seed,
+                conditions: Conditions {
+                    loss,
+                    delay: Duration::from_millis(25),
+                    ..Conditions::default()
+                },
+                ..Setup::default()
+            });
+            let connected = |world: &World| {
+                let mut events = world.events.iter();
+                events.any(|event| matches!(event, Event::Connected))
+            };
+            if !world.run_until(10 * SECOND, connected) {
+                continue;
+            }
+            while requests < REQUESTS && world.failure().is_none() {
+                requests += 1;
+                let stream = world.client.open_bi().unwrap();
+                world.with_env(|client, env| client.check(env));
+                assert_eq!(world.client.write(stream, b"request"), Write::Accepted(7));
+                world.client.finish(stream);
+                let doubted = Cell::new(false);
+                let limit = world.now + 60 * SECOND;
+                let mut answered = false;
+                while !answered && world.failure().is_none() && world.now < limit {
+                    // Every step ends where the next thing happens, the doubt included.
+                    let _ = world.run_until(Duration::from_millis(10), |world| {
+                        doubted.set(doubted.get() || world.client.is_in_doubt());
+                        false
+                    });
+                    answered = matches!(world.client.read(stream, 64), Read::Data(_));
+                }
+                doubts += usize::from(doubted.get());
+                world.run_for(2 * SECOND);
+                let _ = world.client.read(stream, 64);
+            }
+            deaths += usize::from(world.failure().is_some());
+        }
+        let line = format!(
+            "alive: loss {:2} %: of {requests} requests {doubts} in doubt, {deaths} connections lost\n",
+            loss / 10
+        );
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        assert!(loss > 200 || deaths == 0, "{deaths} at {loss}");
+        assert!(loss > 0 || doubts == 0, "{doubts}");
+    }
+}
+
+/// A server that is gone, and nobody says that the network changed.
+#[test]
+fn a_dead_server_is_in_doubt_within_a_second() {
+    let gone = |act: fn(&mut World)| {
+        let mut world = World::new(Setup::default());
+        world.connect();
+        world.run_for(5 * SECOND);
+        world.conditions.blocked = true;
+        let before = world.now;
+        act(&mut world);
+        let doubt = world.run_until(3 * SECOND, |world| {
+            world.client.is_in_doubt() || world.failure().is_some()
+        });
+        assert!(doubt);
+        let doubt = world.now - before;
+        assert!(world.run_until(60 * SECOND, |world| world.failure().is_some()));
+        (doubt, world.now - before)
+    };
+    let (doubt, end) = gone(|world| world.with_env(|client, env| client.check(env)));
+    let line = format!("alive: a dead server is in doubt after {doubt:?}, over after {end:?}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    assert_eq!(doubt, SECOND);
+    assert!(end <= 31 * SECOND, "{end:?}");
+    // After a sleep or on another network the connection itself is over as soon as ever.
+    let (_, end) = gone(|world| world.with_env(|client, env| client.revive(env)));
+    assert_eq!(end, SECOND);
+    let (_, end) = gone(|world| world.with_env(|client, env| client.network_changed(env)));
+    assert_eq!(end, SECOND);
+}
+
+/// Twenty minutes of a messenger over a bad network: handshakes a minute when every silence
+/// ends the connection, as it did, and with the choice between two.
+#[test]
+fn a_bad_network_does_not_make_a_crowd_of_handshakes() {
+    const TIME: Duration = Duration::from_secs(20 * 60);
+    const STEP: Duration = Duration::from_millis(10);
+    const KEPT: Duration = Duration::from_secs(10);
+    struct Clients {
+        /// The current one first; with the time it stopped being current.
+        worlds: Vec<(World, Duration)>,
+        time: Duration,
+        loss: u32,
+        handshakes: Vec<Duration>,
+    }
+    impl Clients {
+        fn step(&mut self) {
+            self.time += STEP;
+            for (world, _) in &mut self.worlds {
+                world.run_for(STEP);
+            }
+            let time = self.time;
+            self.worlds.retain(|(world, _)| world.failure().is_none());
+            let mut index = 0;
+            self.worlds.retain(|(_, since)| {
+                index += 1;
+                index == 1 || time < *since + KEPT
+            });
+        }
+
+        fn dial(&mut self) {
+            loop {
+                self.handshakes.push(self.time);
+                let mut world = World::new(Setup {
+                    seed: 1_000 + self.handshakes.len() as u64,
+                    conditions: Conditions {
+                        loss: self.loss,
+                        delay: Duration::from_millis(25),
+                        ..Conditions::default()
+                    },
+                    ..Setup::default()
+                });
+                let end = self.time + 10 * SECOND;
+                while self.time < end {
+                    world.run_for(STEP);
+                    self.step();
+                    let mut events = world.events.iter();
+                    if events.any(|event| matches!(event, Event::Connected)) {
+                        if let Some(old) = self.worlds.first_mut() {
+                            old.1 = self.time;
+                        }
+                        self.worlds.truncate(1);
+                        self.worlds.insert(0, (world, self.time));
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn ready(&mut self, spare: bool) {
+            loop {
+                let mut health = self.worlds.iter().map(|(world, _)| {
+                    let now = world.now;
+                    world.client.health(now)
+                });
+                let choice = match (health.next(), health.next()) {
+                    (None, _) => Choice::Dial,
+                    (Some(current), former) => choose(current, former.filter(|_| spare)),
+                };
+                match choice {
+                    Choice::Current => return,
+                    Choice::Former => {
+                        self.worlds[0].1 = self.time;
+                        self.worlds.swap(0, 1);
+                        return;
+                    }
+                    Choice::Dial => {
+                        if !spare {
+                            self.worlds.clear();
+                        }
+                        return self.dial();
+                    }
+                    Choice::Wait(_) => self.step(),
+                }
+            }
+        }
+    }
+    for loss in [0, 100, 200, 300] {
+        let [before, now] = [false, true].map(|spare| {
+            let mut clients = Clients {
+                worlds: Vec::new(),
+                time: Duration::ZERO,
+                loss,
+                handshakes: Vec::new(),
+            };
+            let mut requests = 0;
+            while clients.time < TIME {
+                requests += 1;
+                let mut answered = false;
+                while !answered {
+                    clients.ready(spare);
+                    let world = &mut clients.worlds[0].0;
+                    let stream = world.client.open_bi().unwrap();
+                    world.with_env(|client, env| client.check(env));
+                    let _ = world.client.write(stream, b"request");
+                    world.client.finish(stream);
+                    let handshakes = clients.handshakes.len();
+                    // The connection may end or fall silent instead.
+                    while !answered && handshakes == clients.handshakes.len() {
+                        clients.step();
+                        let Some((world, _)) = clients.worlds.first_mut() else {
+                            break;
+                        };
+                        if world.client.is_in_doubt() || world.failure().is_some() {
+                            break;
+                        }
+                        answered = matches!(world.client.read(stream, 64), Read::Data(_));
+                    }
+                }
+                for _ in 0..50 {
+                    clients.step();
+                }
+            }
+            let handshakes = clients.handshakes;
+            let peak = handshakes.iter().enumerate().map(|(index, start)| {
+                let minute = handshakes[index..].iter();
+                minute
+                    .take_while(|time| **time < *start + 60 * SECOND)
+                    .count()
+            });
+            (requests, handshakes.len(), peak.max().unwrap_or(0))
+        });
+        let line = format!(
+            "alive: loss {:2} %, 20 minutes: requests, handshakes, most in a minute: before {before:?}, now {now:?}\n",
+            loss / 10
+        );
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        assert!(
+            now.1 <= before.1 && now.2 <= 14,
+            "{loss}: {before:?} {now:?}"
+        );
+        assert!(loss > 0 || now.1 == 1);
+    }
 }

@@ -164,7 +164,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/prepare
-      - run: python3 ci/tools.py xray
+      - run: python3 ci/tools.py xray hysteria
       - run: cargo build --locked --release --bin zray
       - name: The same IDs from text as Xray
         run: |
@@ -172,7 +172,7 @@ jobs:
             diff <(target/release/zray uuid -i "$text") <(.tools/xray uuid -i "$text")
           done
       - run: sudo modprobe -a sch_netem xt_string nf_conntrack || sudo apt-get install -y "linux-modules-extra-$(uname -r)"
-      - run: sudo python3 ci/netlab.py --zray target/release/zray --xray .tools/xray
+      - run: sudo python3 ci/netlab.py --zray target/release/zray --xray .tools/xray --hysteria .tools/hysteria
 
   fuzz:
     needs: plan

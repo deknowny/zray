@@ -2,6 +2,7 @@
 
 mod check;
 mod local;
+mod network;
 mod text;
 
 use std::ffi::OsString;

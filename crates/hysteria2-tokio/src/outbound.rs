@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zray_browser_tls::verify::ServerCertVerifier;
@@ -19,12 +19,12 @@ use zray_quic::congestion::BbrConfig;
 use zray_quic::{Config, PacketMask, Quic, Sockets, TransportConfig};
 
 use crate::connection::{Connection, Parts, with_env};
+use crate::pool::{Pick, Pool};
 use crate::stream::{HyStream, Receiver, Sender, Session};
 use crate::verifier::verifier;
 
-/// Limits of a name lookup and of the server's connection to a target.
+/// Limit of a name lookup.
 const RESOLVE: Duration = Duration::from_secs(5);
-const TARGET: Duration = Duration::from_secs(15);
 /// Addresses of the server's name tried in turn.
 const MAX_ADDRESSES: usize = 3;
 /// Time between port hops when the link does not say.
@@ -38,8 +38,8 @@ const MIN_HOP: Duration = Duration::from_secs(10);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Unacknowledged data kept: 100 Mbit/s over 300 ms.
 const SEND_WINDOW: u64 = 4 * 1024 * 1024;
-/// The first guess of the round-trip time: a mobile network and a server abroad.
-const FIRST_RTT: Duration = Duration::from_millis(150);
+/// The first guess of the round-trip time. Three times that is the wait for the first answer.
+const FIRST_RTT: Duration = Duration::from_millis(100);
 /// Bytes of UDP waiting to be sent; older ones are dropped for newer ones.
 const DATAGRAMS: usize = 256 * 1024;
 
@@ -49,7 +49,7 @@ pub struct Hysteria2 {
     settings: Hysteria2Settings,
     dialer: Arc<dyn Dialer>,
     verifier: Arc<dyn ServerCertVerifier>,
-    current: Mutex<Option<Arc<Connection>>>,
+    connections: Pool<Connection>,
     /// Held while connecting: openings that come meanwhile share the result.
     connecting: tokio::sync::Mutex<Option<Failure>>,
 }
@@ -100,55 +100,65 @@ impl Hysteria2 {
             settings,
             dialer,
             verifier,
-            current: Mutex::new(None),
+            connections: Pool::default(),
             connecting: tokio::sync::Mutex::new(None),
         })
     }
 
-    /// The live connection.
-    fn current(&self) -> Option<Arc<Connection>> {
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.as_ref().is_some_and(|c| c.error().is_some()) {
-            *current = None;
-        }
-        current.clone()
-    }
-
-    /// The live connection, or a new one at the opening's expense. True: it is new.
+    /// A connection that is not known to be silent, or a new one at the opening's expense.
+    /// True: it is new.
     async fn connection(&self, opening: &Opening) -> Result<(Arc<Connection>, bool), DialError> {
-        if let Some(connection) = self.current() {
-            return Ok((connection, false));
-        }
-        let came = Instant::now();
-        let left = opening.remaining(came, Duration::MAX);
-        let mut failure = tokio::time::timeout(left, self.connecting.lock())
-            .await
-            .map_err(|_| {
-                let detail = "another opening is still connecting";
-                DialError::new(Stage::Connect, Reason::Timeout, detail)
-            })?;
-        if let Some(connection) = self.current() {
-            return Ok((connection, false));
-        }
-        if let Some(failure) = failure.as_ref().filter(|failure| failure.at >= came) {
-            // It failed while we waited: one after another would only wait as long again.
-            return Err(failure.error.clone());
-        }
-        let connection = match self.connect(opening).await {
-            Ok(connection) => Arc::new(connection),
-            Err(error) => {
-                // The bounds of one opening say nothing to the others.
-                if !matches!(error.reason, Reason::Timeout | Reason::BudgetSpent) {
-                    *failure = Some(Failure {
-                        at: Instant::now(),
-                        error: error.clone(),
-                    });
+        loop {
+            match self.connections.pick() {
+                Pick::Use(connection) => return Ok((connection, false)),
+                Pick::Wait([current, former], time) => {
+                    let left = opening.remaining(Instant::now(), time);
+                    if left.is_zero() {
+                        let detail = "the server is silent";
+                        return Err(DialError::new(Stage::Connect, Reason::Timeout, detail));
+                    }
+                    tokio::select! {
+                        () = current.heard() => {}
+                        () = former.heard() => {}
+                        () = tokio::time::sleep(left) => {}
+                    }
+                    continue;
                 }
-                return Err(error);
+                Pick::Dial => {}
             }
-        };
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(connection.clone());
-        Ok((connection, true))
+            let came = Instant::now();
+            let left = opening.remaining(came, Duration::MAX);
+            let mut failure = tokio::time::timeout(left, self.connecting.lock())
+                .await
+                .map_err(|_| {
+                    let detail = "another opening is still connecting";
+                    DialError::new(Stage::Connect, Reason::Timeout, detail)
+                })?;
+            match self.connections.pick() {
+                Pick::Use(connection) => return Ok((connection, false)),
+                Pick::Wait(..) => continue,
+                Pick::Dial => {}
+            }
+            if let Some(failure) = failure.as_ref().filter(|failure| failure.at >= came) {
+                // It failed while we waited: one after another would only wait as long again.
+                return Err(failure.error.clone());
+            }
+            let connection = match self.connect(opening).await {
+                Ok(connection) => Arc::new(connection),
+                Err(error) => {
+                    // The bounds of one opening say nothing to the others.
+                    if !matches!(error.reason, Reason::Timeout | Reason::BudgetSpent) {
+                        *failure = Some(Failure {
+                            at: Instant::now(),
+                            error: error.clone(),
+                        });
+                    }
+                    return Err(error);
+                }
+            };
+            self.connections.add(connection.clone());
+            return Ok((connection, true));
+        }
     }
 
     async fn connect(&self, opening: &Opening) -> Result<Connection, DialError> {
@@ -232,23 +242,16 @@ impl Hysteria2 {
         })
     }
 
+    /// The stream is there as soon as it is asked for: what the application writes goes with the
+    /// request and saves a round trip. Some servers even wait for it before they answer. That
+    /// the target refused is the first read's error, as with VLESS.
     async fn open(&self, target: &Target, opening: &Opening) -> Result<HyStream, DialError> {
         loop {
             let (connection, new) = self.connection(opening).await?;
-            let stream = HyStream::new(connection.clone(), target, opening);
-            let limit = opening.remaining(Instant::now(), TARGET);
-            let error = match tokio::time::timeout(limit, stream.opened()).await {
-                Ok(Ok(())) => return Ok(stream),
-                Ok(Err(error)) => error,
-                Err(_) => DialError::new(
-                    Stage::Target,
-                    Reason::Timeout,
-                    "the server did not reach the target in time",
-                ),
-            };
-            // Only an old connection that turned out dead is worth another handshake.
-            if new || connection.error().is_none() {
-                return Err(error);
+            let stream = HyStream::new(connection, target, opening);
+            // Only an old connection that turned out dead or silent is worth another try.
+            if new || stream.alive().await? {
+                return Ok(stream);
             }
         }
     }
@@ -288,26 +291,32 @@ impl Outbound for Hysteria2 {
         opening: &'a Opening,
     ) -> BoxFuture<'a, Result<UdpSession, DialError>> {
         Box::pin(async move {
-            let (connection, _) = self.connection(opening).await?;
-            if !connection.relays_udp() {
-                return Err(unsupported("the server does not relay UDP"));
+            loop {
+                let (connection, new) = self.connection(opening).await?;
+                if !connection.relays_udp() {
+                    return Err(unsupported("the server does not relay UDP"));
+                }
+                let session = Session::open(connection.clone());
+                // Nothing answers the opening of a session, so a call could start on a
+                // connection long dead.
+                if new || connection.alive().await {
+                    return Ok(UdpSession {
+                        sender: Box::new(Sender(session.clone())),
+                        receiver: Box::new(Receiver(session)),
+                    });
+                }
             }
-            let session = Session::open(connection);
-            Ok(UdpSession {
-                sender: Box::new(Sender(session.clone())),
-                receiver: Box::new(Receiver(session)),
-            })
         })
     }
 
     fn network_changed(&self) {
-        if let Some(connection) = self.current() {
+        for connection in self.connections.all() {
             connection.network_changed();
         }
     }
 
     fn revive(&self) {
-        if let Some(connection) = self.current() {
+        for connection in self.connections.all() {
             connection.revive();
         }
     }

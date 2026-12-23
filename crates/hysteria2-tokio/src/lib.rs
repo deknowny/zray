@@ -9,6 +9,7 @@
 
 mod connection;
 mod outbound;
+mod pool;
 mod stream;
 mod verifier;
 

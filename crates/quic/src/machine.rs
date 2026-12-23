@@ -1,6 +1,6 @@
 //! One QUIC connection to one server.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,19 +19,36 @@ use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 
 use crate::keys::ResetKey;
 use crate::pace::Pace;
+use crate::spare::Health;
 use crate::tls::{ClientConfig, Hello};
 
 /// Silence after the first packet that means UDP does not get through.
 const NO_ANSWER: Duration = Duration::from_secs(5);
 /// Limit of the handshake with a server that does answer.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// How long a connection may stay silent after [`Quic::revive`] or [`Quic::check`].
+/// How long a connection may stay silent after [`Quic::revive`] or [`Quic::network_changed`]
+/// before it is over, and after [`Quic::check`] before it is in doubt.
 const REVIVE_RTTS: u32 = 6;
 const REVIVE_MIN: Duration = Duration::from_secs(1);
 const REVIVE_MAX: Duration = Duration::from_secs(3);
 /// Datagrams kept for keys that are still to come: more than a server's first flight, and
 /// little enough for a stranger to waste.
 const MOST_EARLY: usize = 8;
+/// Pings sent into the silence after a request: the first a little later than an answer
+/// should have come, then ever more rarely. See [`Quic::nudge`].
+pub(crate) const NUDGES: i32 = 15;
+/// So many when the stream has had answers before: a request may still be lost there, but much
+/// of what is written needs no answer, and every ping costs battery.
+const WARM_NUDGES: i32 = 4;
+/// A server heard so lately is taken for alive without waiting for another sign.
+const LATELY: Duration = Duration::from_secs(1);
+const NUDGE_SLACK: Duration = Duration::from_millis(25);
+/// The hello goes again after this: later than most servers answer, so rarely in vain.
+const HELLO_AGAIN: Duration = Duration::from_millis(200);
+/// The longest pause between pings, unless a round trip is longer.
+const NUDGE_PAUSE: Duration = Duration::from_millis(500);
+/// Datagrams of the handshake kept to be sent again.
+const MOST_FLIGHT: usize = 3;
 /// What quinn knows the server by. The real address is the driver's business: it changes with
 /// ports and networks, which must not look like the server moving.
 const SERVER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
@@ -166,6 +183,27 @@ pub struct Quic {
     heard: bool,
     /// The connection dies then unless the server is heard first.
     revive_until: Option<Instant>,
+    /// The sign of life is worth waiting for: nothing else says that the server is there.
+    silent: bool,
+    heard_at: Option<Instant>,
+    /// Streams with a request of ours and no word of an answer yet.
+    unanswered: BTreeSet<StreamId>,
+    /// Streams that had an answer before.
+    warm: BTreeSet<StreamId>,
+    /// Datagrams with long headers, as they left, that the server may have missed: the hello
+    /// until it answers, then what ended our side of the handshake.
+    flight: Vec<BytesMut>,
+    /// Something was written since the last [`Quic::transmit`].
+    asked: bool,
+    nudge_at: Option<Instant>,
+    nudged: i32,
+    /// How many are allowed.
+    pub(crate) nudges: i32,
+    /// The connection is in doubt then unless the server is heard first.
+    check_until: Option<Instant>,
+    /// When the unanswered check was made.
+    checked_at: Option<Instant>,
+    in_doubt: bool,
     closed: bool,
 }
 
@@ -259,6 +297,18 @@ impl Quic {
             connected: false,
             heard: false,
             revive_until: None,
+            silent: false,
+            heard_at: None,
+            unanswered: BTreeSet::new(),
+            warm: BTreeSet::new(),
+            flight: Vec::new(),
+            asked: true,
+            nudge_at: None,
+            nudged: 0,
+            nudges: NUDGES,
+            check_until: None,
+            checked_at: None,
+            in_doubt: false,
             closed: false,
         })
     }
@@ -303,9 +353,15 @@ impl Quic {
             // Only frames that decrypted prove that the server is there.
             if format!("{before:?}") != format!("{:?}", self.connection.stats().frame_rx) {
                 if !std::mem::replace(&mut self.heard, true) {
+                    self.flight.clear();
+                    // From here on the real round trip sets the pauses.
+                    self.asked = true;
+                    self.nudged = 0;
                     self.events.push_back(Event::Heard);
                 }
                 self.revive_until = None;
+                self.trust();
+                self.heard_at = Some(env.now);
                 understood = true;
             }
         }
@@ -332,9 +388,60 @@ impl Quic {
             self.fail(env, error);
             return;
         }
+        if self.check_until.is_some_and(|at| at <= env.now) {
+            self.check_until = None;
+            self.in_doubt = true;
+        }
         if self.connected && self.hop_at.is_some_and(|at| at <= env.now) {
             self.move_to_new_socket(env);
         }
+        self.nudge(env.now);
+    }
+
+    /// What is lost at the beginning is sent again only when a timer runs out, and that time
+    /// doubles with every loss. But an acknowledgement of anything later tells the sender of
+    /// the loss at once (RFC 9002 §6.1). So while an answer is awaited in silence, something
+    /// goes out now and then:
+    /// - the hello again, as long as nothing came back at all;
+    /// - then a ping: the server acknowledges it, and it carries our acknowledgements, which
+    ///   show the server what of its own was lost;
+    /// - and until the server confirms the handshake, our last flight of it: without that the
+    ///   server can read nothing that follows.
+    fn nudge(&mut self, now: Instant) {
+        let content = self.connected && self.unanswered.is_empty();
+        if content || self.closed || self.nudges == 0 {
+            self.nudge_at = None;
+        } else if std::mem::take(&mut self.asked) {
+            self.nudge_at = (self.nudged < self.most_nudges()).then(|| now + self.nudge_after());
+        } else if self.nudge_at.is_some_and(|at| at <= now) {
+            if self.connected && self.connection.stats().frame_rx.handshake_done > 0 {
+                self.flight.clear();
+            }
+            self.masked.extend(self.flight.iter().cloned());
+            if self.heard {
+                self.connection.ping();
+            }
+            self.nudged += 1;
+            self.nudge_at = (self.nudged < self.most_nudges()).then(|| now + self.nudge_after());
+        }
+    }
+
+    fn most_nudges(&self) -> i32 {
+        if self.connected && self.unanswered.is_subset(&self.warm) {
+            self.nudges.min(WARM_NUDGES)
+        } else {
+            self.nudges
+        }
+    }
+
+    fn nudge_after(&self) -> Duration {
+        let first = if self.heard {
+            self.connection.rtt().mul_f32(1.25) + NUDGE_SLACK
+        } else {
+            HELLO_AGAIN
+        };
+        let grown = first.mul_f32(1.5_f32.powi(self.nudged));
+        grown.min(NUDGE_PAUSE.max(first))
     }
 
     /// When to call [`Quic::advance`] even if nothing arrives.
@@ -343,7 +450,13 @@ impl Quic {
         if !self.closed {
             let deadline = self.deadline().map(|deadline| deadline.0);
             let hop = self.hop_at.filter(|_| self.connected);
-            at = at.into_iter().chain(deadline).chain(hop).min();
+            let doubt = self.check_until;
+            let more = deadline
+                .into_iter()
+                .chain(hop)
+                .chain(doubt)
+                .chain(self.nudge_at);
+            at = at.into_iter().chain(more).min();
         }
         at.into_iter().chain(self.paced_until).min()
     }
@@ -372,6 +485,9 @@ impl Quic {
 
     /// The next datagram to send now.
     pub fn transmit(&mut self, env: &mut Env<'_>) -> Option<Transmit> {
+        if self.asked {
+            self.nudge(env.now);
+        }
         // A mask may hold a packet back until it has seen the next one.
         while self.masked.is_empty() {
             if !self.next_packet(env) {
@@ -407,12 +523,15 @@ impl Quic {
         }
         self.pace.spend(self.packet.len());
         match &mut self.mask {
-            Some(mask) => {
-                mask.wrap(env, &self.packet, &mut self.wrapped);
-                self.masked.extend(self.wrapped.drain(..));
-            }
-            None => self.masked.push_back(BytesMut::from(&self.packet[..])),
+            Some(mask) => mask.wrap(env, &self.packet, &mut self.wrapped),
+            None => self.wrapped.push(BytesMut::from(&self.packet[..])),
         }
+        let long = self.packet.first().is_some_and(|first| first & 0x80 != 0);
+        if long && (self.connected || !self.heard) {
+            let room = MOST_FLIGHT.saturating_sub(self.flight.len());
+            self.flight.extend(self.wrapped.iter().take(room).cloned());
+        }
+        self.masked.extend(self.wrapped.drain(..));
         true
     }
 
@@ -430,6 +549,8 @@ impl Quic {
         self.connection.path_changed(env.now);
         self.move_to_new_socket(env);
         self.revive_until = self.connected.then(|| env.now + limit);
+        self.trust();
+        self.silent = self.connected;
     }
 
     /// The application is back from the background: find out quickly whether the connection
@@ -444,22 +565,57 @@ impl Quic {
         // Those datagrams waited as long as we slept, and quinn took that for the path's
         // round-trip time: it would repeat lost packets only after seconds.
         self.connection.path_changed(env.now);
-        self.expect_answer(env, limit);
-    }
-
-    /// Asks the server for a sign of life; without one within a few round trips the connection
-    /// is over. For a connection that is about to be used after a pause.
-    pub fn check(&mut self, env: &mut Env<'_>) {
-        if !self.closed && self.connected {
-            let limit = self.revive_limit();
-            self.expect_answer(env, limit);
-        }
-    }
-
-    fn expect_answer(&mut self, env: &Env<'_>, limit: Duration) {
         self.connection.ping();
         // A second call must not give a silent server more time.
         self.revive_until.get_or_insert(env.now + limit);
+        self.trust();
+        self.silent = true;
+    }
+
+    /// Asks the server for a sign of life; without one within a few round trips the connection
+    /// is [in doubt](Self::is_in_doubt). For a connection that is about to be used. It is not
+    /// over then: with one packet in five lost, a server that lives is silent as long now and
+    /// again, and other streams would die with the connection.
+    pub fn check(&mut self, env: &mut Env<'_>) {
+        if self.closed || !self.connected {
+            return;
+        }
+        self.connection.ping();
+        // A second call must not give a silent server more time.
+        if self.checked_at.is_none() {
+            self.checked_at = Some(env.now);
+            self.check_until = Some(env.now + self.revive_limit());
+        }
+        let lately = self.heard_at.is_some_and(|at| env.now < at + LATELY);
+        self.silent |= !lately;
+    }
+
+    /// Whether to wait for the sign of life asked for before relying on the connection.
+    pub const fn is_silent(&self) -> bool {
+        self.silent || self.in_doubt
+    }
+
+    /// The sign of life did not come in time. New streams are better off on another connection;
+    /// those there are wait on, until the server is heard or the idle timeout.
+    pub const fn is_in_doubt(&self) -> bool {
+        self.in_doubt
+    }
+
+    /// For the choice between connections.
+    pub fn health(&self, now: Instant) -> Health {
+        Health {
+            in_doubt: self.in_doubt,
+            silent: self
+                .checked_at
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+        }
+    }
+
+    const fn trust(&mut self) {
+        self.check_until = None;
+        self.checked_at = None;
+        self.in_doubt = false;
+        self.silent = false;
     }
 
     /// By the best round-trip time: the average may hold a sleep.
@@ -587,6 +743,7 @@ impl Quic {
     pub fn read(&mut self, stream: StreamId, limit: usize) -> Read {
         let mut receive = self.connection.recv_stream(stream);
         let Ok(mut chunks) = receive.read(true) else {
+            self.forget(stream);
             return Read::Reset;
         };
         let read = match chunks.next(limit) {
@@ -597,12 +754,35 @@ impl Quic {
         };
         // Whether credit is now due shows at the next `transmit` anyway.
         let _ = chunks.finalize();
+        match read {
+            Read::Data(_) => {
+                self.unanswered.remove(&stream);
+                self.warm.insert(stream);
+            }
+            Read::End | Read::Reset => self.forget(stream),
+            Read::Blocked => {}
+        }
         read
+    }
+
+    /// No answer is to come on it any more.
+    fn forget(&mut self, stream: StreamId) {
+        self.unanswered.remove(&stream);
+        self.warm.remove(&stream);
     }
 
     pub fn write(&mut self, stream: StreamId, data: &[u8]) -> Write {
         match self.connection.send_stream(stream).write(data) {
-            Ok(taken) => Write::Accepted(taken),
+            Ok(taken) => {
+                if stream.dir() == Dir::Bi {
+                    // More of a first request is still the same request.
+                    if self.unanswered.insert(stream) || self.warm.contains(&stream) {
+                        self.nudged = 0;
+                    }
+                    self.asked = true;
+                }
+                Write::Accepted(taken)
+            }
             Err(WriteError::Blocked) => Write::Blocked,
             Err(WriteError::Stopped(_) | WriteError::ClosedStream) => Write::Stopped,
         }
@@ -622,6 +802,7 @@ impl Quic {
     /// Asks the server to send no more on `stream`.
     pub fn stop(&mut self, stream: StreamId, code: VarInt) {
         let _ = self.connection.recv_stream(stream).stop(code);
+        self.forget(stream);
     }
 
     /// The largest datagram that fits now; `None` when the server takes none.

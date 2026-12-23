@@ -99,6 +99,19 @@ fn websocket_takes_early_data_out_of_the_path() {
 }
 
 #[test]
+fn alpn_matters_only_with_tls() {
+    let link = |security: &str| {
+        Link::parse(&format!(
+            "vless://{USER}@192.0.2.1:443?security={security}&alpn=some-channel"
+        ))
+    };
+    assert_eq!(link("tls"), Err(LinkError::bad("alpn", "some-channel")));
+    // REALITY has its own ALPN, and without TLS there is none.
+    assert!(link(&format!("reality&pbk={KEY}")).is_ok());
+    assert!(link("none").is_ok());
+}
+
+#[test]
 fn unknown_parameters_are_named() {
     let link = |query: &str| Link::parse(&format!("vless://{USER}@192.0.2.1:443?{query}"));
     assert_eq!(

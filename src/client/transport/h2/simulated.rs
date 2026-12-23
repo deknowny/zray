@@ -415,7 +415,7 @@ fn after_silence(transport: &str, is_told: bool, tasks: &[(u64, usize)]) -> (Dur
 fn the_first_request_after_silence_gets_through() {
     for transport in MODES {
         let (took, connections) = after_silence(transport, false, &[(0, 1_000), (3_000, 1_000)]);
-        assert!(took < Duration::from_secs(1), "{transport}: {took:?}");
+        assert!(took < Duration::from_millis(500), "{transport}: {took:?}");
         assert_eq!(connections, 2, "{transport}");
     }
 }
@@ -428,6 +428,25 @@ fn a_request_without_answer_warns_the_next() {
         let (took, connections) = after_silence(transport, false, &tasks);
         assert!(took < Duration::from_millis(500), "{transport}: {took:?}");
         assert_eq!(connections, 2, "{transport}");
+    }
+}
+
+/// The connection opened instead of the silent one died too. It had more patience, but not
+/// without end.
+#[test]
+fn a_replacement_that_dies_is_replaced() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (3_000, 1_000), (8_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.silence_at = Duration::from_secs(1);
+        world.run(Duration::from_secs(4));
+        world.client.silence_at = Duration::from_secs(5);
+        world.run(Duration::from_secs(14));
+        let last = &world.client.tasks[2];
+        let took = last.done.expect(transport) - last.at;
+        // 4.5 s of patience, a connection and the answer.
+        assert!(took < Duration::from_secs(5), "{transport}: {took:?}");
+        assert_eq!(world.usage().connections, 3, "{transport}");
     }
 }
 

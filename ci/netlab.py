@@ -11,6 +11,11 @@ Every case runs the steps of a messenger: open a connection and exchange a small
 list, send a photo, load a video, echo call packets over UDP. A case states which steps must work.
 A step that must not work has to end with an error or a close in time, not hang: a hang is reported
 as `stuck`, and fails the run unless the case says `may_hang`.
+
+Then the network changes under a shared connection (XHTTP), idle or busy with a download: the phone gets
+another address, or only the open connections die, which zray cannot see. Printed is the time until a
+message gets through, when the application waits 5 s for it and tries again after a second. Changes that
+do no harm to the connection must leave it alone. With --hysteria the address changes under QUIC too.
 """
 import argparse, contextlib, hashlib, json, os, pathlib, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
@@ -20,6 +25,11 @@ SITE = "listed.example.com"
 UUID = "00112233-4455-6677-8899-aabbccddeeff"
 SHORT_ID = "5eed0f1a2b3c4d6e"
 LIMIT = 25  # seconds for one step
+PHONE_NET, PHONE_MOVED = 24, "192.0.2.4"
+PHONE6, PHONE6_NEXT, OPERATOR6_IN = "2001:db8:1::2", "2001:db8:1::3", "2001:db8:1::1"
+OPERATOR6_OUT, LISTED6 = "2001:db8:2::1", "2001:db8:2::10"
+HOSTS = pathlib.Path("/etc/netns/zray-phone/hosts")  # `ip netns exec` puts it over /etc/hosts
+PATIENCE = 5  # seconds an application waits for a message before it tries again
 
 STEPS = ("message", "list", "photo", "video", "call")
 SMALL, LIST, PHOTO, VIDEO = 200, 60_000, 400_000, 2_000_000
@@ -68,6 +78,7 @@ def inside(name):
 def network_down():
     for name in ("phone", "operator", "world"):
         run("ip", "netns", "del", f"zray-{name}", check=False)
+    HOSTS.unlink(missing_ok=True)
 
 
 def network_up():
@@ -93,7 +104,13 @@ def network_up():
     ns("world", "ip", "addr", "add", f"{OTHER}/32", "dev", "z-world")
     ns("phone", "ip", "route", "add", "default", "via", OPERATOR_IN)
     ns("world", "ip", "route", "add", "default", "via", OPERATOR_OUT)
-    ns("operator", "sysctl", "-qw", "net.ipv4.ip_forward=1", "net.netfilter.nf_conntrack_acct=1")
+    for where, address, device in (("operator", OPERATOR6_IN, "z-phone-op"), ("operator", OPERATOR6_OUT, "z-world-op"),
+                                   ("world", LISTED6, "z-world")):
+        ns(where, "ip", "-6", "addr", "add", f"{address}/64", "dev", device, "nodad")
+    ns("world", "ip", "-6", "route", "add", "default", "via", OPERATOR6_OUT)
+    HOSTS.parent.mkdir(parents=True, exist_ok=True)
+    HOSTS.write_text(f"127.0.0.1 localhost\n{LISTED} {SITE}\n{LISTED6} {SITE}\n")
+    ns("operator", "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1", "net.ipv4.ip_forward=1", "net.netfilter.nf_conntrack_acct=1")
 
 
 def operator(case):
@@ -192,8 +209,8 @@ def socks(command, port, timeout):
     return sock, struct.unpack(">H", reply[8:])[0]
 
 
-def exchange(up, down):
-    with socks(1, 9000, LIMIT)[0] as sock:
+def exchange(up, down, limit=LIMIT):
+    with socks(1, 9000, limit)[0] as sock:
         sender = threading.Thread(target=lambda: sock.sendall(struct.pack(">II", up, down) + pattern(up)), daemon=True)
         sender.start()
         if exactly(sock, down) != pattern(down):
@@ -263,19 +280,38 @@ def reality_keys(xray):
     return private, public
 
 
-def server_config(private):
+def server_config(private, folder):
+    shared = {
+        "listen": "::", "port": 444, "protocol": "vless",
+        "settings": {"clients": [{"id": UUID}], "decryption": "none"},
+        "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "/x"}, "security": "tls", "tlsSettings": {
+            "alpn": ["h2"], "certificates": [{"certificateFile": str(folder / "site.crt"), "keyFile": str(folder / "site.key")}]}}}
     return {"log": {"loglevel": "warning"}, "inbounds": [{
         "listen": "0.0.0.0", "port": 443, "protocol": "vless",
         "settings": {"clients": [{"id": UUID, "flow": "xtls-rprx-vision"}], "decryption": "none"},
         "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
             "dest": "127.0.0.1:8443", "serverNames": [SITE], "privateKey": private, "shortIds": [SHORT_ID]}},
-    # The site under test has a private address, which Xray's freedom blocks by default.
-    }], "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
+    }, shared], "outbounds": [
+        # The site under test has a private address, which Xray's freedom blocks by default.
+        {"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
 
 
 def client_link(server, public):
     return (f"vless://{UUID}@{server}:443?type=tcp&flow=xtls-rprx-vision&security=reality&sni={SITE}"
             f"&pbk={public}&sid={SHORT_ID}&fp=chrome#netlab\n")
+
+
+def shared_link(server):
+    return f"vless://{UUID}@{server}:444?type=xhttp&path=/x&security=tls&sni={SITE}&insecure=1&fp=chrome#netlab\n"
+
+
+def hysteria_config(folder):
+    return (f"listen: :445\ntls:\n  cert: {folder}/site.crt\n  key: {folder}/site.key\n"
+            f"auth:\n  type: password\n  password: {SHORT_ID}\n")
+
+
+def hysteria_link(server):
+    return f"hysteria2://{SHORT_ID}@{server}:445/?sni={SITE}&insecure=1#netlab\n"
 
 
 @contextlib.contextmanager
@@ -287,7 +323,7 @@ def program(where, name, args, folder, ready):
         for _ in range(100):
             if process.poll() is not None:
                 raise SystemExit(f"{name} exited: {(folder / f'{name}.log').read_text(errors='replace')[-2000:]}")
-            if f":{ready} " in ns(where, "ss", "-Hltn"):
+            if f":{ready} " in ns(where, "ss", "-Hltun"):
                 break
             time.sleep(0.1)
         else:
@@ -318,18 +354,135 @@ def outage(spec):
     set_netem(spec["netem"])
 
 
+def move(addresses, network=PHONE_NET, gateway=OPERATOR_IN):
+    """The phone in another network: at one moment the old addresses and the route are gone."""
+    version = "-6" if ":" in gateway else "-4"
+    extra = " nodad" if version == "-6" else ""
+    lines = ["addr flush dev z-phone scope global"]
+    lines += [f"addr add {address}/{network} dev z-phone{extra}" for address in addresses]
+    lines += [f"route replace default via {gateway} dev z-phone"]
+    ns("phone", "ip", version, "-batch", "-", stdin="\n".join(lines) + "\n")
+
+
+def move6(addresses):
+    move(addresses, 64, OPERATOR6_IN)
+
+
+def without6():
+    ns("phone", "ip", "-6", "route", "del", "default", check=False)
+    ns("phone", "ip", "-6", "addr", "flush", "dev", "z-phone", "scope", "global")
+
+
+def lose6():
+    """From a network with both versions of IP to one with IPv4 alone."""
+    without6()
+    move([PHONE_MOVED])
+
+
+def renew6():
+    """The system replaces a temporary address (RFC 8981); the old one stays for old connections."""
+    ns("phone", "ip", "-6", "addr", "add", f"{PHONE6_NEXT}/64", "dev", "z-phone", "nodad")
+    ns("phone", "ip", "-6", "addr", "change", f"{PHONE6}/64", "dev", "z-phone", "nodad", "preferred_lft", "0", "valid_lft", "600")
+
+
+def connections():
+    lines = ns("phone", "ss", "-Htn", "state", "established", "dport", "=", ":444").splitlines()
+    return {line.split()[2].rsplit(":", 1)[1] for line in lines}
+
+
+def cut():
+    """The open connections die in silence, and the phone's address stays: a change of NAT."""
+    for side in ("sport", "dport"):
+        ns("operator", "nft", "insert", "rule", "inet", "operator", "forward", "tcp", side,
+           "{", ", ".join(connections()), "}", "drop")
+
+
+def until_a_message():
+    """Seconds until a message gets through, None if none does."""
+    result = []
+
+    def work():
+        inside("phone")
+        started = time.monotonic()
+        while time.monotonic() < started + LIMIT:
+            try:
+                exchange(SMALL, SMALL, PATIENCE)
+                return result.append(round(time.monotonic() - started, 2))
+            except (OSError, struct.error):
+                time.sleep(1)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(LIMIT + PATIENCE + 5)
+    return result[0] if result else None
+
+
+# What happens; the server in the link; the IPv6 address of the phone before; seconds a message may take
+# after it (beside a download on the same connection it waits in the queue for up to 2 s); whether the
+# connection must go on as if nothing had happened, a download with it.
+CHANGES = {
+    "another address": (lambda: move([PHONE_MOVED]), LISTED, True, 2, False),
+    "same address, connections dead": (cut, LISTED, True, LIMIT, False),
+    "another IPv6 address": (lambda: move6([PHONE6_NEXT]), f"[{LISTED6}]", True, 2, False),
+    "IPv4 alone after IPv6": (lose6, SITE, True, 2, False),
+    "IPv6 address renewed": (renew6, f"[{LISTED6}]", True, PATIENCE, True),
+    "IPv6 appears beside IPv4": (lambda: move6([PHONE6]), SITE, False, PATIENCE, True),
+}
+
+
+def change(zray, folder, link, event, has_ipv6, busy, must_stay):
+    operator({"netem": "delay 40ms rate 8mbit limit 2000"})
+    move([PHONE, PHONE2])
+    if has_ipv6:
+        move6([PHONE6])
+    else:
+        without6()
+    links = folder / "links.txt"
+    links.write_text(link)
+    with program("phone", "zray", [zray, "run", "-links", str(links), "-allow-unverified"], folder, 1080):
+        if until_a_message() is None:
+            return "no message before"
+        before = connections()
+        if event is lose6 and LISTED6 not in ns("phone", "ss", "-Htn", "state", "established", "dport", "=", ":444"):
+            return "not over IPv6"
+        download = {}
+        worker = threading.Thread(target=lambda: download.update(step("video", 2 if must_stay else 10)), daemon=True)
+        if busy:
+            worker.start()
+            time.sleep(1.5)
+        event()
+        took = until_a_message()
+        if took is None:
+            return "no message after"
+        if must_stay:
+            time.sleep(2)  # an unneeded signal would come within a second
+            until_a_message()
+            if connections() != before:
+                return "another connection"
+            if busy:
+                worker.join()
+                if download.get("state") != "ok":
+                    return f"download: {download}"
+        return took
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--zray", required=True, type=os.path.abspath)
     parser.add_argument("--xray", required=True, type=os.path.abspath)
+    parser.add_argument("--hysteria", type=os.path.abspath)
     parser.add_argument("--only")
+    parser.add_argument("--repeat", type=int, default=1, help="how often the network changes")
     options = parser.parse_args()
     folder = pathlib.Path(tempfile.mkdtemp(prefix="zray-netlab-"))
     private, public = reality_keys(options.xray)
-    (folder / "server.json").write_text(json.dumps(server_config(private)))
+    (folder / "server.json").write_text(json.dumps(server_config(private, folder)))
     run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
         "-subj", f"/CN={SITE}", "-addext", f"subjectAltName=DNS:{SITE}",
         "-keyout", str(folder / "site.key"), "-out", str(folder / "site.crt"))
+    (folder / "hysteria.yaml").write_text(hysteria_config(folder))
+    hysteria = program("world", "hysteria", [options.hysteria, "server", "-c", str(folder / "hysteria.yaml"), "--disable-update-check"],
+                       folder, 445) if options.hysteria else contextlib.nullcontext()
     network_up()
     wrong, summary = [], []
     try:
@@ -368,8 +521,27 @@ def main():
                     summary.append(line)
                     if mark == "FAIL":
                         wrong.append(line)
+            changes = [(what, shared_link(server), event, has_ipv6, limit, must_stay)
+                       for what, (event, server, has_ipv6, limit, must_stay) in CHANGES.items()]
+            for what in ("another address", "another IPv6 address") if options.hysteria else ():
+                event, server, *_ = CHANGES[what]
+                changes.append((f"hysteria, {what}", hysteria_link(server), event, True, 2, False))
+            with hysteria:
+                for what, link, event, has_ipv6, limit, must_stay in changes:
+                    for busy in (False, True):
+                        name = f"{what}, {'busy' if busy else 'idle'}"
+                        if options.only and options.only not in name:
+                            continue
+                        took = [change(options.zray, folder, link, event, has_ipv6, busy, must_stay)
+                                for _ in range(options.repeat)]
+                        good = all(isinstance(one, float) and one < limit for one in took)
+                        line = f"{'ok  ' if good else 'FAIL'} {name:37} message after {took} s"
+                        print(line, flush=True)
+                        summary.append(line)
+                        if not good:
+                            wrong.append(line)
         if wrong:
-            for name in ("zray", "xray"):
+            for name in ("zray", "xray", "hysteria") if options.hysteria else ("zray", "xray"):
                 print(f"---- {name}\n{(folder / f'{name}.log').read_text(errors='replace')[-4000:]}")
     finally:
         network_down()

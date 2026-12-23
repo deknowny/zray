@@ -124,8 +124,15 @@ impl ServerSession {
         self.transcript.extend_from_slice(message);
         let mut shares = Reader::new(find(ext::KEY_SHARE).unwrap());
         let mut shares = Reader::new(shares.block16().unwrap());
-        let share = Share::generate(shares.u16().unwrap()).unwrap();
-        let shared = share.agree(shares.block16().unwrap()).unwrap();
+        // The server's side of a hybrid is another operation, so it takes the curve alone.
+        let (group, theirs) = loop {
+            let (group, share) = (shares.u16().unwrap(), shares.block16().unwrap());
+            if group != group::X25519_MLKEM768 {
+                break (group, share);
+            }
+        };
+        let share = Share::generate(group).unwrap();
+        let shared = share.agree(theirs).unwrap();
         let mut key_share = share.group.to_be_bytes().to_vec();
         push_block16(&mut key_share, &share.public);
         let hello = server_hello(
@@ -319,6 +326,8 @@ struct EchoServer {
     streams: BTreeMap<StreamId, (Vec<u8>, bool)>,
     /// Client addresses seen.
     pub peers: Vec<SocketAddr>,
+    /// Reads and answers nothing.
+    mute: bool,
 }
 
 fn transport() -> TransportConfig {
@@ -341,6 +350,7 @@ impl EchoServer {
             connection: None,
             streams: BTreeMap::new(),
             peers: Vec::new(),
+            mute: false,
         }
     }
 
@@ -403,6 +413,9 @@ impl EchoServer {
                         Ok(None) => *ended = true,
                         Err(_) => break,
                     }
+                }
+                if self.mute {
+                    data.clear();
                 }
                 while !data.is_empty() {
                     match connection.send_stream(*id).write(data) {
@@ -741,6 +754,12 @@ impl World {
         }
     }
 
+    pub(crate) fn is_connected(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, Event::Connected))
+    }
+
     pub(crate) fn connect(&mut self) {
         let connected = |world: &Self| {
             world
@@ -753,6 +772,32 @@ impl World {
             "{:?}",
             self.events
         );
+    }
+
+    /// The server goes on reading but answers no more.
+    pub(crate) fn mute(&mut self) {
+        self.server.mute = true;
+    }
+
+    /// Sends a small request on a new stream; how long the echo took, if it came.
+    pub(crate) fn ask(&mut self, limit: Duration) -> Option<Duration> {
+        let stream = self.client.open_bi().unwrap();
+        self.ask_on(stream, limit)
+    }
+
+    pub(crate) fn ask_on(&mut self, stream: StreamId, limit: Duration) -> Option<Duration> {
+        let start = self.now;
+        assert_eq!(self.client.write(stream, b"request"), Write::Accepted(7));
+        loop {
+            match self.client.read(stream, 64) {
+                Read::Data(_) => return Some(self.now - start),
+                Read::Blocked => {}
+                Read::End | Read::Reset => return None,
+            }
+            if !self.step(start + limit) {
+                return None;
+            }
+        }
     }
 
     /// Sends `data` on a new stream, calls `during` at every step, and returns the echo.

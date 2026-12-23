@@ -341,10 +341,17 @@ async fn failures_have_names_and_are_told_once() {
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = closed.local_addr().unwrap();
     drop(closed);
-    let result = client
+    let mut stream = client
         .connect_tcp(&Target::from(address), &self::opening())
-        .await;
-    assert_eq!(result.err().expect("a closed port").stage, Stage::Target);
+        .await
+        .unwrap();
+    let read = tokio::time::timeout(LIMIT, stream.read(&mut [0])).await;
+    let error = read.expect("told in time").expect_err("a closed port");
+    let error = DialError::from_io(Stage::Transport, &error);
+    assert_eq!(
+        (error.stage, error.reason),
+        (Stage::Target, Reason::Refused)
+    );
     exchange(&*client, echo, 5, 4).await.unwrap();
 
     // UDP turned off on the server.
@@ -374,6 +381,8 @@ async fn many_streams_share_a_connection_and_a_dead_server_is_noticed() {
     let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
     server.process.kill().unwrap();
     server.process.wait().unwrap();
+    // A server heard a moment ago is not asked again whether it lives.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     // The old connection is found dead in a few seconds and the only handshake is tried.
     let started = Instant::now();
     let opening = opening();
@@ -381,9 +390,80 @@ async fn many_streams_share_a_connection_and_a_dead_server_is_noticed() {
     assert_eq!(error.expect("no server").reason, Reason::UdpBlocked);
     assert_eq!(opening.spent(), 1);
     assert!(started.elapsed() < Duration::from_secs(9));
+    // The old stream waits for the server as long as QUIC does.
     let mut byte = [0];
-    let read = tokio::time::timeout(LIMIT, stream.read(&mut byte)).await;
+    let read = tokio::time::timeout(Duration::from_secs(40), stream.read(&mut byte)).await;
     assert!(read.expect("the stream learns of it").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn a_server_that_waits_for_the_first_bytes_gets_them() {
+    let sniff = "sniff:\n  enable: true\n  timeout: 4s\n";
+    let server = Server::start("sniff", sniff).await;
+    let client = dial(&server.link(""));
+    let target = Target::from(tcp_echo().await);
+    // The server sends the request to the host it names, so it names the echo's.
+    for _ in 0..2 {
+        let started = Instant::now();
+        let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut back = [0; 5];
+        let read = tokio::time::timeout(LIMIT, stream.read_exact(&mut back)).await;
+        read.expect("in time").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn a_short_silence_costs_old_streams_nothing() {
+    let server = Server::start("silence", "").await;
+    let relay = Relay::start(server.port, 1).await;
+    let client = through(&relay, &server, "");
+    let target = Target::from(tcp_echo().await);
+    let mut old = client.connect_tcp(&target, &opening()).await.unwrap();
+    ping(&mut old, LIMIT).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    // Nothing gets through for two seconds: a new stream does not wait for that connection.
+    relay.state.lock().unwrap().down = true;
+    let state = relay.state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        state.lock().unwrap().down = false;
+    });
+    let before: HashSet<_> = {
+        let state = relay.state.lock().unwrap();
+        state.routes.keys().map(|key| key.0).collect()
+    };
+    let budget = opening();
+    let mut fresh = client.connect_tcp(&target, &budget).await.unwrap();
+    assert_eq!(budget.spent(), 1);
+    ping(&mut fresh, LIMIT).await;
+    ping(&mut old, LIMIT).await;
+
+    // The new connection falls silent, and the former one has been heard again: it takes new
+    // streams without a handshake.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    {
+        let mut state = relay.state.lock().unwrap();
+        let known: HashSet<_> = state.routes.keys().map(|key| key.0).collect();
+        state.gone.extend(known.difference(&before));
+    }
+    let budget = opening();
+    let mut third = client.connect_tcp(&target, &budget).await.unwrap();
+    assert_eq!(budget.spent(), 0);
+    ping(&mut third, LIMIT).await;
+
+    // The former connection hears of another network too.
+    relay.change_network();
+    client.network_changed();
+    ping(&mut old, Duration::from_secs(3)).await;
+    ping(&mut fresh, Duration::from_secs(3)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -589,15 +669,22 @@ fn through(relay: &Relay, server: &Server, parameters: &str) -> Arc<dyn Outbound
 
 /// How long one question and its echo take.
 async fn ping(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), limit: Duration) -> Duration {
+    try_ping(stream, limit).await.unwrap()
+}
+
+async fn try_ping(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    limit: Duration,
+) -> std::io::Result<Duration> {
     let started = Instant::now();
     let mut back = [0; 4];
     let turn = async {
-        stream.write_all(b"ping").await.unwrap();
-        stream.read_exact(&mut back).await.unwrap();
+        stream.write_all(b"ping").await?;
+        stream.read_exact(&mut back).await
     };
-    tokio::time::timeout(limit, turn).await.expect("no echo");
+    tokio::time::timeout(limit, turn).await??;
     assert_eq!(&back, b"ping");
-    started.elapsed()
+    Ok(started.elapsed())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -663,8 +750,8 @@ async fn openings_under_losses() {
     let relay = Relay::start(server.port, 1).await;
     let echo = tcp_echo().await;
     relay.state.lock().unwrap().one_way = Duration::from_millis(25);
-    // One at a time first. QUIC, the password, the target and the echo take a round trip of
-    // 50 ms each; a datagram that waits for a timer would show here.
+    // One at a time first. QUIC, the password and the target with the echo take a round trip
+    // of 50 ms each; a datagram that waits for a timer would show here.
     let mut alone = Vec::new();
     for _ in 0..10 {
         let client = through(&relay, &server, "");
@@ -694,24 +781,34 @@ async fn openings_under_losses() {
         alone[5], alone[9]
     );
     let _ = std::io::stderr().write_all(line.as_bytes());
-    assert!(alone[5] < Duration::from_millis(300), "{alone:?}");
+    assert!(alone[5] < Duration::from_millis(225), "{alone:?}");
 
-    let mut failed_at_ten = Vec::new();
+    let (mut failed_at_ten, mut failed_at_twenty) = (Vec::new(), Vec::new());
     for loss in [0, 10, 20, 30] {
         relay.state.lock().unwrap().loss = loss;
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..OPENINGS {
             let client = through(&relay, &server, "");
             tasks.spawn(async move {
+                let steps = Arc::new(Mutex::new(String::new()));
+                let heard = steps.clone();
                 let started = Instant::now();
-                let opening = Opening::silent(started + Duration::from_secs(15), 1);
+                let observer = Arc::new(move |step: Progress| {
+                    let line = format!("{step:?} {} ms, ", started.elapsed().as_millis());
+                    heard.lock().unwrap().push_str(&line);
+                });
+                let opening = Opening::new(started + Duration::from_secs(15), 1, observer);
                 let target = Target::from(echo);
                 let mut stream = client
                     .connect_tcp(&target, &opening)
                     .await
                     .map_err(|error| error.to_string())?;
-                ping(&mut stream, Duration::from_secs(30)).await;
-                Ok::<_, String>(started.elapsed())
+                let opened = started.elapsed().as_millis();
+                try_ping(&mut stream, Duration::from_secs(30))
+                    .await
+                    .map_err(|error| format!("first answer: {error}"))?;
+                let steps = format!("{}open {opened} ms", steps.lock().unwrap());
+                Ok::<_, String>((started.elapsed(), steps))
             });
         }
         let (mut times, mut errors) = (Vec::new(), Vec::new());
@@ -722,21 +819,29 @@ async fn openings_under_losses() {
             }
         }
         times.sort();
-        let at = |share: usize| times.get(times.len() * share / 100).copied();
+        let at = |share: usize| times.get(times.len() * share / 100).map(|time| time.0);
         let line = format!(
             "openings at {loss:2} %: median {:?} p90 {:?} worst {:?} failed {} of {OPENINGS} {errors:?}\n",
             at(50),
             at(90),
-            times.last(),
+            times.last().map(|time| time.0),
             errors.len()
         );
+        // Where the slowest ones lost their time.
+        let slow = times.iter().rev().take(6);
+        let slow = slow.map(|(time, steps)| format!("slow at {loss} %: {steps}, echo {time:?}\n"));
+        let line = line + &slow.collect::<String>();
         // Past the capture of passing tests.
         let _ = std::io::stderr().write_all(line.as_bytes());
-        if loss == 10 {
-            failed_at_ten = errors;
+        match loss {
+            10 => failed_at_ten = errors,
+            20 => failed_at_twenty = errors,
+            _ => {}
         }
     }
     assert!(failed_at_ten.is_empty(), "{failed_at_ten:?}");
+    // In the simulator none of 150 handshakes and none of 1000 requests failed.
+    assert!(failed_at_twenty.len() <= 1, "{failed_at_twenty:?}");
 }
 
 /// Openings that meet a dead server together learn of it together.
