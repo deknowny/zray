@@ -46,6 +46,13 @@ case "$1" in
     need TUIC_SERVER_BIN
     run --test tuic -- --ignored --nocapture --test-threads=1 official
     ;;
-  itself) run --lib -- --ignored ;;
+  itself)
+    run --lib -- --ignored
+    # A WebSocket server that compresses: none of the programs above does.
+    cargo build --locked --bin zray
+    python3 -m venv .tools/ws
+    .tools/ws/bin/pip install --quiet --only-binary :all: --require-hashes -r lab/ws-requirements.txt
+    .tools/ws/bin/python lab/ws_deflate.py target/debug/zray
+    ;;
   *) echo "no tests against this program" >&2; exit 2 ;;
 esac

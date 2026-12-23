@@ -50,6 +50,7 @@ As a client, from a share link:
 - Not a server.
 - Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3, REALITY's ML-DSA-65 check.
 - No JSON configuration files.
+- It does not repeat requests: one that was lost with its connection is the application's to send again.
 
 ## What it is checked against
 

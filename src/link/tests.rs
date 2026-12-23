@@ -106,6 +106,48 @@ fn websocket_takes_early_data_out_of_the_path() {
     assert_eq!(server.security.server_name(), Some("site.example"));
 }
 
+/// As a browser writes it; a host from the link is not touched.
+#[test]
+fn a_host_has_the_port_only_when_it_is_unusual() {
+    for (address, query, expected) in [
+        ("192.0.2.1:443", "security=tls&sni=a.example", "a.example"),
+        (
+            "192.0.2.1:8443",
+            "security=tls&sni=a.example",
+            "a.example:8443",
+        ),
+        ("a.example:80", "security=tls", "a.example:80"),
+        ("a.example:80", "security=none", "a.example"),
+        ("a.example:443", "security=none", "a.example:443"),
+        ("[2001:db8::1]:80", "security=none", "[2001:db8::1]"),
+        ("[2001:db8::1]:81", "security=none", "[2001:db8::1]:81"),
+        (
+            "192.0.2.1:8443",
+            "security=tls&sni=a.example&host=b.example",
+            "b.example",
+        ),
+        (
+            "192.0.2.1:8443",
+            "security=tls&host=b.example:1",
+            "b.example:1",
+        ),
+    ] {
+        let server = stream(&format!("vless://{USER}@{address}?type=ws&path=/&{query}"));
+        let Transport::WebSocket(ws) = &server.transport else {
+            panic!("ws");
+        };
+        assert_eq!(ws.host, expected, "{address} {query}");
+    }
+    // Servers compare this one letter by letter.
+    let server = stream(&format!(
+        "vless://{USER}@192.0.2.1:8443?type=httpupgrade&path=/&security=tls&sni=a.example"
+    ));
+    let Transport::HttpUpgrade { host, .. } = &server.transport else {
+        panic!("httpupgrade");
+    };
+    assert_eq!(host, "a.example");
+}
+
 #[test]
 fn alpn_matters_only_with_tls() {
     let link = |security: &str| {

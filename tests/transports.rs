@@ -259,6 +259,22 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
         ),
         ("ws", Guard::None, ws.clone(), "type=ws&path=/w", false),
         ("ws tls", Guard::Tls, ws.clone(), "type=ws&path=/w", false),
+        // The server wants its own name; for WebSocket ours comes with a port.
+        (
+            "ws with a name",
+            Guard::Tls,
+            json!({ "network": "ws", "wsSettings": { "path": "/w", "host": "front.test" } }),
+            "type=ws&path=/w",
+            false,
+        ),
+        (
+            "httpupgrade with a name",
+            Guard::Tls,
+            json!({ "network": "httpupgrade",
+                "httpupgradeSettings": { "path": "/u", "host": "front.test" } }),
+            "type=httpupgrade&path=/u",
+            false,
+        ),
         (
             "ws early data",
             Guard::Tls,
@@ -374,6 +390,13 @@ fn sing_box(keys: &Keys) -> (Value, Vec<(u16, Row)>) {
         (
             "httpupgrade",
             json!({ "type": "httpupgrade", "path": "/u" }),
+            "type=httpupgrade&path=/u",
+            false,
+        ),
+        // The server wants its own name, letter by letter.
+        (
+            "httpupgrade with a name",
+            json!({ "type": "httpupgrade", "path": "/u", "host": "front.test" }),
             "type=httpupgrade&path=/u",
             false,
         ),

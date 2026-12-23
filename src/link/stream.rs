@@ -498,6 +498,24 @@ fn transport(
                 .map_or_else(|| server.host.to_string(), str::to_owned)
         })
     };
+    // The same in a browser's request for a WebSocket: with the port, unless it is the scheme's own.
+    // What the link says stays as it is.
+    let web_host = || {
+        let usual = match security {
+            Security::None => 80,
+            Security::Tls(_) | Security::Reality(_) => 443,
+        };
+        let mut name = host();
+        if hosts.is_empty() {
+            if name.parse::<std::net::Ipv6Addr>().is_ok() {
+                name = format!("[{name}]");
+            }
+            if server.port != usual {
+                name = format!("{name}:{}", server.port);
+            }
+        }
+        name
+    };
     let slash_path = || match &path {
         Some(path) if path.starts_with('/') => path.clone(),
         Some(path) => format!("/{path}"),
@@ -529,7 +547,7 @@ fn transport(
             {
                 return Err(LinkError::unsupported("eh", &name));
             }
-            let mut host = host();
+            let mut host = web_host();
             if let Some(headers) = parameters.take("headers")
                 && let Some(name) = check_headers(&headers)?
             {
@@ -541,6 +559,7 @@ fn transport(
                 early_data,
             })
         }
+        // Without the port: sing-box compares the name letter by letter and answers 400.
         "httpupgrade" => Transport::HttpUpgrade {
             host: host(),
             path: early_data(&slash_path()).0,
