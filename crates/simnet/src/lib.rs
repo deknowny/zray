@@ -30,6 +30,6 @@ mod world;
 
 pub use net::{ConnectionId, Dial, Net, Peer, ServerId, Side, SocketId};
 pub use path::{Burst, Censor, Freeze, HandshakeLimit, Path};
-pub use tcp::TcpState;
+pub use tcp::{MOST_UNSENT, TcpState};
 pub use trace::{Cut, Fate, Record, Trace, What};
 pub use world::{Client, Host, PacketService, Service, Usage, World};

@@ -259,6 +259,7 @@ impl Multiplexer for Tunnels {
                 }
             }
         }
+        self.pool.relieve(env, links);
         self.pool.settle(env.now, links);
     }
 

@@ -14,6 +14,13 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// instead of opening another.
 const MAX_UNHEARD: usize = 3;
 
+#[cfg(test)]
+thread_local! {
+    /// An experiment: the number of streams of rule 1, whether there is rule 2, and how much of the window
+    /// large uploads leave to small ones.
+    pub(crate) static RULES: std::cell::Cell<(u32, bool, i64)> = const { std::cell::Cell::new((0, true, 0)) };
+}
+
 /// A setting given as a number or as a range to roll in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Span {
@@ -54,6 +61,9 @@ pub(crate) struct Sharing {
     pub seconds: Span,
     /// Silence before a `PING` while the connection is in use.
     pub keep_alive: Option<Duration>,
+    /// With so many on a connection that is still opening, the next ones open the second. Also
+    /// the second is opened when uploads wait for the window of the only one. Zero: neither.
+    pub crowd: u32,
 }
 
 impl Default for Sharing {
@@ -66,6 +76,7 @@ impl Default for Sharing {
             requests: Span::new(600, 900),
             seconds: Span::new(1800, 3000),
             keep_alive: Some(Duration::from_secs(45)),
+            crowd: 0,
         }
     }
 }
@@ -341,8 +352,16 @@ impl Pool {
             .iter_mut()
             .filter(|(_, member)| member.accepts(now))
             .min_by_key(|(_, member)| member.users);
+        // Another opens in the same time, and the server's window is per connection.
+        let is_crowded = |member: &Member| {
+            let crowd = self.sharing.crowd;
+            #[cfg(test)]
+            let crowd = crowd.min(RULES.get().0);
+            crowd > 0 && alive == 1 && member.connection.is_none() && member.users >= crowd
+        };
         if alive >= connections as usize
             && let Some((id, member)) = shared
+            && !is_crowded(member)
         {
             member.users += 1;
             member.reuses -= 1;
@@ -457,6 +476,24 @@ impl Pool {
                 Reason::Closed,
                 "the connection is gone",
             )),
+        }
+    }
+
+    /// Uploads fill the window the server gives the only connection: the next ones, and chats,
+    /// find a second one ready. Nobody waits for it.
+    pub(super) fn relieve(&mut self, env: &mut Env<'_>, links: &mut Links) {
+        #[cfg(test)]
+        if !RULES.get().1 {
+            return;
+        }
+        let mut alive = self.members.values().filter(|one| !one.is_retired(env.now));
+        let is_starved = |member: &Member| {
+            let connection = member.connection.as_ref();
+            connection.is_some_and(Connection::is_starved)
+        };
+        if self.sharing.crowd > 0 && alive.next().is_some_and(is_starved) && alive.next().is_none()
+        {
+            self.open(env, links);
         }
     }
 

@@ -107,6 +107,8 @@ pub(crate) struct Exchange {
     pub broken: Option<DialError>,
     window: i64,
     is_sent: bool,
+    /// Body bytes sent.
+    sent: usize,
     /// Body bytes the server was not yet given new window for.
     owed: usize,
 }
@@ -424,6 +426,7 @@ impl Connection {
                 body: Pipe::new(STREAM_WINDOW),
                 broken: None,
                 window: self.peer_stream_window,
+                sent: 0,
                 is_sent: is_last,
                 owed: 0,
             },
@@ -450,7 +453,15 @@ impl Connection {
     pub(crate) fn quota(&self, id: u32, wire: &Duplex) -> usize {
         match self.exchanges.get(&id) {
             Some(one) if !one.is_sent && one.broken.is_none() && wire.up.room() > 0 => {
-                one.window.min(self.window).clamp(0, MAX_DATA as i64) as usize
+                #[cfg(test)]
+                let kept = if one.sent > 32 * 1024 {
+                    super::pool::RULES.get().2
+                } else {
+                    0
+                };
+                #[cfg(not(test))]
+                let kept = 0;
+                one.window.min(self.window - kept).clamp(0, MAX_DATA as i64) as usize
             }
             _ => 0,
         }
@@ -465,6 +476,7 @@ impl Connection {
             return;
         }
         one.window -= data.len() as i64;
+        one.sent += data.len();
         self.window -= data.len() as i64;
         one.is_sent = is_last;
         let flags = if is_last { flag::END_STREAM } else { 0 };
@@ -472,6 +484,12 @@ impl Connection {
         if self.is_quiet() {
             self.ask_along(wire);
         }
+    }
+
+    /// Several uploads wait until the server takes what is on its way.
+    pub(crate) fn is_starved(&self) -> bool {
+        let unsent = |one: &&Exchange| !one.is_sent && one.broken.is_none();
+        self.window <= 0 && self.exchanges.values().filter(unsent).nth(1).is_some()
     }
 
     /// Whether the request can take no more body: all sent, or the server does not want it.

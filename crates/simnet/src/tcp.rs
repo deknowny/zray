@@ -9,8 +9,13 @@ use std::collections::{BTreeMap, VecDeque};
 use bytes::{Bytes, BytesMut};
 use zray_machine::Reason;
 
+/// The buffer grows to twice the congestion window, between these.
 const SEND_BUFFER: usize = 128 * 1024;
-const RECEIVE_BUFFER: usize = 256 * 1024;
+const MAX_SEND_BUFFER: usize = 4 * 1024 * 1024;
+/// An experiment: a client's socket takes more only while less than this is unsent.
+pub static MOST_UNSENT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+const RECEIVE_BUFFER: usize = 8 * 1024 * 1024;
 const FIRST_WINDOW: usize = 10;
 const FIRST_RTO: u64 = 1_000_000_000;
 const MIN_RTO: u64 = 200_000_000;
@@ -162,7 +167,14 @@ impl Tcp {
             return 0;
         }
         let waiting = self.unsent.len() + (self.next - self.acked) as usize;
-        SEND_BUFFER.saturating_sub(waiting)
+        let buffer = (2 * self.congestion).clamp(SEND_BUFFER, MAX_SEND_BUFFER);
+        let room = buffer.saturating_sub(waiting);
+        if self.client {
+            let most = MOST_UNSENT.load(std::sync::atomic::Ordering::Relaxed);
+            room.min(most.saturating_sub(self.unsent.len()))
+        } else {
+            room
+        }
     }
 
     pub fn write(&mut self, data: &[u8]) {
@@ -214,7 +226,7 @@ impl Tcp {
 
     fn rto(&self) -> u64 {
         let base = self.rtt.map_or(FIRST_RTO, |(rtt, variance)| {
-            (rtt + 4 * variance).max(MIN_RTO)
+            rtt + (4 * variance).max(MIN_RTO)
         });
         base.saturating_mul(1 << self.timeouts.min(16)).min(MAX_RTO)
     }

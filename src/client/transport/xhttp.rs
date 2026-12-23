@@ -138,7 +138,10 @@ impl Default for Options {
             grpc_header: true,
             post_size: Span::new(1_000_000, 1_000_000),
             post_interval: Span::new(30, 30),
-            sharing: Sharing::default(),
+            sharing: Sharing {
+                crowd: 4,
+                ..Sharing::default()
+            },
             disguise: Disguise::default(),
         }
     }

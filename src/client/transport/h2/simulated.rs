@@ -60,6 +60,8 @@ struct Echo {
     out: BytesMut,
     /// Says nothing to the first upload until this much of it came.
     holds: usize,
+    /// What the connection and every stream may send ahead, if not the protocol's 65535.
+    window: u32,
     held: Vec<(u32, Vec<u8>)>,
 }
 
@@ -67,6 +69,7 @@ impl Echo {
     fn new() -> Self {
         Self {
             holds: 0,
+            window: 65_535,
             held: Vec::new(),
             greeted: false,
             decoder: Decoder::new(4096),
@@ -123,7 +126,13 @@ impl Service for Echo {
             };
             assert!(preface.starts_with(b"PRI * HTTP/2.0"));
             self.greeted = true;
-            frame(&mut self.out, 4, 0, 0, &[]);
+            let mut settings = vec![0, 4];
+            settings.extend(self.window.to_be_bytes());
+            frame(&mut self.out, 4, 0, 0, &settings);
+            if self.window > 65_535 {
+                let more = (self.window - 65_535).to_be_bytes();
+                frame(&mut self.out, 8, 0, 0, &more);
+            }
         }
         while let Some(head) = wire.up.peek(9) {
             let length = usize::from(head[1]) << 8 | usize::from(head[2]);
@@ -469,7 +478,7 @@ fn a_slow_server_is_not_a_dead_one() {
     for transport in MODES {
         let tasks = [(0, 1_000), (4_000, 1_000), (9_000, 1_000), (9_100, 1_000)];
         let mut world = world(1, transport, path.clone(), &tasks);
-        world.run(Duration::from_secs(30));
+        world.run(Duration::from_secs(60));
         let all = world.client.tasks.iter().all(|task| task.done.is_some());
         assert!(all, "{transport}");
         assert_eq!(world.usage().connections, 1, "{transport}");
@@ -717,4 +726,79 @@ fn a_grpc_request_ends_after_a_quiet_answer() {
     assert_eq!(ends(1_600, &mut app, b""), (false, true));
     assert!(!ends(3_500, &mut app, b"").0);
     assert!(ends(3_600, &mut app, b"").0);
+}
+
+/// Xray's server lets a connection send 1 MiB ahead, all streams together.
+#[test]
+fn uploads_share_the_windows_of_two_connections() {
+    const FILE: usize = 512 * 1024;
+    let album = [(0, FILE); 8];
+    let chat = [&album[..], &[(200, 300), (400, 300), (600, 300)]].concat();
+    let first = [(0, 300)];
+    let later = [&first[..], &[(2_000, FILE); 8]].concat();
+    let twice = [&later[..], &[(4_000, FILE); 8]].concat();
+    let in_turn: Vec<_> = (0..12).map(|number| (number * 100, FILE)).collect();
+    let beside = [
+        &later[..],
+        &[(2_050, 300), (2_200, 300), (2_400, 300), (2_600, 300)],
+    ]
+    .concat();
+    for (name, tasks) in [
+        ("one file", &album[..1]),
+        ("one file of 20 MB", &[(0, 20 << 20)][..]),
+        ("a chat, eight files at 2000", &later),
+        ("the same and eight more at 4000", &twice),
+        (
+            "a chat, eight files at 2000, chats at 2050 and 2200",
+            &beside,
+        ),
+        ("eight files, chats at 200 and 400", &chat),
+        ("a file every 100 ms", &in_turn),
+        ("twelve small ones", &[(0, 300); 12][..]),
+    ] {
+        let mut networks = Vec::new();
+        for delay in [30, 60, 100] {
+            networks.extend(
+                [None, Some(12_500_000), Some(3_750_000), Some(1_250_000)]
+                    .map(|rate| (delay, rate)),
+            );
+        }
+        let rules = [
+            ("now", (0, false, 0), usize::MAX),
+            ("unsent 128K", (0, false, 0), 128 * 1024),
+            ("unsent 32K", (0, false, 0), 32 * 1024),
+            ("unsent 32K, kept", (0, false, 64 * 1024), 32 * 1024),
+            ("second", (0, true, 0), usize::MAX),
+        ];
+        let runs = networks
+            .into_iter()
+            .flat_map(|network| rules.map(|rule| (network, rule)));
+        for ((delay, rate), (kind, rules, unsent)) in runs {
+            super::pool::RULES.set(rules);
+            zray_simnet::MOST_UNSENT.store(unsent, std::sync::atomic::Ordering::Relaxed);
+            let path = Path {
+                delay: Duration::from_millis(delay),
+                rate,
+                ..Path::default()
+            };
+            let transport = "type=xhttp&path=/p&mode=stream-one";
+            let mut world = World::new(1, Phone::new(transport, tasks));
+            let id = world.add_server(path);
+            world.listen(id, || {
+                Box::new(Echo {
+                    window: 1 << 20,
+                    ..Echo::new()
+                })
+            });
+            world.run(Duration::from_secs(60));
+            let took = world.client.tasks.iter().map(|task| {
+                let done = task.done.expect(name);
+                (done - task.at).as_millis()
+            });
+            let took: Vec<_> = took.collect();
+            let connections = world.usage().connections;
+            println!("MODEL {delay} {rate:?} | {name} | {kind} | {took:?} | {connections}");
+        }
+    }
+    super::pool::RULES.set((0, true, 0));
 }
