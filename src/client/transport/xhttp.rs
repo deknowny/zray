@@ -35,6 +35,10 @@ const MAX_UNANSWERED: usize = 16;
 /// Upload data in one request's headers. In base64 and with everything else it stays under the
 /// 8 KiB of headers that servers take by default.
 const MAX_IN_HEADERS: usize = 3 * 1024;
+/// The most padding of a request.
+const MAX_REQUEST_PADDING: u32 = 64 * 1024;
+/// The most seconds between `PING`s.
+const MAX_KEEP_ALIVE: f64 = 24.0 * 3600.0;
 
 pub(super) fn plan(settings: &XhttpSettings, server: &StreamServer) -> Result<Plan, DialError> {
     let mode = mode(settings.mode, &server.security)?;
@@ -154,7 +158,10 @@ impl Options {
             let refuse = || unsupported(&format!("xhttp extra {name}={value}"));
             match name.as_str() {
                 // Zero means the default here, and only here.
-                "xPaddingBytes" => set(&mut options.padding, span(value).ok_or_else(refuse)?),
+                "xPaddingBytes" => {
+                    let padding = span(value).filter(|span| span.high <= MAX_REQUEST_PADDING);
+                    set(&mut options.padding, padding.ok_or_else(refuse)?);
+                }
                 "scMaxEachPostBytes" => {
                     set(&mut options.post_size, span(value).ok_or_else(refuse)?);
                 }
@@ -439,7 +446,8 @@ fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
                 if seconds < 0.0 {
                     sharing.keep_alive = None;
                 } else if seconds >= 1.0 {
-                    sharing.keep_alive = Some(Duration::from_secs(seconds as u64));
+                    sharing.keep_alive =
+                        Some(Duration::from_secs(seconds.min(MAX_KEEP_ALIVE) as u64));
                 }
                 continue;
             }
@@ -735,6 +743,11 @@ mod tests {
         assert_eq!(sharing.concurrency, Span::default());
         assert_eq!(sharing.requests, Span::default());
         assert_eq!(sharing.keep_alive, None);
+        let sharing = parse(r#"{"xmux":{"hKeepAlivePeriod":1e300}}"#)
+            .unwrap()
+            .sharing;
+        let period = sharing.keep_alive.unwrap();
+        assert!(Instant::now().checked_add(period).is_some(), "{period:?}");
         // Limits nobody uses change nothing, not even whether the defaults hold.
         let unused = r#"{"hKeepAlivePeriod":30,"xmux":{"cMaxLifetimeMs":"180000-300000"}}"#;
         assert_eq!(parse(unused).unwrap(), Options::default());
@@ -752,6 +765,7 @@ mod tests {
             ),
             (r#"{"seqPlacement":"footer"}"#, "seqPlacement"),
             (r#"{"xPaddingBytes":"many"}"#, "xPaddingBytes"),
+            (r#"{"xPaddingBytes":"100-4000000000"}"#, "xPaddingBytes"),
             (r#"{"headers":{"Host":"x"}}"#, "headers"),
             (r#"{"headers":{"a":"b\r\nc: d"}}"#, "headers"),
             (r#"{"xmux":{"somethingNew":1}}"#, "somethingNew"),

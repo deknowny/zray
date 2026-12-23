@@ -356,6 +356,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_hop_interval_has_an_upper_limit() {
+        let link = "hysteria2://a@127.0.0.1:1-2?hopInterval=18446744073709551615";
+        let link = Link::parse(link).unwrap();
+        let platform = Platform::new(Arc::new(SystemDialer));
+        let outbound = outbound(&link.settings, &platform).unwrap();
+        let opening = Opening::silent(Instant::now() + Duration::from_millis(100), 1);
+        assert!(outbound.connect_tcp(&target(), &opening).await.is_err());
+    }
+
+    #[tokio::test]
     async fn no_key_where_none_is_wanted() {
         let (outbound, seen) = server(|has_key, _| if has_key { "400 a" } else { "101 a" }).await;
         open(&outbound, 3).await.unwrap();
