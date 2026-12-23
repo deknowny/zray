@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bbr;
 mod keys;
 mod machine;
 mod pace;
@@ -24,7 +25,16 @@ mod tests;
 
 pub use keys::initial;
 pub use machine::{Config, Event, PacketMask, Path, Quic, Read, Transmit, Write};
-pub use quinn_proto::{Dir, StreamId, TransportConfig, VarInt, congestion};
+pub use quinn_proto::{Dir, StreamId, TransportConfig, VarInt};
+
+/// What decides how much to send. The BBR of quinn-proto is left out on purpose: it overfills
+/// queues, [`bbr`] is the one to take.
+pub mod congestion {
+    pub use quinn_proto::congestion::{
+        Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
+    };
+}
+
 #[cfg(feature = "tokio")]
 pub use sockets::{Bind, Sockets};
 pub use tls::Hello;
