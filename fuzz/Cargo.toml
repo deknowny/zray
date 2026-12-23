@@ -1,0 +1,36 @@
+[package]
+name = "zray-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zray = { path = ".." }
+
+[[bin]]
+name = "vless"
+path = "fuzz_targets/vless.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reality"
+path = "fuzz_targets/reality.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false

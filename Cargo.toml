@@ -1,0 +1,120 @@
+[package]
+name = "zray"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[workspace]
+members = [".", "crates/browser-tls"]
+exclude = ["fuzz"]
+
+[features]
+default = []
+
+[dependencies]
+# Browser ClientHello and TLS 1.3 client on rock, used by REALITY's client.
+zray-browser-tls = { path = "crates/browser-tls", default-features = false, features = ["tokio"] }
+# Async runtime for TCP/UDP IO, timers, task scheduling, channels, signals, and
+# async read/write utilities. `full` is intentionally not enabled; only the
+# runtime features needed by the first implementation phases are selected.
+tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+
+# Tokio companion utilities. Used for `CancellationToken`, runtime helpers, and
+# `codec::Framed` protocol layers without pulling the `full` feature set.
+tokio-util = { version = "0.7.18", default-features = false, features = ["rt", "codec"] }
+
+# Shared byte storage for protocol payloads, copy loops, and low-copy buffer
+# ownership transitions. `std` is needed for the networked runtime environment.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+
+# Lightweight pin projection macros for custom IO wrappers and futures without
+# bringing a larger procedural macro dependency into hot-path code.
+pin-project-lite = { version = "0.2.17", default-features = false }
+
+# Primary concurrent hash map for shared read-heavy or mixed read/write state:
+# sessions, users, DNS/cache state, connection metadata, and online stats.
+
+# Atomic `Arc` snapshot swaps for reloadable configuration, routing tables,
+# policy state, and other read-mostly structures.
+arc-swap = { version = "1.9.1", default-features = false }
+
+# Serialization framework for Xray-compatible config structures. `derive` is
+# enabled for typed config models and `std` for normal server builds.
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+
+# JSON parser/serializer for Xray-compatible configuration. `std` is enabled
+# for file/string based config loading.
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+
+# The only error abstraction allowed in project code. All core/runtime/protocol
+# errors should be typed enums or structs derived with `thiserror`.
+thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
+
+# Structured instrumentation API for connection lifecycle, routing decisions,
+# DNS lookups, protocol handshakes, and debugging compatibility issues.
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+
+# Runtime tracing subscriber for local development and CLI logging. `fmt` and
+# `env-filter` are the initial required output/filtering capabilities.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "ansi", "env-filter"] }
+
+# Non-blocking tracing writer and file appender support. The runtime must keep
+# the returned `WorkerGuard` alive until shutdown so buffered log events flush.
+tracing-appender = { version = "0.2.5", default-features = false }
+
+# Secure zeroing for private keys, short IDs, session secrets, and other
+# sensitive buffers. `derive` supports explicit zeroizing secret wrapper types.
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "derive"] }
+
+# Randomness for protocol nonces, ephemeral keys, and other security-sensitive
+# values. Only OS-backed RNG support is enabled; thread RNG/std RNG are avoided.
+rand = { version = "0.10.1", default-features = false, features = ["std", "sys_rng"] }
+
+# Pure-Rust X25519 implementation needed for REALITY key agreement. Latest
+# stable release is used. `static_secrets` and `getrandom` are enabled for
+# REALITY key material handling.
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["zeroize", "static_secrets", "getrandom"] }
+
+# Pure-Rust SHA-2 implementation for protocol hashes and HKDF/HMAC building
+# blocks. Defaults are disabled; no OID/alloc support is needed initially.
+sha2 = { version = "0.11.0", default-features = false }
+
+# Pure-Rust SHA-1 implementation used only for Xray-compatible UUIDv5-style
+# CLI generation from short input strings.
+sha1 = { version = "0.11.0", default-features = false }
+
+# Pure-Rust HKDF implementation for REALITY/TLS-related key schedule logic.
+hkdf = { version = "0.13.0", default-features = false }
+
+# Pure-Rust HMAC implementation used by HKDF/protocol authentication logic.
+hmac = { version = "0.13.0", default-features = false }
+
+# Pure-Rust AES-GCM implementation for REALITY session ID metadata sealing.
+# Latest stable release is used and only the AES backend is enabled.
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+
+# Pure-Rust Ed25519 verifier for TLS 1.3 CertificateVerify messages emitted by
+# REALITY's synthetic server certificate.
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc"] }
+
+# Constant-time comparison helpers for authentication tags, keys, and protocol
+# values where branching on equality would be inappropriate.
+subtle = { version = "2.6.1", default-features = false, features = ["i128"] }
+
+# UUID parsing and serialization for VLESS/VMess user IDs. RNG features are not
+# enabled because config/user IDs are parsed rather than generated in core code.
+uuid = { version = "1.23.1", default-features = false, features = ["std", "serde"] }
+
+# Base64 decoding/encoding for public keys and config-facing protocol material.
+# `alloc` is enough for owned encoded/decoded buffers; `std` is not needed.
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+
+# Hex decoding/encoding for short IDs and byte-level config/protocol fixtures.
+# `alloc` is enough for owned encoded/decoded buffers; `std` is not needed.
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+
+# Fixed-capacity vectors/strings for bounded protocol fields and stack-backed
+# handshake assembly where the maximum size is known.
+arrayvec = { version = "0.7.6", default-features = false }

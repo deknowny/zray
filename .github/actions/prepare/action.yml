@@ -1,0 +1,40 @@
+name: Prepare Rust
+description: Toolchain, registry cache and dependencies. After this step cargo works offline.
+inputs:
+  targets:
+    description: Extra compilation targets, separated by spaces
+    default: ""
+  components:
+    description: Extra toolchain components, separated by spaces
+    default: ""
+  manifest:
+    description: Manifest whose dependencies are fetched
+    default: Cargo.toml
+runs:
+  using: composite
+  steps:
+    - name: Toolchain
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        rustup show active-toolchain || rustup toolchain install
+        if [ -n "$TARGETS" ]; then rustup target add $TARGETS; fi
+        if [ -n "$COMPONENTS" ]; then rustup component add $COMPONENTS; fi
+        rustc -vV
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: registry-${{ runner.os }}-
+    - name: Fetch dependencies
+      shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        cargo fetch --locked --manifest-path "$MANIFEST"
+        echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
