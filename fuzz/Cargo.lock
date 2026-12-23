@@ -1081,6 +1081,7 @@ dependencies = [
  "zray-http3",
  "zray-hysteria2",
  "zray-machine",
+ "zray-quic",
  "zray-simnet",
  "zray-tuic",
 ]

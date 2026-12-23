@@ -87,7 +87,7 @@ def free_port():
 
 def install(servers):
     """Packages of the system, all at once: the mirrors can be slow."""
-    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["family"])})
+    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["apt"])})
     if not names or "GITHUB_ACTIONS" not in os.environ:
         return
     for _ in range(2):
@@ -104,7 +104,7 @@ def install(servers):
 def fetch(server, cache):
     """The program of a release, checked against its sum, or a package of the system."""
     if "apt" in server:
-        return shutil.which(server["family"])
+        return shutil.which(server["apt"])
     path = cache / server["id"]
     if path.exists():
         return path
@@ -323,6 +323,20 @@ def nginx_front(ports, stand):
             + "".join(server(kind, *pair) for kind, pair in ports.items()) + "}\n")
 
 
+def cdn_front(ports, stand):
+    """nginx set up the way a CDN treats a site: every request is taken whole before the origin sees it, the
+    origin is asked over HTTP/1.1 except for gRPC, and 100 s without an answer end the request."""
+    text = nginx_front(ports, stand)
+    for kind, (port, behind) in ports.items():
+        if kind == "xhttp-tls":
+            text = text.replace(
+                f"grpc_pass grpc://127.0.0.1:{behind}; grpc_read_timeout 300s; grpc_send_timeout 300s;",
+                f"proxy_pass http://127.0.0.1:{behind}; proxy_http_version 1.1; proxy_set_header Connection \"\"; "
+                "proxy_set_header Host $host; proxy_request_buffering on;")
+    return text.replace("_read_timeout 300s", "_read_timeout 100s").replace(
+        "proxy_request_buffering on;", "proxy_request_buffering on; proxy_read_timeout 100s;")
+
+
 def haproxy_front(ports, stand):
     both = pathlib.Path(stand.cert).with_name("both.pem")
     both.write_text(pathlib.Path(stand.cert).read_text() + pathlib.Path(stand.key).read_text())
@@ -347,6 +361,7 @@ def caddy_front(ports, stand):
 FAMILIES = {
     "hysteria": (hysteria_server, lambda program, config, home: [program, "server", "-c", config, "--disable-update-check"]),
     "nginx": (nginx_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
+    "cdn": (cdn_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
     "haproxy": (haproxy_front, lambda program, config, home: [program, "-db", "-f", config]),
     "caddy": (caddy_front, lambda program, config, home: [program, "run", "--adapter", "caddyfile", "--config", config]),
     "xray": (xray_server, lambda program, config, home: [program, "run", "-c", config]),
@@ -365,7 +380,7 @@ FAMILIES = {
 EVERYWHERE = [link[0] for name, links in GROUPS.items()
               if name not in ("streams", "xhttp", "hy2", "hy2-obfs") for link in links]
 KINDS = {
-    **dict.fromkeys(("nginx", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
+    **dict.fromkeys(("nginx", "cdn", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
     "xray": EVERYWHERE + [link[0] for name in ("streams", "xhttp") for link in GROUPS[name]],
     "hysteria": ["hy2", "hy2-obfs"],
     "sing-box": EVERYWHERE + ["hy2", "hy2-obfs", "ws-tls", "grpc-tls", "upgrade-tls", "grpc-reality", "vmess-ws"],
