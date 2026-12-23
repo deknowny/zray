@@ -28,6 +28,8 @@ const HOP: Duration = Duration::from_secs(30);
 /// connection, four at the usual one. It is also well above the time old sockets are still
 /// read, so that hopping never has more than one of them open.
 const MIN_HOP: Duration = Duration::from_secs(10);
+/// The longest pause between hops.
+const MAX_HOP: Duration = Duration::from_secs(24 * 3600);
 /// Often enough for the mappings of mobile networks, rare enough for the battery.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Unacknowledged data kept: 100 Mbit/s over 300 ms.
@@ -120,7 +122,7 @@ impl Attempt {
                 first_id_len: 8,
                 mask: Some(mask),
                 ports: settings.ports.clone(),
-                hop_interval: settings.hop_interval.unwrap_or(HOP).max(MIN_HOP),
+                hop_interval: settings.hop_interval.unwrap_or(HOP).clamp(MIN_HOP, MAX_HOP),
                 deadline: Some(deadline),
                 pace: rate.pace(),
             };

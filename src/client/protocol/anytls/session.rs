@@ -101,6 +101,8 @@ pub struct Session {
     /// Gets no new streams.
     is_retired: bool,
     is_questioned: bool,
+    /// The server's question to answer.
+    pong_due: Option<u32>,
 }
 
 fn broken(detail: &str) -> DialError {
@@ -147,6 +149,7 @@ impl Session {
             idle_since: env.now,
             is_retired: false,
             is_questioned: false,
+            pong_due: None,
         }
     }
 
@@ -309,11 +312,8 @@ impl Session {
                 }
                 // A scheme we cannot read: the present one still works.
                 NEW_SCHEME => received.scheme = Scheme::parse(data).or(received.scheme),
-                PING => {
-                    let mut answer = BytesMut::with_capacity(HEADER);
-                    put_header(&mut answer, PONG, number, 0);
-                    self.write(env, answer, &mut wire.up);
-                }
+                // Several questions need one answer.
+                PING => self.pong_due = Some(number),
                 PONG => {
                     if self.is_draining {
                         self.is_draining = false;
@@ -383,8 +383,15 @@ impl Session {
         self.write(env, out, wire);
     }
 
-    /// Sends what the tenant has, its end, and our questions.
+    /// Sends what the tenant has, its end, our questions and answers.
     pub fn send(&mut self, env: &mut Env<'_>, wire: &mut Pipe, entry: Option<&mut StreamEntry>) {
+        if wire.room() > 0
+            && let Some(number) = self.pong_due.take()
+        {
+            let mut answer = BytesMut::with_capacity(HEADER);
+            put_header(&mut answer, PONG, number, 0);
+            self.write(env, answer, wire);
+        }
         if let Some(entry) = entry
             && self.tenant.is_some()
         {

@@ -401,6 +401,30 @@ fn the_servers_scheme_is_for_the_next_sessions() {
 }
 
 #[test]
+fn questions_get_one_answer_when_there_is_room() {
+    let env = &mut Env {
+        now: Instant::now(),
+        unix_time: Duration::ZERO,
+        random: &mut SeededRandom(1),
+    };
+    let mut wire = Duplex::new(1000);
+    let mut session = Session::new(env, &[0; 32], Arc::default(), &mut wire.up);
+    wire.up.push_slice(&[0; 1000]);
+    for _ in 0..3 {
+        wire.down.push_slice(&frame(8, 5, b"").repeat(1000));
+        session.receive(env, &mut wire, None).unwrap();
+        session.send(env, &mut wire.up, None);
+    }
+    assert!(wire.up.len() < 1100, "{}", wire.up.len());
+    wire.up.skip(usize::MAX);
+    session.send(env, &mut wire.up, None);
+    assert_eq!(wire.up.pop().unwrap()[..HEADER], frame(9, 5, b"")[..]);
+    wire.up.skip(usize::MAX);
+    session.send(env, &mut wire.up, None);
+    assert!(wire.up.is_empty());
+}
+
+#[test]
 fn servers_of_the_first_version_work_too() {
     let mut bed = Bed::new(|| Server {
         version: 1,

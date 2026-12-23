@@ -49,6 +49,8 @@ pub struct TlsStream<S> {
     outgoing_written: usize,
     /// Post-handshake handshake messages split across records.
     post_handshake: record::HandshakeBuffer,
+    /// A KeyUpdate asked for ours.
+    key_update_due: bool,
     read_closed: bool,
     write_closed: bool,
     failed: Option<String>,
@@ -91,6 +93,7 @@ impl<S> TlsStream<S> {
             outgoing: Vec::new(),
             outgoing_written: 0,
             post_handshake: record::HandshakeBuffer::default(),
+            key_update_due: false,
             read_closed: false,
             write_closed: false,
             failed: None,
@@ -231,19 +234,19 @@ impl<S> TlsStream<S> {
                 let mut reader = Reader::new(&message[4..]);
                 let request = reader.u8()?;
                 reader.finish()?;
+                // Keys change only between records (RFC 8446 §5.1).
+                if !self.post_handshake.is_empty() {
+                    return Err(Error::protocol(
+                        Alert::UnexpectedMessage,
+                        "handshake data across a key change",
+                    ));
+                }
                 self.read_keys = self.read_keys.updated();
                 match request {
                     0 => Ok(()),
-                    // Below TLS a record of ours would land in the middle of raw bytes.
-                    1 if self.raw_write => Ok(()),
+                    // Several requests need one answer.
                     1 => {
-                        // Answer with our own update (not requesting one), then switch.
-                        self.seal_pending()?;
-                        let mut inner = vec![KEY_UPDATE, 0, 0, 1, 0];
-                        inner.push(record::HANDSHAKE);
-                        let sealed = self.write_keys.seal_record(inner);
-                        self.outgoing.extend_from_slice(&sealed);
-                        self.write_keys = self.write_keys.updated();
+                        self.key_update_due = true;
                         Ok(())
                     }
                     _ => Err(Error::protocol(Alert::IllegalParameter, "bad KeyUpdate")),
@@ -253,6 +256,21 @@ impl<S> TlsStream<S> {
                 Alert::UnexpectedMessage,
                 "unexpected post-handshake message",
             )),
+        }
+    }
+
+    /// Answers a KeyUpdate that asked for it with our own (not requesting one), then switches.
+    /// Goes out when everything before it is written.
+    fn answer_key_update(&mut self) {
+        // Below TLS a record of ours would land in the middle of raw bytes.
+        if !self.outgoing.is_empty() || self.raw_write || self.write_closed {
+            return;
+        }
+        if std::mem::take(&mut self.key_update_due) {
+            let inner = vec![KEY_UPDATE, 0, 0, 1, 0, record::HANDSHAKE];
+            let sealed = self.write_keys.seal_record(inner);
+            self.outgoing.extend_from_slice(&sealed);
+            self.write_keys = self.write_keys.updated();
         }
     }
 
@@ -361,7 +379,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
             if let Err(error) = this.process_records() {
                 return Poll::Ready(Err(this.fail(error)));
             }
-            // A KeyUpdate answer or similar may be waiting to go out.
+            // An answer may be waiting to go out, a KeyUpdate's behind it.
+            if !this.outgoing.is_empty() {
+                let _ = this.poll_drain(cx);
+            }
+            this.answer_key_update();
             if !this.outgoing.is_empty() {
                 let _ = this.poll_drain(cx);
             }
@@ -408,6 +430,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        this.answer_key_update();
         // One record per write, as BoringSSL's SSL_write (callers that buffer, like HTTP/2,
         // write whole frame batches at once).
         let count = this
@@ -444,5 +467,93 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         this.write_closed = true;
         ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::CipherSuite;
+
+    /// Gives what is in it; writes wait.
+    struct OneWay(Vec<u8>);
+
+    impl AsyncRead for OneWay {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.0.is_empty() {
+                return Poll::Pending;
+            }
+            let count = self.0.len().min(buf.remaining());
+            buf.put_slice(&self.0[..count]);
+            self.0.drain(..count);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for OneWay {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
+    const ASKING: [u8; 5] = [KEY_UPDATE, 0, 0, 1, 1];
+
+    fn stream(records: Vec<u8>) -> TlsStream<OneWay> {
+        let parts = Parts {
+            write: DirectionKeys::new(SUITE, &[1; 32]),
+            read: DirectionKeys::new(SUITE, &[2; 32]),
+            alpn: None,
+            resumed: false,
+            session: None,
+            shaping: Shaping::default(),
+            record_limit: record::MAX_PLAINTEXT,
+        };
+        TlsStream::new(OneWay(records), Vec::new(), parts)
+    }
+
+    fn read(stream: &mut TlsStream<OneWay>) -> Poll<io::Result<()>> {
+        let mut space = [0; 16];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(stream).poll_read(&mut cx, &mut ReadBuf::new(&mut space))
+    }
+
+    #[test]
+    fn key_updates_get_one_answer() {
+        let mut keys = DirectionKeys::new(SUITE, &[2; 32]);
+        let mut records = Vec::new();
+        for _ in 0..2000 {
+            let mut inner = ASKING.to_vec();
+            inner.push(record::HANDSHAKE);
+            records.extend(keys.seal_record(inner));
+            keys = keys.updated();
+        }
+        let mut stream = stream(records);
+        assert!(read(&mut stream).is_pending());
+        assert!(stream.outgoing.len() < 100, "{}", stream.outgoing.len());
+    }
+
+    #[test]
+    fn nothing_follows_a_key_update_in_its_record() {
+        let mut inner = ASKING.repeat(2);
+        inner.push(record::HANDSHAKE);
+        let record = DirectionKeys::new(SUITE, &[2; 32]).seal_record(inner);
+        assert!(matches!(read(&mut stream(record)), Poll::Ready(Err(_))));
     }
 }
