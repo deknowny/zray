@@ -21,6 +21,7 @@ use crate::record::{self, Header};
 use crate::session::Ticket;
 use crate::shaping::{Padding, Shaping, browser_padded_len};
 
+const HELLO_REQUEST: u8 = 0;
 const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
 /// Longest ticket lifetime honoured (RFC 8446 §4.6.1: 7 days).
@@ -134,6 +135,12 @@ impl<S> TlsStream<S> {
         self.alpn.as_deref()
     }
 
+    /// Whether the server speaks TLS 1.3 (`false`: TLS 1.2).
+    #[must_use]
+    pub fn is_tls13(&self) -> bool {
+        self.read_keys.is_tls13()
+    }
+
     /// Whether the session was resumed from a ticket.
     #[must_use]
     pub fn is_resumed(&self) -> bool {
@@ -176,6 +183,17 @@ impl<S> TlsStream<S> {
 
     /// Handles a post-handshake handshake message.
     fn post_handshake_message(&mut self, message: &[u8]) -> Result<(), Error> {
+        if !self.read_keys.is_tls13() {
+            // TLS 1.2 has only the invitation to renegotiate, which a client may ignore.
+            return if message == [HELLO_REQUEST, 0, 0, 0] {
+                Ok(())
+            } else {
+                Err(Error::protocol(
+                    Alert::UnexpectedMessage,
+                    "unexpected post-handshake message",
+                ))
+            };
+        }
         match message[0] {
             NEW_SESSION_TICKET => {
                 let mut reader = Reader::new(&message[4..]);
@@ -252,15 +270,8 @@ impl<S> TlsStream<S> {
             }
             let body = self.incoming[5..5 + header.length].to_vec();
             self.incoming.drain(..5 + header.length);
-            match header.content_type {
-                record::APPLICATION_DATA => {}
-                record::CHANGE_CIPHER_SPEC => continue,
-                _ => {
-                    return Err(Error::protocol(
-                        Alert::UnexpectedMessage,
-                        "plaintext record after the handshake",
-                    ));
-                }
+            if !self.read_keys.expects(header.content_type)? {
+                continue;
             }
             let inner = self.read_keys.open_record(&header.raw, body)?;
             let (content, content_type) = record::split_inner(inner)?;
@@ -276,14 +287,7 @@ impl<S> TlsStream<S> {
                     }
                 }
                 record::ALERT => {
-                    if content.len() != 2 {
-                        return Err(Error::decode("alert"));
-                    }
-                    if content[1] == Alert::CloseNotify as u8 {
-                        self.read_closed = true;
-                    } else {
-                        return Err(Error::PeerAlert(content[1]));
-                    }
+                    self.read_closed = record::alert_ends(&content, self.read_keys.is_tls13())?;
                 }
                 _ => {
                     return Err(Error::protocol(

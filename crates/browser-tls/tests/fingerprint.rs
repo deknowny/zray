@@ -1,5 +1,6 @@
 //! Byte-for-byte comparison of our ClientHello with fixtures: captures of Chrome, Edge, Firefox and
-//! Safari (tests/fixtures/{chrome159,chrome159-windows,edge159,firefox162,safari27,safari273}) and
+//! Safari (tests/fixtures/{chrome159,chrome159-windows,edge159,firefox162,safari27,safari273,
+//! chromium-webview160}) and
 //! synthetic hellos written by tests/fixtures/generate.py (android-webview, telegram-android). Same
 //! record, handshake and extension lengths, same cipher suites, same extension set (Chrome, Edge)
 //! or order (Firefox, Safari), same extension bytes; only what differs between two connections of
@@ -245,6 +246,30 @@ fn android_webview_hello_matches_the_fixtures() {
     );
 }
 
+/// Chromium's own build of WebView 160 sends the profile's hello but for ECH GREASE, which Google's
+/// builds 149 and 153 were seen to send.
+#[test]
+fn android_webview_hello_matches_chromiums_webview_160_without_ech() {
+    for number in 1..=4 {
+        let name = format!("chromium-webview160/hello-{number}.bin");
+        let capture = parse(&fixture(&name));
+        assert_eq!(ech_len(&capture), 0, "{name}");
+        let server_name = sni(&capture);
+        let options = HelloOptions::new(Some(&server_name));
+        let (_, _, encoded) = build(Profile::AndroidWebView, options).unwrap();
+        let mut ours = parse(&encoded.record());
+        // The extension and its header.
+        let ech = 4 + ech_len(&ours);
+        ours.extensions.retain(|(kind, _)| *kind != 0xfe0d);
+        assert_eq!(
+            invariant(&ours, false),
+            invariant(&capture, false),
+            "{name}"
+        );
+        assert_eq!(ours.record_len - ech, capture.record_len, "{name}");
+    }
+}
+
 /// Telegram for Android, FakeTLS: byte for byte, fixed order, 512 bytes.
 #[test]
 fn telegram_android_hello_matches_the_fixture() {
@@ -471,6 +496,18 @@ fn firefox_hello_matches_the_firefox_captures() {
         ],
         true,
     );
+}
+
+#[test]
+fn a_random_browser_is_any_captured_one() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        seen.insert(Profile::random(&mut zray_browser_tls::rng::Os).unwrap());
+    }
+    assert_eq!(seen, Profile::CAPTURED.into());
+    for profile in Profile::CAPTURED {
+        assert!(profile.template().captured_from.is_some());
+    }
 }
 
 /// Firefox puts one X25519 key into both shares; Chrome, Edge and Safari never do.

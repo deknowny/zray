@@ -1,5 +1,5 @@
-//! TLS 1.3 cryptography on rock: the suite's hash, HKDF-Expand-Label, the key schedule
-//! (RFC 8446 §7.1) and the record AEADs.
+//! TLS cryptography on rock: the suite's hash, HKDF-Expand-Label, the key schedule
+//! (RFC 8446 §7.1), the TLS 1.2 PRF (RFC 5246 §5) and the record AEADs of both versions.
 
 use rock::aead::aes_gcm::{self, Aes128Gcm, Aes256Gcm};
 use rock::aead::chacha20poly1305;
@@ -60,6 +60,23 @@ impl HashAlg {
             Self::Sha256 => run::<Sha256>(key, parts),
             Self::Sha384 => run::<Sha384>(key, parts),
         }
+    }
+
+    /// The TLS 1.2 PRF: P_hash(secret, label + seed) (RFC 5246 §5).
+    #[must_use]
+    pub fn prf(self, secret: &[u8], label: &[u8], seed: &[&[u8]], len: usize) -> Vec<u8> {
+        let mut seeds = vec![label];
+        seeds.extend_from_slice(seed);
+        let mut chain = self.hmac(secret, &seeds);
+        let mut out = Vec::with_capacity(len + self.len());
+        while out.len() < len {
+            let mut parts = vec![&chain[..]];
+            parts.extend_from_slice(&seeds);
+            out.extend(self.hmac(secret, &parts));
+            chain = self.hmac(secret, &[&chain]);
+        }
+        out.truncate(len);
+        out
     }
 
     /// HKDF-Expand(prk, info, len).
@@ -234,6 +251,19 @@ impl Aead {
     }
 }
 
+/// How a record is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    /// The content type is encrypted; the header is the AAD.
+    Tls13,
+    /// The content type is in the header; with AES-GCM the nonce's last 8 bytes go in front of
+    /// the ciphertext (RFC 5288, RFC 7905).
+    Tls12 { explicit_nonce: bool },
+}
+
+/// Length of the explicit nonce of AES-GCM in TLS 1.2.
+const EXPLICIT_NONCE_LEN: usize = 8;
+
 /// One direction's record protection: key, IV, sequence number.
 #[derive(Debug)]
 pub struct DirectionKeys {
@@ -242,6 +272,7 @@ pub struct DirectionKeys {
     sequence: u64,
     suite: CipherSuite,
     secret: Vec<u8>,
+    layout: Layout,
 }
 
 impl DirectionKeys {
@@ -259,7 +290,30 @@ impl DirectionKeys {
             sequence: 0,
             suite,
             secret: secret.to_vec(),
+            layout: Layout::Tls13,
         }
+    }
+
+    /// TLS 1.2 keys: `suite` stands for its AEAD and hash; `iv` has 4 bytes for AES-GCM and 12
+    /// for ChaCha20-Poly1305.
+    pub(crate) fn tls12(suite: CipherSuite, key: &[u8], iv: &[u8]) -> Self {
+        let mut full = [0u8; 12];
+        full[..iv.len()].copy_from_slice(iv);
+        Self {
+            aead: Aead::new(suite, key),
+            iv: full,
+            sequence: 0,
+            suite,
+            secret: Vec::new(),
+            layout: Layout::Tls12 {
+                explicit_nonce: suite != CipherSuite::Chacha20Poly1305Sha256,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn is_tls13(&self) -> bool {
+        self.layout == Layout::Tls13
     }
 
     /// The next traffic secret after a KeyUpdate.
@@ -283,8 +337,12 @@ impl DirectionKeys {
     }
 
     /// Protects one record: `inner` is the plaintext with its content type and padding
-    /// appended (TLSInnerPlaintext); returns the full record with header.
+    /// appended (TLSInnerPlaintext); returns the full record with header. TLS 1.2 has no padding:
+    /// there it is dropped.
     pub fn seal_record(&mut self, mut inner: Vec<u8>) -> Vec<u8> {
+        if let Layout::Tls12 { explicit_nonce } = self.layout {
+            return self.seal_tls12(inner, explicit_nonce);
+        }
         let length = inner.len() + TAG_LEN;
         let header = [0x17, 0x03, 0x03, (length >> 8) as u8, length as u8];
         let nonce = self.nonce();
@@ -296,8 +354,78 @@ impl DirectionKeys {
         record
     }
 
-    /// Opens a record body under `header`; returns TLSInnerPlaintext.
+    fn seal_tls12(&mut self, mut content: Vec<u8>, explicit_nonce: bool) -> Vec<u8> {
+        while content.last() == Some(&0) {
+            content.pop();
+        }
+        let content_type = content.pop().expect("a content type ends the plaintext");
+        let nonce = self.nonce();
+        let aad = self.tls12_aad(content_type, content.len());
+        self.sequence += 1;
+        self.aead.seal(nonce, &aad, &mut content);
+        // With AES-GCM the IV ends in zeros, so the nonce ends in the sequence number, which is
+        // what browsers send.
+        let explicit = if explicit_nonce { &nonce[4..] } else { &[] };
+        let length = explicit.len() + content.len();
+        let mut record = Vec::with_capacity(5 + length);
+        record.extend_from_slice(&[content_type, 3, 3, (length >> 8) as u8, length as u8]);
+        record.extend_from_slice(explicit);
+        record.extend_from_slice(&content);
+        record
+    }
+
+    fn tls12_aad(&self, content_type: u8, length: usize) -> [u8; 13] {
+        let mut aad = [0u8; 13];
+        aad[..8].copy_from_slice(&self.sequence.to_be_bytes());
+        aad[8..].copy_from_slice(&[content_type, 3, 3, (length >> 8) as u8, length as u8]);
+        aad
+    }
+
+    fn open_tls12(
+        &mut self,
+        content_type: u8,
+        mut body: Vec<u8>,
+        explicit_nonce: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let explicit = if explicit_nonce {
+            EXPLICIT_NONCE_LEN
+        } else {
+            0
+        };
+        if body.len() < explicit + TAG_LEN {
+            return Err(Error::protocol(Alert::BadRecordMac, "record too short"));
+        }
+        let mut nonce = self.nonce();
+        if explicit_nonce {
+            nonce[4..].copy_from_slice(&body[..explicit]);
+            body.drain(..explicit);
+        }
+        let aad = self.tls12_aad(content_type, body.len() - TAG_LEN);
+        self.aead.open(nonce, &aad, &mut body)?;
+        self.sequence += 1;
+        body.push(content_type);
+        Ok(body)
+    }
+
+    /// Whether a record with this type in its header carries ciphertext (`false`: skip it).
+    pub(crate) fn expects(&self, content_type: u8) -> Result<bool, Error> {
+        match (content_type, self.is_tls13()) {
+            (crate::record::CHANGE_CIPHER_SPEC, true) => Ok(false),
+            (crate::record::APPLICATION_DATA, _)
+            | (crate::record::ALERT | crate::record::HANDSHAKE, false) => Ok(true),
+            _ => Err(Error::protocol(
+                Alert::UnexpectedMessage,
+                "unexpected record after the handshake",
+            )),
+        }
+    }
+
+    /// Opens a record body under `header`; returns TLSInnerPlaintext (with TLS 1.2 the content
+    /// and the header's type).
     pub fn open_record(&mut self, header: &[u8; 5], mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
+        if let Layout::Tls12 { explicit_nonce } = self.layout {
+            return self.open_tls12(header[0], body, explicit_nonce);
+        }
         let nonce = self.nonce();
         self.aead.open(nonce, header, &mut body)?;
         self.sequence += 1;
@@ -389,4 +517,24 @@ impl Schedule {
 #[must_use]
 pub fn ticket_psk(hash: HashAlg, resumption_master: &[u8], nonce: &[u8]) -> Vec<u8> {
     hash.expand_label(resumption_master, b"resumption", nonce, hash.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The published test vector of the TLS 1.2 PRF with SHA-256 (IETF TLS list, 2009).
+    #[test]
+    fn the_prf_gives_the_published_vector() {
+        let secret = hex::decode("9bbe436ba940f017b17652849a71db35").unwrap();
+        let seed = hex::decode("a0ba9f936cda311827a6f796ffd5198c").unwrap();
+        let out = HashAlg::Sha256.prf(&secret, b"test label", &[&seed], 100);
+        assert_eq!(
+            hex::encode(out),
+            "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a\
+             6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab\
+             4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff701\
+             87347b66"
+        );
+    }
 }

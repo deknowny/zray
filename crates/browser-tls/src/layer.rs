@@ -23,12 +23,13 @@ use crate::rng::FromEnv;
 use crate::session::Ticket;
 use crate::shaping::{Padding, Shaping, browser_padded_len_with};
 
+const HELLO_REQUEST: u8 = 0;
 const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
 /// Longest ticket lifetime honoured (RFC 8446 §4.6.1: 7 days).
 const MAX_TICKET_LIFETIME: u32 = 7 * 24 * 3600;
 
-/// A TLS 1.3 client connection.
+/// A TLS client connection: 1.3, or 1.2 with a server that has nothing newer.
 #[derive(Debug)]
 pub struct Tls {
     server_name: String,
@@ -72,6 +73,12 @@ impl Tls {
             State::Open(open) => open.alpn.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether the server speaks TLS 1.3 (`false`: TLS 1.2, or the handshake is not over).
+    #[must_use]
+    pub fn is_tls13(&self) -> bool {
+        matches!(&self.state, State::Open(open) if open.read_keys.is_tls13())
     }
 
     /// Whether the session was resumed from a ticket.
@@ -143,6 +150,13 @@ impl Layer for Tls {
     fn is_open(&self) -> bool {
         matches!(self.state, State::Open(_))
     }
+}
+
+fn unexpected_message() -> Error {
+    Error::protocol(
+        Alert::UnexpectedMessage,
+        "unexpected post-handshake message",
+    )
 }
 
 fn closed(what: &'static str) -> Error {
@@ -271,15 +285,8 @@ impl Open {
         now: Instant,
         app: &mut Duplex,
     ) -> Result<(), Error> {
-        match header.content_type {
-            record::APPLICATION_DATA => {}
-            record::CHANGE_CIPHER_SPEC => return Ok(()),
-            _ => {
-                return Err(Error::protocol(
-                    Alert::UnexpectedMessage,
-                    "plaintext record after the handshake",
-                ));
-            }
+        if !self.read_keys.expects(header.content_type)? {
+            return Ok(());
         }
         let inner = self.read_keys.open_record(&header.raw, body)?;
         let (content, content_type) = record::split_inner(inner)?;
@@ -291,12 +298,12 @@ impl Open {
                     self.post_handshake_message(&message, now)?;
                 }
             }
-            record::ALERT if content.len() != 2 => return Err(Error::decode("alert")),
-            record::ALERT if content[1] == Alert::CloseNotify as u8 => {
-                self.read_closed = true;
-                app.down.finish();
+            record::ALERT => {
+                if record::alert_ends(&content, self.read_keys.is_tls13())? {
+                    self.read_closed = true;
+                    app.down.finish();
+                }
             }
-            record::ALERT => return Err(Error::PeerAlert(content[1])),
             _ => {
                 return Err(Error::protocol(
                     Alert::UnexpectedMessage,
@@ -310,6 +317,9 @@ impl Open {
     fn post_handshake_message(&mut self, message: &[u8], now: Instant) -> Result<(), Error> {
         let mut reader = Reader::new(&message[4..]);
         match message[0] {
+            // An invitation to renegotiate, which a client may ignore.
+            HELLO_REQUEST if !self.read_keys.is_tls13() => reader.finish()?,
+            _ if !self.read_keys.is_tls13() => return Err(unexpected_message()),
             NEW_SESSION_TICKET => {
                 let lifetime = reader.u32()?;
                 let age_add = reader.u32()?;
@@ -354,12 +364,7 @@ impl Open {
                     _ => return Err(Error::protocol(Alert::IllegalParameter, "bad KeyUpdate")),
                 }
             }
-            _ => {
-                return Err(Error::protocol(
-                    Alert::UnexpectedMessage,
-                    "unexpected post-handshake message",
-                ));
-            }
+            _ => return Err(unexpected_message()),
         }
         Ok(())
     }

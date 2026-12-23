@@ -198,6 +198,23 @@ pub fn for_certificate_verify(signature_scheme: u16) -> Option<&'static RockAlgo
     })
 }
 
+/// The algorithms a TLS 1.2 ServerKeyExchange scheme may mean: there ECDSA schemes do not fix the
+/// curve and RSA may use PKCS#1 v1.5. Empty for schemes we cannot verify.
+#[must_use]
+pub fn for_server_key_exchange(signature_scheme: u16) -> Vec<&'static RockAlgorithm> {
+    match signature_scheme {
+        scheme::ECDSA_SECP256R1_SHA256 => vec![&ECDSA_P256_SHA256, &ECDSA_P384_SHA256],
+        scheme::ECDSA_SECP384R1_SHA384 => vec![&ECDSA_P384_SHA384, &ECDSA_P256_SHA384],
+        scheme::RSA_PSS_RSAE_SHA256 => vec![&RSA_PSS_SHA256],
+        scheme::RSA_PSS_RSAE_SHA384 => vec![&RSA_PSS_SHA384],
+        scheme::RSA_PSS_RSAE_SHA512 => vec![&RSA_PSS_SHA512],
+        scheme::RSA_PKCS1_SHA256 => vec![&RSA_PKCS1_SHA256],
+        scheme::RSA_PKCS1_SHA384 => vec![&RSA_PKCS1_SHA384],
+        scheme::RSA_PKCS1_SHA512 => vec![&RSA_PKCS1_SHA512],
+        _ => vec![],
+    }
+}
+
 /// Verifies a raw-key signature (REALITY's Ed25519 key, not inside a certificate).
 pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     verify(Kind::Ed25519, public_key, message, signature).is_ok()

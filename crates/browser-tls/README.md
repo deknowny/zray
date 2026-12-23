@@ -11,7 +11,7 @@ X.509 path and name checks are rustls-webpki with rock behind its signature trai
 | --- | --- |
 | `profile` | Chrome 159, Edge 159, Firefox 162, Safari 27, Android WebView 153 and Telegram for Android (FakeTLS) hellos |
 | `hello` | the ClientHello generator: suites, extension order (Chrome permutes), GREASE per role, X25519MLKEM768 + X25519 real shares, ALPN/ALPS, compress_certificate, ECH GREASE, padding, PSK |
-| `handshake`, `layer` | the TLS 1.3 client without IO: bytes, time and randomness come from the caller |
+| `handshake`, `layer` | the TLS client without IO: bytes, time and randomness come from the caller. TLS 1.3; TLS 1.2 (ECDHE with AES-GCM or ChaCha20-Poly1305, no resumption) for servers without 1.3 |
 | `client`, `stream` | the same over a tokio stream: HRR (P-256/P-384), key schedule, AES-128/256-GCM and ChaCha20-Poly1305, CompressedCertificate (brotli/zlib/zstd), CertificateVerify, delegated credentials and the record size limit (Firefox offers them), client flight as Chrome (CCS, [EE with ALPS] Finished in one record), tickets and resumption, KeyUpdate |
 | `verify` | WebPki over anchors (Mozilla's or the platform's), the host's platform verifier (Android via FFI), REALITY's verifier lives in `zray` |
 | `faketls` | MTProxy FakeTLS: the same hello byte for byte, signature only in the random; records with the browser's first flight |
@@ -44,5 +44,7 @@ Fixtures:
   settle the length of its ECH GREASE.
 - `flows/*.jsonl`: Chrome's record flow (direction, type, length, time) to www.google.com. No
   contents.
+- `chromium-webview160/*.bin`: Chromium's own Android build of WebView 160 in an emulator, without
+  field trials. It sends no ECH GREASE; Google's builds 149 and 153 were seen to send it.
 - `android-webview/*.bin`, `telegram-android/*.bin`: synthetic, written by `generate.py`. Only the
   constant fields describe the real client; everything per connection is generated.
