@@ -70,8 +70,8 @@ jobs:
           python3 -I lab/compat.py --part "$PART/4" --report "table-$PART.md"
       - if: ${{ !cancelled() }}
         env:
-          PART: ${{ matrix.part }}
-        run: cat "table-$PART.md" >> "$GITHUB_STEP_SUMMARY"
+          STATUS: ${{ job.status }}
+        run: if [ "$STATUS" = success ]; then echo passed; else echo "not passed"; fi >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

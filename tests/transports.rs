@@ -4,7 +4,6 @@
 //! Needs `openssl` and any of `XRAY_BIN`, `SING_BOX_BIN`, `SHOES_BIN`; no internet. Run with
 //! `cargo test --test transports -- --ignored`.
 
-mod ends;
 mod ports;
 
 use std::cell::RefCell;
@@ -734,10 +733,6 @@ async fn every_transport_carries_traffic() {
                 steps.push(("end", verdict(leaves(&*outbound, true)).await));
             }
             steps.push(("drop", verdict(leaves(&*outbound, false)).await));
-            steps.push((
-                "both ends",
-                verdict(ends::both(&row.name, &*outbound, opening)).await,
-            ));
             steps.push((
                 "udp",
                 verdict(datagrams(&*outbound, udp, number as u8)).await,

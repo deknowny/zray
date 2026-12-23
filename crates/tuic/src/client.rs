@@ -348,7 +348,6 @@ impl<S: Copy + Ord> Tcp<S> {
             }
         };
         self.send(quic, stream, entry);
-        entry.is_sending = !self.unsent.is_empty();
         let mut has_answered = false;
         while entry.pipes.down.room() > 0 && !entry.pipes.down.is_ended() {
             match quic.read(stream, entry.pipes.down.room()) {

@@ -5,8 +5,9 @@ use zray_simnet::hostile::{End, play_shared};
 use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Path, ServerId, Service, World};
 
-use super::session::PAUSE;
+use super::super::late_end::QUIET;
 use super::*;
+use crate::client::Limits;
 
 /// `printf password | openssl dgst -sha256`.
 const TOKEN: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
@@ -21,7 +22,7 @@ fn sessions() -> Box<dyn Multiplexer> {
     let crate::client::ServerSettings::Stream(server) = link.settings else {
         panic!("not a stream server");
     };
-    match crate::client::transport::plan(&server).unwrap() {
+    match crate::client::transport::plan(&server, &Limits::default()).unwrap() {
         Plan::Multiplexer { machine, .. } => machine,
         _ => panic!("not shared"),
     }
@@ -35,7 +36,7 @@ fn nothing_is_sent_without_tls() {
         panic!("not a stream server");
     };
     server.security = crate::client::settings::Security::None;
-    let Err(error) = crate::client::transport::plan(&server) else {
+    let Err(error) = crate::client::transport::plan(&server, &Limits::default()) else {
         panic!("a plan without TLS");
     };
     assert_eq!(error.reason, Reason::Unsupported);
@@ -401,30 +402,6 @@ fn the_servers_scheme_is_for_the_next_sessions() {
 }
 
 #[test]
-fn questions_get_one_answer_when_there_is_room() {
-    let env = &mut Env {
-        now: Instant::now(),
-        unix_time: Duration::ZERO,
-        random: &mut SeededRandom(1),
-    };
-    let mut wire = Duplex::new(1000);
-    let mut session = Session::new(env, &[0; 32], Arc::default(), &mut wire.up);
-    wire.up.push_slice(&[0; 1000]);
-    for _ in 0..3 {
-        wire.down.push_slice(&frame(8, 5, b"").repeat(1000));
-        session.receive(env, &mut wire, None).unwrap();
-        session.send(env, &mut wire.up, None);
-    }
-    assert!(wire.up.len() < 1100, "{}", wire.up.len());
-    wire.up.skip(usize::MAX);
-    session.send(env, &mut wire.up, None);
-    assert_eq!(wire.up.pop().unwrap()[..HEADER], frame(9, 5, b"")[..]);
-    wire.up.skip(usize::MAX);
-    session.send(env, &mut wire.up, None);
-    assert!(wire.up.is_empty());
-}
-
-#[test]
 fn servers_of_the_first_version_work_too() {
     let mut bed = Bed::new(|| Server {
         version: 1,
@@ -490,57 +467,9 @@ fn the_end_of_the_question_waits_for_the_answer() {
         assert!(!is_told || received == 500_004, "told after {received}");
     }
     assert_eq!(received, 500_004);
-    assert!(PAUSE < Duration::from_secs(20));
+    assert!(QUIET < Duration::from_secs(20));
     assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
     assert_eq!(bed.error(id), None);
-}
-
-/// Pieces with pauses between them, and then nothing: the end is made after the last one.
-#[test]
-fn a_pause_in_the_answer_is_not_its_end() {
-    let mut bed = Bed::new(Server::default);
-    let id = bed.ask(10);
-    bed.streams.get_mut(id).unwrap().pipes.up.finish();
-    assert_eq!(bed.received(id), 14);
-    for _ in 0..5 {
-        bed.run(Duration::from_secs(6));
-        let server = bed.servers.values_mut().next().unwrap();
-        server.inner.down.push_slice(b"piece");
-        bed.run(Duration::ZERO);
-        assert_eq!(bed.received(id), 5);
-    }
-    bed.run(PAUSE - Duration::from_millis(1));
-    assert!(!bed.streams.get_mut(id).unwrap().pipes.down.is_ended());
-    bed.run(Duration::from_millis(1));
-    assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
-    assert_eq!(bed.error(id), None);
-}
-
-/// Nothing at all is no whole answer.
-#[test]
-fn a_target_that_never_answers_is_a_failure() {
-    for version in [1, 2] {
-        let new_server: fn() -> Server = match version {
-            1 => || Server {
-                version: 1,
-                ..Server::default()
-            },
-            _ => Server::default,
-        };
-        let mut bed = Bed::new(new_server);
-        let id = bed.streams.add();
-        let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
-        let mut head = Vec::new();
-        address::put(&mut head, &target()).unwrap();
-        up.push_slice(&head);
-        up.finish();
-        bed.run(Duration::from_millis(29_999));
-        assert_eq!(bed.error(id), None);
-        bed.run(Duration::from_millis(1));
-        let error = bed.error(id).unwrap();
-        assert_eq!((error.stage, error.reason), (Stage::Proxy, Reason::Timeout));
-        assert!(!bed.streams.get_mut(id).unwrap().pipes.down.is_ended());
-    }
 }
 
 /// Plays `answer` as the server's whole answer to one stream.

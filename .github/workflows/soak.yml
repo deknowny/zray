@@ -1,0 +1,111 @@
+# Hours of ordinary work over a breaking network: what the client keeps, loses and never frees (lab/soak.py).
+name: Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Hours, at most 5.5"
+        default: "5"
+  push:
+    branches: ["run/soak*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - run: cargo build --locked --release --bin zray
+      - run: mkdir clients && mv target/release/zray .tools/xray clients/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clients
+          path: clients
+          retention-days: 3
+
+  soak:
+    needs: build
+    name: soak ${{ matrix.part.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - { name: quiet3, seed: 3, links: "grpc-reality xhttp-tls xhttp-reality grpc-tls" }
+          - { name: quiet21, seed: 21, links: "grpc-reality xhttp-tls xhttp-reality grpc-tls" }
+          - { name: quiet22, seed: 22, links: "grpc-reality xhttp-tls xhttp-reality grpc-tls" }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - run: chmod +x clients/*
+      - run: sudo modprobe sch_netem || sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+      - name: Work
+        env:
+          HOURS: ${{ inputs.hours || '0.5' }}
+          LINKS: ${{ matrix.part.links }}
+          SEED: ${{ matrix.part.seed }}
+        run: |
+          links=()
+          for link in $LINKS; do links+=(--link "$link"); done
+          sudo python3 -I lab/soak.py --zray clients/zray --xray clients/xray --event move --event away --core zray --core xray --core xray-alive --wire --apart 120 --out soak \
+            --hours "$HOURS" --seed "$SEED" --quiet 30 "${links[@]}" > quiet.log 2>&1 && code=0 || code=$?
+          sudo mv quiet.log soak/log.txt; sudo chmod -R a+rX soak
+          cat > cert.pem <<'END'
+          -----BEGIN CERTIFICATE-----
+          MIID5DCCAkygAwIBAgIUGrKHBSISAyRhNjOEr3xFq9C5xxswDQYJKoZIhvcNAQEL
+          BQAwEjEQMA4GA1UEAwwHcmVzdWx0czAeFw0yNjEyMjMxNDUyNDhaFw0zNjEyMjAx
+          NDUyNDhaMBIxEDAOBgNVBAMMB3Jlc3VsdHMwggGiMA0GCSqGSIb3DQEBAQUAA4IB
+          jwAwggGKAoIBgQCrz0BdZQxtEwiUU6fcOiwtNMrLOsJWhzV4uP/I3TBJK14m2EwL
+          XMbk4if8d+txDzdNnjUENh6vXmW9tG6xcQZkAjgj5iloUc+bFUfXtSuRctSWP4nB
+          QD9+FeerArzim960+zNzKuqcRCT8YI6uVQRGe7/5YGjkPfY6F+1W2y6V15eh65CG
+          SP2yBXbhUWYJ22BI+I0woDlRH1QGQjH9ke7KDd//5lhE3j9lhNgKqzexlBQssXm/
+          46Lf+z3xnIudZZNrgg8xlfFvkxNpb7D5bVmcLc4F49mUuSq9HNCwyZQyxDxv/cag
+          d7dZnCtBudfDM0ZG3CPKgtNZpVqCnJG2aLudn1hNVxBACUTbxdUmJ77iWhosTyVR
+          l1aHMbtH+igxgSOKz4ZniwJK1AF6bHdPufMtT8ahKZAptzBGSKYteqXEj2x7eo1E
+          /MFMCeelDrNMFKvgA+n7oCxbw/+vYQO3D0vGaepfbpQjhp4qUidrtYwDAS3j5ggU
+          khDoK1psWzRsJ90CAwEAAaMyMDAwHQYDVR0OBBYEFL2f2g8WB11iJL+Tx3/2CNBe
+          pqh7MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBABS6y0XBAAA2
+          2XpNp9Snj1eTl2zmFi1n2N2B0TkN+B0N02b2PcK8vMdi+4dpy1eJjbwylOdyYlOK
+          YCxvAPXC0qIrBGe4Fakacy0jOb1aso44tXs13O6h5M8J+q2fEIW30eiMttRYqnql
+          qYuGeTZeZE+zekELQZOaE34FrX4OSvLubmsiE83bj+nRDEULeoejER/iXf0J62sh
+          Id4VEtwr2cyMNfOm+jtl+8wAIO20hfGmNXZu4G9QKfk6xWuYro7KgMZV/Ff5T2Xq
+          4TM1NbITm9xb8pSn9nN+3n4Si+S0zPt9poT+0VA9gmY8bFDkGZzoBbK17g9penUF
+          7XsxKAsDsISvBYEL4znmGNOk3Z/XJ6bis4uGpws7RYJaBUJ7BLhcYXrO1gf3xTlO
+          n2LqzUg0fpeUk1Ydsbm9buoHYadhh3Lqla/hgOsJ6/FBsMnzbfRBd6U9tV9dfgO/
+          YTSp2hBVipBC5Vyik2pdiUv1t2bpK+Om1zN/ZkoGW4ZRe4xtVO2F6w==
+          -----END CERTIFICATE-----
+          END
+          tar cz soak | openssl cms -encrypt -binary -aes256 -outform DER -out results.bin cert.pem
+          exit $code
+      - if: ${{ !cancelled() }}
+        env:
+          STATUS: ${{ job.status }}
+        run: if [ "$STATUS" = success ]; then echo passed; else echo "not passed"; fi >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-${{ matrix.part.name }}
+          path: results.bin
+          retention-days: 30

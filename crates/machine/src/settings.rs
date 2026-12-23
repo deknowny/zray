@@ -37,34 +37,6 @@ impl QuicTls {
     }
 }
 
-/// Hysteria 1 (`hysteria://`).
-#[derive(Clone, Eq, PartialEq)]
-pub struct Hysteria1Settings {
-    pub host: Host,
-    /// At least one; more than one port means port hopping.
-    pub ports: Vec<PortRange>,
-    pub hop_interval: Option<Duration>,
-    pub auth: String,
-    pub tls: QuicTls,
-    /// XPlus password.
-    pub xplus: Option<String>,
-    /// Bandwidth from the link in bits per second. The protocol has no other way.
-    pub upload_bps: u64,
-    pub download_bps: u64,
-}
-
-impl fmt::Debug for Hysteria1Settings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Hysteria1Settings")
-            .field("host", &self.host)
-            .field("ports", &self.ports)
-            .field("tls", &self.tls)
-            .field("xplus", &self.xplus.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
 /// Hysteria2 (`hysteria2://`, `hy2://`).
 #[derive(Clone, Eq, PartialEq)]
 pub struct Hysteria2Settings {

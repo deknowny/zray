@@ -13,8 +13,6 @@ description = "A sans-IO QUIC client for Z-Ray: quinn-proto with TLS 1.3 on rock
 default = ["tokio"]
 # UDP sockets on tokio under the machine.
 tokio = ["dep:tokio"]
-# A server for the fuzzer that sees the secrets of the handshake. Never in a product.
-fuzzing = []
 
 [dependencies]
 # Time, randomness and typed errors shared by all machines.

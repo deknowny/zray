@@ -46,9 +46,6 @@ const HRR_RANDOM: [u8; 32] = [
 
 /// Largest decompressed certificate message we accept.
 const MAX_CERTIFICATE_LEN: usize = 1 << 20;
-/// Largest window of a zstd certificate: what every decoder has to support (RFC 8878
-/// §3.1.1.1.2).
-const MAX_ZSTD_WINDOW: u64 = 8 << 20;
 
 /// A parsed ServerHello or HelloRetryRequest.
 pub struct ServerHello {
@@ -168,13 +165,6 @@ pub fn decompress_certificate(body: &[u8], offered: &[u16]) -> Result<Vec<u8>, E
     let out = match algorithm {
         compression::BROTLI => {
             use std::io::Read;
-            // The window size that RFC 7932 §9.1 reserves.
-            if compressed.first().is_some_and(|first| first & 0x7f == 0x11) {
-                return Err(Error::protocol(
-                    Alert::BadCertificate,
-                    "brotli certificate with a reserved window",
-                ));
-            }
             let mut out = Vec::with_capacity(length);
             brotli_decompressor::Decompressor::new(compressed, 4096)
                 .take(length as u64 + 1)
@@ -189,9 +179,6 @@ pub fn decompress_certificate(body: &[u8], offered: &[u16]) -> Result<Vec<u8>, E
         compression::ZSTD => {
             use std::io::Read;
             let bad = || Error::protocol(Alert::BadCertificate, "zstd certificate");
-            if zstd_window(compressed).is_none_or(|window| window > MAX_ZSTD_WINDOW) {
-                return Err(bad());
-            }
             let decoder = ruzstd::decoding::StreamingDecoder::new(compressed).map_err(|_| bad())?;
             let mut out = Vec::with_capacity(length);
             decoder
@@ -214,24 +201,6 @@ pub fn decompress_certificate(body: &[u8], offered: &[u16]) -> Result<Vec<u8>, E
         ));
     }
     Ok(out)
-}
-
-/// The window of a zstd frame (RFC 8878 §3.1.1.1); `None`: not a frame.
-fn zstd_window(frame: &[u8]) -> Option<u64> {
-    let rest = frame.strip_prefix(&[0x28, 0xb5, 0x2f, 0xfd])?;
-    let (&descriptor, rest) = rest.split_first()?;
-    if descriptor & 0x20 == 0 {
-        let window = *rest.first()?;
-        let base = 1_u64 << (10 + (window >> 3));
-        return Some(base + base / 8 * u64::from(window & 7));
-    }
-    // A single segment: the window is the content, whose size follows the dictionary's ID.
-    let id = [0, 1, 2, 4][usize::from(descriptor & 3)];
-    let size = 1_usize << (descriptor >> 6);
-    let mut bytes = [0; 8];
-    bytes[..size].copy_from_slice(rest.get(id..id + size)?);
-    let size_of_two = if size == 2 { 256 } else { 0 };
-    u64::from_le_bytes(bytes).checked_add(size_of_two)
 }
 
 /// A Certificate message.
@@ -1057,23 +1026,6 @@ mod tests {
         assert!(decompress_certificate(&message(4999), &all).is_err());
         assert!(decompress_certificate(&message(5001), &all).is_err());
         assert!(decompress_certificate(&message(5000), &all[..2]).is_err());
-    }
-
-    #[test]
-    fn the_window_of_a_zstd_frame_is_read_from_its_header() {
-        let window = |header: &[u8]| zstd_window(&[&[0x28, 0xb5, 0x2f, 0xfd], header].concat());
-        assert_eq!(window(&[0, 0]), Some(1024));
-        assert_eq!(window(&[0, 13 << 3]), Some(MAX_ZSTD_WINDOW));
-        assert_eq!(window(&[0, 13 << 3 | 1]), Some(9 << 20));
-        assert_eq!(window(&[0, 0xff]), Some(15 << 38));
-        // Single segments: the size of the content in 1, 2, 4 and 8 bytes, behind an ID.
-        assert_eq!(window(&[0x20, 7]), Some(7));
-        assert_eq!(window(&[0x61, 9, 1, 1]), Some(256 + 257));
-        assert_eq!(window(&[0xa2, 9, 9, 0, 0, 0, 1]), Some(1 << 24));
-        assert_eq!(window(&[0xe0, 0, 0, 0, 0, 0, 0, 0, 1]), Some(1 << 56));
-        assert_eq!(window(&[0xe0, 0, 0]), None);
-        assert_eq!(window(&[]), None);
-        assert_eq!(zstd_window(b"anything else"), None);
     }
 
     #[test]

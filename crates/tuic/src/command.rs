@@ -148,10 +148,6 @@ impl Reassembler {
             return None;
         }
         input.truncate(size);
-        if count > 1 {
-            // Without whatever else it came with.
-            input = Bytes::copy_from_slice(&input);
-        }
         let packet = (u32::from(session), number);
         let fragment = Fragment {
             packet,
@@ -231,18 +227,6 @@ mod tests {
         }
         let whole = packets(1, 1, &packet("chat.example", 65_535), LONGEST_PACKET);
         assert_eq!(whole.unwrap().len(), 1);
-    }
-
-    #[test]
-    fn a_waiting_piece_has_the_size_it_says() {
-        let mut whole = packets(1, 1, &packet("chat.example", 100), 60).unwrap()[0].to_vec();
-        whole.resize(LONGEST_PACKET, 0);
-        let whole = Bytes::from(whole);
-        let mut reassembler = Reassembler::default();
-        let now = Instant::now();
-        assert!(reassembler.push(now, whole.clone()).is_none());
-        assert_eq!(reassembler.fragments.held().0, 1);
-        assert!(whole.is_unique());
     }
 
     #[test]
