@@ -107,6 +107,22 @@ All steps pass, with these remarks:
   the same to a local proxy as one that only finished sending, so it is waited for just as long; an answer that
   begins later is lost. What HTTP/2 flow control still holds back of an upload gets 300 s; what waits in
   the system's send buffer is not seen and counts as sent.
+- The end of our side closes an AnyTLS stream altogether, the answer included. So it is told only after 7 s of
+  silence in the answer, or after 30 s without any. A longer pause cuts the answer, and the application sees an
+  ordinary end; without any answer it sees `proxy: timeout`. A target that waits for our end hears of it that late.
+  An upload that the target takes and leaves unanswered until our end arrives whole but ends with `proxy: timeout`
+  too: after our end neither the official server nor sing-box tells whether the target closed or is still silent.
+- Over Shadowsocks, Trojan and gRPC our end is told after 2 s of silence. Xray's server ends the connection a second
+  after it hears the end, so an answer that begins 3 s after the question or later is lost there, and so is the rest
+  of one that pauses that long. With sing-box and mihomo it arrives. The price of the 2 s: a target that waits
+  for our end answers that much later with sing-box. With Xray's server its answer never comes, over VMess, which
+  tells the end at once, neither.
+- **An upload that is never answered** arrives whole, but the application sees an error, not an ordinary end, over
+  VLESS, Shadowsocks and Trojan. Programs that send and do not wait for an answer, such as some that ship logs, will
+  notice. The server does not tell whether the target took everything and closed or could not be reached: Xray's
+  sends the same VLESS answer without data and the same end for both. A false error is better than data that only
+  look delivered. One byte from the target is enough, and the end is ordinary. VMess and Hysteria 2 do tell, and so
+  does AnyTLS when the target closes before our end. TUIC was not tried with a missing target.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and
   XHTTP with TLS. Elsewhere Xray itself ends the connection earlier: after 1 s with Vision, XHTTP with REALITY and VMess

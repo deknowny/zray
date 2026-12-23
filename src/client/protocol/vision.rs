@@ -128,6 +128,8 @@ pub struct Vision {
     answer: ServerRecords,
 
     reading: Reading,
+    /// An end now is an error: the target was to answer, and nothing has come from it yet.
+    needs_data: bool,
 }
 
 impl fmt::Debug for Vision {
@@ -142,9 +144,11 @@ impl fmt::Debug for Vision {
 }
 
 impl Vision {
-    /// `head` is the whole VLESS request header; it leaves with the first block.
+    /// `head` is the whole VLESS request header; it leaves with the first block. With `needs_data`
+    /// an answer without a byte of data is an error: a server ends in order also when it could not
+    /// reach the target.
     #[must_use]
-    pub fn new(user: [u8; 16], head: Vec<u8>) -> Self {
+    pub fn new(user: [u8; 16], head: Vec<u8>, needs_data: bool) -> Self {
         Self {
             user,
             head: Some(head),
@@ -156,6 +160,7 @@ impl Vision {
             request: ClientRecords::default(),
             answer: ServerRecords::default(),
             reading: Reading::Version,
+            needs_data,
         }
     }
 
@@ -377,6 +382,10 @@ impl Vision {
                         };
                         self.deliver(piece, app);
                     }
+                    self.needs_data &= wire.is_empty();
+                    if wire.is_finished() {
+                        self.check_data()?;
+                    }
                     wire.forward(app);
                     return Ok(());
                 }
@@ -389,7 +398,7 @@ impl Vision {
             Reading::Version | Reading::AddonsLength | Reading::Addons(_) => Err(DialError::new(
                 Stage::Proxy,
                 Reason::Closed,
-                "closed without an answer: unknown user or unreachable target",
+                "closed without an answer: unknown user, unreachable target, or a target that said nothing",
             )),
             Reading::Block { .. } | Reading::Header { filled: 1.., .. } => Err(DialError::new(
                 Stage::Proxy,
@@ -397,10 +406,23 @@ impl Vision {
                 "closed inside a vision block",
             )),
             _ => {
+                self.check_data()?;
                 app.finish();
                 Ok(())
             }
         }
+    }
+
+    /// Whether the connection may end here.
+    fn check_data(&self) -> Result<(), DialError> {
+        if !self.needs_data || self.user.len() == USER_LEN {
+            return Ok(());
+        }
+        Err(DialError::new(
+            Stage::Proxy,
+            Reason::Closed,
+            "closed after an empty answer: unreachable target, or a target that said nothing",
+        ))
     }
 
     fn end_blocks(&mut self, wire: &mut Pipe) {
@@ -413,6 +435,7 @@ impl Vision {
         if self.masking {
             self.answer.scan(&piece);
         }
+        self.needs_data &= piece.is_empty();
         app.push(piece);
     }
 }
@@ -730,7 +753,7 @@ mod tests {
 
         fn with_capacity(capacity: usize) -> Self {
             Self {
-                vision: Vision::new(USER, HEAD.to_vec()),
+                vision: Vision::new(USER, HEAD.to_vec(), true),
                 app: Duplex::new(capacity),
                 wire: Duplex::new(capacity),
                 random: SeededRandom(1),
@@ -908,7 +931,7 @@ mod tests {
 
     #[test]
     fn an_answer_without_blocks_is_passed_on() {
-        for body in [&b"plain"[..], b"0123456 almost the user", b"0123", b""] {
+        for body in [&b"plain"[..], b"0123456 almost the user", b"0123"] {
             for piece in [1, usize::MAX] {
                 let mut run = Run::new();
                 run.serve(false, &[0, 0], piece);
@@ -917,6 +940,37 @@ mod tests {
                 run.settle().unwrap();
                 assert_eq!(run.received, body);
                 assert!(run.app.down.is_finished());
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_without_data_is_an_error_unless_allowed() {
+        let mut ended = answer(&block(0, b"", 9));
+        ended.extend(block(1, b"", 0));
+        let answers = [
+            vec![0, 0],
+            answer(b""),
+            answer(&block(0, b"", 9)),
+            ended,
+            answer(&block(2, b"", 5)),
+        ];
+        for bytes in answers {
+            for piece in [1, usize::MAX] {
+                for needs_data in [true, false] {
+                    let mut run = Run::new();
+                    run.vision.needs_data = needs_data;
+                    run.serve(false, &bytes, piece);
+                    run.closing = true;
+                    let end = run.settle();
+                    assert!(run.received.is_empty());
+                    assert_eq!(run.app.down.is_finished(), !needs_data, "{bytes:?}");
+                    assert_eq!(
+                        end.err().map(|error| error.reason),
+                        needs_data.then_some(Reason::Closed),
+                        "{bytes:?}"
+                    );
+                }
             }
         }
     }

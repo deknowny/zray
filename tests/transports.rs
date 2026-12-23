@@ -942,6 +942,156 @@ async fn every_transport_names_the_refusal() {
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
 }
 
+/// Uploads `size` bytes to a target that says nothing: what it got, and how that ended here.
+async fn unanswered(link: &str, size: usize, is_there: bool) -> (usize, Option<DialError>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let taking = tokio::spawn(async move {
+        if !is_there {
+            return 0;
+        }
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (mut buffer, mut all) = (vec![0; 65_536], 0);
+        while all < size {
+            match stream.read(&mut buffer).await {
+                Ok(more @ 1..) => all += more,
+                _ => break,
+            }
+        }
+        all
+    });
+    if !is_there {
+        while !taking.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    }
+    let outbound = client(link);
+    let work = async {
+        let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
+        stream.write_all(&vec![7; size]).await.map_err(failed)?;
+        stream.shutdown().await.map_err(failed)?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.map_err(failed)?;
+        assert!(answer.is_empty());
+        Ok::<_, DialError>(())
+    };
+    let end = tokio::time::timeout(Duration::from_secs(40), work).await;
+    let got = tokio::time::timeout(Duration::from_secs(5), taking).await;
+    let got = got.map_or(0, Result::unwrap);
+    (got, end.expect("an end within 40 s").err())
+}
+
+/// An upload to a target that is not there never looks delivered, however the server puts it.
+/// One that is taken arrives whole.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires openssl and XRAY_BIN, SING_BOX_BIN or SHOES_BIN"]
+async fn every_transport_tells_a_missing_target() {
+    let Some(stand) = Stand::start("missing").await else {
+        return;
+    };
+    let mut all = JoinSet::new();
+    for row in stand.rows.clone() {
+        for size in [100, 300_000] {
+            let row = row.clone();
+            all.spawn(async move {
+                let missing = unanswered(&row.link, size, false).await.1;
+                (
+                    row.name,
+                    size,
+                    missing,
+                    unanswered(&row.link, size, true).await,
+                )
+            });
+        }
+    }
+    let mut wrong = String::new();
+    while let Some(row) = all.join_next().await {
+        let (name, size, missing, (got, end)) = row.unwrap();
+        println!("{name}, {size} bytes: missing: {missing:?}; there: {got}, {end:?}");
+        if missing.is_none() || got != size {
+            writeln!(
+                wrong,
+                "{name}, {size} bytes: missing: {missing:?}; there: {got}"
+            )
+            .unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
+}
+
+/// A way to the server that counts the connections.
+async fn counted(server: u16) -> (u16, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(Mutex::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            *counter.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let mut far = TcpStream::connect((Ipv4Addr::LOCALHOST, server)).await?;
+                tokio::io::copy_bidirectional(&mut near, &mut far).await
+            });
+        }
+    });
+    (port, count)
+}
+
+/// Where streams share a connection, one to a missing target harms neither its neighbour nor the
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires openssl and XRAY_BIN, SING_BOX_BIN or SHOES_BIN"]
+async fn every_transport_that_shares_goes_on_after_a_missing_target() {
+    let Some(stand) = Stand::start("shares").await else {
+        return;
+    };
+    let echo = stand.tcp_echo;
+    let mut wrong = String::new();
+    for row in &stand.rows {
+        let is_shared = ["grpc", "xhttp", "h2"]
+            .iter()
+            .any(|kind| row.name.contains(kind));
+        if !is_shared {
+            continue;
+        }
+        let (before, after) = row.link.split_once("@127.0.0.1:").unwrap();
+        let (port, after) = after.split_once('?').unwrap();
+        let (port, count) = counted(port.trim_end_matches('/').parse().unwrap()).await;
+        let outbound = client(&format!("{before}@127.0.0.1:{port}?{after}"));
+        let work = async {
+            let mut neighbour = outbound.connect_tcp(&echo.into(), &opening()).await?;
+            let mut data = [7; 1000];
+            neighbour.write_all(&data).await.map_err(failed)?;
+            neighbour.read_exact(&mut data).await.map_err(failed)?;
+            let first = *count.lock().unwrap();
+
+            let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let missing = gone.local_addr().unwrap();
+            drop(gone);
+            let mut lost = outbound.connect_tcp(&missing.into(), &opening()).await?;
+            lost.write_all(&data).await.map_err(failed)?;
+            lost.shutdown().await.map_err(failed)?;
+            let end = lost.read(&mut data).await;
+            drop(lost);
+
+            neighbour.write_all(&data).await.map_err(failed)?;
+            neighbour.read_exact(&mut data).await.map_err(failed)?;
+            there_and_back(&*outbound, echo, 100_000).await?;
+            let last = *count.lock().unwrap();
+            Ok::<_, DialError>((end.is_err(), first, last))
+        };
+        let result = tokio::time::timeout(Duration::from_secs(20), work).await;
+        println!(
+            "{}: told, connections before and after: {result:?}",
+            row.name
+        );
+        if !matches!(result, Ok(Ok((true, first, last))) if first == last) {
+            writeln!(wrong, "{}: {result:?}", row.name).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
+}
+
 /// Runs `openssl` in `folder` and returns what it said.
 fn openssl(folder: &Path, line: &str) -> Vec<u8> {
     let mut command = Command::new("openssl");
