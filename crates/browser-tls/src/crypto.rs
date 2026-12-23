@@ -368,6 +368,14 @@ impl Schedule {
         (client, server)
     }
 
+    /// The exporter master secret for the transcript through the server Finished.
+    #[must_use]
+    pub fn exporter_master(&self, transcript_hash: &[u8]) -> Vec<u8> {
+        let master = self.master.as_ref().expect("master secret first");
+        self.hash
+            .derive_secret(master, b"exp master", transcript_hash)
+    }
+
     /// The resumption master secret for the transcript through the client Finished.
     #[must_use]
     pub fn resumption_master(&self, transcript_hash: &[u8]) -> Vec<u8> {

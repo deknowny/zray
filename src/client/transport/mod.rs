@@ -1,0 +1,48 @@
+//! Transports: how a proxied connection's bytes travel to the server.
+//!
+//! One file per transport, each a sans-IO machine behind a [`Plan`]: a [`Layer`] on a connection
+//! of its own, or a [`Multiplexer`] that shares connections between many.
+
+mod browser;
+pub mod grpc;
+mod h1;
+mod h2;
+pub mod http2;
+pub mod httpupgrade;
+pub mod raw_http;
+pub mod websocket;
+pub mod xhttp;
+
+use zray_machine::{DialError, Layer, Multiplexer};
+
+use super::security::Alpn;
+use super::settings::{StreamServer, Transport};
+
+/// Makes a transport's layer for a new connection.
+pub type NewLayer = Box<dyn Fn() -> Box<dyn Layer> + Send + Sync>;
+
+/// How a transport uses connections to the server.
+pub enum Plan {
+    /// The protocol speaks on the secured connection itself; Vision may step below its TLS.
+    Direct,
+    /// Every proxied connection gets its own, with this layer in between.
+    Layer { alpn: Alpn, new: NewLayer },
+    /// Proxied connections are streams of one multiplexer.
+    Multiplexer {
+        alpn: Alpn,
+        machine: Box<dyn Multiplexer>,
+    },
+}
+
+/// The plan for a server's transport.
+pub fn plan(server: &StreamServer) -> Result<Plan, DialError> {
+    match &server.transport {
+        Transport::Raw => Ok(Plan::Direct),
+        Transport::RawHttp { hosts, paths } => raw_http::plan(hosts, paths),
+        Transport::WebSocket(settings) => websocket::plan(settings, server),
+        Transport::HttpUpgrade { host, path } => httpupgrade::plan(host, path, server),
+        Transport::Grpc(settings) => grpc::plan(settings, server),
+        Transport::Xhttp(settings) => xhttp::plan(settings, server),
+        Transport::Http2 { hosts, path } => http2::plan(hosts, path, server),
+    }
+}

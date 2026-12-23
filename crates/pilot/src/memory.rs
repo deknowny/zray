@@ -1,0 +1,129 @@
+//! What worked on each network. The host keeps it between runs; the key of a network is the
+//! host's opaque string, routes are named by [`crate::Route::key`].
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// A penalty loses half of itself in this many seconds.
+const HALF_LIFE: f64 = 120.0;
+/// No penalty grows beyond this, so any route is tried again within minutes.
+const PENALTY_CAP: f64 = 8.0;
+/// A success is worth remembering this long (seconds).
+const GOOD_FOR: i64 = 24 * 3600;
+/// A verdict about the network itself: the censor's rules change within hours.
+const VERDICT_FOR: i64 = 30 * 60;
+/// Networks and routes not seen for this long are forgotten.
+const FORGET_AFTER: i64 = 30 * 24 * 3600;
+
+/// A penalty that fades.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Penalty {
+    value: f64,
+    at: i64,
+}
+
+impl Penalty {
+    pub(crate) fn at(self, now: i64) -> f64 {
+        let age = now.saturating_sub(self.at).max(0) as f64;
+        self.value * 0.5_f64.powf(age / HALF_LIFE)
+    }
+
+    pub(crate) fn add(&mut self, now: i64, amount: f64) {
+        self.value = (self.at(now) + amount).min(PENALTY_CAP);
+        self.at = now;
+    }
+}
+
+/// One server on one network.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouteMemory {
+    #[serde(default)]
+    pub penalty: Penalty,
+    /// When it last carried an answer (0: never).
+    #[serde(default)]
+    pub good_at: i64,
+    /// The hello that worked then.
+    #[serde(default)]
+    pub good_hello: Option<String>,
+    /// Time to connect, smoothed, in milliseconds (0: unknown).
+    #[serde(default)]
+    pub rtt_ms: u32,
+    /// Connections go silent after about this many bytes from the server.
+    #[serde(default)]
+    pub cap: Option<Cap>,
+    #[serde(default)]
+    pub seen_at: i64,
+}
+
+impl RouteMemory {
+    pub(crate) fn known_cap(&self, now: i64) -> Option<u64> {
+        let cap = self.cap?;
+        (cap.times >= 2 && now - cap.at < VERDICT_FOR).then_some(cap.bytes)
+    }
+}
+
+/// A connection's silent limit, as seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cap {
+    pub bytes: u64,
+    /// How many connections stopped there; one may be an accident.
+    pub times: u32,
+    pub at: i64,
+}
+
+/// One network.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkMemory {
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteMemory>,
+    /// Hellos left without an answer here, by the hello's name.
+    #[serde(default)]
+    pub hellos: BTreeMap<String, Penalty>,
+    /// Big hellos vanish here while small ones are answered: when that was last seen.
+    #[serde(default)]
+    pub big_hello_cut_at: i64,
+    #[serde(default)]
+    pub seen_at: i64,
+}
+
+impl NetworkMemory {
+    pub(crate) fn cuts_big_hellos(&self, now: i64) -> bool {
+        self.big_hello_cut_at > 0 && now - self.big_hello_cut_at < VERDICT_FOR
+    }
+
+    pub(crate) fn cap(&self, route: &str, now: i64) -> Option<u64> {
+        self.routes.get(route)?.known_cap(now)
+    }
+
+    pub(crate) fn is_good(&self, route: &str, now: i64) -> bool {
+        self.routes
+            .get(route)
+            .is_some_and(|r| r.good_at > 0 && now - r.good_at < GOOD_FOR)
+    }
+}
+
+/// Everything the pilot remembers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Memory {
+    #[serde(default)]
+    pub networks: BTreeMap<String, NetworkMemory>,
+    /// Servers that refused a small hello and took a big one: a fact about the server, valid on
+    /// every network. The value is when it was learnt.
+    #[serde(default)]
+    pub needs_big_hello: BTreeMap<String, i64>,
+}
+
+impl Memory {
+    pub(crate) fn forget_old(&mut self, now: i64) {
+        self.networks
+            .retain(|_, network| now - network.seen_at < FORGET_AFTER);
+        for network in self.networks.values_mut() {
+            network
+                .routes
+                .retain(|_, route| now - route.seen_at < FORGET_AFTER);
+        }
+        self.needs_big_hello
+            .retain(|_, at| now - *at < FORGET_AFTER);
+    }
+}

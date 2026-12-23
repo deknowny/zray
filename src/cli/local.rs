@@ -1,0 +1,582 @@
+//! `zray run -links`: a local proxy in front of one link. SOCKS5 (TCP and UDP) and HTTP share a
+//! port, the first byte tells them apart.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use zray_outbound::{
+    BoxStream, DialError, Host, Opening, Outbound, Reason, SystemDialer, Target, UdpSender,
+    UdpSession,
+};
+
+use crate::client::{HANDSHAKES, Platform, outbound};
+use crate::error::{Result, ZrayError};
+use crate::link::parse_subscription;
+
+/// How long a client may take to say what it wants.
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+/// How long opening a connection through the link may take.
+const OPENING_LIMIT: Duration = Duration::from_secs(15);
+/// The longest HTTP request head.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// Parsed options.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LocalOptions {
+    file: String,
+    index: usize,
+    listen: SocketAddr,
+    user: Option<String>,
+    password: Option<String>,
+    allow_unverified: bool,
+}
+
+const fn usage(reason: &'static str) -> ZrayError {
+    ZrayError::Protocol {
+        protocol: "run",
+        reason,
+    }
+}
+
+impl LocalOptions {
+    pub fn parse(args: Vec<String>) -> Result<Self> {
+        let mut options = Self {
+            file: String::new(),
+            index: 0,
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)),
+            user: None,
+            password: None,
+            allow_unverified: false,
+        };
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg.trim_start_matches('-') == "allow-unverified" {
+                options.allow_unverified = true;
+                continue;
+            }
+            let value = args.next().ok_or(usage("an option without a value"))?;
+            match arg.trim_start_matches('-') {
+                "links" => options.file = value,
+                "index" => {
+                    options.index = value.parse().map_err(|_| usage("-index needs a number"))?;
+                }
+                "listen" => {
+                    options.listen = value.parse().map_err(|_| usage("-listen needs ip:port"))?;
+                }
+                "user" => options.user = Some(value),
+                "password" => options.password = Some(value),
+                _ => return Err(usage("unknown option")),
+            }
+        }
+        if options.file.is_empty() {
+            return Err(usage("-links FILE is needed; see `zray help run`"));
+        }
+        if options.user.is_some() != options.password.is_some() {
+            return Err(usage("-user and -password go together"));
+        }
+        if !options.listen.ip().is_loopback() && options.user.is_none() {
+            return Err(usage("listening beyond this computer needs a password"));
+        }
+        Ok(options)
+    }
+}
+
+/// Copy buffers of a connection. Downloads are what people wait for; tokio's 8 KiB would mean
+/// a pair of system calls for every half of a TLS record.
+const UP_BUFFER: usize = 16 * 1024;
+const DOWN_BUFFER: usize = 64 * 1024;
+
+/// What every connection needs.
+struct Local {
+    outbound: Arc<dyn Outbound>,
+    credentials: Option<(String, String)>,
+}
+
+pub(super) async fn run(options: LocalOptions) -> Result<()> {
+    let text = std::fs::read_to_string(&options.file)
+        .map_err(|source| ZrayError::io("links read", source))?;
+    let (_, link) = parse_subscription(&text)
+        .into_iter()
+        .nth(options.index)
+        .ok_or(usage("no link with this index"))?;
+    let failed = |error: String| ZrayError::io("link", io::Error::other(error));
+    let link = link.map_err(|error| failed(error.to_string()))?;
+    let mut platform = Platform::new(Arc::new(SystemDialer));
+    platform.allow_unverified = options.allow_unverified;
+    let outbound =
+        outbound(&link.settings, &platform).map_err(|error| failed(error.to_string()))?;
+    let listener = TcpListener::bind(options.listen)
+        .await
+        .map_err(|source| ZrayError::io("listen", source))?;
+    let address = listener
+        .local_addr()
+        .map_err(|source| ZrayError::io("listen", source))?;
+    eprintln!("zray: SOCKS5 and HTTP proxy on {address}");
+    let local = Local {
+        outbound,
+        credentials: options.user.zip(options.password),
+    };
+    tokio::select! {
+        () = serve(listener, Arc::new(local)) => Ok(()),
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(|source| ZrayError::io("signal", source))
+        }
+    }
+}
+
+async fn serve(listener: TcpListener, local: Arc<Local>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let local = local.clone();
+                tokio::spawn(async move {
+                    // A client that hangs up or talks nonsense concerns nobody else.
+                    let _ = local.client(stream).await;
+                });
+            }
+            // Out of descriptors, most likely: wait for some to be freed.
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+fn malformed() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+fn same(given: &[u8], expected: &str) -> bool {
+    given.ct_eq(expected.as_bytes()).into()
+}
+
+fn opening() -> Opening {
+    Opening::silent(Instant::now() + OPENING_LIMIT, HANDSHAKES)
+}
+
+/// What a client asked for.
+enum Request {
+    /// Connect; `http` is what an HTTP client's target gets first (nothing for `CONNECT`),
+    /// `None` for a SOCKS client.
+    Connect {
+        target: Target,
+        http: Option<Vec<u8>>,
+    },
+    Udp,
+}
+
+impl Local {
+    async fn client(&self, mut stream: TcpStream) -> io::Result<()> {
+        stream.set_nodelay(true)?;
+        let request = tokio::time::timeout(REQUEST_LIMIT, self.request(&mut stream)).await??;
+        match request {
+            Request::Udp => self.udp(stream).await,
+            Request::Connect { target, http } => {
+                match self.outbound.connect_tcp(&target, &opening()).await {
+                    Ok(remote) => relay(stream, remote, http).await,
+                    Err(error) => refuse(&mut stream, http.is_some(), &error).await,
+                }
+            }
+        }
+    }
+
+    async fn request(&self, stream: &mut TcpStream) -> io::Result<Request> {
+        let mut first = [0];
+        stream.peek(&mut first).await?;
+        if first[0] == 5 {
+            self.socks(stream).await
+        } else {
+            self.http(stream).await
+        }
+    }
+
+    /// RFC 1928 and RFC 1929.
+    async fn socks(&self, stream: &mut TcpStream) -> io::Result<Request> {
+        let _version = stream.read_u8().await?;
+        let mut methods = vec![0; usize::from(stream.read_u8().await?)];
+        stream.read_exact(&mut methods).await?;
+        let method = if self.credentials.is_some() { 2 } else { 0 };
+        if !methods.contains(&method) {
+            stream.write_all(&[5, 0xff]).await?;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        stream.write_all(&[5, method]).await?;
+        if let Some((user, password)) = &self.credentials {
+            if stream.read_u8().await? != 1 {
+                return Err(malformed());
+            }
+            let mut given = [Vec::new(), Vec::new()];
+            for part in &mut given {
+                *part = vec![0; usize::from(stream.read_u8().await?)];
+                stream.read_exact(part).await?;
+            }
+            let is_right = same(&given[0], user) & same(&given[1], password);
+            stream.write_all(&[1, u8::from(!is_right)]).await?;
+            if !is_right {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let mut head = [0; 3];
+        stream.read_exact(&mut head).await?;
+        let mut address = vec![stream.read_u8().await?];
+        let rest = match address[0] {
+            1 => 4,
+            4 => 16,
+            3 => {
+                let length = stream.read_u8().await?;
+                address.push(length);
+                usize::from(length)
+            }
+            _ => return Err(malformed()),
+        };
+        let start = address.len();
+        address.resize(start + rest + 2, 0);
+        stream.read_exact(&mut address[start..]).await?;
+        match head[1] {
+            1 => {
+                let (target, _) = parse_address(&address).ok_or_else(malformed)?;
+                Ok(Request::Connect { target, http: None })
+            }
+            3 => Ok(Request::Udp),
+            _ => {
+                socks_answer(stream, 7, None).await?;
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+    }
+
+    /// `CONNECT` and requests with an absolute address, one per connection (RFC 9112 §3.2).
+    async fn http(&self, stream: &mut TcpStream) -> io::Result<Request> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() == MAX_HEAD {
+                return Err(malformed());
+            }
+            // Whatever follows the head must stay in the socket. Heads are short and rare.
+            head.push(stream.read_u8().await?);
+        }
+        let head = String::from_utf8(head).map_err(|_| malformed())?;
+        if let Some((user, password)) = &self.credentials {
+            let expected = format!("Basic {}", STANDARD.encode(format!("{user}:{password}")));
+            let given = header(&head, "proxy-authorization").unwrap_or_default();
+            if !same(given.as_bytes(), &expected) {
+                let answer = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                    Proxy-Authenticate: Basic realm=\"zray\"\r\n\
+                    Content-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(answer.as_bytes()).await?;
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let request = parse_http(&head);
+        if request.is_none() {
+            let answer = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\
+                Connection: close\r\n\r\n";
+            stream.write_all(answer.as_bytes()).await?;
+        }
+        let (target, http) = request.ok_or_else(malformed)?;
+        Ok(Request::Connect {
+            target,
+            http: Some(http),
+        })
+    }
+
+    /// Relays datagrams for as long as the client keeps its TCP connection.
+    async fn udp(&self, mut control: TcpStream) -> io::Result<()> {
+        let client_ip = control.peer_addr()?.ip();
+        let socket = Arc::new(UdpSocket::bind((control.local_addr()?.ip(), 0)).await?);
+        socks_answer(&mut control, 0, Some(socket.local_addr()?)).await?;
+        let mut byte = [0];
+        tokio::select! {
+            result = self.datagrams(socket, client_ip) => result,
+            // Its end, or bytes that have no business here.
+            _ = control.read(&mut byte) => Ok(()),
+        }
+    }
+
+    async fn datagrams(&self, socket: Arc<UdpSocket>, client_ip: IpAddr) -> io::Result<()> {
+        let resume = zray_browser_tls::rng::array().map_err(io::Error::other)?;
+        let mut client = None;
+        let mut session: Option<Running> = None;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let (count, from) = socket.recv_from(&mut buffer).await?;
+            if from.ip() != client_ip || *client.get_or_insert(from) != from {
+                continue;
+            }
+            // `reserved(2) fragment(1) address port data`; fragments are not supported.
+            let Some((target, data)) = buffer[..count]
+                .strip_prefix(&[0, 0, 0])
+                .and_then(parse_address)
+            else {
+                continue;
+            };
+            if session
+                .as_ref()
+                .is_none_or(|session| session.back.is_finished())
+            {
+                let opened = self.outbound.open_udp(&target, resume, &opening()).await;
+                // UDP may lose datagrams; the next one tries again.
+                session = opened
+                    .ok()
+                    .map(|opened| Running::start(opened, socket.clone(), from));
+            }
+            if let Some(running) = &mut session {
+                let sent = running
+                    .sender
+                    .send_to(Bytes::copy_from_slice(data), &target)
+                    .await;
+                if sent.is_err_and(|error| error.reason != Reason::DatagramTooLarge) {
+                    session = None;
+                }
+            }
+        }
+    }
+}
+
+/// A UDP session and the task that returns its answers.
+struct Running {
+    sender: Box<dyn UdpSender>,
+    back: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    fn start(session: UdpSession, socket: Arc<UdpSocket>, client: SocketAddr) -> Self {
+        let mut receiver = session.receiver;
+        let back = tokio::spawn(async move {
+            while let Ok(Some((payload, from))) = receiver.recv_from().await {
+                let mut datagram = vec![0, 0, 0];
+                if put_address(&mut datagram, &from) {
+                    datagram.extend_from_slice(&payload);
+                    let _ = socket.send_to(&datagram, client).await;
+                }
+            }
+        });
+        Self {
+            sender: session.sender,
+            back,
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.back.abort();
+    }
+}
+
+/// Tells the client that it is connected and copies both ways until both ends are done.
+async fn relay(
+    mut client: TcpStream,
+    mut remote: BoxStream,
+    http: Option<Vec<u8>>,
+) -> io::Result<()> {
+    match http {
+        None => socks_answer(&mut client, 0, None).await?,
+        Some(request) if request.is_empty() => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?;
+        }
+        Some(request) => remote.write_all(&request).await?,
+    }
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
+        .await
+        .map(drop)
+}
+
+async fn refuse(client: &mut TcpStream, is_http: bool, error: &DialError) -> io::Result<()> {
+    if is_http {
+        let body = format!("zray: {error}\n");
+        let answer = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return client.write_all(answer.as_bytes()).await;
+    }
+    let code = match error.reason {
+        Reason::Unreachable | Reason::Dns | Reason::Timeout => 4,
+        Reason::Refused => 5,
+        Reason::Unsupported => 7,
+        _ => 1,
+    };
+    socks_answer(client, code, None).await
+}
+
+async fn socks_answer(
+    client: &mut TcpStream,
+    code: u8,
+    bound: Option<SocketAddr>,
+) -> io::Result<()> {
+    let bound = bound.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    let mut answer = vec![5, code, 0];
+    put_address(&mut answer, &bound.into());
+    client.write_all(&answer).await
+}
+
+/// Appends `type address port`; `false` for a name that does not fit.
+fn put_address(out: &mut Vec<u8>, target: &Target) -> bool {
+    match &target.host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            out.push(1);
+            out.extend_from_slice(&ip.octets());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            out.push(4);
+            out.extend_from_slice(&ip.octets());
+        }
+        Host::Domain(name) => {
+            let Ok(length) = u8::try_from(name.len()) else {
+                return false;
+            };
+            out.extend_from_slice(&[3, length]);
+            out.extend_from_slice(name.as_bytes());
+        }
+    }
+    out.extend_from_slice(&target.port.to_be_bytes());
+    true
+}
+
+/// Reads `type address port`; returns the rest too.
+fn parse_address(bytes: &[u8]) -> Option<(Target, &[u8])> {
+    let (&kind, rest) = bytes.split_first()?;
+    let (host, rest) = match kind {
+        1 => {
+            let (ip, rest) = rest.split_first_chunk::<4>()?;
+            (Host::Ip(Ipv4Addr::from(*ip).into()), rest)
+        }
+        4 => {
+            let (ip, rest) = rest.split_first_chunk::<16>()?;
+            (Host::Ip(Ipv6Addr::from(*ip).into()), rest)
+        }
+        3 => {
+            let (&length, rest) = rest.split_first()?;
+            let (name, rest) = rest.split_at_checked(usize::from(length))?;
+            let name = std::str::from_utf8(name)
+                .ok()
+                .filter(|name| !name.is_empty())?;
+            // Some clients send addresses as names.
+            (Host::parse(name), rest)
+        }
+        _ => return None,
+    };
+    let (port, rest) = rest.split_first_chunk::<2>()?;
+    Some((Target::new(host, u16::from_be_bytes(*port)), rest))
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// The target of a proxy request and what to send it: nothing for `CONNECT`, else the head as
+/// the target itself expects it.
+fn parse_http(head: &str) -> Option<(Target, Vec<u8>)> {
+    let (line, headers) = head.split_once("\r\n")?;
+    let mut words = line.split(' ');
+    let (method, address, version) = (words.next()?, words.next()?, words.next()?);
+    if words.next().is_some() || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    if method == "CONNECT" {
+        return Some((parse_authority(address, None)?, Vec::new()));
+    }
+    let rest = address.strip_prefix("http://")?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let mut request = format!("{method} {slash}{path} {version}\r\n");
+    for line in headers.lines().filter(|line| !line.is_empty()) {
+        let name = line.split(':').next()?.to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "connection" | "proxy-connection" | "proxy-authorization" | "keep-alive"
+        ) {
+            request.push_str(line);
+            request.push_str("\r\n");
+        }
+    }
+    // The next request may be for another target, and this connection knows only one.
+    request.push_str("Connection: close\r\n\r\n");
+    Some((parse_authority(authority, Some(80))?, request.into_bytes()))
+}
+
+/// `host:port`, `[v6]:port`, or a host alone where there is a default port.
+fn parse_authority(text: &str, default_port: Option<u16>) -> Option<Target> {
+    let (host, port) = match text.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
+        _ => (text, default_port?),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty()).then(|| Target::new(Host::parse(host), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_survive_the_round_trip() {
+        for text in ["192.0.2.7", "2001:db8::7", "example.com"] {
+            let target = Target::new(Host::parse(text), 8443);
+            let mut bytes = Vec::new();
+            assert!(put_address(&mut bytes, &target));
+            for cut in 0..bytes.len() {
+                assert_eq!(parse_address(&bytes[..cut]), None);
+            }
+            bytes.push(9);
+            assert_eq!(parse_address(&bytes), Some((target, &[9][..])));
+        }
+    }
+
+    #[test]
+    fn http_requests_reach_the_target_in_its_own_form() {
+        let (target, request) = parse_http(
+            "GET http://example.com?a=1 HTTP/1.1\r\nHost: example.com\r\n\
+             Proxy-Authorization: Basic eA==\r\nProxy-Connection: keep-alive\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(target.to_string(), "example.com:80");
+        assert_eq!(
+            String::from_utf8(request).unwrap(),
+            "GET /?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+        let (target, request) = parse_http("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(target, Target::new(Host::parse("2001:db8::1"), 443));
+        assert!(request.is_empty());
+        for bad in [
+            "GET / HTTP/1.1\r\n\r\n",
+            "CONNECT host HTTP/1.1\r\n\r\n",
+            "\r\n\r\n",
+        ] {
+            assert!(parse_http(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_port_needs_a_password() {
+        let parse =
+            |args: &[&str]| LocalOptions::parse(args.iter().map(|&arg| arg.to_owned()).collect());
+        assert!(parse(&["-links", "x", "-listen", "0.0.0.0:1080"]).is_err());
+        let args = [
+            "-links",
+            "x",
+            "-listen",
+            "0.0.0.0:1080",
+            "-user",
+            "u",
+            "-password",
+            "p",
+        ];
+        assert!(parse(&args).is_ok());
+        assert!(parse(&args[..6]).is_err());
+    }
+}

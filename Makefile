@@ -10,4 +10,4 @@ lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 compat:
-	XRAY_BIN=$(XRAY_BIN) cargo test --test compat -- --ignored
+	XRAY_BIN=$(XRAY_BIN) cargo test --test client -- --ignored

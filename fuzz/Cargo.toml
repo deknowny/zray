@@ -13,24 +13,20 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 zray = { path = ".." }
+zray-machine = { path = "../crates/machine" }
+# Plays a server's bytes to one machine and notices what is not a panic: loops, silence, bombs.
+zray-simnet = { path = "../crates/simnet" }
 
 [[bin]]
-name = "vless"
-path = "fuzz_targets/vless.rs"
+name = "link"
+path = "fuzz_targets/link.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "reality"
-path = "fuzz_targets/reality.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "config"
-path = "fuzz_targets/config.rs"
+name = "client"
+path = "fuzz_targets/client.rs"
 test = false
 doc = false
 bench = false

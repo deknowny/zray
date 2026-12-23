@@ -1,9 +1,13 @@
-//! Command-line entry point for the zray runtime.
+//! The `zray` command.
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = zray::cli::run_from_env().await {
-        eprintln!("zray: {error}");
-        std::process::exit(1);
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match zray::cli::main(std::env::args_os().skip(1)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

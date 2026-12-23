@@ -1,0 +1,539 @@
+//! One QUIC connection with a Hysteria server and the task that runs it.
+//!
+//! The machines sit behind a mutex. The task gives them datagrams and time and sends what they
+//! produce; streams take and add bytes themselves and wake the task when that lets it go on.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::{Bytes, BytesMut};
+use tokio::sync::Notify;
+use zray_hysteria2::brutal::Rate;
+use zray_hysteria2::client::{CLOSE_CODE, Client, SessionId};
+use zray_machine::{Env, Packet, Random, StreamEntry, StreamId, StreamState, Streams};
+use zray_outbound::{DialError, Opening, Progress, Reason, Stage, Target};
+use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
+
+/// Datagrams made or taken under one lock, so that streams get their turn.
+const BATCH: usize = 32;
+
+/// The operating system's randomness.
+struct SystemRandom;
+
+impl Random for SystemRandom {
+    fn fill(&mut self, out: &mut [u8]) {
+        zray_browser_tls::rng::fill(out).expect("the system has randomness");
+    }
+}
+
+pub(crate) fn with_env<T>(act: impl FnOnce(&mut Env<'_>) -> T) -> T {
+    act(&mut Env {
+        now: Instant::now(),
+        unix_time: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default(),
+        random: &mut SystemRandom,
+    })
+}
+
+#[derive(Default)]
+struct Wakers {
+    open: Option<Waker>,
+    read: Option<Waker>,
+    write: Option<Waker>,
+}
+
+pub(crate) struct State {
+    quic: Quic,
+    client: Client<zray_quic::StreamId>,
+    streams: Streams,
+    stream_wakers: BTreeMap<StreamId, Wakers>,
+    packet_wakers: HashMap<SessionId, Waker>,
+    /// What we may send at, once the server says what it takes.
+    rate: Rate,
+    upload: Option<u64>,
+    secured: bool,
+    settled: bool,
+    /// The application is back from the background; the task has not dealt with it yet.
+    woken: bool,
+    /// The connection is over, and why.
+    error: Option<DialError>,
+    /// Hears the steps of the handshake.
+    opening: Option<Opening>,
+    steps: Vec<Progress>,
+}
+
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    /// Something changed that the task does not know of.
+    work: Notify,
+    /// The server let us in, or it is over.
+    settled: Notify,
+}
+
+/// A user of the connection. When the last one goes, the connection is closed.
+pub(crate) struct Connection {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Connection").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        if state.error.is_none() {
+            state.end(DialError::new(
+                Stage::Transport,
+                Reason::Closed,
+                "closed by us",
+            ));
+            drop(state);
+            self.work.notify_one();
+        }
+    }
+}
+
+impl State {
+    fn end(&mut self, error: DialError) {
+        with_env(|env| self.quic.close(env, VarInt::from_u32(CLOSE_CODE)));
+        self.error = Some(error);
+    }
+
+    /// Does everything possible now. True: there is more to send at once.
+    fn run(&mut self, env: &mut Env<'_>, out: &mut Vec<Transmit>) -> bool {
+        self.quic.advance(env);
+        while let Some(event) = self.quic.poll_event() {
+            match event {
+                Event::Heard => self.steps.push(Progress::Connected),
+                Event::Connected => {
+                    self.secured = true;
+                    self.steps.push(Progress::Secured);
+                }
+                Event::Closed(error) => {
+                    self.error.get_or_insert(error);
+                }
+                // The client looks at its streams itself.
+                _ => {}
+            }
+        }
+        if self.secured && self.error.is_none() {
+            let result = self.client.advance(env, &mut self.quic, &mut self.streams);
+            if let Err(error) = result {
+                self.end(error);
+            } else if !self.settled
+                && let Some(accepted) = self.client.accepted()
+            {
+                self.rate.agree(accepted.send_rate(self.upload));
+                self.settled = true;
+            }
+        }
+        while out.len() < BATCH {
+            let Some(transmit) = self.quic.transmit(env) else {
+                break;
+            };
+            out.push(transmit);
+        }
+        self.wake();
+        out.len() == BATCH
+    }
+
+    /// Wakes those who can go on.
+    fn wake(&mut self) {
+        let over = self.error.is_some();
+        for (id, wakers) in &mut self.stream_wakers {
+            let (open, read, write) = match self.streams.get_mut(*id) {
+                Some(entry) if !over => (
+                    entry.state != StreamState::Opening,
+                    readable(entry),
+                    writable(entry),
+                ),
+                _ => (true, true, true),
+            };
+            for (ready, waker) in [
+                (open, &mut wakers.open),
+                (read, &mut wakers.read),
+                (write, &mut wakers.write),
+            ] {
+                if ready && let Some(waker) = waker.take() {
+                    waker.wake();
+                }
+            }
+        }
+        let client = &mut self.client;
+        self.packet_wakers.retain(|session, waker| {
+            let waits = !over
+                && client
+                    .udp(*session)
+                    .is_some_and(|packets| packets.down.is_empty());
+            if !waits {
+                waker.wake_by_ref();
+            }
+            waits
+        });
+    }
+}
+
+fn readable(entry: &StreamEntry) -> bool {
+    !entry.pipes.down.is_empty()
+        || entry.pipes.down.is_ended()
+        || matches!(entry.state, StreamState::Failed(_))
+}
+
+fn writable(entry: &StreamEntry) -> bool {
+    entry.pipes.up.room() > 0 || matches!(entry.state, StreamState::Failed(_))
+}
+
+/// Runs the connection until it is over.
+async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
+    let mut out = Vec::with_capacity(BATCH);
+    loop {
+        let (more, wake_at, over, settled, steps, opening) = {
+            let mut state = shared.lock();
+            if std::mem::take(&mut state.woken) {
+                // What came during the sleep goes first, or it would spoil the timing.
+                with_env(|env| {
+                    state.quic.advance(env);
+                    while let Some(datagram) = sockets.try_receive() {
+                        state.quic.receive(env, datagram);
+                    }
+                    state.quic.revive(env);
+                });
+            }
+            let more = with_env(|env| state.run(env, &mut out));
+            (
+                more,
+                state.quic.wake_at(),
+                state.error.is_some(),
+                state.settled || state.error.is_some(),
+                std::mem::take(&mut state.steps),
+                state.opening.clone(),
+            )
+        };
+        if let Some(opening) = opening {
+            for step in steps {
+                opening.report(step);
+            }
+        }
+        if settled {
+            shared.settled.notify_waiters();
+        }
+        for transmit in out.drain(..) {
+            // As good as a loss; the machine's deadlines tell when it is more than that.
+            let _ = sockets.send(&transmit).await;
+        }
+        if more {
+            continue;
+        }
+        if over {
+            return;
+        }
+        let wake_at = wake_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+        tokio::select! {
+            datagram = sockets.receive() => take(&shared, &mut sockets, datagram),
+            () = tokio::time::sleep_until(wake_at.into()) => {}
+            () = shared.work.notified() => {}
+        }
+    }
+}
+
+/// Hands over `first` and whatever else has come.
+fn take(shared: &Shared, sockets: &mut Sockets, first: BytesMut) {
+    let mut state = shared.lock();
+    let mut next = Some(first);
+    let mut count = 0;
+    while let Some(datagram) = next {
+        with_env(|env| state.quic.receive(env, datagram));
+        count += 1;
+        next = if count < BATCH {
+            sockets.try_receive()
+        } else {
+            None
+        };
+    }
+}
+
+/// Everything a new connection is made of.
+pub(crate) struct Parts {
+    pub quic: Quic,
+    pub client: Client<zray_quic::StreamId>,
+    pub rate: Rate,
+    pub upload: Option<u64>,
+    pub sockets: Sockets,
+}
+
+impl Connection {
+    /// Starts the task and waits until the server lets us in.
+    pub(crate) async fn establish(parts: Parts, opening: &Opening) -> Result<Self, DialError> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                quic: parts.quic,
+                client: parts.client,
+                streams: Streams::default(),
+                stream_wakers: BTreeMap::new(),
+                packet_wakers: HashMap::new(),
+                rate: parts.rate,
+                upload: parts.upload,
+                secured: false,
+                settled: false,
+                woken: false,
+                error: None,
+                opening: Some(opening.clone()),
+                steps: Vec::new(),
+            }),
+            work: Notify::new(),
+            settled: Notify::new(),
+        });
+        tokio::spawn(drive(shared.clone(), parts.sockets));
+        let connection = Self { shared };
+        // QUIC keeps the deadline of the handshake itself; this is for the password's answer.
+        let limit = opening.remaining(Instant::now(), ANSWER);
+        let waited = tokio::time::timeout(limit, connection.settled()).await;
+        let result = waited.unwrap_or_else(|_| {
+            Err(DialError::new(
+                Stage::Proxy,
+                Reason::Timeout,
+                "the server did not answer the authentication in time",
+            ))
+        });
+        connection.shared.lock().opening = None;
+        result.map(|()| connection)
+    }
+
+    async fn settled(&self) -> Result<(), DialError> {
+        loop {
+            let mut changed = std::pin::pin!(self.shared.settled.notified());
+            changed.as_mut().enable();
+            {
+                let state = self.shared.lock();
+                if let Some(error) = &state.error {
+                    return Err(error.clone());
+                }
+                if state.settled {
+                    return Ok(());
+                }
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<DialError> {
+        self.shared.lock().error.clone()
+    }
+
+    pub(crate) fn network_changed(&self) {
+        with_env(|env| self.shared.lock().quic.network_changed(env));
+        self.shared.work.notify_one();
+    }
+
+    pub(crate) fn revive(&self) {
+        self.shared.lock().woken = true;
+        self.shared.work.notify_one();
+    }
+
+    /// Whether the server relays UDP.
+    pub(crate) fn relays_udp(&self) -> bool {
+        let state = self.shared.lock();
+        state.client.accepted().is_some_and(|accepted| accepted.udp)
+    }
+
+    /// Asks for a stream. The server is asked for a sign of life too, so that a connection
+    /// that died unnoticed costs a second and not the whole deadline.
+    pub(crate) fn open_stream(&self, target: &Target) -> StreamId {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        with_env(|env| state.quic.check(env));
+        let id = state.client.open_tcp(&mut state.streams, target.clone());
+        state.stream_wakers.insert(id, Wakers::default());
+        self.shared.work.notify_one();
+        id
+    }
+
+    /// Ready when the server has reached the target or could not.
+    pub(crate) fn poll_open(&self, id: StreamId, cx: &Context<'_>) -> Poll<Result<(), DialError>> {
+        let mut state = self.shared.lock();
+        if let Some(error) = &state.error {
+            return Poll::Ready(Err(error.clone()));
+        }
+        match state.streams.get_mut(id).map(|entry| entry.state.clone()) {
+            Some(StreamState::Open) => Poll::Ready(Ok(())),
+            Some(StreamState::Failed(error)) => Poll::Ready(Err(error)),
+            Some(StreamState::Opening) => {
+                state.wait(id, |wakers| &mut wakers.open, cx);
+                Poll::Pending
+            }
+            None => Poll::Ready(Err(gone())),
+        }
+    }
+
+    /// Bytes from the target, at most `limit`; empty at the end. What has arrived is given
+    /// before any failure.
+    pub(crate) fn poll_read(
+        &self,
+        id: StreamId,
+        cx: &Context<'_>,
+        limit: usize,
+    ) -> Poll<Result<BytesMut, DialError>> {
+        let mut state = self.shared.lock();
+        let over = state.error.clone();
+        let Some(entry) = state.streams.get_mut(id) else {
+            return Poll::Ready(Err(over.unwrap_or_else(gone)));
+        };
+        let was_full = entry.pipes.down.room() == 0;
+        if let Some(data) = entry.pipes.down.pop_up_to(limit) {
+            if was_full {
+                self.shared.work.notify_one();
+            }
+            return Poll::Ready(Ok(data));
+        }
+        if entry.pipes.down.is_finished() {
+            return Poll::Ready(Ok(BytesMut::new()));
+        }
+        if let StreamState::Failed(error) = &entry.state {
+            return Poll::Ready(Err(error.clone()));
+        }
+        if let Some(error) = over {
+            return Poll::Ready(Err(error));
+        }
+        state.wait(id, |wakers| &mut wakers.read, cx);
+        Poll::Pending
+    }
+
+    /// How many bytes were taken.
+    pub(crate) fn poll_write(
+        &self,
+        id: StreamId,
+        cx: &Context<'_>,
+        data: &[u8],
+    ) -> Poll<Result<usize, DialError>> {
+        let mut state = self.shared.lock();
+        if let Some(error) = &state.error {
+            return Poll::Ready(Err(error.clone()));
+        }
+        let Some(entry) = state.streams.get_mut(id) else {
+            return Poll::Ready(Err(gone()));
+        };
+        if let StreamState::Failed(error) = &entry.state {
+            return Poll::Ready(Err(error.clone()));
+        }
+        if entry.pipes.up.is_ended() {
+            return Poll::Ready(Err(gone()));
+        }
+        let count = data.len().min(entry.pipes.up.room());
+        if count == 0 && !data.is_empty() {
+            state.wait(id, |wakers| &mut wakers.write, cx);
+            return Poll::Pending;
+        }
+        entry.pipes.up.push_slice(&data[..count]);
+        self.shared.work.notify_one();
+        Poll::Ready(Ok(count))
+    }
+
+    /// Our side ends after what was written.
+    pub(crate) fn finish(&self, id: StreamId) {
+        if let Some(entry) = self.shared.lock().streams.get_mut(id) {
+            entry.pipes.up.finish();
+        }
+        self.shared.work.notify_one();
+    }
+
+    pub(crate) fn abandon(&self, id: StreamId) {
+        let mut state = self.shared.lock();
+        state.stream_wakers.remove(&id);
+        if let Some(entry) = state.streams.get_mut(id) {
+            if matches!(entry.state, StreamState::Failed(_)) {
+                // The client has let go of it already.
+                state.streams.remove(id);
+            } else {
+                entry.abandoned = true;
+            }
+        }
+        self.shared.work.notify_one();
+    }
+
+    pub(crate) fn open_session(&self) -> SessionId {
+        let mut state = self.shared.lock();
+        with_env(|env| state.quic.check(env));
+        self.shared.work.notify_one();
+        state.client.open_udp()
+    }
+
+    pub(crate) fn close_session(&self, session: SessionId) {
+        let mut state = self.shared.lock();
+        state.packet_wakers.remove(&session);
+        state.client.close_udp(session);
+    }
+
+    /// Queues a datagram; dropped when the queue is full, as a socket would.
+    pub(crate) fn send_packet(
+        &self,
+        session: SessionId,
+        payload: Bytes,
+        peer: Target,
+    ) -> Result<(), DialError> {
+        let mut state = self.shared.lock();
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        let packets = state.client.udp(session).ok_or_else(gone)?;
+        if packets.up.room() > 0 {
+            packets.up.push(Packet { payload, peer });
+            self.shared.work.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poll_packet(
+        &self,
+        session: SessionId,
+        cx: &Context<'_>,
+    ) -> Poll<Result<Packet, DialError>> {
+        let mut state = self.shared.lock();
+        if let Some(packet) = state
+            .client
+            .udp(session)
+            .and_then(|packets| packets.down.pop())
+        {
+            return Poll::Ready(Ok(packet));
+        }
+        if let Some(error) = &state.error {
+            return Poll::Ready(Err(error.clone()));
+        }
+        state.packet_wakers.insert(session, cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Limit of the QUIC handshake and the authentication together.
+const ANSWER: Duration = Duration::from_secs(15);
+
+impl State {
+    fn wait(
+        &mut self,
+        id: StreamId,
+        which: impl FnOnce(&mut Wakers) -> &mut Option<Waker>,
+        cx: &Context<'_>,
+    ) {
+        *which(self.stream_wakers.entry(id).or_default()) = Some(cx.waker().clone());
+    }
+}
+
+fn gone() -> DialError {
+    DialError::new(Stage::Proxy, Reason::Closed, "the stream is closed")
+}

@@ -1,0 +1,817 @@
+//! A QUIC server and a network for tests, both without IO: the same seed gives the same losses,
+//! delays and reordering.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use quinn_proto::crypto::{
+    self, AeadKey, CryptoError, ExportKeyingMaterialError, HandshakeTokenKey, HeaderKey, KeyPair,
+    Keys, PacketKey, UnsupportedVersion,
+};
+use quinn_proto::transport_parameters::TransportParameters;
+use quinn_proto::{
+    Connection, ConnectionHandle, ConnectionId, DatagramEvent, Dir, Endpoint, EndpointConfig,
+    Event as ProtoEvent, ServerConfig, Side, StreamEvent, StreamId, TransportConfig,
+    TransportError, VarInt,
+};
+use zray_browser_tls::Error;
+use zray_browser_tls::codec::{
+    Reader, extensions, handshake_message, push_block8, push_block16, push_block24, push_u16,
+};
+use zray_browser_tls::crypto::{CipherSuite, Schedule};
+use zray_browser_tls::handshake::message_hash;
+use zray_browser_tls::keyshare::Share;
+use zray_browser_tls::profile::{ext, group, scheme, suite};
+use zray_browser_tls::verify::{ServerCertVerifier, ServerKey, VerifyContext};
+use zray_machine::{Env, PortRange, Random, SeededRandom};
+
+use self::hello::{PlainHello, encode_extensions};
+use crate::keys::{self, ResetKey};
+use crate::{Config, Event, Hello, PacketMask, Quic, Read, Write};
+
+#[path = "../tests/support/hello.rs"]
+mod hello;
+
+const ALPN: &str = "test";
+const TRANSPORT_PARAMETERS: u16 = 0x39;
+/// Signs CertificateVerify; the certificate itself is a placeholder.
+const SEED: [u8; 32] = [7; 32];
+
+/// Trusts exactly the test server's key.
+#[derive(Debug)]
+pub(crate) struct TestVerifier {
+    pub accept: bool,
+}
+
+impl ServerCertVerifier for TestVerifier {
+    fn verify(&self, _: &VerifyContext<'_>) -> Result<ServerKey, Error> {
+        if !self.accept {
+            return Err(Error::Certificate("not trusted".into()));
+        }
+        let public = rock::ed25519::SigningKey::from_seed(&SEED).public_key();
+        Ok(ServerKey::Ed25519(
+            public.as_bytes()[..].try_into().unwrap(),
+        ))
+    }
+}
+
+struct ServerTls {
+    /// Answers the first hello with a HelloRetryRequest for P-256.
+    retry: bool,
+}
+
+struct ServerSession {
+    retry: bool,
+    parameters: Vec<u8>,
+    peer: Option<TransportParameters>,
+    transcript: Vec<u8>,
+    outgoing: std::collections::VecDeque<(Vec<u8>, Option<Keys>)>,
+    client_finished: Option<Vec<u8>>,
+    application: Option<(Vec<u8>, Vec<u8>)>,
+    done: bool,
+}
+
+const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
+/// SHA-256 of "HelloRetryRequest" (RFC 8446 §4.1.3).
+const RETRY_RANDOM: &str = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
+
+fn server_hello(random: &[u8], all: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut body = vec![3, 3];
+    body.extend_from_slice(random);
+    push_block8(&mut body, &[]);
+    push_u16(&mut body, SUITE.id());
+    body.push(0);
+    push_block16(&mut body, &encode_extensions(all));
+    handshake_message(2, &body)
+}
+
+impl ServerSession {
+    fn client_hello(&mut self, message: &[u8]) {
+        let mut reader = Reader::new(&message[4..]);
+        reader.take(34).unwrap();
+        assert!(reader.block8().unwrap().is_empty());
+        reader.block16().unwrap();
+        reader.block8().unwrap();
+        let list = extensions(reader.block16().unwrap()).unwrap();
+        let find = |kind| {
+            list.iter()
+                .find(|entry| entry.0 == kind)
+                .map(|entry| entry.1)
+        };
+        if self.retry {
+            self.retry = false;
+            let answer = server_hello(
+                &hex::decode(RETRY_RANDOM).unwrap(),
+                &[
+                    (ext::SUPPORTED_VERSIONS, vec![3, 4]),
+                    (ext::KEY_SHARE, group::SECP256R1.to_be_bytes().to_vec()),
+                    (ext::COOKIE, vec![0, 3, 1, 2, 3]),
+                ],
+            );
+            self.transcript = message_hash(SUITE.hash(), message);
+            self.transcript.extend_from_slice(&answer);
+            self.outgoing.push_back((answer, None));
+            return;
+        }
+        self.peer = Some(
+            TransportParameters::read(Side::Server, &mut find(TRANSPORT_PARAMETERS).unwrap())
+                .unwrap(),
+        );
+        self.transcript.extend_from_slice(message);
+        let mut shares = Reader::new(find(ext::KEY_SHARE).unwrap());
+        let mut shares = Reader::new(shares.block16().unwrap());
+        let share = Share::generate(shares.u16().unwrap()).unwrap();
+        let shared = share.agree(shares.block16().unwrap()).unwrap();
+        let mut key_share = share.group.to_be_bytes().to_vec();
+        push_block16(&mut key_share, &share.public);
+        let hello = server_hello(
+            &[5; 32],
+            &[
+                (ext::SUPPORTED_VERSIONS, vec![3, 4]),
+                (ext::KEY_SHARE, key_share),
+            ],
+        );
+        self.transcript.extend_from_slice(&hello);
+        let hash = SUITE.hash();
+        let mut schedule = Schedule::new(hash, None);
+        let (client, server) = schedule.handshake(&shared, &hash.digest(&self.transcript));
+        self.outgoing
+            .push_back((hello, Some(keys::keys(SUITE, &server, &client))));
+
+        let mut name = Vec::new();
+        push_block8(&mut name, ALPN.as_bytes());
+        let mut alpn = Vec::new();
+        push_block16(&mut alpn, &name);
+        let mut body = Vec::new();
+        push_block16(
+            &mut body,
+            &encode_extensions(&[
+                (ext::ALPN, alpn),
+                (TRANSPORT_PARAMETERS, self.parameters.clone()),
+            ]),
+        );
+        let mut flight = handshake_message(8, &body);
+        let mut entry = Vec::new();
+        push_block24(&mut entry, b"certificate");
+        push_block16(&mut entry, &[]);
+        let mut body = vec![0];
+        push_block24(&mut body, &entry);
+        flight.extend(handshake_message(11, &body));
+        self.transcript.extend_from_slice(&flight);
+        let mut signed = vec![b' '; 64];
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed.extend(hash.digest(&self.transcript));
+        let signature = rock::ed25519::SigningKey::from_seed(&SEED).sign(&signed);
+        let mut body = scheme::ED25519.to_be_bytes().to_vec();
+        push_block16(&mut body, signature.as_bytes());
+        let verify = handshake_message(15, &body);
+        self.transcript.extend_from_slice(&verify);
+        flight.extend(verify);
+        let finished = hash.finished(&server, &hash.digest(&self.transcript));
+        let finished = handshake_message(20, &finished);
+        self.transcript.extend_from_slice(&finished);
+        flight.extend(finished);
+        let digest = hash.digest(&self.transcript);
+        self.client_finished = Some(hash.finished(&client, &digest));
+        let (client, server) = schedule.application(&digest);
+        self.outgoing
+            .push_back((flight, Some(keys::keys(SUITE, &server, &client))));
+        self.application = Some((client, server));
+    }
+}
+
+impl crypto::Session for ServerSession {
+    fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
+        keys::initial(dst_cid, side)
+    }
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        None
+    }
+    fn early_data_accepted(&self) -> Option<bool> {
+        None
+    }
+    fn is_handshaking(&self) -> bool {
+        !self.done
+    }
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        // The incoming bytes wait at the end of the transcript's own buffer: messages of these
+        // tests arrive in pieces only for the first flight.
+        self.pending(buf);
+        Ok(false)
+    }
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        Ok(self.peer)
+    }
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        let (bytes, keys) = self.outgoing.pop_front()?;
+        buf.extend_from_slice(&bytes);
+        keys
+    }
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        let (client, server) = self.application.as_mut()?;
+        *client = keys::next_secret(SUITE.hash(), client);
+        *server = keys::next_secret(SUITE.hash(), server);
+        Some(keys::packet_keys(SUITE, server, client))
+    }
+    fn is_valid_retry(&self, _: &ConnectionId, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+    fn export_keying_material(
+        &self,
+        _: &mut [u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        Err(ExportKeyingMaterialError)
+    }
+}
+
+thread_local! {
+    /// Partial handshake messages by session (tests run one server per thread).
+    static PARTIAL: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl ServerSession {
+    fn pending(&mut self, buf: &[u8]) {
+        let mut all = PARTIAL.with_borrow_mut(std::mem::take);
+        all.extend_from_slice(buf);
+        while all.len() >= 4 {
+            let len = 4 + u32::from_be_bytes([0, all[1], all[2], all[3]]) as usize;
+            if all.len() < len {
+                break;
+            }
+            let rest = all.split_off(len);
+            let message = std::mem::replace(&mut all, rest);
+            match message[0] {
+                1 => self.client_hello(&message),
+                20 => {
+                    assert_eq!(message[4..], self.client_finished.take().unwrap());
+                    self.done = true;
+                }
+                other => panic!("message {other} from the client"),
+            }
+        }
+        PARTIAL.set(all);
+    }
+}
+
+impl crypto::ServerConfig for ServerTls {
+    fn initial_keys(&self, _: u32, dst_cid: &ConnectionId) -> Result<Keys, UnsupportedVersion> {
+        Ok(keys::initial(dst_cid, Side::Server))
+    }
+    fn retry_tag(&self, _: u32, _: &ConnectionId, _: &[u8]) -> [u8; 16] {
+        [0; 16]
+    }
+    fn start_session(
+        self: Arc<Self>,
+        _: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        PARTIAL.set(Vec::new());
+        let mut parameters = Vec::new();
+        params.write(&mut parameters);
+        Box::new(ServerSession {
+            retry: self.retry,
+            parameters,
+            peer: None,
+            transcript: Vec::new(),
+            outgoing: std::collections::VecDeque::new(),
+            client_finished: None,
+            application: None,
+            done: false,
+        })
+    }
+}
+
+/// Address validation tokens are of no interest here.
+struct NoTokens;
+
+impl HandshakeTokenKey for NoTokens {
+    fn aead_from_hkdf(&self, _: &[u8]) -> Box<dyn AeadKey> {
+        Box::new(Self)
+    }
+}
+
+impl AeadKey for NoTokens {
+    fn seal(&self, _: &mut Vec<u8>, _: &[u8]) -> Result<(), CryptoError> {
+        Ok(())
+    }
+    fn open<'a>(&self, _: &'a mut [u8], _: &[u8]) -> Result<&'a mut [u8], CryptoError> {
+        Err(CryptoError)
+    }
+}
+
+/// Echoes streams and datagrams.
+struct EchoServer {
+    endpoint: Endpoint,
+    connection: Option<(ConnectionHandle, Connection)>,
+    /// Data to write back, and whether the client finished.
+    streams: BTreeMap<StreamId, (Vec<u8>, bool)>,
+    /// Client addresses seen.
+    pub peers: Vec<SocketAddr>,
+}
+
+fn transport() -> TransportConfig {
+    let mut transport = TransportConfig::default();
+    transport
+        .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
+        .max_concurrent_bidi_streams(VarInt::from_u32(1000))
+        .initial_rtt(Duration::from_millis(100));
+    transport
+}
+
+impl EchoServer {
+    fn new(retry: bool, seed: [u8; 32]) -> Self {
+        let mut config = ServerConfig::new(Arc::new(ServerTls { retry }), Arc::new(NoTokens));
+        config.transport_config(Arc::new(transport()));
+        let mut endpoint = EndpointConfig::new(Arc::new(ResetKey([1; 32])));
+        endpoint.rng_seed(Some(seed));
+        Self {
+            endpoint: Endpoint::new(Arc::new(endpoint), Some(Arc::new(config)), true, None),
+            connection: None,
+            streams: BTreeMap::new(),
+            peers: Vec::new(),
+        }
+    }
+
+    fn receive(&mut self, now: Instant, from: SocketAddr, datagram: BytesMut) {
+        if self.peers.last() != Some(&from) {
+            self.peers.push(from);
+        }
+        let mut reply = Vec::new();
+        match self
+            .endpoint
+            .handle(now, from, None, None, datagram, &mut reply)
+        {
+            Some(DatagramEvent::NewConnection(incoming)) => {
+                let accepted = self.endpoint.accept(incoming, now, &mut reply, None);
+                self.connection = accepted.ok();
+                assert!(self.connection.is_some());
+            }
+            Some(DatagramEvent::ConnectionEvent(_, event)) => {
+                self.connection.as_mut().unwrap().1.handle_event(event);
+            }
+            _ => {}
+        }
+    }
+
+    fn run(&mut self, now: Instant) -> Vec<(SocketAddr, BytesMut)> {
+        let mut out = Vec::new();
+        let Some((handle, connection)) = &mut self.connection else {
+            return out;
+        };
+        while connection.poll_timeout().is_some_and(|at| at <= now) {
+            connection.handle_timeout(now);
+        }
+        loop {
+            while let Some(event) = connection.poll_endpoint_events() {
+                if let Some(event) = self.endpoint.handle_event(*handle, event) {
+                    connection.handle_event(event);
+                }
+            }
+            while let Some(event) = connection.poll() {
+                if let ProtoEvent::Stream(StreamEvent::Opened { dir: Dir::Bi }) = event {
+                    while let Some(id) = connection.streams().accept(Dir::Bi) {
+                        self.streams.insert(id, (Vec::new(), false));
+                    }
+                }
+            }
+            while let Some(data) = connection.datagrams().recv() {
+                let _ = connection.datagrams().send(data, true);
+            }
+            self.streams.retain(|id, (data, ended)| {
+                // Backpressure: read on only when the echo has left.
+                while !*ended && data.len() < 256 * 1024 {
+                    let mut stream = connection.recv_stream(*id);
+                    let Ok(mut chunks) = stream.read(true) else {
+                        return false;
+                    };
+                    let next = chunks.next(64 * 1024);
+                    let _ = chunks.finalize();
+                    match next {
+                        Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
+                        Ok(None) => *ended = true,
+                        Err(_) => break,
+                    }
+                }
+                while !data.is_empty() {
+                    match connection.send_stream(*id).write(data) {
+                        Ok(count) => drop(data.drain(..count)),
+                        Err(_) => break,
+                    }
+                }
+                if *ended && data.is_empty() {
+                    let _ = connection.send_stream(*id).finish();
+                    return false;
+                }
+                true
+            });
+            let mut packet = Vec::new();
+            let Some(transmit) = connection.poll_transmit(now, 1, &mut packet) else {
+                return out;
+            };
+            out.push((transmit.destination, BytesMut::from(&packet[..])));
+        }
+    }
+}
+
+/// What the network does to datagrams.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Conditions {
+    /// Of 1000 datagrams, in each direction.
+    pub loss: u32,
+    pub delay: Duration,
+    /// Extra random delay, which also reorders.
+    pub jitter: Duration,
+    pub blocked: bool,
+}
+
+impl Default for Conditions {
+    fn default() -> Self {
+        Self {
+            loss: 0,
+            delay: Duration::from_millis(30),
+            jitter: Duration::ZERO,
+            blocked: false,
+        }
+    }
+}
+
+enum Flight {
+    ToServer(SocketAddr, BytesMut),
+    ToClient(BytesMut),
+}
+
+/// A client, a server and the network between them in virtual time.
+pub(crate) struct World {
+    pub client: Quic,
+    pub now: Instant,
+    pub start: Instant,
+    pub conditions: Conditions,
+    pub events: Vec<Event>,
+    /// Datagrams and bytes the client sent.
+    pub sent: (u64, u64),
+    pub random: SeededRandom,
+    server: EchoServer,
+    flights: BTreeMap<(Instant, u64), Flight>,
+    count: u64,
+    /// Datagrams the server sends at one moment arrive last first.
+    pub reversed: bool,
+}
+
+pub(crate) struct Setup {
+    pub seed: u64,
+    pub conditions: Conditions,
+    pub retry: bool,
+    pub trusted: bool,
+    pub ports: PortRange,
+    pub alpn: &'static str,
+    pub pace: u64,
+    pub keep_alive: bool,
+    /// From the start.
+    pub deadline: Option<Duration>,
+    /// A hello of two packets and a mask that lets the first go only with the second.
+    pub held: bool,
+}
+
+/// Holds the first packet back until the second.
+#[derive(Default)]
+struct Holding {
+    first: Option<BytesMut>,
+    done: bool,
+}
+
+impl PacketMask for Holding {
+    fn wrap(&mut self, _env: &mut Env<'_>, packet: &[u8], out: &mut Vec<BytesMut>) {
+        let packet = BytesMut::from(packet);
+        if self.done {
+            out.push(packet);
+        } else if let Some(first) = self.first.take() {
+            self.done = true;
+            out.extend([first, packet]);
+        } else {
+            self.first = Some(packet);
+        }
+    }
+
+    fn unwrap(&mut self, _env: &mut Env<'_>, datagram: BytesMut) -> Option<BytesMut> {
+        Some(datagram)
+    }
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            seed: 1,
+            conditions: Conditions::default(),
+            retry: false,
+            trusted: true,
+            ports: PortRange {
+                first: 443,
+                last: 443,
+            },
+            alpn: ALPN,
+            pace: 0,
+            keep_alive: true,
+            deadline: None,
+            held: false,
+        }
+    }
+}
+
+impl World {
+    pub(crate) fn new(setup: Setup) -> Self {
+        let now = Instant::now();
+        let mut random = SeededRandom(setup.seed);
+        let mut transport = transport();
+        if setup.keep_alive {
+            transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        }
+        let mut seed = [0; 32];
+        random.fill(&mut seed);
+        let mut env = Env {
+            now,
+            unix_time: Duration::ZERO,
+            random: &mut random,
+        };
+        let config = Config {
+            verify_name: "server".into(),
+            verifier: Arc::new(TestVerifier {
+                accept: setup.trusted,
+            }),
+            hello: Box::new(PlainHello {
+                alpn: vec![setup.alpn.into()],
+                suites: vec![suite::AES_128_GCM_SHA256],
+                groups: if setup.held {
+                    vec![group::X25519_MLKEM768, group::X25519]
+                } else {
+                    vec![group::X25519, group::SECP256R1]
+                },
+                share: if setup.held {
+                    vec![group::X25519_MLKEM768, group::X25519]
+                } else {
+                    vec![group::X25519]
+                },
+                schemes: vec![scheme::ED25519],
+            }),
+            transport: Arc::new(transport),
+            first_id_len: 8,
+            mask: setup
+                .held
+                .then(|| Box::<Holding>::default() as Box<dyn PacketMask>),
+            ports: vec![setup.ports],
+            hop_interval: Duration::from_secs(30),
+            deadline: setup.deadline.map(|time| now + time),
+            pace: Arc::new(AtomicU64::new(setup.pace)),
+        };
+        let client = Quic::new(config, &mut env).unwrap();
+        Self {
+            client,
+            now,
+            start: now,
+            conditions: setup.conditions,
+            events: Vec::new(),
+            sent: (0, 0),
+            random,
+            server: EchoServer::new(setup.retry, seed),
+            flights: BTreeMap::new(),
+            count: 0,
+            reversed: false,
+        }
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.now - self.start
+    }
+
+    pub(crate) fn peers(&self) -> &[SocketAddr] {
+        &self.server.peers
+    }
+
+    /// Calls the client with the current time and randomness.
+    pub(crate) fn with_env<T>(&mut self, act: impl FnOnce(&mut Quic, &mut Env<'_>) -> T) -> T {
+        let mut env = Env {
+            now: self.now,
+            unix_time: Duration::ZERO,
+            random: &mut self.random,
+        };
+        act(&mut self.client, &mut env)
+    }
+
+    fn launch(&mut self, flight: Flight) {
+        let mut env = Env {
+            now: self.now,
+            unix_time: Duration::ZERO,
+            random: &mut self.random,
+        };
+        if self.conditions.blocked || env.range(0, 999) < self.conditions.loss {
+            return;
+        }
+        let jitter = self.conditions.jitter.as_micros() as u32;
+        let extra = Duration::from_micros(u64::from(env.range(0, jitter)));
+        self.count += 1;
+        let at = self.now + self.conditions.delay + extra;
+        let order = if self.reversed {
+            u64::MAX - self.count
+        } else {
+            self.count
+        };
+        self.flights.insert((at, order), flight);
+    }
+
+    /// Lets both sides do what they can now.
+    fn settle(&mut self) {
+        self.with_env(|client, env| client.advance(env));
+        while let Some(transmit) = self.with_env(|client, env| client.transmit(env)) {
+            self.sent.0 += 1;
+            self.sent.1 += transmit.datagram.len() as u64;
+            // Every new socket has a port of its own.
+            let port = 10_000 + transmit.path.socket as u16;
+            let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+            self.launch(Flight::ToServer(from, transmit.datagram));
+        }
+        while let Some(event) = self.client.poll_event() {
+            self.events.push(event);
+        }
+        for (_, datagram) in self.server.run(self.now) {
+            self.launch(Flight::ToClient(datagram));
+        }
+    }
+
+    /// One step: what is due now, then to the next moment (not past `limit`). False when
+    /// nothing is left to happen before `limit`.
+    pub(crate) fn step(&mut self, limit: Instant) -> bool {
+        self.settle();
+        let server = self
+            .server
+            .connection
+            .as_mut()
+            .and_then(|connection| connection.1.poll_timeout());
+        let next = [
+            self.client.wake_at(),
+            server,
+            self.flights.keys().next().map(|key| key.0),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let Some(next) = next.filter(|next| *next <= limit) else {
+            self.now = limit;
+            return false;
+        };
+        self.now = next.max(self.now);
+        while let Some(entry) = self.flights.first_entry()
+            && entry.key().0 <= self.now
+        {
+            match entry.remove() {
+                Flight::ToServer(from, datagram) => self.server.receive(self.now, from, datagram),
+                Flight::ToClient(datagram) => {
+                    self.with_env(|client, env| client.receive(env, datagram));
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn run_for(&mut self, time: Duration) {
+        let limit = self.now + time;
+        while self.step(limit) {}
+        self.settle();
+    }
+
+    /// The phone sleeps: the server goes on, its datagrams wait in the socket and are read
+    /// first thing after waking.
+    pub(crate) fn sleep(&mut self, time: Duration) {
+        let limit = self.now + time;
+        let mut waiting = Vec::new();
+        loop {
+            for (_, datagram) in self.server.run(self.now) {
+                self.launch(Flight::ToClient(datagram));
+            }
+            let server = self.server.connection.as_mut();
+            let timeout = server.and_then(|connection| connection.1.poll_timeout());
+            let flight = self.flights.keys().next().map(|key| key.0);
+            let next = timeout.into_iter().chain(flight).min();
+            let Some(next) = next.filter(|next| *next <= limit) else {
+                break;
+            };
+            self.now = next.max(self.now);
+            while let Some(entry) = self.flights.first_entry()
+                && entry.key().0 <= self.now
+            {
+                match entry.remove() {
+                    Flight::ToServer(from, datagram) => {
+                        self.server.receive(self.now, from, datagram);
+                    }
+                    Flight::ToClient(datagram) => waiting.push(datagram),
+                }
+            }
+        }
+        self.now = limit;
+        self.with_env(|client, env| {
+            client.advance(env);
+            for datagram in waiting {
+                client.receive(env, datagram);
+            }
+        });
+    }
+
+    pub(crate) fn run_until(&mut self, limit: Duration, done: impl Fn(&Self) -> bool) -> bool {
+        let limit = self.now + limit;
+        loop {
+            // Before the step, which moves the time on.
+            self.settle();
+            if done(self) {
+                return true;
+            }
+            if !self.step(limit) {
+                self.settle();
+                return done(self);
+            }
+        }
+    }
+
+    pub(crate) fn connect(&mut self) {
+        let connected = |world: &Self| {
+            world
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Connected))
+        };
+        assert!(
+            self.run_until(Duration::from_secs(10), connected),
+            "{:?}",
+            self.events
+        );
+    }
+
+    /// Sends `data` on a new stream, calls `during` at every step, and returns the echo.
+    pub(crate) fn echo(
+        &mut self,
+        data: &[u8],
+        limit: Duration,
+        mut during: impl FnMut(&mut Self, usize),
+    ) -> Vec<u8> {
+        let limit = self.now + limit;
+        let stream = self.client.open_bi().unwrap();
+        let mut sent = 0;
+        let mut finished = false;
+        let mut echo = Vec::new();
+        loop {
+            while sent < data.len()
+                && let Write::Accepted(count) = self.client.write(stream, &data[sent..])
+            {
+                sent += count;
+            }
+            if sent == data.len() && !finished {
+                self.client.finish(stream);
+                finished = true;
+            }
+            loop {
+                match self.client.read(stream, 64 * 1024) {
+                    Read::Data(bytes) => echo.extend_from_slice(&bytes),
+                    Read::Blocked => break,
+                    Read::End => return echo,
+                    Read::Reset => panic!("reset; events {:?}", self.events),
+                }
+            }
+            during(self, echo.len());
+            assert!(
+                self.step(limit),
+                "{} of {} bytes back; events {:?}",
+                echo.len(),
+                data.len(),
+                self.events
+            );
+        }
+    }
+
+    pub(crate) fn failure(&self) -> Option<&zray_machine::DialError> {
+        self.events.iter().find_map(|event| match event {
+            Event::Closed(error) => Some(error),
+            _ => None,
+        })
+    }
+}
+
+pub(crate) fn pattern(len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    SeededRandom(99).fill(&mut data);
+    data
+}
+
+pub(crate) fn numbered(number: u32, len: usize) -> Bytes {
+    let mut data = vec![0; len];
+    data[..4].copy_from_slice(&number.to_be_bytes());
+    data.into()
+}

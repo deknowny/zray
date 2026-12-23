@@ -1,0 +1,113 @@
+//! The tokio side of the contract between Z-Ray's core and its outbound protocols. The
+//! protocols themselves are sans-IO machines (`zray-machine`); this is what a caller holds.
+//!
+//! A share link becomes typed settings, settings become an [`Outbound`], and an outbound opens
+//! TCP streams and UDP sessions to a [`Target`] through a proxy server. VLESS, VMess, Trojan and
+//! Shadowsocks (crate `zray`) and Hysteria2 and TUIC (crate `zray-quic`) implement the same
+//! trait, so callers never look at the protocol. Every failure is a [`DialError`]: at which
+//! stage it happened and a machine-readable reason.
+//!
+//! Sockets and names come from a [`Dialer`]: a phone binds them to an interface or protects them
+//! from its own tunnel, a test puts a censor in between.
+
+#![forbid(unsafe_code)]
+
+mod dialer;
+
+use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
+
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+pub use dialer::{Dialer, SystemDialer, connect_tcp};
+pub use zray_machine::{
+    CongestionControl, DialError, Host, Hysteria2Settings, Observer, Opening, PortRange, Progress,
+    QuicTls, Reason, Stage, Target, TuicSettings, TuicUdpMode,
+};
+
+/// A boxed future, so that the traits here stay object safe.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A bidirectional byte stream.
+///
+/// `shutdown` ends our direction only: the peer sees the end of data and may keep sending
+/// (half-close), as far as the protocol can express it.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// An owned stream of any protocol.
+pub type BoxStream = Box<dyn Stream>;
+
+/// A proxy server reached with one protocol.
+///
+/// The caller chooses between servers and decides about repeating; an outbound only decides how
+/// to speak to its own server, within the [`Opening`]'s deadline and budget of handshakes. It
+/// may keep and share connections inside (QUIC, gRPC, XHTTP), but starts a new one only for an
+/// opening and at its expense, never on its own. A dead server ends in a [`DialError`] with
+/// [`Reason::Timeout`], never in a hang.
+pub trait Outbound: Send + Sync + Debug {
+    /// Opens a TCP connection to `target` through the proxy.
+    ///
+    /// Protocols that answer only with the target's first bytes (VLESS, Trojan, VMess,
+    /// Shadowsocks) return once the request is written; a refused request then shows up as the
+    /// first read's error.
+    fn connect_tcp<'a>(
+        &'a self,
+        target: &'a Target,
+        opening: &'a Opening,
+    ) -> BoxFuture<'a, Result<BoxStream, DialError>>;
+
+    /// Opens a UDP session: one local "socket" that talks to any number of targets.
+    ///
+    /// `first` is the first packet's target; protocols that name the target when the session is
+    /// opened use it. `resume` is random and stays the same for one local socket: a server that
+    /// knows it gives the session its former port back after a reconnect (a call survives a
+    /// change of network). Protocols without such a thing ignore it.
+    fn open_udp<'a>(
+        &'a self,
+        first: &'a Target,
+        resume: [u8; 8],
+        opening: &'a Opening,
+    ) -> BoxFuture<'a, Result<UdpSession, DialError>>;
+
+    /// The device moved to another network (Wi-Fi to mobile): shared connections that can move
+    /// do so. Starts no handshake. Nothing to do for a protocol that keeps no connection.
+    fn network_changed(&self) {}
+
+    /// The process was suspended and runs again: a shared connection checks whether it is still
+    /// alive, so that the next opening does not wait on a dead one. Starts no handshake.
+    fn revive(&self) {}
+}
+
+/// Both directions of a UDP session. Dropping both ends the session.
+pub struct UdpSession {
+    pub sender: Box<dyn UdpSender>,
+    pub receiver: Box<dyn UdpReceiver>,
+}
+
+impl Debug for UdpSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("UdpSession").finish_non_exhaustive()
+    }
+}
+
+/// The sending direction of a UDP session.
+pub trait UdpSender: Send {
+    /// Sends one datagram. An error ends the session, except [`Reason::DatagramTooLarge`]
+    /// (only this datagram was dropped).
+    fn send_to<'a>(
+        &'a mut self,
+        payload: Bytes,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<(), DialError>>;
+}
+
+/// The receiving direction of a UDP session.
+pub trait UdpReceiver: Send {
+    /// Receives one datagram and its source as the server names it; `None` when the server
+    /// ended the session. Cancel safe: dropping the future loses no datagram.
+    fn recv_from(&mut self) -> BoxFuture<'_, Result<Option<(Bytes, Target)>, DialError>>;
+}
