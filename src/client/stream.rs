@@ -203,4 +203,16 @@ impl Outbound for StreamOutbound {
             }
         })
     }
+
+    fn network_changed(&self) {
+        if let Transport::Shared { shared, .. } = &self.transport {
+            shared.network_changed();
+        }
+    }
+
+    fn revive(&self) {
+        if let Transport::Shared { shared, .. } = &self.transport {
+            shared.revive();
+        }
+    }
 }

@@ -726,6 +726,20 @@ impl Shared {
         opened.await?;
         Ok(stream)
     }
+
+    /// Tells the machine that the device moved to another network.
+    pub fn network_changed(&self) {
+        let mut state = locked(&self.state);
+        state.machine.network_changed(Instant::now());
+        state.wake_task();
+    }
+
+    /// Tells the machine that the process was suspended.
+    pub fn revive(&self) {
+        let mut state = locked(&self.state);
+        state.machine.revive(Instant::now());
+        state.wake_task();
+    }
 }
 
 impl Drop for Shared {
@@ -1009,6 +1023,7 @@ pub(crate) async fn within<T>(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use zray_outbound::SystemDialer;
 
@@ -1035,17 +1050,63 @@ mod tests {
         }
     }
 
+    fn connector(listener: &TcpListener) -> Arc<Connector> {
+        let server = listener.local_addr().unwrap().into();
+        let platform = Platform::new(Arc::new(SystemDialer));
+        Arc::new(Connector::new(server, &Security::None, &platform).unwrap())
+    }
+
+    /// Ends every stream it has when told about the network.
+    #[derive(Default)]
+    struct EndsOnSignal {
+        inner: OneEach,
+        signals: Vec<&'static str>,
+    }
+
+    impl Multiplexer for EndsOnSignal {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            if self.signals == ["changed", "revived"] {
+                for (_, entry) in streams.iter_mut() {
+                    entry.pipes.down.finish();
+                }
+            }
+        }
+
+        fn network_changed(&mut self, _now: Instant) {
+            self.signals.push("changed");
+        }
+
+        fn revive(&mut self, _now: Instant) {
+            self.signals.push("revived");
+        }
+    }
+
+    #[tokio::test]
+    async fn signals_reach_the_machine_and_wake_its_task() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(EndsOnSignal::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let mut stream = shared
+            .open(&connector(&listener), Alpn::Default, &opening)
+            .await
+            .unwrap();
+        let mut byte = [0];
+        let quiet = Duration::from_millis(50);
+        let read = tokio::time::timeout(quiet, stream.read(&mut byte)).await;
+        assert!(read.is_err(), "nothing was sent yet");
+        shared.network_changed();
+        shared.revive();
+        // Nothing else happens on the wire: only the signals can have woken the task.
+        let limit = Duration::from_secs(5);
+        let read = tokio::time::timeout(limit, stream.read(&mut byte)).await;
+        assert_eq!(read.expect("the task woke up").unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn every_new_connection_is_paid_by_an_opening_that_can() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let connector = Arc::new(
-            Connector::new(
-                listener.local_addr().unwrap().into(),
-                &Security::None,
-                &Platform::new(Arc::new(SystemDialer)),
-            )
-            .unwrap(),
-        );
+        let connector = connector(&listener);
         let shared = Shared::new(Box::new(OneEach::default()));
         let opening =
             |handshakes| Opening::silent(Instant::now() + Duration::from_secs(10), handshakes);

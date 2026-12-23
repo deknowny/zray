@@ -1,0 +1,99 @@
+# This client and a reference one against releases of every server in lab/servers.json.
+# A link that fails here and works in the reference client makes the run red.
+name: Servers
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: ["run/servers*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: servers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - run: cargo build --locked --release --bin zray
+      - run: mkdir clients && mv target/release/zray .tools/xray clients/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clients
+          path: clients
+          retention-days: 3
+
+  servers:
+    needs: build
+    name: servers ${{ matrix.part }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/zray-compat
+          key: servers-${{ hashFiles('lab/servers.json') }}
+          restore-keys: servers-
+      - run: chmod +x clients/*
+      - name: The matrix
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
+          python3 -I lab/compat.py --part "$PART/4" --report "table-$PART.md"
+      - if: ${{ !cancelled() }}
+        env:
+          PART: ${{ matrix.part }}
+        run: cat "table-$PART.md" >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: table-${{ matrix.part }}
+          path: table-${{ matrix.part }}.md
+          retention-days: 30
+
+  closing:
+    # A measurement, not a check: who ends a connection after the application closed its side.
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients
+          path: clients
+      - run: chmod +x clients/*
+      - run: |
+          export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
+          python3 -I lab/closing.py ss-2022:xray-26.2.6 ss-2022:xray-26.9.30 \
+            trojan:trojan-gfw trojan:trojan-go-0.10.6 trojan:xray-26.11.9 ss-aes256:ss-libev ss-aes256:ss-rust-1.25.0

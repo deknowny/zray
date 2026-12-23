@@ -10,14 +10,18 @@
 //!
 //! The server decides for its own direction; the client follows either command at any time.
 //!
-//! Block lengths. A block with less than [`SHORT`] bytes of data is filled up to a total drawn
-//! uniformly from `SHORT..=LONG`. The total does not depend on the data, so a Finished of 80
-//! bytes, a key exchange of 130 and an empty block look alike. Longer data (a post-quantum
-//! ClientHello, bulk) gets `0..=SPREAD` more bytes: enough to blur an exact length, cheap for
-//! bulk. After [`SHAPED_BLOCKS`] only the small addition stays: every handshake is over by
-//! then, and an application writing byte by byte should not cost a kilobyte per byte.
+//! Block lengths. What matters is that data and padding together say nothing about the data. So a
+//! block's total is drawn first, evenly from [`TOTALS`], and the data only raises the lower end
+//! when it is longer than that. The messages of a handshake, 50 bytes to 3 KiB, then share one
+//! range: a Finished, a post-quantum ClientHello and an empty block can all come out the same.
+//! Longer data is part of a transfer and goes as it is.
+//!
+//! The price has a ceiling, [`PADDING_BUDGET`] per connection, whatever the number of blocks: a
+//! handshake takes about half of it, a transfer hardly notices it, and an application that writes
+//! byte by byte stops paying after the first few writes.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use bytes::BytesMut;
@@ -31,16 +35,15 @@ const MAX_BLOCK: usize = 8192;
 const USER_LEN: usize = 16;
 /// Command, data length, padding length.
 const BLOCK_HEADER: usize = 5;
-/// Data below this is filled up to a random total.
-const SHORT: usize = 800;
-/// Largest such total: together with [`SHORT`], the sizes of ordinary HTTP requests.
-const LONG: usize = 1800;
-/// Largest addition to longer data.
-const SPREAD: usize = 255;
-/// Most data in one block: room for the largest addition always remains.
-const MAX_DATA: usize = MAX_BLOCK - USER_LEN - BLOCK_HEADER - SPREAD;
-/// Blocks that may be filled up to `SHORT..=LONG`.
-const SHAPED_BLOCKS: usize = 8;
+/// Data and padding of a block that hides its length. The lower end is above the small messages of
+/// a handshake, the upper one above a ClientHello with ML-KEM and most certificate chains. Three
+/// such blocks, as many as a client's handshake has, fit into the first flight of a TCP
+/// connection (ten segments), so they cost bytes but no round trip.
+const TOTALS: RangeInclusive<usize> = 1024..=4096;
+/// No more padding once this much was sent: what one full TLS record holds.
+const PADDING_BUDGET: usize = 16 * 1024;
+/// Most data in one block.
+const MAX_DATA: usize = MAX_BLOCK - USER_LEN - BLOCK_HEADER;
 /// Blocks of a connection that is not TLS. There is no handshake to hide, only the first
 /// exchange; every length is random, so the fixed count shows nothing.
 const PLAIN_BLOCKS: usize = 4;
@@ -119,6 +122,8 @@ pub struct Vision {
     /// Blocks sent and the application bytes in them.
     blocks: usize,
     masked: usize,
+    /// Padding sent.
+    padded: usize,
     request: ClientRecords,
     answer: ServerRecords,
 
@@ -147,6 +152,7 @@ impl Vision {
             masking: true,
             blocks: 0,
             masked: 0,
+            padded: 0,
             request: ClientRecords::default(),
             answer: ServerRecords::default(),
             reading: Reading::Version,
@@ -178,7 +184,7 @@ impl Vision {
 
     /// Sends one block, with the request header if it has not left yet, as one chunk.
     fn send_block(&mut self, env: &mut Env<'_>, command: Command, data: &[u8], wire: &mut Pipe) {
-        let padding = padding(env, data.len(), self.blocks);
+        let padding = padding(env, data.len(), self.padded);
         let head = self.head.take();
         let head_len = head.as_ref().map_or(0, |head| head.len() + USER_LEN);
         let mut block = BytesMut::with_capacity(head_len + BLOCK_HEADER + data.len() + padding);
@@ -196,6 +202,7 @@ impl Vision {
         wire.push(block);
         self.blocks += 1;
         self.masked += data.len();
+        self.padded += padding;
         if command != Command::Continue {
             self.masking = false;
             self.answer = ServerRecords::default();
@@ -433,14 +440,13 @@ impl Layer for Vision {
     }
 }
 
-/// Padding for a block with `data` bytes, when `blocks` were sent before it.
-fn padding(env: &mut Env<'_>, data: usize, blocks: usize) -> usize {
-    let (low, high) = if data < SHORT && blocks < SHAPED_BLOCKS {
-        (SHORT - data, LONG - data)
-    } else {
-        (0, SPREAD)
-    };
-    env.range(low as u32, high as u32) as usize
+/// Padding for a block with `data` bytes, when `padded` bytes of padding were sent before it.
+fn padding(env: &mut Env<'_>, data: usize, padded: usize) -> usize {
+    if data > *TOTALS.end() || padded >= PADDING_BUDGET {
+        return 0;
+    }
+    let lowest = data.max(*TOTALS.start());
+    env.range(lowest as u32, *TOTALS.end() as u32) as usize - data
 }
 
 fn next_byte(pipe: &mut Pipe) -> Option<u8> {
@@ -1000,7 +1006,7 @@ mod tests {
         run.write(b"direct");
         let blocks = run.sent().blocks;
         let commands: Vec<u8> = blocks.iter().map(|(command, _)| *command).collect();
-        assert_eq!(commands, [0, 0, 0, 2]);
+        assert_eq!(commands, [0, 0, 2]);
         let data: Vec<u8> = blocks[1..]
             .iter()
             .flat_map(|(_, data)| data.clone())
@@ -1032,7 +1038,54 @@ mod tests {
         assert!(run.raw.is_empty());
         // Nothing gives the handshake's lengths away.
         for length in sent.lengths {
-            assert!((SHORT..=LONG).contains(&length));
+            assert!(TOTALS.contains(&length));
+        }
+    }
+
+    /// An empty block, a Finished and a ClientHello are drawn from the same range, and the longest
+    /// message that is hidden at all still fits into it.
+    #[test]
+    fn totals_do_not_show_the_data() {
+        let mut random = SeededRandom(7);
+        let mut env = Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut random,
+        };
+        for data in [0, 80, 522, 1024, 1547, 4096] {
+            let totals: Vec<usize> = (0..2000)
+                .map(|_| data + padding(&mut env, data, 0))
+                .collect();
+            let lowest = data.max(*TOTALS.start());
+            let width = TOTALS.end() - lowest;
+            let (least, most) = (totals.iter().min().unwrap(), totals.iter().max().unwrap());
+            assert!(*least >= lowest && *least <= lowest + width / 20, "{data}");
+            assert!(
+                *most <= *TOTALS.end() && *most >= TOTALS.end() - width / 20,
+                "{data}"
+            );
+        }
+        assert_eq!(padding(&mut env, 4097, 0), 0);
+        assert_eq!(padding(&mut env, 80, PADDING_BUDGET), 0);
+    }
+
+    #[test]
+    fn small_writes_and_transfers_stop_paying() {
+        for write in [1, 5000] {
+            let mut run = Run::new();
+            run.write(&client_hello());
+            for _ in 0..12 {
+                run.write(&record(APPLICATION_DATA, &vec![1; write]));
+            }
+            let sent = run.sent();
+            let data: usize = sent.blocks.iter().map(|(_, data)| data.len()).sum();
+            let padding = sent.lengths.iter().sum::<usize>() - data;
+            assert!(
+                padding < PADDING_BUDGET + TOTALS.end(),
+                "{write}: {padding}"
+            );
+            let last = sent.blocks.len() - 1;
+            assert_eq!(sent.lengths[last], sent.blocks[last].1.len(), "{write}");
         }
     }
 
@@ -1074,7 +1127,7 @@ mod tests {
         run.settle().unwrap();
         assert_eq!(run.records.len(), 1);
         assert_eq!(run.vision.wake_at(), None);
-        assert!(run.sent().lengths[0] >= SHORT);
+        assert!(TOTALS.contains(&run.sent().lengths[0]));
 
         run.serve(false, &answer(&block(0, b"hello", 4)), usize::MAX);
         run.settle().unwrap();

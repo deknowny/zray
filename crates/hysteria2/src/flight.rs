@@ -156,8 +156,8 @@ impl ChromeFlight {
             .iter()
             .map(|(_, data)| data.len() as u64)
             .sum();
-        // Captured beginnings: 65, 61 and 79 bytes.
-        let start = u64::from(env.range(56, 88));
+        // The beginnings in 34 captured flights have 56 to 86 bytes, spread evenly.
+        let start = u64::from(env.range(56, 86));
         if self.held.len() < 2 || start >= first || first >= total as u64 {
             return Some(same);
         }
@@ -316,50 +316,92 @@ fn seal(keys: &Keys, head: &[u8], number: &[u8], payload: &[u8], rest: &[u8]) ->
     out
 }
 
-/// Cuts the pieces further and mixes them with PING and PADDING, within `room` bytes; `fill`:
-/// up to all of them.
-fn arrange(env: &mut Env<'_>, mut pieces: Vec<(u64, &[u8])>, room: usize, fill: bool) -> Vec<u8> {
-    /// What one more CRYPTO frame costs: type, offset, length.
-    const CUT: usize = 1 + 2 + 2;
-    let size = |pieces: &[(u64, &[u8])]| pieces.iter().map(|(_, data)| CUT + data.len()).sum();
-    let mut left = room.saturating_sub(size(&pieces));
+/// What 34 first flights of Chrome 159 look like (`tools/chrome_initial.py`, the first four
+/// packets of each, 136 in all). A packet that carries `n` stretches of the hello has `n + 2` to
+/// `n + 10` CRYPTO frames, about equally often each; the extra ones fall on every stretch alike,
+/// however short it is.
+const EXTRA_CRYPTO: (u32, u32) = (2, 10);
+/// PING frames in a packet: 2 to 10.
+const PINGS: (u32, u32) = (2, 10);
+/// Stretches of PADDING before the frames are mixed; those that meet look like one, which gives
+/// the 1 to 8 seen.
+const PADDINGS: (u32, u32) = (3, 8);
+/// Lengths are far from equal: a quarter of the CRYPTO frames has 8 bytes or less, while the
+/// largest of five holds 0.6 of its stretch. Random numbers raised to a power, taken as shares,
+/// come closest with these exponents (Kolmogorov-Smirnov distance of the lengths 0.07 and 0.06;
+/// even cuts: 0.21).
+const CRYPTO_POWER: f64 = 3.5;
+const PADDING_POWER: f64 = 5.0;
 
-    for _ in 0..env.range(3, 8) {
-        let chosen = env.range(0, pieces.len() as u32 - 1) as usize;
-        let (offset, data) = pieces[chosen];
-        if left < CUT || data.len() < 2 {
-            continue;
-        }
-        let (one, two) = data.split_at(env.range(1, data.len() as u32 - 1) as usize);
-        pieces[chosen] = (offset, one);
-        pieces.push((offset + one.len() as u64, two));
-        left -= CUT;
+/// Lays the pieces out as Chrome does, in at most `room` bytes; `fill`: in exactly that many.
+/// Every order of the frames is equally likely: in the captures too, no kind keeps to a side
+/// and offsets go up as often as down.
+fn arrange(env: &mut Env<'_>, pieces: Vec<(u64, &[u8])>, room: usize, fill: bool) -> Vec<u8> {
+    let size = |frames: &[Vec<u8>]| frames.iter().map(Vec::len).sum::<usize>();
+    let mut extra = env.range(EXTRA_CRYPTO.0, EXTRA_CRYPTO.1);
+    let mut frames = crypto_frames(env, &pieces, extra);
+    while size(&frames) > room && extra > 0 {
+        extra -= 1;
+        frames = crypto_frames(env, &pieces, extra);
     }
-    let mut frames: Vec<Vec<u8>> = pieces
-        .into_iter()
-        .map(|(offset, data)| {
-            let mut frame = vec![CRYPTO];
-            varint::put(&mut frame, offset);
-            varint::put(&mut frame, data.len() as u64);
-            frame.extend_from_slice(data);
-            frame
-        })
-        .collect();
-    // Short numbers take less than counted.
-    left = room.saturating_sub(frames.iter().map(Vec::len).sum());
-    let pings = left.min(env.range(3, 9) as usize);
+    let mut left = room.saturating_sub(size(&frames));
+    let pings = left.min(env.range(PINGS.0, PINGS.1) as usize);
     frames.extend(std::iter::repeat_n(vec![PING], pings));
     left -= pings;
-    if fill {
-        for _ in 0..env.range(1, 4) {
-            let run = env.range(0, left as u32) as usize;
-            frames.push(vec![PADDING; run]);
-            left -= run;
-        }
-        frames.push(vec![PADDING; left]);
+    if fill && left > 0 {
+        let count = left.min(env.range(PADDINGS.0, PADDINGS.1) as usize);
+        let runs = shares(env, left, count, PADDING_POWER);
+        frames.extend(runs.into_iter().map(|run| vec![PADDING; run]));
     }
     shuffle(env, &mut frames);
     frames.concat()
+}
+
+/// The pieces as CRYPTO frames, `extra` more than there are pieces.
+fn crypto_frames(env: &mut Env<'_>, pieces: &[(u64, &[u8])], extra: u32) -> Vec<Vec<u8>> {
+    let mut counts = vec![1; pieces.len()];
+    if let Some(last) = pieces.len().checked_sub(1) {
+        for _ in 0..extra {
+            counts[env.range(0, last as u32) as usize] += 1;
+        }
+    }
+    let mut frames = Vec::new();
+    for (&(mut offset, mut data), count) in pieces.iter().zip(counts) {
+        let count = data.len().clamp(1, count);
+        for length in shares(env, data.len(), count, CRYPTO_POWER) {
+            let (part, rest) = data.split_at(length);
+            let mut frame = vec![CRYPTO];
+            varint::put(&mut frame, offset);
+            varint::put(&mut frame, length as u64);
+            frame.extend_from_slice(part);
+            frames.push(frame);
+            offset += length as u64;
+            data = rest;
+        }
+    }
+    frames
+}
+
+/// Divides `total` into `count` parts of at least 1 (for a `total` that allows it).
+fn shares(env: &mut Env<'_>, total: usize, count: usize, power: f64) -> Vec<usize> {
+    const STEPS: u32 = 1 << 20;
+    let weights: Vec<f64> = (0..count)
+        .map(|_| (f64::from(env.range(1, STEPS)) / f64::from(STEPS)).powf(power))
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    let free = total.saturating_sub(count);
+    let mut left = total;
+    let mut parts = Vec::with_capacity(count);
+    for (index, weight) in weights.iter().enumerate() {
+        let part = if index + 1 == count {
+            left
+        } else {
+            (1 + (free as f64 * weight / sum) as usize).min(left)
+        };
+        left -= part;
+        parts.push(part);
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -507,5 +549,53 @@ mod tests {
             })
             .sum();
         assert_eq!(sent, 4);
+    }
+
+    #[test]
+    fn a_packet_looks_like_a_captured_one() {
+        let data = hello(960);
+        let mut random = SeededRandom(5);
+        let mut largest = 0.0;
+        const PACKETS: usize = 500;
+        for _ in 0..PACKETS {
+            let mut env = Env {
+                now: Instant::now(),
+                unix_time: Duration::ZERO,
+                random: &mut random,
+            };
+            let payload = arrange(
+                &mut env,
+                vec![(0, &data[..70]), (1100, &data[70..])],
+                1214,
+                true,
+            );
+            assert_eq!(payload.len(), 1214);
+            let (mut crypto, mut pings, mut tail, mut input) = (0, 0, Vec::new(), &payload[..]);
+            let mut bytes = BTreeMap::new();
+            while let Some((&kind, rest)) = input.split_first() {
+                input = rest;
+                match kind {
+                    PADDING => {}
+                    PING => pings += 1,
+                    _ => {
+                        let offset = varint::take(&mut input).unwrap();
+                        let length = varint::take(&mut input).unwrap() as usize;
+                        let (part, rest) = input.split_at(length);
+                        input = rest;
+                        crypto += 1;
+                        if offset >= 1100 {
+                            tail.push(length);
+                        }
+                        bytes.extend((offset..).zip(part.iter().copied()));
+                    }
+                }
+            }
+            assert!((4..=12).contains(&crypto) && (2..=10).contains(&pings));
+            assert_eq!(bytes.into_values().collect::<Vec<_>>(), data);
+            largest += *tail.iter().max().unwrap() as f64 / 890.0;
+        }
+        // 0.67 in the captures.
+        let largest = largest / PACKETS as f64;
+        assert!((0.57..0.77).contains(&largest), "{largest}");
     }
 }

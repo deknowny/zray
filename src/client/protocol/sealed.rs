@@ -2,12 +2,15 @@
 //! units collected from a pipe.
 
 use bytes::BytesMut;
-use rock::aead::{aes_gcm, chacha20poly1305};
-use zeroize::Zeroize;
+use rock::aead::{aes_gcm, chacha20poly1305, xchacha20poly1305};
 use zray_machine::Pipe;
 
 pub const TAG_LEN: usize = 16;
 pub const NONCE_LEN: usize = 12;
+pub const LONG_NONCE_LEN: usize = xchacha20poly1305::NONCE_LEN;
+
+/// The only error of sealing is a length far above any buffer here.
+const FITS: &str = "a unit is shorter than the cipher's limit";
 
 /// The AEADs of the protocols here: the same nonce and tag for all.
 pub enum Aead {
@@ -15,29 +18,7 @@ pub enum Aead {
     Aes256Gcm(aes_gcm::Aes256Gcm),
     Chacha20Poly1305(chacha20poly1305::Key),
     /// Its nonce is twice as long; what is behind the first 12 bytes is zero here.
-    Xchacha20Poly1305(LongKey),
-}
-
-/// A key of XChaCha20-Poly1305, wiped when dropped.
-pub struct LongKey([u8; 32]);
-
-impl LongKey {
-    pub const fn new(key: [u8; 32]) -> Self {
-        Self(key)
-    }
-
-    /// The key and the nonce for one message.
-    fn at(&self, nonce: &[u8; NONCE_LEN]) -> (Aead, [u8; NONCE_LEN]) {
-        let mut long = [0; 24];
-        long[..NONCE_LEN].copy_from_slice(nonce);
-        extended_chacha20(&self.0, &long)
-    }
-}
-
-impl Drop for LongKey {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
+    Xchacha20Poly1305(xchacha20poly1305::Key),
 }
 
 /// The data does not carry the tag this key makes.
@@ -48,12 +29,9 @@ impl Aead {
     /// Encrypts `data` from `start` on and appends the tag.
     pub fn seal(&self, nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut BytesMut, start: usize) {
         if let Self::Xchacha20Poly1305(key) = self {
-            let (key, nonce) = key.at(nonce);
-            return key.seal(&nonce, aad, data, start);
+            return seal_long(key, &long(nonce), aad, data, start);
         }
         let plain = &mut data[start..];
-        // The only error is a length far above any buffer here.
-        const FITS: &str = "a unit is shorter than the cipher's limit";
         let tag = match self {
             Self::Aes128Gcm(key) => key.seal_in_place_detached(nonce, aad, plain).expect(FITS).0,
             Self::Aes256Gcm(key) => key.seal_in_place_detached(nonce, aad, plain).expect(FITS).0,
@@ -74,8 +52,7 @@ impl Aead {
         data: &mut BytesMut,
     ) -> Result<(), Forged> {
         if let Self::Xchacha20Poly1305(key) = self {
-            let (key, nonce) = key.at(nonce);
-            return key.open(&nonce, aad, data);
+            return open_long(key, &long(nonce), aad, data);
         }
         let length = data.len().checked_sub(TAG_LEN).ok_or(Forged)?;
         let (sealed, tag) = data.split_at_mut(length);
@@ -134,28 +111,40 @@ impl Counting {
     }
 }
 
-/// The one-message key and nonce of XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha): ChaCha20's
-/// rounds over the key and the long nonce's front make the key, its back stays the nonce.
-pub fn extended_chacha20(key: &[u8; 32], nonce: &[u8; 24]) -> (Aead, [u8; NONCE_LEN]) {
-    const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-    let word = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let mut rest = [0; 12];
-    rest.copy_from_slice(&nonce[4..16]);
-    let block = rock::chacha20::keystream_block(*key, word(nonce), rest);
-    // The block has the starting state added at the end; HChaCha20 has not.
-    let mut out = [0; 32];
-    for place in 0..4 {
-        let first = word(&block[4 * place..]).wrapping_sub(CONSTANTS[place]);
-        let last = word(&block[48 + 4 * place..]).wrapping_sub(word(&nonce[4 * place..]));
-        out[4 * place..][..4].copy_from_slice(&first.to_le_bytes());
-        out[16 + 4 * place..][..4].copy_from_slice(&last.to_le_bytes());
-    }
-    let mut short = [0; NONCE_LEN];
-    short[4..].copy_from_slice(&nonce[16..]);
-    (
-        Aead::Chacha20Poly1305(chacha20poly1305::Key::new(out)),
-        short,
-    )
+/// Encrypts `data` from `start` on with a long nonce and appends the tag.
+pub fn seal_long(
+    key: &xchacha20poly1305::Key,
+    nonce: &[u8; LONG_NONCE_LEN],
+    aad: &[u8],
+    data: &mut BytesMut,
+    start: usize,
+) {
+    let sealed = key.seal_in_place_detached(nonce, aad, &mut data[start..]);
+    let tag: [u8; TAG_LEN] = sealed.expect(FITS).into();
+    data.extend_from_slice(&tag);
+}
+
+/// What [`seal_long`] made, back; the tag is cut off.
+pub fn open_long(
+    key: &xchacha20poly1305::Key,
+    nonce: &[u8; LONG_NONCE_LEN],
+    aad: &[u8],
+    data: &mut BytesMut,
+) -> Result<(), Forged> {
+    let length = data.len().checked_sub(TAG_LEN).ok_or(Forged)?;
+    let (sealed, tag) = data.split_at_mut(length);
+    let tag: [u8; TAG_LEN] = (&*tag).try_into().map_err(|_| Forged)?;
+    let tag = chacha20poly1305::Tag::new(tag);
+    let opened = key.open_in_place_detached(nonce, aad, sealed, &tag);
+    data.truncate(length);
+    opened.map_err(|_| Forged)
+}
+
+/// A short nonce with zeros behind it.
+fn long(nonce: &[u8; NONCE_LEN]) -> [u8; LONG_NONCE_LEN] {
+    let mut out = [0; LONG_NONCE_LEN];
+    out[..NONCE_LEN].copy_from_slice(nonce);
+    out
 }
 
 /// Collects a unit that may be larger than the pipe it comes through.
@@ -218,8 +207,8 @@ mod tests {
             "Ladies and Gentlemen of the class of '99: If I could offer you \
              only one tip for the future, sunscreen would be it.",
         );
-        let (key, nonce) = extended_chacha20(&key, &nonce);
-        key.seal(&nonce, &aad, &mut data, 0);
+        let key = xchacha20poly1305::Key::new(key);
+        seal_long(&key, &nonce, &aad, &mut data, 0);
         assert_eq!(hex::encode(&data[..16]), "bd6d179d3e83d43b9576579493c0e939");
         assert_eq!(
             hex::encode(&data[data.len() - 16..]),

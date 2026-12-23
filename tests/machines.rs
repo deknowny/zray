@@ -4,11 +4,12 @@
 use std::time::Duration;
 
 use bytes::BytesMut;
-use zray::client::protocol::protocol;
+use zray::client::protocol::{Udp, protocol};
+use zray::client::transport::{Plan, plan};
 use zray::client::{ServerSettings, StreamServer};
 use zray::link::{Link, parse_subscription};
 use zray_machine::{DialError, Duplex, Env, Host, Layer, Reason, Stage, Target};
-use zray_simnet::hostile::{End, play};
+use zray_simnet::hostile::{End, play, play_packets, play_shared};
 use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Censor, Freeze, Path, Service, World};
 
@@ -201,5 +202,63 @@ fn damaged_subscriptions_are_answered() {
                 assert!(!error.to_string().is_empty(), "{line}");
             }
         }
+    }
+}
+
+/// A frame of HTTP/2.
+fn frame(kind: u8, flags: u8, stream: u32, body: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(body.len()).unwrap().to_be_bytes();
+    let mut frame = size[1..].to_vec();
+    frame.extend_from_slice(&[kind, flags]);
+    frame.extend_from_slice(&stream.to_be_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+#[test]
+fn damaged_shared_transports_never_hang_or_panic() {
+    // Settings and their acknowledgement, `:status 200`, data, the end of the stream.
+    let mut answer = frame(4, 0, 0, &[0, 3, 0, 0, 0, 100]);
+    answer.extend(frame(4, 1, 0, &[]));
+    answer.extend(frame(1, 4, 1, &[0x88]));
+    answer.extend(frame(
+        0,
+        0,
+        1,
+        &[0, 0, 0, 0, 7, 10, 5, b'h', b'e', b'l', b'l', b'o'],
+    ));
+    answer.extend(frame(6, 0, 0, &[1; 8]));
+    answer.extend(frame(0, 1, 1, &[]));
+    for query in [
+        "type=grpc&serviceName=chat",
+        "type=http&path=%2Fchat",
+        "type=xhttp&path=%2Fchat&mode=stream-one",
+    ] {
+        let server = server(&format!(
+            "encryption=none&security=tls&sni=front.test&{query}"
+        ));
+        for seed in 0..3_000 {
+            let Plan::Multiplexer { mut machine, .. } = plan(&server).unwrap() else {
+                panic!("{query}: not shared");
+            };
+            play_shared(seed, &mut *machine, Some("h2"), b"question", &answer);
+        }
+    }
+}
+
+#[test]
+fn damaged_datagrams_in_a_stream_never_hang_or_panic() {
+    let mut answer = vec![0, 0];
+    for size in [1_u16, 164, 1_200] {
+        answer.extend_from_slice(&size.to_be_bytes());
+        answer.extend(std::iter::repeat_n(b'x', size.into()));
+    }
+    let target = Target::new(Host::parse("192.0.2.9"), 443);
+    let protocol = protocol(&server(PLAIN)).unwrap();
+    for seed in 0..10_000 {
+        let Udp::Stream(mut layer) = protocol.udp(&target, [7; 8]).unwrap() else {
+            panic!("VLESS carries datagrams in a stream");
+        };
+        play_packets(seed, &mut *layer, &target, b"question", &answer);
     }
 }

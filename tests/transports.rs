@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use zray::client::{Platform, outbound};
 use zray::link::Link;
-use zray::transport::reality::PrivateKey;
+use zray::reality::PrivateKey;
 use zray_browser_tls::verify::WebPkiVerifier;
 use zray_outbound::{DialError, Opening, Outbound, Reason, Stage, SystemDialer, Target};
 

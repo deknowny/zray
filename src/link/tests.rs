@@ -5,7 +5,7 @@ use crate::client::settings::{Protocol, Security, Transport, VmessCipher, XhttpM
 use crate::client::{ServerSettings, StreamServer};
 
 const USER: &str = "6f1d3b52-0000-4000-8000-0123456789ab";
-const KEY: &str = "E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM";
+const KEY: &str = "fHk5KUVZ-PeaREBdetGQJIwPsEpaiiuR-zSMhUFnjAQ";
 
 fn stream(text: &str) -> StreamServer {
     match Link::parse(text).unwrap().settings {
@@ -37,6 +37,19 @@ fn reality_with_vision() {
         panic!("vless");
     };
     assert!(vless.vision.is_some_and(|vision| !vision.allow_udp443));
+}
+
+#[test]
+fn a_spider_path_starts_with_a_slash() {
+    let link = |path: &str| {
+        Link::parse(&format!(
+            "vless://{USER}@192.0.2.1:443?security=reality&sni=example.com&pbk={KEY}&spx={path}"
+        ))
+    };
+    for path in ["", "/", "%2Fnews%3Fpage%3D2"] {
+        assert!(link(path).is_ok(), "{path}");
+    }
+    assert_eq!(link("news").unwrap_err(), LinkError::bad("spx", "news"));
 }
 
 #[test]

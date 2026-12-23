@@ -23,11 +23,11 @@ use bytes::BytesMut;
 use rock::aead::{aes_gcm, chacha20poly1305};
 use rock::aes::Aes128;
 use rock::hmac;
+use rock::md5::md5;
 use rock::sha2::{Sha256, sha256};
 use rock::sha3::Shake128;
 use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage, Target};
 
-use super::md5::md5;
 use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN};
 use super::vless::{mux, put_target};
 use super::{ProxyProtocol, Udp};

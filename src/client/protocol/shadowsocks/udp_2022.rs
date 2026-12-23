@@ -11,11 +11,12 @@
 //! itself. The client's session stands in answers only.
 
 use bytes::{Buf, Bytes, BytesMut};
+use rock::aead::xchacha20poly1305;
 use rock::aes::{Aes128, Aes256};
 use zray_machine::{DatagramCodec, DialError, Env, Packet, Reason, Stage, Target};
 
 use super::super::address;
-use super::super::sealed::{NONCE_LEN, TAG_LEN, extended_chacha20};
+use super::super::sealed::{LONG_NONCE_LEN, NONCE_LEN, TAG_LEN, open_long, seal_long};
 use super::{
     Cipher, FROM_CLIENT, FROM_SERVER, MAX_PADDING, Master, broken, check_time, encrypt_block,
     short_hash,
@@ -85,10 +86,10 @@ impl Datagrams {
     }
 
     /// The master key of the ChaCha20 method.
-    fn long_key(&self) -> [u8; 32] {
+    fn long_key(&self) -> xchacha20poly1305::Key {
         let mut key = [0; 32];
         key.copy_from_slice(&self.master.key);
-        key
+        xchacha20poly1305::Key::new(key)
     }
 
     /// Decrypts a datagram: session and packet, then the body.
@@ -97,11 +98,10 @@ impl Datagrams {
         let another = |_| DialError::new(Stage::Proxy, Reason::Auth, "a datagram with another key");
         if let Cipher::Chacha20Poly1305 = self.master.cipher {
             let (nonce, sealed) = datagram
-                .split_first_chunk::<24>()
+                .split_first_chunk::<LONG_NONCE_LEN>()
                 .ok_or_else(|| broken(SHORT))?;
-            let (key, nonce) = extended_chacha20(&self.long_key(), nonce);
             let mut body = BytesMut::from(sealed);
-            key.open(&nonce, &[], &mut body).map_err(another)?;
+            open_long(&self.long_key(), nonce, &[], &mut body).map_err(another)?;
             let ids = *body.first_chunk::<16>().ok_or_else(|| broken(SHORT))?;
             body.advance(16);
             return Ok((ids, body));
@@ -171,12 +171,11 @@ impl DatagramCodec for Datagrams {
 
         let mut out = BytesMut::with_capacity(64 + body.len() + TAG_LEN);
         if let Cipher::Chacha20Poly1305 = self.master.cipher {
-            let nonce: [u8; 24] = env.bytes();
-            let (key, short) = extended_chacha20(&self.long_key(), &nonce);
+            let nonce: [u8; LONG_NONCE_LEN] = env.bytes();
             out.extend_from_slice(&nonce);
             out.extend_from_slice(&ids);
             out.extend_from_slice(&body);
-            key.seal(&short, &[], &mut out, 24);
+            seal_long(&self.long_key(), &nonce, &[], &mut out, LONG_NONCE_LEN);
             return Ok(out.into());
         }
         let mut block = ids;

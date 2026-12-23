@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use zray::client::{Platform, outbound};
 use zray::link::Link;
-use zray::transport::reality::PrivateKey;
+use zray::reality::PrivateKey;
 use zray_browser_tls::verify::AcceptAnyChain;
 use zray_browser_tls::{ClientConfig, Profile};
 use zray_outbound::{Opening, Outbound, Reason, SystemDialer, Target};

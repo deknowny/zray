@@ -1,0 +1,13 @@
+zray
+
+Every file is under the MIT license, see LICENSE-MIT.
+
+History. zray started as a Rust port of Xray-core, https://github.com/XTLS/Xray-core (Mozilla Public
+License 2.0), and of REALITY, https://github.com/XTLS/REALITY (Mozilla Public License 2.0; a fork of
+Go's crypto/tls, BSD 3-Clause). uTLS, https://github.com/refraction-networking/utls (BSD 3-Clause),
+served the port as a reference. Some authors have read the source of Xray-core and of Hysteria,
+https://github.com/apernet/hysteria (MIT).
+
+The ported files were removed or written anew and compared with the originals. Earlier revisions in
+this repository's history still contain them; there they stay under the licenses named in the NOTICE
+of that revision.

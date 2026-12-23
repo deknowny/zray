@@ -427,16 +427,14 @@ impl HelloState {
         }
 
         if let Some(at) = padding_at {
-            // BoringSSL: header (4) + body + extensions length (2) + extensions so far (+ the
-            // PSK extension, which comes after the padding).
-            let psk_len = psk.map_or(0, |psk| 4 + psk_extension_len(psk));
-            let unpadded = 4 + body.len() + 2 + extensions.len() + psk_len;
-            if unpadded > 0xff && unpadded < 0x200 {
-                let mut padding_len = 0x200 - unpadded;
-                padding_len = if padding_len > 4 { padding_len - 4 } else { 1 };
-                let mut padding = Vec::with_capacity(4 + padding_len);
+            // Everything the message will hold: its header, the body so far, the extensions with
+            // their length, and pre_shared_key, which is written after this.
+            let ticket = psk.map_or(0, |psk| 4 + psk_extension_len(psk));
+            let message = 4 + body.len() + 2 + extensions.len() + ticket;
+            if let Some(zeros) = padding_zeros(message) {
+                let mut padding = Vec::new();
                 push_u16(&mut padding, ext::PADDING);
-                push_block16(&mut padding, &vec![0u8; padding_len]);
+                push_block16(&mut padding, &vec![0; zeros]);
                 extensions.splice(at..at, padding);
             }
         }
@@ -469,6 +467,16 @@ impl HelloState {
             binders_offset: binders_at_in_extensions.map(|at| extensions_start + at),
         })
     }
+}
+
+/// How many zeros the padding extension (RFC 7685) carries in a ClientHello of `message` bytes;
+/// `None`: the hello goes without it. Hellos of 256 to 511 bytes grow to 512, or a little past it
+/// when no room is left for the extension's header and one zero.
+fn padding_zeros(message: usize) -> Option<usize> {
+    const HEADER: usize = 4;
+    (256..512)
+        .contains(&message)
+        .then(|| 512usize.saturating_sub(message + HEADER).max(1))
 }
 
 /// Length of the pre_shared_key extension data with one identity and binder.
@@ -562,4 +570,21 @@ pub mod offsets {
     pub const SESSION_ID_LEN: usize = RANDOM + 32;
     /// The session ID.
     pub const SESSION_ID: usize = SESSION_ID_LEN + 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::padding_zeros;
+
+    #[test]
+    fn padding_fills_up_to_512_bytes() {
+        let total = |message| padding_zeros(message).map(|zeros| message + 4 + zeros);
+        assert_eq!(total(255), None);
+        assert_eq!(total(256), Some(512));
+        assert_eq!(total(507), Some(512));
+        // No room for the header and a zero any more.
+        assert_eq!(total(508), Some(513));
+        assert_eq!(total(511), Some(516));
+        assert_eq!(total(512), None);
+    }
 }

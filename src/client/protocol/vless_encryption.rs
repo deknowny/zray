@@ -28,11 +28,10 @@ use bytes::BytesMut;
 use rock::aead::{aes_gcm, chacha20poly1305};
 use rock::aes::Aes256;
 use rock::aes::modes::Ctr;
-use rock::{mlkem, x25519};
+use rock::{blake3, mlkem, x25519};
 use zeroize::Zeroizing;
 use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage};
 
-use super::blake3;
 use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN};
 
 const NAME: &str = "mlkem768x25519plus";

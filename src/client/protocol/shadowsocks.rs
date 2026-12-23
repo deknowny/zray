@@ -27,16 +27,17 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use bytes::{Buf, Bytes, BytesMut};
-use rock::aead::{aes_gcm, chacha20poly1305};
+use rock::aead::{aes_gcm, chacha20poly1305, xchacha20poly1305};
 use rock::aes::{Aes128, Aes256};
-use rock::sha1::hmac_sha1;
+use rock::md5::md5;
+use rock::sha1::Sha1;
+use rock::{blake3, hkdf};
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, Packet, Pipe, Reason, Stage, Target,
 };
 
-use super::md5::md5;
-use super::sealed::{Aead, Collector, Counting, LongKey, NONCE_LEN, TAG_LEN};
-use super::{ProxyProtocol, Udp, address, blake3};
+use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN};
+use super::{ProxyProtocol, Udp, address};
 use crate::client::head::Head;
 use crate::client::settings::{ShadowsocksMethod, ShadowsocksSettings};
 
@@ -109,7 +110,7 @@ impl Cipher {
             }
             Self::Aes256Gcm => Aead::Aes256Gcm(aes_gcm::Aes256Gcm::new(key)),
             Self::Chacha20Poly1305 => Aead::Chacha20Poly1305(chacha20poly1305::Key::new(*key)),
-            Self::Xchacha20Poly1305 => Aead::Xchacha20Poly1305(LongKey::new(*key)),
+            Self::Xchacha20Poly1305 => Aead::Xchacha20Poly1305(xchacha20poly1305::Key::new(*key)),
         }
     }
 }
@@ -215,11 +216,8 @@ impl Master {
             );
             return self.cipher.with(&key);
         }
-        let extracted = hmac_sha1(salt, &self.key);
-        let first = hmac_sha1(&extracted, &[SUBKEY_INFO, &[1]].concat());
-        let second = hmac_sha1(&extracted, &[&first, SUBKEY_INFO, &[2]].concat());
-        key[..20].copy_from_slice(&first);
-        key[20..].copy_from_slice(&second[..12]);
+        // The only error is an output far longer than this.
+        let _ = hkdf::extract::<Sha1>(salt, &self.key).expand(&[SUBKEY_INFO], &mut key);
         self.cipher.with(&key)
     }
 

@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use bytes::{Buf, Bytes, BytesMut};
-use sha2::{Digest, Sha224};
+use rock::sha2::sha224;
 use zray_machine::{
     DialError, Duplex, Env, Layer, Packet, PacketDuplex, PacketLayer, Pipe, Reason, Stage, Target,
 };
@@ -33,7 +33,7 @@ const MAX_ADDRESS: usize = 1 + 1 + 255 + 2;
 
 pub(super) fn protocol(settings: &TrojanSettings) -> Result<Box<dyn ProxyProtocol>, DialError> {
     Ok(Box::new(Trojan {
-        user: hex::encode(Sha224::digest(&settings.password)),
+        user: hex::encode(sha224(settings.password.as_bytes())),
     }))
 }
 

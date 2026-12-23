@@ -16,7 +16,7 @@ use crate::client::settings::{
     ShadowsocksSettings, StreamServer, TlsSettings, Transport, TrojanSettings, Vision,
     VlessSettings, VmessCipher, VmessSettings, WebSocketSettings, XhttpMode, XhttpSettings,
 };
-use crate::transport::reality::{BrowserChoice, PublicKeyBytes, ShortId};
+use crate::reality::{BrowserChoice, PublicKeyBytes, ShortId};
 
 /// Base64 as found in links: either alphabet, padding or not, stray whitespace.
 pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -357,6 +357,12 @@ fn security(
             if fingerprint == "unsafe" {
                 return Err(LinkError::bad("fp", &fingerprint));
             }
+            // Where Xray's client goes browsing when it meets the website instead of the server.
+            // zray hangs up, but refuses what Xray refuses.
+            let path = parameters.take("spx").unwrap_or_default();
+            if !path.is_empty() && !path.starts_with('/') {
+                return Err(LinkError::bad("spx", &path));
+            }
             let key = parameters.take("pbk").ok_or(LinkError::Missing("pbk"))?;
             let public_key = decode_base64(&key)
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
@@ -374,7 +380,6 @@ fn security(
                     .map_err(|_| LinkError::bad("sid", &short_id))?,
                 fingerprint,
                 post_quantum: true,
-                spider_x: parameters.take("spx").unwrap_or_else(|| "/".to_owned()),
                 mldsa65_verify,
             }))
         }

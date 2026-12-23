@@ -76,6 +76,9 @@ impl LocalOptions {
                 _ => return Err(usage("unknown option")),
             }
         }
+        if options.file.is_empty() {
+            return Err(usage("-links FILE is needed; see `zray help run`"));
+        }
         if options.user.is_some() != options.password.is_some() {
             return Err(usage("-user and -password go together"));
         }

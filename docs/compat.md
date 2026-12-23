@@ -1,8 +1,9 @@
 # Which servers this client was tried against
 
-`cargo test --test matrix -- --ignored` runs `lab/compat.py`: releases of the servers people really
+`.github/workflows/servers.yml` runs `lab/compat.py` every night: releases of the servers people really
 run (`lab/servers.json`: versions pinned by install scripts of panels, checked by SHA-256), this
-client, and Xray 26.11.9 as the reference client on the same links. The full table is in its output.
+client, and Xray 26.11.9 as the reference client on the same links. The full table
+is in the summary of each run. By hand: `ZRAY=… XRAY=… python3 -I lab/compat.py`.
 
 Steps: 3 MB both ways; our end closed first; UDP of 1 to 7000 bytes; 30 s of silence; the server
 restarted under a running client; a wrong user; a wrong key. Other fingerprints go through the
@@ -34,9 +35,37 @@ were tried, with Vision. The same links in both clients, where the two differ (3
 |---|---|---|---|---|
 | Xray 25.1.1, 1.8.10 | X25519MLKEM768 | chrome, firefox, safari | passes | refused |
 | Xray 26.9.30, 26.11.9, 26.12.22 | both kinds | edge, qq | passes | refused |
-| every server | X25519 | android | passes | refused |
+
+With `android` there is nothing to compare: the reference sends no hello at all ("Current fingerprint
+Android11 does not support TLS 1.3, REALITY handshake cannot establish"). This client sends the hello of
+Android's WebView, which has TLS 1.3, and passes everywhere.
+
+## Trojan, VLESS with Vision over TLS, VMess, Shadowsocks (23.12.2026)
+
+Over plain TCP. Shadowsocks: aes-256-gcm, chacha20-ietf-poly1305 and 2022-blake3-aes-128-gcm with all
+steps, aes-128-gcm with the first one. The servers above, each with all these kinds, and:
+
+| server | kinds |
+|---|---|
+| v2ray-core 5.53.0, 4.45.2 | Trojan, VMess, Shadowsocks without 2022 |
+| shadowsocks-rust 1.25.0, 1.15.3 | Shadowsocks |
+| shadowsocks-libev (Ubuntu's package) | aes-256-gcm |
+| trojan (Ubuntu's package), trojan-go 0.10.6 | Trojan |
+
+3 MB both ways, 30 s of silence and a restart pass everywhere. What does not pass:
+
+| server | link | step | this client | Xray 26.11.9 |
+|---|---|---|---|---|
+| Xray 1.8.10, 25.1.1, 25.8.3, 26.2.6, 26.7.28 | Shadowsocks 2022 | our end closed first | all bytes return, the end does not come in 8 s | passes |
+| shoes 0.3.8 | Trojan, Shadowsocks | UDP | no answer | no answer |
+| v2ray-core, both | all | UDP of 7000 bytes | lost or another answer | lost or another answer |
+| shadowsocks-libev | aes-256-gcm | UDP of 7000 bytes | no answer | no answer |
+
+UDP up to 1200 bytes passes on v2ray-core and shadowsocks-libev. In one of two runs shadowsocks-libev
+returned 98304 of 100000 bytes after our end; not explained.
 
 ## What was learned
+
 
 - **The client version matters.** Xray 26.7.28 refused every connection that claimed version 1.8.24
   and accepts 26.11.9 from the same client. Neighbouring versions accept both.
@@ -48,3 +77,6 @@ were tried, with Vision. The same links in both clients, where the two differ (3
   refused. Ours pass because for these names we send Chrome's hello, not a real Edge's or QQ's.
 - **A wrong key and an unsuitable server look the same** to the client: `reality_rejected`. A wrong
   user is told apart: `proxy: closed` after a finished handshake.
+- **A wrong password often looks like silence.** Xray and v2ray-core (VMess, Shadowsocks before 2022),
+  shadowsocks-rust and -libev do not close the connection, so the client only sees `proxy: timeout`, and
+  the reference hangs as well. Trojan servers may hand a stranger to a web site, whose answer comes back.

@@ -29,6 +29,9 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const REVIVE_RTTS: u32 = 6;
 const REVIVE_MIN: Duration = Duration::from_secs(1);
 const REVIVE_MAX: Duration = Duration::from_secs(3);
+/// Datagrams kept for keys that are still to come: more than a server's first flight, and
+/// little enough for a stranger to waste.
+const MOST_EARLY: usize = 8;
 /// What quinn knows the server by. The real address is the driver's business: it changes with
 /// ports and networks, which must not look like the server moving.
 const SERVER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
@@ -75,8 +78,8 @@ impl fmt::Debug for Config {
 /// Where a datagram leaves from and goes to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Path {
-    /// Grows with every move. For a new number the driver opens a new local socket; it keeps
-    /// the previous one until something arrives on the new one.
+    /// Grows with every move. For a new number the driver opens a new local socket; it still
+    /// reads the previous one for a while, for what was under way.
     pub socket: u64,
     /// The server's port.
     pub port: u16,
@@ -146,6 +149,9 @@ pub struct Quic {
     pace: Pace,
     /// The pace holds packets back until then.
     paced_until: Option<Instant>,
+    /// Packets of the handshake that came before their keys (RFC 9001 §5.7). Dropped, they
+    /// would cost a retransmission timeout of the server.
+    early: Vec<BytesMut>,
     /// Masked datagrams of one packet that are still to be sent.
     masked: VecDeque<BytesMut>,
     wrapped: Vec<BytesMut>,
@@ -176,6 +182,11 @@ impl fmt::Debug for Quic {
 
 fn local(detail: impl Into<String>) -> DialError {
     DialError::new(Stage::Connect, Reason::Local, detail)
+}
+
+/// Whether a datagram begins with an Initial packet (RFC 9000 §17.2.2): its keys are always there.
+fn is_initial(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|first| first & 0xb0 == 0x80)
 }
 
 /// A port of `ports`, each equally likely.
@@ -237,6 +248,7 @@ impl Quic {
             rate: config.pace,
             pace: Pace::new(env.now),
             paced_until: None,
+            early: Vec::new(),
             masked: VecDeque::new(),
             wrapped: Vec::new(),
             packet: Vec::new(),
@@ -258,6 +270,28 @@ impl Quic {
             None => Some(datagram),
         };
         let Some(packet) = packet else { return };
+        if self.connected || self.closed {
+            self.take(env, packet);
+            return;
+        }
+        if !is_initial(&packet) && self.early.len() < MOST_EARLY {
+            self.early.push(packet.clone());
+        }
+        if self.take(env, packet) {
+            // It may have brought the keys for what overtook it. Packets known already are
+            // ignored, and those still without keys wait for the next.
+            for packet in self.early.clone() {
+                self.take(env, packet);
+            }
+        }
+        if self.connected {
+            self.early = Vec::new();
+        }
+    }
+
+    /// Hands a packet to quinn. True: it could be decrypted.
+    fn take(&mut self, env: &mut Env<'_>, packet: BytesMut) -> bool {
+        let mut understood = false;
         // A client has nothing to answer to strays, so what quinn would reply is dropped.
         let mut reply = Vec::new();
         let event = self
@@ -272,9 +306,11 @@ impl Quic {
                     self.events.push_back(Event::Heard);
                 }
                 self.revive_until = None;
+                understood = true;
             }
         }
         self.settle();
+        understood
     }
 
     /// Handles everything whose time has come. Harmless at any moment.
@@ -336,8 +372,11 @@ impl Quic {
 
     /// The next datagram to send now.
     pub fn transmit(&mut self, env: &mut Env<'_>) -> Option<Transmit> {
-        if self.masked.is_empty() && !self.next_packet(env) {
-            return None;
+        // A mask may hold a packet back until it has seen the next one.
+        while self.masked.is_empty() {
+            if !self.next_packet(env) {
+                return None;
+            }
         }
         Some(Transmit {
             path: self.path,
@@ -345,7 +384,8 @@ impl Quic {
         })
     }
 
-    /// Puts the next packet into `masked`.
+    /// Gives the next packet to the mask, and what comes of it to `masked`. False: there is
+    /// none, or its time has not come.
     fn next_packet(&mut self, env: &mut Env<'_>) -> bool {
         self.paced_until = None;
         let rate = self.rate.load(Ordering::Relaxed);
@@ -373,7 +413,7 @@ impl Quic {
             }
             None => self.masked.push_back(BytesMut::from(&self.packet[..])),
         }
-        !self.masked.is_empty()
+        true
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -427,15 +467,19 @@ impl Quic {
         (self.connection.min_rtt() * REVIVE_RTTS).clamp(REVIVE_MIN, REVIVE_MAX)
     }
 
+    /// The next packet leaves from a socket of its own, for any of the server's ports. For the
+    /// server that is a client whose address changed (RFC 9000, section 9): it goes on with the
+    /// connection once a packet from there arrives, so one is sent now, under an ID the old
+    /// address has not shown.
     fn move_to_new_socket(&mut self, env: &mut Env<'_>) {
         if let Some(port) = random_port(env, &self.ports) {
             self.path.port = port;
         }
         self.path.socket += 1;
-        if self.hop_at.is_some() {
-            self.hop_at = Some(env.now + self.hop_interval);
-        }
         self.connection.local_address_changed();
+        if let Some(at) = &mut self.hop_at {
+            *at = env.now + self.hop_interval;
+        }
     }
 
     /// Ends the connection; what [`Quic::transmit`] gives afterwards tells the server.

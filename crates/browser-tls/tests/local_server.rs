@@ -25,7 +25,7 @@ fn pki(algorithm: &'static rcgen::SignatureAlgorithm) -> Pki {
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "od416 test CA");
+        .push(rcgen::DnType::CommonName, "test CA");
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();

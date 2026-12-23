@@ -31,7 +31,7 @@ use zray_machine::{Env, PortRange, Random, SeededRandom};
 
 use self::hello::{PlainHello, encode_extensions};
 use crate::keys::{self, ResetKey};
-use crate::{Config, Event, Hello, Quic, Read, Write};
+use crate::{Config, Event, Hello, PacketMask, Quic, Read, Write};
 
 #[path = "../tests/support/hello.rs"]
 mod hello;
@@ -465,6 +465,8 @@ pub(crate) struct World {
     server: EchoServer,
     flights: BTreeMap<(Instant, u64), Flight>,
     count: u64,
+    /// Datagrams the server sends at one moment arrive last first.
+    pub reversed: bool,
 }
 
 pub(crate) struct Setup {
@@ -478,6 +480,33 @@ pub(crate) struct Setup {
     pub keep_alive: bool,
     /// From the start.
     pub deadline: Option<Duration>,
+    /// A hello of two packets and a mask that lets the first go only with the second.
+    pub held: bool,
+}
+
+/// Holds the first packet back until the second.
+#[derive(Default)]
+struct Holding {
+    first: Option<BytesMut>,
+    done: bool,
+}
+
+impl PacketMask for Holding {
+    fn wrap(&mut self, _env: &mut Env<'_>, packet: &[u8], out: &mut Vec<BytesMut>) {
+        let packet = BytesMut::from(packet);
+        if self.done {
+            out.push(packet);
+        } else if let Some(first) = self.first.take() {
+            self.done = true;
+            out.extend([first, packet]);
+        } else {
+            self.first = Some(packet);
+        }
+    }
+
+    fn unwrap(&mut self, _env: &mut Env<'_>, datagram: BytesMut) -> Option<BytesMut> {
+        Some(datagram)
+    }
 }
 
 impl Default for Setup {
@@ -495,6 +524,7 @@ impl Default for Setup {
             pace: 0,
             keep_alive: true,
             deadline: None,
+            held: false,
         }
     }
 }
@@ -522,13 +552,23 @@ impl World {
             hello: Box::new(PlainHello {
                 alpn: vec![setup.alpn.into()],
                 suites: vec![suite::AES_128_GCM_SHA256],
-                groups: vec![group::X25519, group::SECP256R1],
-                share: vec![group::X25519],
+                groups: if setup.held {
+                    vec![group::X25519_MLKEM768, group::X25519]
+                } else {
+                    vec![group::X25519, group::SECP256R1]
+                },
+                share: if setup.held {
+                    vec![group::X25519_MLKEM768, group::X25519]
+                } else {
+                    vec![group::X25519]
+                },
                 schemes: vec![scheme::ED25519],
             }),
             transport: Arc::new(transport),
             first_id_len: 8,
-            mask: None,
+            mask: setup
+                .held
+                .then(|| Box::<Holding>::default() as Box<dyn PacketMask>),
             ports: vec![setup.ports],
             hop_interval: Duration::from_secs(30),
             deadline: setup.deadline.map(|time| now + time),
@@ -546,6 +586,7 @@ impl World {
             server: EchoServer::new(setup.retry, seed),
             flights: BTreeMap::new(),
             count: 0,
+            reversed: false,
         }
     }
 
@@ -580,7 +621,12 @@ impl World {
         let extra = Duration::from_micros(u64::from(env.range(0, jitter)));
         self.count += 1;
         let at = self.now + self.conditions.delay + extra;
-        self.flights.insert((at, self.count), flight);
+        let order = if self.reversed {
+            u64::MAX - self.count
+        } else {
+            self.count
+        };
+        self.flights.insert((at, order), flight);
     }
 
     /// Lets both sides do what they can now.

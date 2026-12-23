@@ -4,9 +4,12 @@ A proxy client in Rust: a server and a destination in, a reliable stream or data
 a library, or run the `zray` command with a local SOCKS5 port.
 
 It speaks VLESS with Vision and REALITY, Shadowsocks, Trojan, VMess and Hysteria 2, and works with
-[Xray](https://github.com/XTLS/Xray-core), sing-box, shoes and Hysteria servers. The implementation is independent: written from protocol descriptions, RFCs and observed
-traffic, with official builds of those programs run as black boxes in tests. It contains none of their code
-and does not link Go.
+[Xray](https://github.com/XTLS/Xray-core), sing-box, shoes and Hysteria servers. It does not link Go.
+
+Started as a Rust port of Xray-core. Some authors have read its source and the source of Hysteria.
+The ported files have been replaced, and matches found in a comparison with the originals were
+rewritten. New code is written from protocol descriptions and captured traffic, with official builds
+of other programs run as black boxes in tests. [NOTICE](NOTICE) has the history.
 
 **Status: in development.** The API changes, there is no release and no external audit.
 
@@ -16,20 +19,13 @@ Rust 1.88 or newer.
 
 ```sh
 cargo build --release
-target/release/zray run -c examples/socks_freedom.json      # SOCKS5 on 127.0.0.1:10808, direct
-curl --socks5-hostname 127.0.0.1:10808 https://example.com/
-```
-
-With a file of share links, one per line or a base64 subscription:
-
-```sh
 target/release/zray check links.txt        # which links work, one JSON line per link
 target/release/zray run -links links.txt   # SOCKS5 and HTTP on 127.0.0.1:1080 through the first one
+curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
-`zray run -c` takes a subset of Xray's JSON: put a `vless` outbound in place of `freedom` to go
-through a server. A setting that would change where traffic goes and is not supported is an error,
-not silently ignored. `zray run -test -c FILE` only checks the file.
+`links.txt` holds share links, one per line, or a base64 subscription. A setting that would change where
+traffic goes and is not supported is an error, not silently ignored.
 
 ## What works
 
@@ -43,17 +39,13 @@ As a client, from a share link:
 | Transports | raw, WebSocket, HTTPUpgrade, gRPC, HTTP/2, XHTTP over HTTP/2 |
 | TLS and REALITY | with a browser's ClientHello, see [`crates/browser-tls`](crates/browser-tls) |
 
-The JSON configuration covers less: VLESS with Vision and REALITY over raw TCP, and `freedom`. Its
-SOCKS5 port carries UDP one datagram at a time, too slow for calls. Server sides exist only for tests.
-
 ## What it does not do
 
 - No VPN: no TUN device, no system proxy, no graphical client.
 - No routing by site or country, no GeoIP, no FakeDNS.
-- Not a server for production: the server side exists to test the client.
+- Not a server.
 - Not supported, and refused by name: TUIC, XHTTP over HTTP/1.1 and HTTP/3, REALITY's ML-DSA-65 check.
-- No connection deadline in `zray run -c` yet: with no way to the server, a connection waits for the
-  system's timeout.
+- No JSON configuration files.
 
 ## What it is checked against
 
@@ -63,8 +55,7 @@ CI runs official builds with pinned checksums on the same machine:
   half-close, UDP, many connections at once, and a wrong user or path. Hysteria: also losses, port
   hops and a change of network. [`docs/compat.md`](docs/compat.md) lists older releases tried by hand.
 - `ci/netlab.py`: white lists of addresses and names, closed UDP, silence after 16 KB, delay, loss, a
-  narrow link and an outage, made by the Linux kernel between network namespaces. It uses the JSON
-  configuration. Cases that do not work yet are printed as such.
+  narrow link and an outage, made by the Linux kernel between network namespaces.
 - Parsers are fuzzed; TLS is checked against RFC 8448 and local servers.
 
 ```sh
@@ -92,4 +83,4 @@ Cryptography comes from [rock](https://github.com/deknowny/rock-crypto) and Rust
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE-MIT).

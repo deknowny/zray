@@ -29,7 +29,11 @@ const TARGET: Duration = Duration::from_secs(15);
 const MAX_ADDRESSES: usize = 3;
 /// Time between port hops when the link does not say.
 const HOP: Duration = Duration::from_secs(30);
-const MIN_HOP: Duration = Duration::from_secs(5);
+/// No link makes it hop more often. Every hop leaves a mapping behind in the network's NAT, which
+/// keeps it for two minutes or more (RFC 4787, section 4.3): at this rate a dozen of them per
+/// connection, four at the usual one. It is also well above the time old sockets are still
+/// read, so that hopping never has more than one of them open.
+const MIN_HOP: Duration = Duration::from_secs(10);
 /// Often enough for the mappings of mobile networks, rare enough for the battery.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Unacknowledged data kept: 100 Mbit/s over 300 ms.

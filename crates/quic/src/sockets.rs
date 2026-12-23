@@ -1,18 +1,35 @@
-//! The UDP sockets under a [`Quic`](crate::Quic) on tokio: opens one for every new
-//! [`Path::socket`](crate::Path) and keeps reading the previous one until the server answers
-//! on the new one.
+//! The UDP sockets under a [`Quic`](crate::Quic) on tokio: a new one for every new
+//! [`Path::socket`](crate::Path), and for a while the ones before it.
 
 use std::fmt;
+use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
+use tokio::time::{sleep, timeout_at};
 
 use crate::Transmit;
 
 /// Above any datagram of a path with an MTU of 1500.
 const DATAGRAM: usize = 2048;
+
+/// How long a socket is still read after a newer one took its place. The server learns of the
+/// new one half a round trip later, and what it sent until then needs the other half; the rest
+/// is for paths of a second and more. Time decides, not the first answer on the new socket:
+/// that one may well overtake packets sent before it.
+const LINGER: Duration = Duration::from_secs(3);
+
+/// Old sockets at once. Several moves within [`LINGER`] mean that networks come and go, and
+/// nothing arrives any more on the sockets of the networks that went.
+const MOST_OLD: usize = 2;
+
+/// A socket that reports errors is not asked again at once.
+const AFTER_ERROR: Duration = Duration::from_millis(20);
 
 /// Makes a non-blocking socket fit to reach an address (a phone binds it to an interface).
 pub type Bind = Box<dyn Fn(IpAddr) -> io::Result<std::net::UdpSocket> + Send + Sync>;
@@ -20,17 +37,24 @@ pub type Bind = Box<dyn Fn(IpAddr) -> io::Result<std::net::UdpSocket> + Send + S
 pub struct Sockets {
     bind: Bind,
     server: IpAddr,
-    number: Option<u64>,
-    current: Option<UdpSocket>,
-    previous: Option<UdpSocket>,
+    /// With its number in [`Path::socket`](crate::Path).
+    current: Option<(u64, UdpSocket)>,
+    old: Vec<Old>,
+    linger: Duration,
+    buffer: Box<[u8]>,
+}
+
+struct Old {
+    socket: UdpSocket,
+    until: Instant,
 }
 
 impl fmt::Debug for Sockets {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Sockets")
-            .field("server", &self.server)
-            .field("number", &self.number)
+            .field("current", &self.current.as_ref().map(|(number, _)| number))
+            .field("old", &self.old.len())
             .finish_non_exhaustive()
     }
 }
@@ -41,75 +65,205 @@ impl Sockets {
         Self {
             bind,
             server,
-            number: None,
             current: None,
-            previous: None,
+            old: Vec::new(),
+            linger: LINGER,
+            buffer: vec![0; DATAGRAM].into_boxed_slice(),
         }
     }
 
     /// Sends one datagram. An error is as good as a loss for QUIC, which sends again; before
     /// anything has arrived it may be worth showing at once (no route, no permission).
     pub async fn send(&mut self, transmit: &Transmit) -> io::Result<()> {
-        if self.number != Some(transmit.path.socket) {
+        self.close_old();
+        let number = transmit.path.socket;
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|(known, _)| *known != number)
+        {
+            // If this fails, the socket there is stays, and the next datagram tries again.
             let socket = UdpSocket::from_std((self.bind)(self.server)?)?;
-            self.previous = self.current.replace(socket);
-            self.number = Some(transmit.path.socket);
+            if let Some((_, socket)) = self.current.replace((number, socket)) {
+                if self.old.len() == MOST_OLD {
+                    self.old.remove(0);
+                }
+                self.old.push(Old {
+                    socket,
+                    until: Instant::now() + self.linger,
+                });
+            }
         }
-        let Some(socket) = &self.current else {
-            return Err(io::ErrorKind::NotConnected.into());
-        };
-        let to = SocketAddr::new(self.server, transmit.path.port);
-        socket.send_to(&transmit.datagram, to).await.map(drop)
+        if let Some((_, socket)) = &self.current {
+            let to = (self.server, transmit.path.port);
+            socket.send_to(&transmit.datagram, to).await?;
+        }
+        Ok(())
     }
 
     /// A datagram that is already here, without waiting.
     pub fn try_receive(&mut self) -> Option<BytesMut> {
-        let socket = self.current.as_ref()?;
-        let mut datagram = BytesMut::with_capacity(DATAGRAM);
-        loop {
-            // An error is the last one's business: `receive` meets it again or it is over.
-            let (_, from) = socket.try_recv_buf_from(&mut datagram).ok()?;
-            if from.ip().to_canonical() == self.server.to_canonical() {
-                return Some(datagram);
+        self.close_old();
+        let (current, old) = (&self.current, &self.old);
+        for socket in all(current.as_ref(), old) {
+            while let Ok((length, from)) = socket.try_recv_from(&mut self.buffer) {
+                if is_same(from.ip(), self.server) {
+                    return Some(BytesMut::from(&self.buffer[..length]));
+                }
             }
-            datagram.clear();
         }
+        None
     }
 
     /// The next datagram of the server. Dropping the future loses nothing.
     pub async fn receive(&mut self) -> BytesMut {
         loop {
-            let mut fresh = BytesMut::with_capacity(DATAGRAM);
-            let mut late = BytesMut::with_capacity(DATAGRAM);
-            let (from, datagram, on_current) = tokio::select! {
-                from = receive_on(self.current.as_ref(), &mut fresh) => (from, fresh, true),
-                from = receive_on(self.previous.as_ref(), &mut late) => (from, late, false),
+            self.close_old();
+            // They are in the order of their time.
+            let close_at = self.old.first().map(|old| old.until);
+            let arrival = poll_fn(|cx| self.poll_receive(cx));
+            let result = match close_at {
+                None => arrival.await,
+                Some(at) => match timeout_at(at.into(), arrival).await {
+                    Ok(result) => result,
+                    Err(_) => continue,
+                },
             };
-            match from {
-                Ok(from) if from.ip().to_canonical() == self.server.to_canonical() => {
-                    if on_current {
-                        self.previous = None;
+            match result {
+                Ok(datagram) => return datagram,
+                Err(_) => sleep(AFTER_ERROR).await,
+            }
+        }
+    }
+
+    /// An error of one socket is reported only when the others have nothing.
+    fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<BytesMut>> {
+        let mut failure = None;
+        for socket in all(self.current.as_ref(), &self.old) {
+            loop {
+                let mut into = ReadBuf::new(&mut self.buffer);
+                match socket.poll_recv_from(cx, &mut into) {
+                    Poll::Ready(Ok(from)) if is_same(from.ip(), self.server) => {
+                        return Poll::Ready(Ok(BytesMut::from(into.filled())));
                     }
-                    return datagram;
-                }
-                // A stranger.
-                Ok(_) => {}
-                // An ICMP answer to something sent before, or a socket whose network is gone.
-                // Either may repeat at once, so other tasks get a turn.
-                Err(_) => {
-                    if !on_current {
-                        self.previous = None;
+                    // A stranger's.
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(error)) => {
+                        failure = Some(error);
+                        break;
                     }
-                    tokio::task::yield_now().await;
+                    Poll::Pending => break,
                 }
             }
+        }
+        failure.map_or(Poll::Pending, |error| Poll::Ready(Err(error)))
+    }
+
+    fn close_old(&mut self) {
+        if !self.old.is_empty() {
+            let now = Instant::now();
+            self.old.retain(|old| old.until > now);
         }
     }
 }
 
-async fn receive_on(socket: Option<&UdpSocket>, into: &mut BytesMut) -> io::Result<SocketAddr> {
-    match socket {
-        Some(socket) => socket.recv_buf_from(into).await.map(|(_, from)| from),
-        None => std::future::pending().await,
+/// An IPv4 address may come as an IPv6 one (`::ffff:192.0.2.1`), from either side.
+fn is_same(from: IpAddr, server: IpAddr) -> bool {
+    from.to_canonical() == server.to_canonical()
+}
+
+/// The current socket first: that is where nearly everything arrives.
+fn all<'a>(
+    current: Option<&'a (u64, UdpSocket)>,
+    old: &'a [Old],
+) -> impl Iterator<Item = &'a UdpSocket> {
+    let current = current.map(|(_, socket)| socket);
+    current.into_iter().chain(old.iter().map(|old| &old.socket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Path;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    const HOME: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    /// Our sockets, a server, and the addresses the server has seen after sending from the
+    /// sockets 1 to `count`.
+    async fn moved(linger: Duration, count: u64) -> (Sockets, UdpSocket, Vec<SocketAddr>) {
+        let server = UdpSocket::bind((HOME, 0)).await.unwrap();
+        let bind = |server| {
+            let socket = std::net::UdpSocket::bind((server, 0))?;
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        };
+        let mut sockets = Sockets::new(HOME, Box::new(bind));
+        sockets.linger = linger;
+        let mut seen = Vec::new();
+        for socket in 1..=count {
+            let path = Path {
+                socket,
+                port: server.local_addr().unwrap().port(),
+            };
+            let datagram = BytesMut::from(&b"ping"[..]);
+            sockets.send(&Transmit { path, datagram }).await.unwrap();
+            seen.push(server.recv_from(&mut [0; 16]).await.unwrap().1);
+        }
+        (sockets, server, seen)
+    }
+
+    /// A path of 400 ms: what was under way to the old socket comes after the first answer on
+    /// the new one.
+    #[tokio::test]
+    async fn late_packets_of_the_old_socket_arrive() {
+        let (mut sockets, server, seen) = moved(LINGER, 2).await;
+        assert_ne!(seen[0], seen[1]);
+        server.send_to(b"new", seen[1]).await.unwrap();
+        assert_eq!(sockets.receive().await, "new");
+        sleep(Duration::from_millis(400)).await;
+        server.send_to(b"late", seen[0]).await.unwrap();
+        assert_eq!(sockets.receive().await, "late");
+    }
+
+    #[tokio::test]
+    async fn old_sockets_are_few_and_close_while_nothing_happens() {
+        let (mut sockets, _server, _) = moved(Duration::from_millis(100), 6).await;
+        assert_eq!(sockets.old.len(), MOST_OLD);
+        let wait = tokio::time::timeout(Duration::from_millis(400), sockets.receive());
+        assert!(wait.await.is_err());
+        assert!(sockets.old.is_empty());
+    }
+
+    #[tokio::test]
+    async fn strangers_are_not_heard() {
+        let (mut sockets, server, seen) = moved(LINGER, 1).await;
+        sockets.server = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        server.send_to(b"x", seen[0]).await.unwrap();
+        let wait = tokio::time::timeout(Duration::from_millis(100), sockets.receive());
+        assert!(wait.await.is_err());
+        assert_eq!(sockets.try_receive(), None);
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_cannot_be_opened_leaves_the_old_one() {
+        let (mut sockets, server, seen) = moved(LINGER, 1).await;
+        sockets.bind = Box::new(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        let path = Path { socket: 2, port: 9 };
+        let datagram = BytesMut::from(&b"ping"[..]);
+        let result = sockets.send(&Transmit { path, datagram }).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        server.send_to(b"still here", seen[0]).await.unwrap();
+        assert_eq!(sockets.receive().await, "still here");
+    }
+
+    #[test]
+    fn an_ipv4_server_is_known_in_its_ipv6_form() {
+        let plain = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+        for (from, server) in [(plain, mapped), (mapped, plain), (mapped, mapped)] {
+            assert!(is_same(from, server));
+            assert!(!is_same(from, HOME));
+        }
     }
 }

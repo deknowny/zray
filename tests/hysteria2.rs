@@ -428,9 +428,12 @@ struct Relay {
     state: Arc<Mutex<Routes>>,
 }
 
+/// The way to the server for one client.
+type Route = tokio::sync::mpsc::UnboundedSender<(Instant, Vec<u8>)>;
+
 struct Routes {
-    /// Client's address and the relay's port, with the socket towards the server.
-    routes: HashMap<(SocketAddr, u16), Arc<UdpSocket>>,
+    /// By the client's address and the relay's port.
+    routes: HashMap<(SocketAddr, u16), Route>,
     /// Sources whose network is gone.
     gone: HashSet<SocketAddr>,
     down: bool,
@@ -497,36 +500,46 @@ impl Relay {
     }
 }
 
+/// Sends after a delay, in order.
+fn delayed(socket: Arc<UdpSocket>, to: SocketAddr) -> Route {
+    let (sender, mut queue) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Some((due, datagram)) = queue.recv().await {
+            tokio::time::sleep_until(due.into()).await;
+            let _ = socket.send_to(&datagram, to).await;
+        }
+    });
+    sender
+}
+
 async fn forward(near: Arc<UdpSocket>, server: u16, state: Arc<Mutex<Routes>>) {
     let port = near.local_addr().unwrap().port();
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, server));
     let mut buffer = vec![0; 2048];
     loop {
         let Ok((length, from)) = near.recv_from(&mut buffer).await else {
             continue;
         };
-        let (known, one_way) = {
+        let (known, due) = {
             let mut state = state.lock().unwrap();
             if !state.passes(from) {
                 continue;
             }
-            (state.routes.get(&(from, port)).cloned(), state.one_way)
+            let known = state.routes.get(&(from, port)).cloned();
+            (known, Instant::now() + state.one_way)
         };
         let far = match known {
             Some(far) => far,
             None => {
-                let far = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-                far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
+                let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+                let far = delayed(socket.clone(), server);
                 let route = far.clone();
                 state.lock().unwrap().routes.insert((from, port), route);
-                tokio::spawn(back(far.clone(), near.clone(), from, state.clone()));
+                tokio::spawn(back(socket, near.clone(), from, state.clone()));
                 far
             }
         };
-        let datagram = buffer[..length].to_vec();
-        tokio::spawn(async move {
-            tokio::time::sleep(one_way).await;
-            let _ = far.send(&datagram).await;
-        });
+        let _ = far.send((due, buffer[..length].to_vec()));
     }
 }
 
@@ -536,25 +549,22 @@ async fn back(
     to: SocketAddr,
     state: Arc<Mutex<Routes>>,
 ) {
+    let near = delayed(near, to);
     let mut buffer = vec![0; 2048];
     loop {
         // An error is the server's port being closed, not the end of the route.
-        let Ok(length) = far.recv(&mut buffer).await else {
+        let Ok((length, _)) = far.recv_from(&mut buffer).await else {
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
-        let one_way = {
+        let due = {
             let mut state = state.lock().unwrap();
             if !state.passes(to) {
                 continue;
             }
-            state.one_way
+            Instant::now() + state.one_way
         };
-        let (near, datagram) = (near.clone(), buffer[..length].to_vec());
-        tokio::spawn(async move {
-            tokio::time::sleep(one_way).await;
-            let _ = near.send_to(&datagram, to).await;
-        });
+        let _ = near.send((due, buffer[..length].to_vec()));
     }
 }
 
@@ -583,16 +593,16 @@ async fn ping(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), limit: Duratio
 async fn a_stream_lives_through_port_hops() {
     let server = Server::start("hops", "").await;
     let relay = Relay::start(server.port, 20).await;
-    let client = through(&relay, &server, "&hopInterval=5");
+    let client = through(&relay, &server, "&hopInterval=10");
     let target = Target::from(tcp_echo().await);
     let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
     let started = Instant::now();
     let mut worst = Duration::ZERO;
-    while started.elapsed() < Duration::from_secs(17) {
+    while started.elapsed() < Duration::from_secs(22) {
         worst = worst.max(ping(&mut stream, LIMIT).await);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Three hops; two of them may pick a port used before.
+    // Two hops; one of them may pick the port used before.
     assert!(relay.ports() >= 2, "{} ports", relay.ports());
     assert!(worst < Duration::from_secs(1), "{worst:?}");
 }
@@ -641,6 +651,39 @@ async fn openings_under_losses() {
     let relay = Relay::start(server.port, 1).await;
     let echo = tcp_echo().await;
     relay.state.lock().unwrap().one_way = Duration::from_millis(25);
+    // One at a time first. QUIC, the password, the target and the echo take a round trip of
+    // 50 ms each; a datagram that waits for a timer would show here.
+    let mut alone = Vec::new();
+    for _ in 0..10 {
+        let client = through(&relay, &server, "");
+        let steps = Arc::new(Mutex::new(String::new()));
+        let heard = steps.clone();
+        let started = Instant::now();
+        let observer = Arc::new(move |step: Progress| {
+            let line = format!("{step:?} {:?}, ", started.elapsed());
+            heard.lock().unwrap().push_str(&line);
+        });
+        let opening = Opening::new(started + LIMIT, 1, observer);
+        let target = Target::from(echo);
+        let mut stream = client.connect_tcp(&target, &opening).await.unwrap();
+        let opened = started.elapsed();
+        ping(&mut stream, LIMIT).await;
+        alone.push(started.elapsed());
+        let steps = steps.lock().unwrap();
+        let line = format!(
+            "openings, steps: {steps}open {opened:?}, echo {:?}\n",
+            alone.last()
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+    alone.sort();
+    let line = format!(
+        "openings one by one: median {:?} worst {:?}\n",
+        alone[5], alone[9]
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    assert!(alone[5] < Duration::from_millis(300), "{alone:?}");
+
     let mut failed_at_ten = Vec::new();
     for loss in [0, 10, 20, 30] {
         relay.state.lock().unwrap().loss = loss;
@@ -708,4 +751,269 @@ async fn openings_at_a_dead_server_do_not_queue() {
     }
     assert_eq!(spent, 1);
     assert!(started.elapsed() < Duration::from_secs(7));
+}
+
+/// Kilobytes this process holds; `None` where there is no `/proc`.
+fn resident() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// One opening at a time over 50 ms, and what connections and streams weigh. A measurement:
+/// alone it is exact, next to other tests it is not, so it runs only by its whole name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn cost_of_a_connection() {
+    use std::io::Write as _;
+    if !std::env::args().any(|argument| argument == "cost_of_a_connection") {
+        return;
+    }
+    let server = Server::start("cost", "").await;
+    let relay = Relay::start(server.port, 1).await;
+    relay.state.lock().unwrap().one_way = Duration::from_millis(25);
+    let target = Target::from(tcp_echo().await);
+    let mut report = String::new();
+
+    let mut clients = Vec::new();
+    let mut times = Vec::new();
+    let before = resident();
+    for _ in 0..20 {
+        let client = through(&relay, &server, "");
+        let started = Instant::now();
+        let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
+        let connected = started.elapsed();
+        ping(&mut stream, LIMIT).await;
+        times.push((started.elapsed(), connected));
+        clients.push((client, stream));
+    }
+    times.sort();
+    report += &format!("cost: first byte, open: median {:?}\n", times[10]);
+    report += &format!("cost: 20 connections: {before:?} -> {:?} kB\n", resident());
+    clients.truncate(1);
+
+    let client = clients[0].0.clone();
+    let before = resident();
+    let mut streams = Vec::new();
+    for _ in 0..90 {
+        let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
+        ping(&mut stream, LIMIT).await;
+        streams.push(stream);
+    }
+    report += &format!("cost: 90 idle streams: {before:?} -> {:?} kB\n", resident());
+    drop(streams);
+    let flood = vec![0x5a; 64 << 20];
+    let before = resident();
+    let mut stream = client.connect_tcp(&target, &opening()).await.unwrap();
+    // Nobody reads the echo: the windows must stop it.
+    let _ = tokio::time::timeout(Duration::from_secs(15), stream.write_all(&flood)).await;
+    report += &format!("cost: an unread echo: {before:?} -> {:?} kB\n", resident());
+    let _ = std::io::stderr().write_all(report.as_bytes());
+}
+
+/// A local UDP port in front of a session, as the official client has one: both calls then
+/// take the same way.
+async fn bridge(session: UdpSession, target: SocketAddr) -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let UdpSession {
+        mut sender,
+        mut receiver,
+    } = session;
+    tokio::spawn(async move {
+        let target = Target::from(target);
+        let mut buffer = vec![0; 2048];
+        let mut caller = None;
+        loop {
+            tokio::select! {
+                got = socket.recv_from(&mut buffer) => {
+                    let Ok((length, from)) = got else { continue };
+                    caller = Some(from);
+                    let payload = Bytes::copy_from_slice(&buffer[..length]);
+                    if sender.send_to(payload, &target).await.is_err() {
+                        return;
+                    }
+                }
+                got = receiver.recv_from() => {
+                    let Ok(Some((payload, _))) = got else { return };
+                    if let Some(caller) = caller {
+                        let _ = socket.send_to(&payload, caller).await;
+                    }
+                }
+            }
+        }
+    });
+    address
+}
+
+/// The official client with a local UDP port that leads to `target`.
+async fn official_udp(server: &Server, relay: &Relay, target: SocketAddr) -> (Child, SocketAddr) {
+    let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let forward = free.local_addr().unwrap();
+    drop(free);
+    let config = format!(
+        "server: 127.0.0.1:{}\nauth: local-test\ntls:\n  sni: front.test\n  insecure: true\n\
+         udpForwarding:\n  - listen: {forward}\n    remote: {target}\n",
+        relay.first
+    );
+    let name = format!("call-{}.yaml", relay.first);
+    std::fs::write(server.directory.join(&name), config).unwrap();
+    let client = Command::new(std::env::var_os("HYSTERIA_BIN").unwrap())
+        .current_dir(&server.directory)
+        .args(["client", "-c", &name, "--disable-update-check"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    (client, forward)
+}
+
+/// What a caller notices.
+struct Call {
+    /// Of 1000 packets sent, both ways.
+    delivered: usize,
+    median: Duration,
+    p95: Duration,
+    worst: Duration,
+    /// The longest silence.
+    gap: Duration,
+}
+
+impl std::fmt::Display for Call {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "delivered {} of 1000, median {:?}, p95 {:?}, worst {:?}, gap {:?}",
+            self.delivered, self.median, self.p95, self.worst, self.gap
+        )
+    }
+}
+
+/// Waits for the way to open, calls `ready`, then talks: 160 bytes every 20 ms.
+async fn call(to: SocketAddr, time: Duration, ready: impl FnOnce()) -> Call {
+    const EVERY: Duration = Duration::from_millis(20);
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socket.connect(to).await.unwrap();
+    let mut buffer = [0; 2048];
+    let opened = Instant::now();
+    loop {
+        assert!(opened.elapsed() < LIMIT, "the call did not open");
+        let _ = socket.send(&[0xff; 160]).await;
+        let answer = tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buffer));
+        if matches!(answer.await, Ok(Ok(_))) {
+            break;
+        }
+    }
+    ready();
+
+    let start = Instant::now();
+    let count = (time.as_millis() / EVERY.as_millis()) as u32;
+    let mut delays = HashMap::new();
+    let (mut last, mut gap) = (start, Duration::ZERO);
+    let mut next = 0;
+    let end = start + time + Duration::from_secs(2);
+    loop {
+        let wake = if next < count {
+            start + EVERY * next
+        } else {
+            end
+        };
+        tokio::select! {
+            got = socket.recv(&mut buffer) => {
+                let Ok(160) = got else { continue };
+                let number = u32::from_be_bytes(buffer[..4].try_into().unwrap());
+                if number >= count {
+                    // A late answer from before the call.
+                    continue;
+                }
+                let now = Instant::now();
+                delays.entry(number).or_insert(now - (start + EVERY * number));
+                gap = gap.max(now - last);
+                last = now;
+            }
+            () = tokio::time::sleep_until(wake.into()) => {
+                if next == count {
+                    break;
+                }
+                let mut packet = [0; 160];
+                packet[..4].copy_from_slice(&next.to_be_bytes());
+                let _ = socket.send(&packet).await;
+                next += 1;
+            }
+        }
+    }
+    // Silence up to the end counts too.
+    gap = gap.max((start + time).saturating_duration_since(last));
+    let mut sorted: Vec<_> = delays.into_values().collect();
+    sorted.sort();
+    let at = |share: usize| {
+        let index = sorted.len() * share / 100;
+        sorted.get(index).copied().unwrap_or(Duration::MAX)
+    };
+    Call {
+        delivered: sorted.len() * 1000 / count as usize,
+        median: at(50),
+        p95: at(95),
+        worst: sorted.last().copied().unwrap_or(Duration::MAX),
+        gap,
+    }
+}
+
+/// Voice both ways over 50 ms, ours and the official client at the same time, each behind a
+/// network of its own that loses the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn calls_next_to_the_official_client() {
+    use std::io::Write as _;
+    const TALK: Duration = Duration::from_secs(20);
+    let server = Server::start("calls", "").await;
+    let echo = udp_echo().await;
+    let first = Target::from(echo);
+    let mut worse = Vec::new();
+    for loss in [0, 5, 10, 20] {
+        let (our_relay, their_relay) = (
+            Relay::start(server.port, 1).await,
+            Relay::start(server.port, 1).await,
+        );
+        for relay in [&our_relay, &their_relay] {
+            relay.state.lock().unwrap().one_way = Duration::from_millis(25);
+        }
+        let client = through(&our_relay, &server, "");
+        let session = client.open_udp(&first, [7; 8], &opening()).await.unwrap();
+        let our_port = bridge(session, echo).await;
+        let (mut official, their_port) = official_udp(&server, &their_relay, echo).await;
+        let lossy = |relay: &Relay| relay.state.lock().unwrap().loss = loss;
+        let (ours, theirs) = tokio::join!(
+            call(our_port, TALK, || lossy(&our_relay)),
+            call(their_port, TALK, || lossy(&their_relay)),
+        );
+        official.kill().unwrap();
+        official.wait().unwrap();
+        let line =
+            format!("call at {loss:2} %: ours {ours}\ncall at {loss:2} %: theirs {theirs}\n");
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        if ours.delivered + 50 < theirs.delivered || ours.p95 > theirs.p95 * 3 / 2 {
+            worse.push(loss);
+        }
+    }
+
+    // Another network in the middle of the call. The official client is not told of it.
+    let relay = Relay::start(server.port, 1).await;
+    relay.state.lock().unwrap().one_way = Duration::from_millis(25);
+    let client = through(&relay, &server, "");
+    let session = client.open_udp(&first, [7; 8], &opening()).await.unwrap();
+    let port = bridge(session, echo).await;
+    let moving = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        relay.change_network();
+        client.network_changed();
+    };
+    let (moved, ()) = tokio::join!(call(port, Duration::from_secs(10), || ()), moving);
+    let line = format!("call through a change of network: ours {moved}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    assert!(moved.gap < Duration::from_secs(1), "{moved}");
+    assert!(
+        worse.is_empty(),
+        "worse than the official client at {worse:?} %"
+    );
 }

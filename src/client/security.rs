@@ -17,7 +17,7 @@ use zray_outbound::{
 
 use super::settings::Security;
 use super::{Platform, pins};
-use crate::transport::reality;
+use crate::reality::{self, BrowserChoice};
 
 /// Deadlines of one connection attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,16 +264,20 @@ impl Connector {
                 if settings.mldsa65_verify.is_some() {
                     return Err(super::unsupported("reality pqv (ML-DSA-65 verification)"));
                 }
-                let client = reality::Client::new(reality::ClientSettings {
-                    server_name: settings.server_name.clone(),
-                    public_key: settings.public_key,
-                    short_id: Some(settings.short_id.clone()),
-                    fingerprint: Some(settings.fingerprint.clone()),
-                    spider_x: Some(settings.spider_x.clone()),
-                });
-                let browser = client
-                    .browser()
+                let browser = BrowserChoice::from_setting("fp", Some(&settings.fingerprint))
                     .map_err(|_| unknown_fingerprint(&settings.fingerprint))?;
+                if browser.stand_in {
+                    tracing::warn!(
+                        asked = browser.name,
+                        "no hello of this browser, Chrome's is sent instead"
+                    );
+                }
+                let client = reality::Client::new(
+                    settings.server_name.clone(),
+                    settings.public_key,
+                    settings.short_id.clone(),
+                    browser.profile,
+                );
                 let hellos = hellos(browser.profile, settings.post_quantum);
                 (Layer::Reality(client), hellos)
             }
@@ -310,7 +314,7 @@ impl Connector {
         match &self.layer {
             Layer::None => None,
             Layer::Tls { server_name, .. } => Some(server_name),
-            Layer::Reality(client) => Some(&client.settings().server_name),
+            Layer::Reality(client) => Some(client.server_name()),
         }
     }
 
@@ -536,15 +540,10 @@ impl Connector {
                 let result = zray_browser_tls::connect(tcp, server_name, &config).await;
                 result.map_err(|error| tls_error(&error, Reason::Certificate))?
             }
-            Layer::Reality(client) => {
-                let name = &client.settings().server_name;
-                reality::client_handshake(tcp, client, name, !short)
-                    .await
-                    .map_err(|error| {
-                        DialError::new(Stage::Security, Reason::Local, error.to_string())
-                    })?
-                    .map_err(|error| tls_error(&error, Reason::RealityRejected))?
-            }
+            Layer::Reality(client) => client
+                .connect(tcp, !short)
+                .await
+                .map_err(|error| tls_error(&error, Reason::RealityRejected))?,
         };
         stream.set_close_notify(true);
         Ok(Connection {
@@ -586,7 +585,7 @@ fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
     if fingerprint == "unsafe" {
         return Ok(Profile::Chrome);
     }
-    reality::BrowserChoice::from_setting("fp", Some(fingerprint))
+    BrowserChoice::from_setting("fp", Some(fingerprint))
         .map(|browser| browser.profile)
         .map_err(|_| unknown_fingerprint(fingerprint))
 }

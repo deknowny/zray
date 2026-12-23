@@ -7,7 +7,7 @@ use std::fmt;
 use uuid::Uuid;
 use zray_outbound::{Hysteria2Settings, Target, TuicSettings};
 
-use crate::transport::reality::{PublicKeyBytes, ShortId};
+use crate::reality::{PublicKeyBytes, ShortId};
 
 /// A proxy server.
 #[derive(Clone, Debug, PartialEq)]
@@ -272,7 +272,6 @@ pub struct RealitySettings {
     /// Offer X25519MLKEM768, as browsers do. Links do not say it: a shorter hello without it is
     /// for servers and networks that did not take the full one.
     pub post_quantum: bool,
-    pub spider_x: String,
     /// `pqv`: the ML-DSA-65 key that must have signed the certificate too.
     pub mldsa65_verify: Option<Vec<u8>>,
 }

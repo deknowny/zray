@@ -299,3 +299,30 @@ fn garbage_neither_panics_nor_counts_as_an_answer() {
     assert!(world.run_until(60 * SECOND, |world| world.failure().is_some()));
     assert_eq!(world.failure().unwrap().reason, Reason::UdpBlocked);
 }
+
+#[test]
+fn a_handshake_whose_datagrams_overtake_each_other_takes_no_longer() {
+    let mut world = World::new(Setup::default());
+    world.reversed = true;
+    world.connect();
+    // One round trip of 60 ms, and nobody waited for a timer.
+    assert!(
+        world.elapsed() < Duration::from_millis(70),
+        "{:?}",
+        world.elapsed()
+    );
+}
+
+#[test]
+fn a_mask_that_waits_for_the_second_packet_gets_it_at_once() {
+    let mut world = World::new(Setup {
+        held: true,
+        ..Setup::default()
+    });
+    let mut sent = 0;
+    while world.with_env(|client, env| client.transmit(env)).is_some() {
+        sent += 1;
+    }
+    // Both halves of the hello, before any timer.
+    assert_eq!(sent, 2);
+}

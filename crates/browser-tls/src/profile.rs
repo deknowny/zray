@@ -161,7 +161,8 @@ pub enum GreaseStyle {
     Distinct,
 }
 
-/// GREASE roles (BoringSSL's `ssl_grease_index_t`, plus Chrome's signature algorithm GREASE).
+/// The places of a hello that carry a GREASE value of their own, Chrome's signature algorithms
+/// among them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GreaseRole {
     Cipher = 0,
@@ -181,7 +182,8 @@ pub struct Template {
     pub captured_from: Option<&'static str>,
     pub cipher_suites: &'static [u16],
     pub extensions: &'static [Extension],
-    /// Chrome permutes every extension but the GREASE ones (and pre_shared_key, last).
+    /// Chrome permutes every extension but the GREASE ones (and pre_shared_key, last); its
+    /// templates list them by number.
     pub permute_extensions: bool,
     pub grease: GreaseStyle,
     /// The hybrid share and the X25519 share carry one X25519 key (Firefox); otherwise each has
@@ -222,8 +224,7 @@ pub static CHROME: Template = Template {
     extensions: &[
         Extension::Grease { last: false },
         Extension::ServerName,
-        Extension::ExtendedMasterSecret,
-        Extension::RenegotiationInfo,
+        Extension::StatusRequest,
         Extension::SupportedGroups(&[
             GREASE,
             group::X25519_MLKEM768,
@@ -232,9 +233,6 @@ pub static CHROME: Template = Template {
             group::SECP384R1,
         ]),
         Extension::EcPointFormats,
-        Extension::SessionTicket,
-        Extension::Alpn,
-        Extension::StatusRequest,
         Extension::SignatureAlgorithms(&[
             GREASE,
             scheme::MLDSA44,
@@ -249,15 +247,19 @@ pub static CHROME: Template = Template {
             scheme::RSA_PSS_RSAE_SHA512,
             scheme::RSA_PKCS1_SHA512,
         ]),
+        Extension::Alpn,
         Extension::SignedCertificateTimestamp,
-        Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
-        Extension::PskKeyExchangeModes,
+        Extension::ExtendedMasterSecret,
+        Extension::CompressCertificate(&[compression::BROTLI]),
+        Extension::SessionTicket,
         Extension::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
         Extension::Cookie,
-        Extension::CompressCertificate(&[compression::BROTLI]),
+        Extension::PskKeyExchangeModes,
+        Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
         Extension::ApplicationSettings(ext::APPLICATION_SETTINGS),
         Extension::Fixed(0xca34, CHROME_TRUST_ANCHOR_IDS),
         Extension::EchGrease(EchStyle::Chromium),
+        Extension::RenegotiationInfo,
         Extension::Grease { last: true },
     ],
     permute_extensions: true,
@@ -278,8 +280,7 @@ const EDGE_159: Template = Template {
     extensions: &[
         Extension::Grease { last: false },
         Extension::ServerName,
-        Extension::ExtendedMasterSecret,
-        Extension::RenegotiationInfo,
+        Extension::StatusRequest,
         Extension::SupportedGroups(&[
             GREASE,
             group::X25519_MLKEM768,
@@ -288,9 +289,6 @@ const EDGE_159: Template = Template {
             group::SECP384R1,
         ]),
         Extension::EcPointFormats,
-        Extension::SessionTicket,
-        Extension::Alpn,
-        Extension::StatusRequest,
         Extension::SignatureAlgorithms(&[
             GREASE,
             scheme::MLDSA44,
@@ -305,14 +303,18 @@ const EDGE_159: Template = Template {
             scheme::RSA_PSS_RSAE_SHA512,
             scheme::RSA_PKCS1_SHA512,
         ]),
+        Extension::Alpn,
         Extension::SignedCertificateTimestamp,
-        Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
-        Extension::PskKeyExchangeModes,
+        Extension::ExtendedMasterSecret,
+        Extension::CompressCertificate(&[compression::BROTLI]),
+        Extension::SessionTicket,
         Extension::SupportedVersions(&[GREASE, 0x0304, 0x0303]),
         Extension::Cookie,
-        Extension::CompressCertificate(&[compression::BROTLI]),
+        Extension::PskKeyExchangeModes,
+        Extension::KeyShare(&[GREASE, group::X25519_MLKEM768, group::X25519]),
         Extension::ApplicationSettings(ext::APPLICATION_SETTINGS),
         Extension::EchGrease(EchStyle::Chromium),
+        Extension::RenegotiationInfo,
         Extension::Grease { last: true },
     ],
     permute_extensions: true,

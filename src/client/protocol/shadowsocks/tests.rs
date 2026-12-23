@@ -457,11 +457,11 @@ fn datagram_2022(master: &Master, ids: [u8; 16], client: &[u8], body: &[u8]) -> 
     if let Cipher::Chacha20Poly1305 = master.cipher {
         let nonce = [9; 24];
         let long = master.key[..].try_into().unwrap();
-        let (key, short) = super::super::sealed::extended_chacha20(&long, &nonce);
+        let key = xchacha20poly1305::Key::new(long);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ids);
         out.extend_from_slice(&plain);
-        key.seal(&short, &[], &mut out, 24);
+        super::super::sealed::seal_long(&key, &nonce, &[], &mut out, 24);
     } else {
         let mut block = ids;
         encrypt_block(&master.key, &mut block);
@@ -486,9 +486,9 @@ fn datagrams_of_2022_belong_to_a_session_and_pass_once() {
             let ours: [u8; 8] = if let Cipher::Chacha20Poly1305 = master.cipher {
                 let nonce = question[..24].try_into().unwrap();
                 let long = master.key[..].try_into().unwrap();
-                let (key, short) = super::super::sealed::extended_chacha20(&long, nonce);
+                let key = xchacha20poly1305::Key::new(long);
                 let mut plain = BytesMut::from(&question[24..]);
-                key.open(&short, &[], &mut plain).unwrap();
+                super::super::sealed::open_long(&key, nonce, &[], &mut plain).unwrap();
                 plain[..8].try_into().unwrap()
             } else {
                 // The outer key opens the block, the identity behind it names the user.

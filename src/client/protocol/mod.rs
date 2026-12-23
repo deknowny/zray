@@ -1,8 +1,6 @@
 //! Proxy protocols: each turns a target into sans-IO machines. One file per protocol.
 
 mod address;
-mod blake3;
-mod md5;
 mod sealed;
 pub mod shadowsocks;
 pub mod trojan;

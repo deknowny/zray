@@ -25,6 +25,14 @@ pub trait Multiplexer: Send {
     fn wake_at(&self) -> Option<Instant> {
         None
     }
+
+    /// The device moved to another network: the present connections are probably dead, though
+    /// nothing says so. New streams should not wait for them. `advance` follows.
+    fn network_changed(&mut self, _now: Instant) {}
+
+    /// The process was suspended and runs again: the present connections may be dead. `advance`
+    /// follows.
+    fn revive(&mut self, _now: Instant) {}
 }
 
 /// How a stream is doing, set by the multiplexer.
