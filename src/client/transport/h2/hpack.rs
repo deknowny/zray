@@ -1,6 +1,4 @@
 //! HPACK (RFC 7541): header blocks with a table both sides remember.
-//!
-//! Integers follow the pseudocode of section 5.1, see `NOTICE`.
 
 use std::collections::VecDeque;
 

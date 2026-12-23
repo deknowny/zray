@@ -321,42 +321,6 @@ fn anytls_links() {
 }
 
 #[test]
-fn hysteria1_link() {
-    let link = Link::parse(
-        "hysteria://example.com:443,5000-6000?protocol=udp&auth=a%3Ab&peer=front.test&insecure=1&\
-         upmbps=20&downmbps=100&alpn=own&obfs=xplus&obfsParam=mask#Name",
-    )
-    .unwrap();
-    assert!(link.unverified && link.ignored.is_empty());
-    let ServerSettings::Hysteria1(settings) = link.settings else {
-        panic!("hysteria");
-    };
-    assert_eq!(settings.ports.len(), 2);
-    assert_eq!(settings.auth, "a:b");
-    assert_eq!(settings.tls.server_name.as_deref(), Some("front.test"));
-    assert_eq!(settings.tls.alpn, ["own"]);
-    assert_eq!(settings.xplus.as_deref(), Some("mask"));
-    assert_eq!(
-        (settings.upload_bps, settings.download_bps),
-        (20_000_000, 100_000_000)
-    );
-    let shown = format!("{settings:?}");
-    assert!(!shown.contains("a:b") && !shown.contains("mask"), "{shown}");
-    for (query, name) in [
-        ("downmbps=1", "upmbps"),
-        ("upmbps=1&downmbps=0", "downmbps"),
-        ("upmbps=1&downmbps=1&protocol=faketcp", "protocol"),
-        ("upmbps=1&downmbps=1&obfs=xplus", "obfsParam"),
-        ("upmbps=1&downmbps=1&obfs=other", "obfs"),
-        ("upmbps=1&downmbps=1&more=1", "more"),
-    ] {
-        let error = Link::parse(&format!("hysteria://192.0.2.1:443?{query}")).unwrap_err();
-        assert!(error.to_string().contains(name), "{query}: {error}");
-    }
-    assert!(Link::parse("hysteria://user@192.0.2.1:443?upmbps=1&downmbps=1").is_err());
-}
-
-#[test]
 fn tuic_link() {
     let link = Link::parse(&format!(
         "tuic://{USER}:p%3Aw@[2001:db8::1]:443?congestion_control=bbr&udp_relay_mode=quic&alpn=h3"

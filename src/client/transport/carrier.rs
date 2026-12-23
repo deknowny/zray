@@ -1,0 +1,156 @@
+//! What sharing connections needs of a connection, whichever version of HTTP it speaks.
+//!
+//! The pool chooses between connections, the tunnels send requests on them. What a question to
+//! the server is and what counts as an answer is each connection's own.
+
+use std::time::Instant;
+
+use zray_machine::{DialError, LinkId, LinkState, Pipe};
+
+use super::h2::Field;
+use super::h2::pool::Sharing;
+
+/// The connections as the driver has them.
+pub(crate) trait Lines {
+    /// What a connection's bytes or streams go through.
+    type Wire;
+
+    /// Asks for a connection.
+    fn open(&mut self) -> LinkId;
+    /// `code`: see [`Carrier::close_code`].
+    fn close(&mut self, id: LinkId, code: u32);
+    /// The wire may be missing until the connection is open.
+    fn get(&mut self, id: LinkId) -> Option<(&LinkState, Option<&mut Self::Wire>)>;
+
+    fn wire(&mut self, id: LinkId) -> Option<&mut Self::Wire> {
+        self.get(id)?.1
+    }
+}
+
+/// What the methods of `C` take beside their own arguments.
+pub(crate) type Wire<C> = <<C as Carrier>::Lines as Lines>::Wire;
+
+/// What [`Carrier::check`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Health {
+    Good,
+    /// Asked; the answer or its absence comes soon.
+    Asked,
+    /// Asked, and the answer should have been here.
+    Late,
+    /// Silent for too long. It may come back.
+    Doubtful,
+}
+
+/// See [`Carrier::pulse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pulse {
+    Alive,
+    /// Look again then.
+    Unknown(Instant),
+    Silent,
+}
+
+/// What the server has said to a request so far.
+pub(crate) struct Reply<'a> {
+    /// Of the final headers. `None`: they are not here yet.
+    pub status: Option<u16>,
+    pub fields: &'a [Field],
+    pub trailers: &'a [Field],
+    /// Ends with the response.
+    pub body: &'a mut Pipe,
+    /// The response ended early.
+    pub broken: Option<&'a DialError>,
+}
+
+/// One connection that carries many requests. Time is that of the last [`Carrier::receive`].
+pub(crate) trait Carrier: Send + Sized + 'static {
+    /// The protocol the TLS below must have chosen, if it chose any.
+    const ALPN: &'static str;
+    type Lines: Lines;
+
+    /// For a connection that is open now.
+    fn new(now: Instant, sharing: &Sharing, wire: &mut Wire<Self>) -> Self;
+    /// Reads what came. An error is the end of the connection; what arrived before it is in the
+    /// replies.
+    fn receive(&mut self, now: Instant, wire: &mut Wire<Self>) -> Result<(), DialError>;
+    /// Whether the last [`Carrier::receive`] found something new from the server. The next one, even
+    /// at the same moment, does not find it again.
+    fn has_news(&self) -> bool;
+    /// Another connection to the server has heard something: the network works.
+    fn heard_elsewhere(&mut self) {}
+    /// The connection broke. What came before may still be read.
+    fn fail(&mut self, now: Instant, error: &DialError, wire: Option<&mut Wire<Self>>);
+    /// Lets the server send more, once what came was taken.
+    fn credit(&mut self, _wire: &mut Wire<Self>) {}
+    fn now(&self) -> Instant;
+    fn wake_at(&self) -> Option<Instant>;
+    /// What the server is told when nobody needs the connection any more.
+    fn close_code(&self) -> u32 {
+        0
+    }
+
+    // Requests.
+
+    /// Sends a request's headers; `is_last`: it has no body.
+    fn request(&mut self, fields: &[Field], is_last: bool, wire: &mut Wire<Self>) -> u64;
+    /// Moves a request's body from a pipe, one frame at most; the pipe's end ends the request.
+    fn send_from(&mut self, id: u64, from: &mut Pipe, wire: &mut Wire<Self>) -> bool;
+    /// Whether the request can take no more body: all sent, or the server does not want it.
+    fn is_sent(&self, id: u64) -> bool;
+    fn reply(&mut self, id: u64) -> Option<Reply<'_>>;
+    /// Nobody needs the request any more.
+    fn forget(&mut self, id: u64, wire: &mut Wire<Self>);
+
+    // Whether it takes another request.
+
+    /// Whether the server takes one more now.
+    fn has_place(&self) -> bool;
+    /// The server closes the connection when the running requests end.
+    fn is_leaving(&self) -> bool;
+    /// It has seen no request yet.
+    fn is_fresh(&self) -> bool;
+    /// Uploads were held back by what the server takes over one connection. Says so once.
+    fn take_limited(&mut self) -> bool {
+        false
+    }
+
+    // Whether it is alive.
+
+    /// Whether a new request may go here now. Asks a connection that is quiet if it is alive.
+    fn check(&mut self, wire: &mut Wire<Self>) -> Health;
+    /// Takes a request now, without questions.
+    fn is_good(&self) -> bool;
+    /// Asked, and the answer should have been here.
+    fn is_late(&self) -> bool;
+    /// Silent for longer than an answer takes, or left behind on another network.
+    fn is_doubtful(&self) -> bool;
+    /// Silent for too long, and not because we know that the network changed.
+    fn is_silent(&self) -> bool;
+    /// The network under it changed, and it has not answered since.
+    fn is_suspect(&self) -> bool;
+    /// The server has not said a word yet.
+    fn is_unheard(&self) -> bool;
+    /// Whether another connection should be opened because of the present question. Once.
+    fn wants_spare(&mut self) -> bool;
+    /// Requests wait and it has been silent for so long that another connection should find out
+    /// whether the network works.
+    fn wants_probe(&self) -> bool {
+        false
+    }
+    /// That connection was asked for. Until the server is heard here, there is no other.
+    fn set_probed(&mut self) {}
+    /// Still silent since then.
+    fn is_probed(&self) -> bool {
+        false
+    }
+    /// Asks again. `is_suspect`: it is probably dead, so new requests do not wait for the answer.
+    fn question(&mut self, is_suspect: bool);
+    /// Sends new requests elsewhere until something comes.
+    fn shun(&mut self);
+    /// Opened because another one fell silent, and that one is still in doubt. When both are
+    /// silent the network is rather slow than dead: this one gets the longest patience.
+    fn set_replacement(&mut self, is_replacement: bool);
+    /// Whether there is a sign of life after the request sent at `since`.
+    fn pulse(&mut self, since: Instant, wire: &mut Wire<Self>) -> Pulse;
+}

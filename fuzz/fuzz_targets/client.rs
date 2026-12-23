@@ -4,7 +4,7 @@
 use libfuzzer_sys::fuzz_target;
 use zray::client::protocol::{Udp, protocol};
 use zray::client::transport::{Plan, plan};
-use zray::client::{ServerSettings, StreamServer};
+use zray::client::{Second, ServerSettings, StreamServer};
 use zray::link::Link;
 use zray_machine::{Host, Target};
 use zray_simnet::hostile::{play, play_packets, play_shared};
@@ -71,7 +71,7 @@ fuzz_target!(|data: &[u8]| {
         None => ANYTLS.to_owned(),
     };
     let server = server(&link).expect("a good link");
-    match plan(&server).expect("a transport") {
+    match plan(&server, Second::Crowded).expect("a transport") {
         Plan::Direct => {}
         Plan::Layer { new, .. } => drop(play(0, &mut *new(), b"question", answer)),
         Plan::Multiplexer { mut machine, .. } => {

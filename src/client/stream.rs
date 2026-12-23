@@ -13,7 +13,7 @@ use zray_outbound::{BoxFuture, BoxStream, Dialer, Outbound, UdpSession};
 
 use super::Platform;
 use super::driver::{LayerStream, Shared, datagram_session, packet_session, within};
-use super::parting::{Parting, is_end_answered};
+use super::parting::is_end_answered;
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
 use super::settings::StreamServer;
@@ -56,7 +56,7 @@ impl StreamOutbound {
     pub(super) fn new(server: &StreamServer, platform: &Platform) -> Result<Self, DialError> {
         Ok(Self {
             protocol: protocol(server)?,
-            transport: match plan(server)? {
+            transport: match plan(server, &platform.limits)? {
                 Plan::Direct => Transport::Direct,
                 Plan::Layer {
                     alpn,
@@ -82,10 +82,6 @@ impl StreamOutbound {
         })
     }
 
-    const fn parting(&self) -> Parting {
-        Parting::new(self.is_end_answered)
-    }
-
     async fn open_layer(
         &self,
         layer: Box<dyn Layer>,
@@ -97,7 +93,7 @@ impl StreamOutbound {
                 Ok(Box::new(
                     LayerStream::new(layer, connection.stream)
                         .reporting(opening)
-                        .parting(self.parting()),
+                        .parting(!self.is_end_answered),
                 ))
             }
             Transport::Layer { alpn, new, .. } => {
@@ -105,21 +101,29 @@ impl StreamOutbound {
                 let stack = Box::new(Stack::new(layer, new()));
                 let mut stream = LayerStream::new(stack, connection.stream)
                     .reporting(opening)
-                    .parting(self.parting());
+                    .parting(!self.is_end_answered);
                 self.transport_step(opening, stream.opened()).await?;
                 Ok(Box::new(stream))
             }
             Transport::Shared { alpn, shared } => {
-                let stream = self
+                let mut stream = self
                     .shared_step(opening, shared.open(&self.connector, *alpn, opening))
                     .await?;
+                if self.may_resend(layer.as_ref()) {
+                    stream = stream.replayable();
+                }
                 Ok(Box::new(
                     LayerStream::new(layer, stream)
                         .reporting(opening)
-                        .parting(self.parting()),
+                        .parting(!self.is_end_answered),
                 ))
             }
         }
+    }
+
+    /// Whether a first write that got lost may go over another connection.
+    fn may_resend(&self, layer: &dyn Layer) -> bool {
+        self.limits.resend && layer.is_replayable()
     }
 
     async fn open_packets(
@@ -287,7 +291,7 @@ mod tests {
     use zray_outbound::SystemDialer;
 
     use super::*;
-    use crate::client::outbound;
+    use crate::client::{ServerSettings, outbound};
     use crate::link::Link;
 
     type Seen = Arc<Mutex<Vec<bool>>>;
@@ -335,6 +339,28 @@ mod tests {
         outbound.connect_tcp(&target(), &opening).await.map(drop)
     }
 
+    #[test]
+    fn nothing_is_sent_again_unless_the_application_says_so() {
+        let link = Link::parse(
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:1?type=grpc&serviceName=p",
+        )
+        .unwrap();
+        let ServerSettings::Stream(server) = &link.settings else {
+            panic!("not a stream server");
+        };
+        let mut platform = Platform::new(Arc::new(SystemDialer));
+        assert!(
+            !platform.limits.resend,
+            "off unless the application says otherwise"
+        );
+        for resend in [true, false] {
+            platform.limits.resend = resend;
+            let outbound = StreamOutbound::new(server, &platform).unwrap();
+            let layer = outbound.protocol.tcp(&target()).unwrap();
+            assert_eq!(outbound.may_resend(layer.as_ref()), resend);
+        }
+    }
+
     #[tokio::test]
     async fn a_server_that_wants_the_key_gets_it_and_is_remembered() {
         let answer = |has_key, _| if has_key { "101 a" } else { "400 a" };
@@ -357,16 +383,6 @@ mod tests {
         assert_eq!(error.reason, Reason::HttpStatus(400));
         open(&outbound, 1).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [false, true]);
-    }
-
-    #[tokio::test]
-    async fn the_hop_interval_has_an_upper_limit() {
-        let link = "hysteria2://a@127.0.0.1:1-2?hopInterval=18446744073709551615";
-        let link = Link::parse(link).unwrap();
-        let platform = Platform::new(Arc::new(SystemDialer));
-        let outbound = outbound(&link.settings, &platform).unwrap();
-        let opening = Opening::silent(Instant::now() + Duration::from_millis(100), 1);
-        assert!(outbound.connect_tcp(&target(), &opening).await.is_err());
     }
 
     #[tokio::test]

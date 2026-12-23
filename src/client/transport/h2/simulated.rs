@@ -1,9 +1,7 @@
 //! The HTTP/2 transports without sockets: over bad networks that repeat from a seed, and
 //! against a server that sends nonsense.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
@@ -16,7 +14,7 @@ use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, T
 
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
-use crate::client::ServerSettings;
+use crate::client::{Limits, Second, ServerSettings};
 use crate::link::Link;
 
 const MODES: [&str; 5] = [
@@ -27,7 +25,17 @@ const MODES: [&str; 5] = [
     "type=grpc&serviceName=p",
 ];
 
-fn machine(transport: &str) -> Box<dyn Multiplexer> {
+fn machine(transport: &str, second: Second) -> Box<dyn Multiplexer> {
+    machine_with(
+        transport,
+        &Limits {
+            second,
+            ..Limits::default()
+        },
+    )
+}
+
+fn machine_with(transport: &str, limits: &Limits) -> Box<dyn Multiplexer> {
     let link = format!(
         "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
          ?encryption=none&security=tls&sni=front.test&{transport}#x"
@@ -35,7 +43,7 @@ fn machine(transport: &str) -> Box<dyn Multiplexer> {
     let ServerSettings::Stream(server) = Link::parse(&link).unwrap().settings else {
         panic!("not a stream server");
     };
-    match plan(&server).unwrap() {
+    match plan(&server, limits).unwrap() {
         Plan::Multiplexer { machine, .. } => machine,
         _ => panic!("{transport} does not share connections"),
     }
@@ -59,33 +67,32 @@ struct Echo {
     uploads: BTreeMap<u32, u32>,
     /// Streams of downloads by session.
     sessions: BTreeMap<String, u32>,
-    /// The numbers `packet-up` gives its requests, by stream.
-    numbers: BTreeMap<u32, u32>,
-    posts: Posts,
     out: BytesMut,
     /// Says nothing to the first upload until this much of it came.
     holds: usize,
+    /// Says nothing at all for so long.
+    sleeps: Duration,
+    awake_at: Option<Instant>,
     held: Vec<(u32, Vec<u8>)>,
+    heard: Heard,
 }
 
-/// Bodies of `packet-up` by their numbers, for one session over any connections.
-type Posts = Rc<RefCell<BTreeMap<u32, Vec<u8>>>>;
-
-/// Instead of the number of a download: the data is taken and goes nowhere.
-const ELSEWHERE: u32 = 0;
+/// The last byte of every piece of an upload, over any connections.
+type Heard = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
 
 impl Echo {
     fn new() -> Self {
         Self {
             holds: 0,
+            sleeps: Duration::ZERO,
+            awake_at: None,
             held: Vec::new(),
+            heard: Heard::default(),
             greeted: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
             uploads: BTreeMap::new(),
             sessions: BTreeMap::new(),
-            numbers: BTreeMap::new(),
-            posts: Posts::default(),
             out: BytesMut::new(),
         }
     }
@@ -100,14 +107,9 @@ impl Echo {
 
     /// Sends upload data back and lets more come.
     fn echo(&mut self, id: u32, payload: &[u8]) {
+        self.heard.borrow_mut().extend(payload.last());
         let to = self.uploads[&id];
-        if let Some(number) = self.numbers.get(&id) {
-            let mut posts = self.posts.borrow_mut();
-            posts.entry(*number).or_default().extend(payload);
-        }
-        if to != ELSEWHERE {
-            frame(&mut self.out, 0, 0, to, payload);
-        }
+        frame(&mut self.out, 0, 0, to, payload);
         let more = (payload.len() as u32).to_be_bytes();
         frame(&mut self.out, 8, 0, 0, &more);
         frame(&mut self.out, 8, 0, id, &more);
@@ -129,19 +131,21 @@ impl Echo {
             self.sessions.insert(session, id);
             self.answer(id, false);
         } else {
-            // The download may be on another connection, which this server does not see.
-            let to = self.sessions.get(&session).copied();
-            self.uploads.insert(id, to.unwrap_or(ELSEWHERE));
-            let number = path.split(['/', '?']).nth(3);
-            if let Some(number) = number.and_then(|number| number.parse().ok()) {
-                self.numbers.insert(id, number);
-            }
+            self.uploads.insert(id, self.sessions[&session]);
         }
     }
 }
 
 impl Service for Echo {
-    fn advance(&mut self, _env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
+    fn wake_at(&self) -> Option<Instant> {
+        self.awake_at.filter(|_| !self.sleeps.is_zero())
+    }
+
+    fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
+        if env.now < *self.awake_at.get_or_insert(env.now + self.sleeps) {
+            return Ok(());
+        }
+        self.sleeps = Duration::ZERO;
         if !self.greeted {
             let Some(preface) = wire.up.take(24) else {
                 return Ok(());
@@ -202,9 +206,9 @@ struct Task {
     size: usize,
     stream: Option<StreamId>,
     sent: usize,
+    /// Says no more than this for now.
+    pause_after: usize,
     received: usize,
-    /// All of it comes back, in order.
-    is_echoed: bool,
     done: Option<Duration>,
 }
 
@@ -222,13 +226,23 @@ struct Phone {
     silent: Vec<ConnectionId>,
     /// Tell the machine about the silence.
     is_told: bool,
+    /// What fits into one write may reach the target twice.
+    replays: bool,
+    /// The system takes nothing for a silent connection.
+    is_full: bool,
+    /// A failed request is only counted.
+    endures: bool,
+    /// How long TCP may take to connect, as with the real connector.
+    dial_limit: Duration,
+    dialed: BTreeMap<ConnectionId, Instant>,
+    now: Option<Instant>,
     start: Option<Instant>,
 }
 
 impl Phone {
     fn new(transport: &str, tasks: &[(u64, usize)]) -> Self {
         Self {
-            machine: machine(transport),
+            machine: machine(transport, Second::Crowded),
             streams: Streams::default(),
             links: Links::default(),
             connections: BTreeMap::new(),
@@ -239,8 +253,8 @@ impl Phone {
                     size: *size,
                     stream: None,
                     sent: 0,
+                    pause_after: usize::MAX,
                     received: 0,
-                    is_echoed: true,
                     done: None,
                 })
                 .collect(),
@@ -248,6 +262,12 @@ impl Phone {
             silence_at: Duration::MAX,
             silent: Vec::new(),
             is_told: false,
+            replays: false,
+            is_full: false,
+            endures: false,
+            dial_limit: Duration::from_secs(8),
+            dialed: BTreeMap::new(),
+            now: None,
             start: None,
         }
     }
@@ -267,20 +287,24 @@ impl Phone {
             let id = *task.stream.get_or_insert_with(|| self.streams.add());
             let entry = self.streams.get_mut(id).unwrap();
             if let StreamState::Failed(error) = &entry.state {
+                if self.endures {
+                    continue;
+                }
                 panic!("task {number} at {now:?}: {error}");
             }
             let byte = |place: usize| (place * 7 + number) as u8;
-            while entry.pipes.up.room() > 0 && task.sent < task.size {
-                let size = (task.size - task.sent).min(5_000);
+            let allowed = task.size.min(task.pause_after);
+            while entry.pipes.up.room() > 0 && task.sent < allowed {
+                let size = (allowed - task.sent).min(5_000);
                 let part: BytesMut = (task.sent..task.sent + size).map(byte).collect();
+                let is_whole = size == task.size;
+                entry.replay = (self.replays && is_whole).then(|| part.clone());
                 entry.pipes.up.push(part);
                 task.sent += size;
             }
             while let Some(part) = entry.pipes.down.pop() {
                 for got in part {
-                    if task.is_echoed {
-                        assert_eq!(got, byte(task.received), "task {number}");
-                    }
+                    assert_eq!(got, byte(task.received), "task {number}");
                     task.received += 1;
                 }
             }
@@ -295,6 +319,7 @@ impl Phone {
 impl Client for Phone {
     fn advance(&mut self, host: &mut Host<'_>) {
         self.start.get_or_insert(host.now());
+        self.now = Some(host.now());
         if host.elapsed() >= self.silence_at {
             self.silence_at = Duration::MAX;
             self.silent.extend(self.connections.values());
@@ -302,7 +327,8 @@ impl Client for Phone {
                 self.machine.network_changed(host.now());
             }
         }
-        loop {
+        for round in 0.. {
+            assert!(round < 10_000, "the machine turns without end");
             self.work(host.elapsed());
             let before = self.versions();
             self.machine
@@ -334,7 +360,18 @@ impl Client for Phone {
                     .connections
                     .entry(id)
                     .or_insert_with(|| host.connect(ServerId(0)));
+                let dialed = *self.dialed.entry(connection).or_insert(host.now());
+                if entry.state == LinkState::Connecting && host.now() >= dialed + self.dial_limit {
+                    let error = DialError::new(Stage::Connect, Reason::Timeout, "no answer");
+                    entry.state = LinkState::Failed(error);
+                    moved = true;
+                    continue;
+                }
                 if self.silent.contains(&connection) {
+                    // The system still takes what it has room for.
+                    if self.replays && !self.is_full {
+                        entry.pipes.up.skip(usize::MAX);
+                    }
                     continue;
                 }
                 let before = entry.pipes.version();
@@ -364,7 +401,12 @@ impl Client for Phone {
         let tasks = self.tasks.iter().filter(|task| task.stream.is_none());
         let next = tasks.map(|task| start + task.at);
         let silence = start.checked_add(self.silence_at);
-        next.chain(self.machine.wake_at()).chain(silence).min()
+        let now = self.now;
+        let dials = self.dialed.values().map(|at| *at + self.dial_limit);
+        next.chain(self.machine.wake_at())
+            .chain(silence)
+            .chain(dials.filter(|at| now.is_some_and(|now| *at > now)))
+            .min()
     }
 }
 
@@ -461,6 +503,26 @@ fn a_request_without_answer_warns_the_next() {
     }
 }
 
+/// The application goes on talking after the network died, and nobody can pay for another
+/// connection. The upload takes the only one there is.
+#[test]
+fn an_upload_without_a_second_connection_does_not_spin() {
+    for transport in MODES {
+        let tasks = [(0, 2_000), (4_000, 1_000), (6_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.silence_at = Duration::from_secs(1);
+        world.client.allowed = 1;
+        world.client.endures = true;
+        world.client.tasks[0].pause_after = 1_000;
+        world.run(Duration::from_millis(5_990));
+        assert_eq!(world.client.tasks[0].received, 1_000, "{transport}");
+        world.client.tasks[0].pause_after = usize::MAX;
+        world.run(Duration::from_secs(10));
+        assert_eq!(world.client.tasks[0].sent, 2_000, "{transport}");
+        assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
 /// The connection opened instead of the silent one died too. It had more patience, but not
 /// without end.
 #[test]
@@ -477,6 +539,217 @@ fn a_replacement_that_dies_is_replaced() {
         // 4.5 s of patience, a connection and the answer.
         assert!(took < Duration::from_secs(5), "{transport}: {took:?}");
         assert_eq!(world.usage().connections, 3, "{transport}");
+    }
+}
+
+/// Runs `tasks` that may be sent twice; the network dies at `silence_at`.
+fn rescued(transport: &str, silence_at: u64, tasks: &[(u64, usize)]) -> World<Phone> {
+    let mut world = world(1, transport, Path::default(), tasks);
+    world.client.silence_at = Duration::from_millis(silence_at);
+    world.client.replays = true;
+    world.run(Duration::from_secs(10));
+    world
+}
+
+/// The request right after the silence is not lost if it may be sent twice.
+#[test]
+fn a_lost_request_goes_out_again() {
+    for transport in MODES {
+        for before in [vec![], vec![(700, 1_000), (800, 1_000), (900, 1_000)]] {
+            let mut tasks = vec![(0, 1_000), (500, 1_000)];
+            tasks.extend(before);
+            tasks.push((1_010, 1_000));
+            let world = rescued(transport, 1_000, &tasks);
+            let last = world.client.tasks.last().unwrap();
+            let took = last.done.expect(transport) - last.at;
+            assert!(took < Duration::from_millis(700), "{transport}: {took:?}");
+            assert_eq!(world.usage().connections, 2, "{transport}");
+        }
+    }
+}
+
+/// Many are lost at once: one connection saves them all.
+#[test]
+fn one_connection_saves_all() {
+    for transport in MODES {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend((0..10).map(|number| (1_001 + number, 1_000)));
+        let world = rescued(transport, 1_000, &tasks);
+        for task in &world.client.tasks {
+            let took = task.done.expect(transport) - task.at;
+            assert!(took < Duration::from_millis(700), "{transport}: {took:?}");
+        }
+        assert_eq!(world.usage().connections, 2, "{transport}");
+    }
+}
+
+/// Both connections die, and the second looks as alive as the first did.
+#[test]
+fn a_request_is_not_saved_on_another_dead_connection() {
+    let extra = "%7B%22xmux%22:%7B%22maxConnections%22:2%7D%7D";
+    for mode in ["stream-one", "stream-up", "packet-up"] {
+        let transport = format!("type=xhttp&path=/p&mode={mode}&extra={extra}");
+        let tasks = [
+            (0, 1_000),
+            (100, 1_000),
+            (900, 1_000),
+            (910, 1_000),
+            (1_010, 1_000),
+        ];
+        let world = rescued(&transport, 1_000, &tasks);
+        let last = world.client.tasks.last().unwrap();
+        let took = last.done.expect(mode) - last.at;
+        assert!(took < Duration::from_millis(500), "{mode}: {took:?}");
+        assert_eq!(world.usage().connections, 3, "{mode}");
+    }
+}
+
+/// The network dies under an upload that has filled the system's buffer.
+#[test]
+fn a_request_beside_a_stuck_upload_is_saved() {
+    for transport in MODES {
+        let mut world = world(
+            1,
+            transport,
+            Path::default(),
+            &[(0, 900_000), (1_010, 1_000)],
+        );
+        world.client.silence_at = Duration::from_millis(1_000);
+        world.client.replays = true;
+        world.client.is_full = true;
+        world.run(Duration::from_secs(10));
+        let last = &world.client.tasks[1];
+        let took = last.done.expect(transport) - last.at;
+        assert!(took < Duration::from_millis(1_500), "{transport}: {took:?}");
+        assert_eq!(world.usage().connections, 2, "{transport}");
+    }
+}
+
+/// The server got the request and answers the `PING`, but the target thinks for long.
+#[test]
+fn a_slow_target_does_not_ask_twice() {
+    for transport in MODES {
+        let mut world = World::new(1, Phone::new(transport, &[(0, 1_000), (100, 1_000)]));
+        world.client.replays = true;
+        let id = world.add_server(Path::default());
+        world.listen(id, || {
+            let mut echo = Echo::new();
+            echo.holds = 1_100;
+            Box::new(echo)
+        });
+        world.run(Duration::from_secs(10));
+        assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
+/// The first connection took five seconds to open. That is not the usual round trip.
+#[test]
+fn a_slow_start_delays_the_rescue_by_seconds_at_most() {
+    for transport in MODES {
+        for asked_after in [10, 400] {
+            let tasks = [(0, 1_000), (6_000 + asked_after, 1_000)];
+            let mut world = World::new(1, Phone::new(transport, &tasks));
+            world.client.silence_at = Duration::from_secs(6);
+            let id = world.add_server(Path::default());
+            let is_first = std::cell::Cell::new(true);
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                if is_first.replace(false) {
+                    echo.sleeps = Duration::from_secs(5);
+                }
+                Box::new(echo)
+            });
+            // Nobody saves the first request: it would get a connection of its own.
+            world.run(Duration::from_millis(5_500));
+            world.client.replays = true;
+            world.run(Duration::from_secs(20));
+            let last = &world.client.tasks[1];
+            let took = last.done.expect(transport) - last.at;
+            // Not by three times those five seconds. Sooner would cost connections on a
+            // slow network, whose first round trip is as long.
+            assert!(took < Duration::from_secs(5), "{transport}: {took:?}");
+        }
+    }
+}
+
+/// The server has the request and says it is alive, and then the network dies.
+#[test]
+fn a_request_that_waits_for_its_target_is_saved() {
+    for transport in MODES {
+        for silence_at in [300, 900, 2_500] {
+            // gRPC servers do not like to be asked for the third time.
+            if silence_at > 2_000 && transport.contains("grpc") {
+                continue;
+            }
+            let mut world = World::new(1, Phone::new(transport, &[(0, 1_000)]));
+            world.client.replays = true;
+            world.client.silence_at = Duration::from_millis(silence_at);
+            let id = world.add_server(Path::default());
+            let is_first = std::cell::Cell::new(true);
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                if is_first.replace(false) {
+                    echo.holds = usize::MAX;
+                }
+                Box::new(echo)
+            });
+            world.run(Duration::from_secs(12));
+            let done = world.client.tasks[0].done.expect(transport);
+            assert!(done < Duration::from_secs(5), "{transport}: {done:?}");
+            assert_eq!(world.usage().connections, 2, "{transport}");
+        }
+    }
+}
+
+/// Connections opened for nothing on networks that are bad, but alive.
+#[test]
+fn a_bad_network_is_seldom_taken_for_a_dead_one() {
+    for (jitter, loss, rate) in [
+        (30, 0, None),
+        (100, 0, None),
+        (30, 20, None),
+        (100, 50, None),
+        (0, 0, Some(12_000)),
+        (0, 0, Some(100_000)),
+    ] {
+        let path = Path {
+            jitter: Duration::from_millis(jitter),
+            loss,
+            rate,
+            ..Path::default()
+        };
+        for transport in MODES {
+            let (mut plain, mut saving) = (0, 0);
+            for seed in 0..20 {
+                for replays in [false, true] {
+                    // An upload beside small requests, one a second.
+                    let mut tasks = vec![(0, 60_000)];
+                    tasks.extend((1..20).map(|number| (number * 1_000 + 500, 500)));
+                    let mut world = world(seed, transport, path.clone(), &tasks);
+                    world.client.replays = replays;
+                    world.run(Duration::from_secs(60));
+                    let all = world.client.tasks.iter().all(|task| task.done.is_some());
+                    assert!(all, "{transport} {jitter} {loss} {rate:?} seed {seed}");
+                    let count = world.usage().connections;
+                    // One for every request at most.
+                    assert!(
+                        count <= 1 + 20,
+                        "{transport} {jitter} {loss} {rate:?} seed {seed}"
+                    );
+                    *(if replays { &mut saving } else { &mut plain }) += count;
+                }
+            }
+            println!(
+                "jitter {jitter} ms, loss {loss}/1000, rate {rate:?}, {transport}: \
+                 connections in 20 runs of 20 requests: {plain}, with rescue {saving}"
+            );
+            // A slow network loses nothing: there one more connection only takes its share.
+            let most = if loss > 0 { plain * 3 / 2 } else { plain };
+            assert!(
+                saving <= most,
+                "{transport} {jitter} {loss} {rate:?}: {plain}, with rescue {saving}"
+            );
+        }
     }
 }
 
@@ -558,31 +831,6 @@ fn an_upload_outlives_its_connections_share() {
     assert_eq!(world.usage().connections, 1);
 }
 
-/// An upload that wears out connection after connection still gets the answers to its last requests
-/// on each, and the server gets it whole. A stream that failed is a panic in `Phone::work`.
-#[test]
-fn an_upload_moves_on_without_losing_answers() {
-    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
-    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
-    let mut world = World::new(1, Phone::new(&transport, &[(0, 100_000)]));
-    let server = world.add_server(Path::default());
-    let posts = Posts::default();
-    let taken = posts.clone();
-    world.listen(server, move || {
-        let mut echo = Echo::new();
-        echo.posts = taken.clone();
-        Box::new(echo)
-    });
-    // Only what comes over the download's connection comes back: the server's side is compared.
-    world.client.tasks[0].is_echoed = false;
-    world.run(Duration::from_secs(60));
-    let arrived: Vec<u8> = posts.borrow().values().flatten().copied().collect();
-    let sent: Vec<u8> = (0..100_000_usize).map(|place| (place * 7) as u8).collect();
-    assert!(arrived == sent, "{} bytes arrived", arrived.len());
-    // The third one opens when the second has carried its share.
-    assert!(world.usage().connections > 2);
-}
-
 /// One stream of a multiplexer on one connection, as a [`Layer`].
 struct Alone {
     machine: Box<dyn Multiplexer>,
@@ -595,7 +843,7 @@ impl Alone {
     fn new(transport: &str) -> Self {
         let mut streams = Streams::default();
         Self {
-            machine: machine(transport),
+            machine: machine(transport, Second::Crowded),
             stream: streams.add(),
             streams,
             links: Links::default(),
@@ -688,7 +936,7 @@ fn a_goodbye_before_the_first_request_is_the_answer() {
     let mut goodbye = BytesMut::new();
     frame(&mut goodbye, 7, 0, 0, &[0; 8]);
     for transport in MODES {
-        let mut machine = machine(transport);
+        let mut machine = machine(transport, Second::Crowded);
         let (mut streams, mut links) = (Streams::default(), Links::default());
         let id = streams.add();
         let mut random = SeededRandom(1);
@@ -708,63 +956,6 @@ fn a_goodbye_before_the_first_request_is_the_answer() {
         };
         assert_eq!(error.reason, Reason::Closed, "{transport}");
     }
-}
-
-/// The application goes on talking after the only connection fell silent, and nobody can pay for
-/// another. The upload stays with the one there is and in the end says what became of it.
-#[test]
-fn an_upload_asks_once_for_a_connection_nobody_pays_for() {
-    let mut machine = machine("type=xhttp&path=/p&mode=packet-up");
-    let (mut streams, mut links) = (Streams::default(), Links::default());
-    let id = streams.add();
-    let mut random = SeededRandom(1);
-    let start = Instant::now();
-    let mut first = None;
-    let mut refused = 0;
-    for tenth in 0..600 {
-        let env = &mut Env {
-            now: start + Duration::from_millis(tenth * 100),
-            unix_time: Duration::ZERO,
-            random: &mut random,
-        };
-        let entry = streams.get_mut(id).unwrap();
-        if matches!(entry.state, StreamState::Failed(_)) {
-            break;
-        }
-        if tenth % 10 == 0 {
-            entry.pipes.up.push_slice(b"still here");
-        }
-        // As the driver does: again while a connection has news.
-        let mut moved = true;
-        while moved {
-            moved = false;
-            machine.advance(env, &mut streams, &mut links);
-            for (link, entry) in links.iter_mut() {
-                if entry.state == LinkState::Connecting && *first.get_or_insert(link) == link {
-                    entry.state = LinkState::Open {
-                        alpn: Some("h2".to_owned()),
-                    };
-                    // The server's settings are the last thing it says.
-                    let mut settings = BytesMut::new();
-                    frame(&mut settings, 4, 0, 0, &[]);
-                    entry.pipes.down.push(settings);
-                    moved = true;
-                } else if entry.state == LinkState::Connecting {
-                    let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
-                    entry.state = LinkState::Failed(error);
-                    refused += 1;
-                    assert!(refused < 10, "asks without end");
-                    moved = true;
-                }
-                entry.pipes.up.skip(usize::MAX);
-            }
-        }
-    }
-    assert_eq!(refused, 1);
-    let StreamState::Failed(error) = &streams.get_mut(id).unwrap().state else {
-        panic!("nobody told the application");
-    };
-    assert_eq!(error.reason, Reason::Timeout, "{error}");
 }
 
 #[test]
@@ -829,4 +1020,601 @@ fn a_grpc_request_ends_after_a_quiet_answer() {
     assert_eq!(ends(1_600, &mut app, b""), (false, true));
     assert!(!ends(3_500, &mut app, b"").0);
     assert!(ends(3_600, &mut app, b"").0);
+}
+
+const STREAM_ONE: &str = MODES[0];
+/// More than the window the server gives a connection. There and back is 60 ms below, so one
+/// connection carries at most 1.09 MB/s.
+const FILE: usize = 200_000;
+
+fn uploads(world: &mut World<Phone>) -> u64 {
+    world.run(Duration::from_secs(120));
+    assert!(world.client.tasks.iter().all(|task| task.done.is_some()));
+    world.usage().connections
+}
+
+fn near(rate: Option<u64>) -> Path {
+    Path {
+        delay: Duration::from_millis(30),
+        rate,
+        ..Path::default()
+    }
+}
+
+/// The server's window is 1/16 of what Xray gives, and so are the lines: these are 30 and
+/// 100 Mbit/s. There the line is the limit, and a second connection would only take from the first.
+#[test]
+fn a_second_connection_comes_only_where_the_window_is_the_limit() {
+    for (rate, at, wanted) in [
+        (Some(234_000), 61_000, 1),
+        (Some(780_000), 61_000, 1),
+        (None, 61_000, 2),
+        // One more handshake would leave none for a network that falls silent.
+        (None, 2_000, 1),
+    ] {
+        for second in [Second::Limited, Second::Crowded] {
+            let mut tasks = vec![(0, 300)];
+            tasks.extend([(at, FILE); 8]);
+            let mut world = world(1, STREAM_ONE, near(rate), &tasks);
+            world.client.machine = machine(STREAM_ONE, second);
+            assert_eq!(uploads(&mut world), wanted, "{rate:?}, {at}, {second:?}");
+        }
+    }
+}
+
+/// Jitter and losses neither make a slow line look like a full window nor hide that the
+/// connection is one. Lines of 5, 10 and 100 Mbit/s, scaled like the window; the same networks
+/// without a second connection show which connections were opened for other reasons. Where jitter
+/// makes the round trip so long that the window does hold the line back, one more is right.
+#[test]
+fn a_bad_network_does_not_bring_a_second_connection() {
+    let mut wrong = Vec::new();
+    for rate in [39_000, 78_000, 780_000] {
+        for (jitter, loss) in [(30, 0), (100, 0), (0, 20), (0, 50), (30, 20), (100, 50)] {
+            // Each way adds half the jitter on average.
+            let on_the_way = rate * (60 + jitter) / 1000;
+            let is_window_the_limit = on_the_way > 65_535;
+            for seed in 0..10 {
+                let path = Path {
+                    jitter: Duration::from_millis(jitter),
+                    loss,
+                    ..near(Some(rate))
+                };
+                let connections = [Second::Never, Second::Limited].map(|second| {
+                    let mut tasks = vec![(0, 300)];
+                    tasks.extend([(61_000, FILE / 2); 8]);
+                    let mut world = world(seed, STREAM_ONE, path.clone(), &tasks);
+                    world.client.machine = machine(STREAM_ONE, second);
+                    world.run(Duration::from_secs(400));
+                    world.usage().connections
+                });
+                let more = connections[1].checked_sub(connections[0]);
+                if more != Some(0) && !(is_window_the_limit && more == Some(1)) {
+                    wrong.push((rate, jitter, loss, seed, connections));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 180: {wrong:?}", wrong.len());
+}
+
+/// The same uploads that open a second connection otherwise.
+#[test]
+fn the_second_connection_can_be_turned_off() {
+    let mut tasks = vec![(0, 300)];
+    tasks.extend([(61_000, FILE); 8]);
+    tasks.extend([(65_000, FILE); 8]);
+    let mut world = world(1, STREAM_ONE, near(None), &tasks);
+    world.client.machine = machine(STREAM_ONE, Second::Never);
+    assert_eq!(uploads(&mut world), 1);
+}
+
+#[test]
+fn a_crowd_at_the_start_opens_two_connections_and_few_requests_one() {
+    let rate = Some(234_000);
+    for (count, second, wanted) in [
+        (8, Second::Crowded, 2),
+        (12, Second::Crowded, 2),
+        (4, Second::Crowded, 1),
+        (8, Second::Limited, 1),
+    ] {
+        let mut world = world(1, STREAM_ONE, near(rate), &vec![(0, 300); count]);
+        world.client.machine = machine(STREAM_ONE, second);
+        assert_eq!(uploads(&mut world), wanted, "{count}, {second:?}");
+    }
+    // The link knows better.
+    let transport = format!("{STREAM_ONE}&extra=%7B%22xmux%22:%7B%22maxConcurrency%22:20%7D%7D");
+    let mut world = world(1, &transport, near(rate), &[(0, 300); 8]);
+    assert_eq!(uploads(&mut world), 1);
+}
+
+/// The second connection is refused: everybody goes on over the first, and nobody tries again.
+#[test]
+fn a_refused_second_connection_is_no_loss() {
+    let mut tasks = vec![(0, FILE); 8];
+    tasks.extend([(5_000, FILE); 8]);
+    let mut world = world(1, STREAM_ONE, near(None), &tasks);
+    world.client.allowed = 1;
+    assert_eq!(uploads(&mut world), 1);
+}
+
+/// It goes away when nobody needs it, and the first one stays.
+#[test]
+fn an_unused_second_connection_is_closed() {
+    let mut world = world(1, STREAM_ONE, near(None), &[(0, 300); 8]);
+    world.run(Duration::from_secs(50));
+    assert_eq!(world.client.connections.len(), 2);
+    world.run(Duration::from_secs(70));
+    assert_eq!(world.client.connections.len(), 1);
+}
+
+/// All packets disappear for `pause` seconds while eight requests wait for a slow target and
+/// more come every second. How many of the requests end without an answer, and how many
+/// connections there were.
+fn lost_in_a_pause(seed: u64, transport: &str, pause: u64) -> (usize, u64) {
+    let mut tasks = vec![(0, 1_000)];
+    tasks.extend((0..8).map(|number| (9_900 + number * 10, 40_000)));
+    tasks.extend((0..pause.min(20)).map(|number| (10_500 + number * 1_000, 500)));
+    let path = Path {
+        rate: Some(400_000),
+        ..Path::default()
+    };
+    let mut world = world(seed, transport, path, &tasks);
+    world.client.machine = machine(transport, Second::Never);
+    world.client.endures = true;
+    world.run(Duration::from_secs(10));
+    world.net().set_offline(true);
+    world.run(Duration::from_secs(10 + pause));
+    world.net().set_offline(false);
+    world.run(Duration::from_secs(10 + pause * 3 + 60));
+    let lost = world.client.tasks.iter().filter(|task| task.done.is_none());
+    (lost.count(), world.usage().connections)
+}
+
+/// A lift or a tunnel: the network is gone and comes back with the same address.
+#[test]
+fn a_network_that_comes_back_brings_the_requests_back() {
+    for transport in MODES {
+        // After 20 s those who came first have failed: `a_long_time_away_takes_one_more_try`.
+        for pause in [5, 10, 12] {
+            let (lost, connections): (Vec<usize>, Vec<u64>) = (0..5)
+                .map(|seed| lost_in_a_pause(seed, transport, pause))
+                .unzip();
+            println!(
+                "{transport}: pause {pause} s, lost of a run's requests: {lost:?}, \
+                 connections: {connections:?}"
+            );
+            assert_eq!(lost.iter().sum::<usize>(), 0, "{transport}, {pause} s");
+            // The one there was, a new try every eight seconds, and one more afterwards if more
+            // requests wait than one connection takes.
+            let most = 2 + pause.div_ceil(8);
+            let is_modest = connections.iter().all(|count| *count <= most);
+            assert!(is_modest, "{transport}, {pause} s: {connections:?}");
+        }
+    }
+}
+
+/// Clients that lost the network at one moment do not try again at one moment, and what each
+/// of them does repeats from its seed.
+#[test]
+fn clients_do_not_come_back_all_at_once() {
+    for transport in MODES {
+        let second_try = |seed| {
+            let tasks = [(0, 1_000), (6_000, 1_000)];
+            let mut world = world(seed, transport, Path::default(), &tasks);
+            world.client.machine = machine(transport, Second::Never);
+            world.client.endures = true;
+            world.run(Duration::from_secs(5));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(20));
+            let start = world.client.start.unwrap();
+            let mut dialed: Vec<_> = world.client.dialed.values().map(|at| *at - start).collect();
+            dialed.sort_unstable();
+            assert!(dialed.len() >= 3, "{transport}: {dialed:?}");
+            dialed[2] - dialed[1]
+        };
+        let tries: Vec<_> = (0..8).map(second_try).collect();
+        let different: std::collections::BTreeSet<_> = tries.iter().collect();
+        assert!(different.len() >= 7, "{transport}: {tries:?}");
+        for wait in &tries {
+            let is_modest = (8_000..=9_000).contains(&wait.as_millis());
+            assert!(is_modest, "{transport}: {tries:?}");
+        }
+        assert_eq!(second_try(3), tries[3], "{transport}");
+    }
+}
+
+/// Who waits through a long time without a network does not keep dialing.
+#[test]
+fn a_long_time_away_takes_one_more_try() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (6_000, 1_000), (7_000, 1_000), (12_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        world.client.endures = true;
+        world.run(Duration::from_secs(5));
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(90));
+        // The one there was, one for the first who came, and one more.
+        assert_eq!(world.usage().connections, 3, "{transport}");
+        assert_eq!(failed(&mut world), 3, "{transport}");
+    }
+}
+
+fn failed(world: &mut World<Phone>) -> usize {
+    let streams = world.client.streams.iter_mut();
+    let failed = streams.filter(|(_, entry)| matches!(entry.state, StreamState::Failed(_)));
+    failed.count()
+}
+
+/// More wait than a connection takes: those left without a place do not begin their own tries.
+/// There are as many as the application allows.
+#[test]
+fn a_crowd_shares_the_tries_as_well() {
+    assert_eq!(Limits::default().tries, 1);
+    for transport in MODES {
+        for (seed, tries) in [(0, 0), (1, 1), (2, 1), (3, 1), (4, 2), (5, 2)] {
+            let mut tasks = vec![(0, 1_000)];
+            tasks.extend((0..200).map(|number| (6_000 + number * 5, 1_000)));
+            let mut world = world(seed, transport, Path::default(), &tasks);
+            let limits = Limits {
+                second: Second::Never,
+                tries,
+                ..Limits::default()
+            };
+            world.client.machine = machine_with(transport, &limits);
+            world.client.endures = true;
+            world.run(Duration::from_secs(5));
+            world.net().set_offline(true);
+            // As many as the crowd needs; none of them has failed yet.
+            world.run(Duration::from_secs(13));
+            let before = world.usage().connections;
+            world.run(Duration::from_secs(65));
+            let after = world.usage().connections;
+            assert_eq!(after - before, u64::from(tries), "{transport}, seed {seed}");
+            assert_eq!(failed(&mut world), 200, "{transport}, seed {seed}");
+        }
+    }
+}
+
+/// The tries are over and nothing was heard, but the network is back: who comes now gets through.
+#[test]
+fn a_new_request_gets_through_when_the_tries_are_over() {
+    for transport in MODES {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend([(6_000, 1_000); 40]);
+        tasks.push((100_000, 1_000));
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        world.client.endures = true;
+        world.run(Duration::from_secs(5));
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(95));
+        world.net().set_offline(false);
+        world.run(Duration::from_secs(110));
+        assert!(world.client.tasks[41].done.is_some(), "{transport}");
+    }
+}
+
+/// Turns the network off for `away` again and again, with a request every three seconds. Says how
+/// many connections every time took.
+fn connections_of_pauses(seed: u64, transport: &str, away: u64, times: u64) -> Vec<u64> {
+    const APART: u64 = 30_000;
+    let tasks: Vec<_> = (0..times * APART / 3_000)
+        .map(|number| (number * 3_000, 1_000))
+        .collect();
+    let mut world = world(seed, transport, Path::default(), &tasks);
+    world.client.machine = machine(transport, Second::Never);
+    world.client.endures = true;
+    let mut counts = Vec::new();
+    for time in 0..times {
+        let before = world.usage().connections;
+        world.run(Duration::from_millis(time * APART + 5_000));
+        world.net().set_offline(true);
+        world.run(Duration::from_millis(time * APART + 5_000 + away));
+        world.net().set_offline(false);
+        world.run(Duration::from_millis((time + 1) * APART));
+        counts.push(world.usage().connections - before);
+    }
+    counts
+}
+
+#[test]
+fn many_short_pauses_do_not_add_up() {
+    for transport in MODES {
+        for seed in 0..5 {
+            let counts = connections_of_pauses(seed, transport, 8_500, 12);
+            // The first time there is also the first connection of all.
+            let most = counts[1..].iter().max().unwrap();
+            assert!(*most <= 3, "{transport}, seed {seed}: {counts:?}");
+            let half = |part: &[u64]| part.iter().sum::<u64>();
+            let (early, late) = (half(&counts[..6]), half(&counts[6..]));
+            // The pauses are rolled, so one half may take a little more than the other.
+            assert!(late <= early + 3, "{transport}, seed {seed}: {counts:?}");
+        }
+    }
+}
+
+/// Once the server has answered, the next time without a network has its try again.
+#[test]
+fn an_answer_gives_the_try_back() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (6_000, 1_000), (40_000, 1_000), (46_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        for from in [5, 45] {
+            world.run(Duration::from_secs(from));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(from + 14));
+            world.net().set_offline(false);
+            world.run(Duration::from_secs(from + 33));
+        }
+        // Without another try a request fails, and that is a panic.
+        let done = world.client.tasks.iter().filter(|task| task.done.is_some());
+        assert_eq!(done.count(), 4, "{transport}");
+    }
+}
+
+/// What has gone out on a connection is not taken to the next one by a new try to connect: the
+/// server may have it.
+#[test]
+fn a_new_try_takes_only_what_was_never_sent() {
+    for transport in MODES {
+        for seed in 0..5 {
+            // Some are on their way when the network goes, the others come later.
+            let mut tasks = vec![(0, 300)];
+            tasks.extend((0..10).map(|number| (4_950 + number * 10, 300)));
+            tasks.extend((0..10).map(|number| (6_000 + number * 900, 300)));
+            let heard = Heard::default();
+            let mut world = World::new(seed, Phone::new(transport, &tasks));
+            world.client.machine = machine(transport, Second::Never);
+            world.client.endures = true;
+            let server = world.add_server(Path::default());
+            let hears = heard.clone();
+            world.listen(server, move || {
+                let mut echo = Echo::new();
+                echo.heard = hears.clone();
+                Box::new(echo)
+            });
+            world.run(Duration::from_secs(5));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(25));
+            world.net().set_offline(false);
+            world.run(Duration::from_secs(60));
+            assert!(world.usage().connections > 2, "{transport}");
+            // The last byte of a request is its own.
+            let heard = heard.borrow();
+            for (number, task) in world.client.tasks.iter().enumerate() {
+                let last = (299 * 7 + number) as u8;
+                let times = heard.iter().filter(|byte| **byte == last).count();
+                let is_done = task.done.is_some();
+                assert!(
+                    times <= 1,
+                    "{transport}, seed {seed}: {number} came {times} times"
+                );
+                assert!(times == 1 || !is_done, "{transport}, seed {seed}: {number}");
+            }
+        }
+    }
+}
+
+/// The network comes back with another address while a request waits for a connection that was
+/// begun without a network. The request does not wait for that one to give up.
+#[test]
+fn a_change_of_network_frees_the_requests_that_wait_for_a_connection() {
+    for transport in MODES {
+        let mut world = world(1, transport, Path::default(), &[(0, 1_000), (6_000, 1_000)]);
+        world.client.silence_at = Duration::from_millis(10_010);
+        world.client.is_told = true;
+        world.run(Duration::from_secs(5));
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(10));
+        assert_eq!(world.usage().connections, 2, "{transport}");
+        world.net().set_offline(false);
+        world.run(Duration::from_secs(20));
+        let done = world.client.tasks[1].done.expect(transport);
+        assert!(
+            done < Duration::from_millis(10_500),
+            "{transport}: {done:?}"
+        );
+        assert_eq!(world.usage().connections, 3, "{transport}");
+    }
+}
+
+/// A server that never answered is not asked over and over.
+#[test]
+fn a_server_that_is_not_there_is_reported_after_one_try() {
+    for transport in MODES {
+        let mut world = world(1, transport, Path::default(), &[(0, 1_000), (5_000, 1_000)]);
+        world.client.endures = true;
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(9));
+        assert_eq!(world.usage().connections, 1, "{transport}");
+        for (_, entry) in world.client.streams.iter_mut() {
+            assert!(matches!(entry.state, StreamState::Failed(_)), "{transport}");
+        }
+    }
+}
+
+/// A connection falls silent at `silence`, right after an answer, and one request goes out on it.
+/// Before, `before` bytes went there and back.
+fn alone_on_a_silent_connection(
+    seed: u64,
+    transport: &str,
+    path: Path,
+    probe: Option<Duration>,
+    (before, silence): (usize, u64),
+    later: &[(u64, usize)],
+) -> World<Phone> {
+    let mut tasks = vec![(0, before), (silence - 900, 1_000), (silence + 10, 1_000)];
+    tasks.extend(later);
+    let mut world = world(seed, transport, path, &tasks);
+    let limits = Limits {
+        second: Second::Never,
+        probe,
+        ..Limits::default()
+    };
+    world.client.machine = machine_with(transport, &limits);
+    world.client.endures = true;
+    world.run(Duration::from_millis(silence));
+    let answered = world.client.tasks[..2]
+        .iter()
+        .all(|task| task.done.is_some());
+    assert!(answered, "{transport}");
+    assert_eq!(world.usage().connections, 1, "{transport}");
+    world
+}
+
+/// The request that may not be repeated gets its error soon, because one more connection shows that
+/// the network works. The next request finds that connection, and the silent one is closed.
+#[test]
+fn a_lone_request_learns_soon_that_its_connection_is_dead() {
+    const PROBE: Option<Duration> = Some(Duration::from_secs(5));
+    assert_eq!(Limits::default().probe, PROBE);
+    for transport in MODES {
+        let times = (FILE, 3_000);
+        let path = Path::default;
+        let mut world =
+            alone_on_a_silent_connection(1, transport, path(), PROBE, times, &[(30_000, 1_000)]);
+        world.client.silence_at = Duration::from_millis(3_000);
+        world.run(Duration::from_secs(17));
+        assert_eq!(world.usage().connections, 2, "{transport}");
+        assert_eq!(failed(&mut world), 0, "{transport}");
+        world.run(Duration::from_secs(19));
+        assert_eq!(failed(&mut world), 1, "{transport}");
+        assert_eq!(world.client.connections.len(), 1, "{transport}");
+        world.run(Duration::from_secs(40));
+        assert!(world.client.tasks[3].done.is_some(), "{transport}");
+        assert_eq!(world.usage().connections, 2, "{transport}");
+
+        // Without it that takes a minute.
+        let mut world = alone_on_a_silent_connection(1, transport, path(), None, times, &[]);
+        world.client.silence_at = Duration::from_millis(3_000);
+        world.run(Duration::from_secs(61));
+        assert_eq!(failed(&mut world), 0, "{transport}");
+        world.run(Duration::from_secs(64));
+        assert_eq!(failed(&mut world), 1, "{transport}");
+        assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
+/// On 12 KB/s one more connection takes its share of the little there is. There is none, whether the
+/// connection is dead or only slow, and however short the time is set.
+#[test]
+fn a_slow_network_is_not_probed() {
+    let soon = Some(Duration::from_secs(1));
+    for transport in MODES {
+        let path = |loss| Path {
+            rate: Some(12_000),
+            loss,
+            ..Path::default()
+        };
+        let mut world =
+            alone_on_a_silent_connection(1, transport, path(0), soon, (40_000, 20_000), &[]);
+        world.client.silence_at = Duration::from_millis(20_000);
+        world.run(Duration::from_secs(70));
+        assert_eq!(world.usage().connections, 1, "{transport}");
+
+        for loss in [0, 20] {
+            for seed in 0..10 {
+                let connections = |probe| {
+                    let mut tasks = vec![(0, 60_000)];
+                    tasks.extend((1..20).map(|number| (number * 1_000 + 500, 500)));
+                    let mut world = self::world(seed, transport, path(loss), &tasks);
+                    let limits = Limits {
+                        probe,
+                        ..Limits::default()
+                    };
+                    world.client.machine = machine_with(transport, &limits);
+                    world.run(Duration::from_secs(60));
+                    world.usage().connections
+                };
+                let (without, with) = (connections(None), connections(soon));
+                assert_eq!(with, without, "{transport}, loss {loss}, seed {seed}");
+            }
+        }
+    }
+}
+
+/// The network goes away under a lone request and comes back: the request is answered, there was one
+/// more connection at most, and in the end there is one.
+#[test]
+fn a_probe_does_not_stay_beside_the_connection_that_came_back() {
+    let probe = Limits::default().probe;
+    for transport in MODES {
+        for away in (4_000..=12_000).step_by(500) {
+            let mut world = alone_on_a_silent_connection(
+                1,
+                transport,
+                Path::default(),
+                probe,
+                (FILE, 3_000),
+                &[],
+            );
+            world.net().set_offline(true);
+            world.run(Duration::from_millis(3_000 + away));
+            world.net().set_offline(false);
+            world.run(Duration::from_secs(50));
+            assert!(
+                world.client.tasks[2].done.is_some(),
+                "{transport}, {away} ms"
+            );
+            assert!(world.usage().connections <= 2, "{transport}, {away} ms");
+            assert_eq!(world.client.connections.len(), 1, "{transport}, {away} ms");
+        }
+        // It does not come back: there is no second probe.
+        let mut world =
+            alone_on_a_silent_connection(1, transport, Path::default(), probe, (FILE, 3_000), &[]);
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(80));
+        assert_eq!(world.usage().connections, 2, "{transport}");
+        assert_eq!(failed(&mut world), 1, "{transport}");
+    }
+}
+
+/// A probe is the one more try there may be: with those who came later there are no more connections
+/// than without it.
+#[test]
+fn a_probe_is_one_of_the_tries() {
+    let probe = Limits::default().probe;
+    for transport in MODES {
+        // Who comes while it opens waits for it. Who came before has begun a connection, and then
+        // the next one is the last.
+        for (later, most) in [(8_500, 2), (5_000, 3)] {
+            let count = |probe| {
+                let path = Path::default();
+                let later = [(later + 1_000, 1_000)];
+                let mut world =
+                    alone_on_a_silent_connection(1, transport, path, probe, (FILE, 3_000), &later);
+                world.net().set_offline(true);
+                world.run(Duration::from_secs(80));
+                world.usage().connections
+            };
+            let (with, without) = (count(probe), count(None));
+            assert!(with <= most.min(without), "{transport}: {with}, {without}");
+        }
+    }
+}
+
+/// Clients whose server fell silent at one moment do not probe at one moment.
+#[test]
+fn clients_do_not_probe_all_at_once() {
+    let probe = Limits::default().probe;
+    for transport in MODES {
+        let probed = |seed| {
+            let path = Path::default();
+            let mut world =
+                alone_on_a_silent_connection(seed, transport, path, probe, (FILE, 3_000), &[]);
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(12));
+            let start = world.client.start.unwrap();
+            let last = world.client.dialed.values().max().unwrap();
+            (*last - start).as_millis()
+        };
+        let times: Vec<_> = (0..8).map(probed).collect();
+        let different: std::collections::BTreeSet<_> = times.iter().collect();
+        assert!(different.len() >= 7, "{transport}: {times:?}");
+        let is_expected = |at: &u128| (8_000..=9_100).contains(at);
+        assert!(times.iter().all(is_expected), "{transport}: {times:?}");
+    }
 }

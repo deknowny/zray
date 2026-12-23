@@ -114,6 +114,10 @@ impl Layer for Stream {
     fn wake_at(&self) -> Option<Instant> {
         self.head.wake_at().or(self.end.wake_at())
     }
+
+    fn is_replayable(&self) -> bool {
+        true
+    }
 }
 
 struct Datagrams {

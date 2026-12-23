@@ -1,5 +1,4 @@
-//! QUIC's variable-length integers (RFC 9000, section 16). Reading follows the pseudocode of
-//! appendix A.1, see `NOTICE`.
+//! QUIC's variable-length integers (RFC 9000, section 16).
 
 /// The largest value: 2^62 - 1.
 pub const MAX: u64 = (1 << 62) - 1;

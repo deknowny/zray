@@ -85,11 +85,6 @@ impl Protocol for Tuic {
         DialError::new(Stage::Proxy, Reason::Auth, detail)
     }
 
-    /// The official server, sing-box and shoes do, see `tests/tuic.rs`.
-    fn answers_after_the_end(&self) -> bool {
-        true
-    }
-
     fn close_code(&self) -> u32 {
         CLOSE_CODE
     }
