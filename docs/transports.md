@@ -13,8 +13,8 @@ public settings pages, and what this client does about it.
   cookie, and never fewer than 64.
 - Names of tables in `sessionIDTable`: `Base62`, `Alphabet`, `ALPHABET`, `alphabet`, `BASE36`,
   `base36`, `HEX`, `hex`, `number`. Any other text is a table itself.
-- Xray 26.11.9 ignores `sessionPlacement` and `sessionKey`, though links have them. Here they mean
-  `sessionIDPlacement` and `sessionIDKey`.
+- Links also have `sessionPlacement` and `sessionKey`. Here they mean `sessionIDPlacement` and
+  `sessionIDKey`.
 
 - `mode=auto` is `packet-up` over TLS and `stream-one` over REALITY: a server behind a CDN that let
   only `packet-up` through answered Xray 26.11.9 with `auto` and nobody with `stream-up`.
@@ -25,8 +25,7 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
 `downloadSettings`, and any word or value of `extra` this client does not know.
 
 - XHTTP over TLS: Xray offers `h2` and `http/1.1` and then speaks HTTP/1.1 only if the link says exactly
-  `alpn=http/1.1`, whatever the server chose; with a server that chose `h2` it fails. This client speaks
-  what the server chose.
+  `alpn=http/1.1`. This client speaks what the server chose.
 
 ## Decisions
 
@@ -37,8 +36,7 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
   WebSocket has no half-close, and Xray behind HTTPUpgrade answers one by breaking the connection,
   with the response that was already on its way.
 - gRPC tells the end of the application's data after the answer has been quiet for 2 s, or when the call is over.
-  HTTP/2 can say it at once, but sing-box 1.8.8 then drops the rest of the answer. Xray 26.11.9 as a client waits
-  2 s as well and ends the whole call then; this client only its own half.
+  HTTP/2 can say it at once, but sing-box 1.8.8 then drops the rest of the answer.
 - HTTPUpgrade asks without `Sec-WebSocket-Key` first: sing-box refuses a request that has it. A web server
   in front may refuse one that has not. After status 400 or 426 the opening asks once more with the key,
   on a new connection and within its budget, and the next connections send the key for 10 minutes.

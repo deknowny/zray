@@ -15,7 +15,7 @@ use zray_outbound::{
     BoxFuture, BoxStream, DialError, Dialer, Hysteria2Settings, Opening, Outbound, Reason, Stage,
     Target, UdpSession,
 };
-use zray_quic::congestion::BbrConfig;
+use zray_quic::bbr::BbrConfig;
 use zray_quic::{Config, PacketMask, Quic, Sockets, TransportConfig};
 use zray_quic_tokio::{Parts, Server, server_name, verifier, with_env};
 
@@ -114,11 +114,14 @@ impl Attempt {
         };
         let quic = with_env(|env| {
             let hello = ChromeHello::new(env, sent);
+            let ordinary = BbrConfig {
+                seed: u64::from_ne_bytes(env.bytes()),
+            };
             let config = Config {
                 verify_name: name.clone(),
                 verifier: self.verifier.clone(),
                 hello: Box::new(hello),
-                transport: Arc::new(transport(&rate, settings.salamander.is_some())),
+                transport: Arc::new(transport(&rate, ordinary, settings.salamander.is_some())),
                 first_id_len: 8,
                 mask: Some(mask),
                 ports: settings.ports.clone(),
@@ -145,7 +148,7 @@ impl Attempt {
 }
 
 /// What the hello promises, and what stays inside.
-fn transport(rate: &Rate, masked: bool) -> TransportConfig {
+fn transport(rate: &Rate, ordinary: BbrConfig, masked: bool) -> TransportConfig {
     let overhead = if masked { salamander::OVERHEAD } else { 0 };
     let mut transport = chrome::transport_config(overhead as u16);
     transport
@@ -156,7 +159,7 @@ fn transport(rate: &Rate, masked: bool) -> TransportConfig {
         .allow_spin(false)
         .congestion_controller_factory(Arc::new(BrutalConfig {
             rate: rate.clone(),
-            ordinary: Arc::new(BbrConfig::default()),
+            ordinary: Arc::new(ordinary),
             tuning: Tuning::default(),
         }));
     transport

@@ -118,6 +118,12 @@ impl<S: Copy + Ord> Client<S> {
         id
     }
 
+    /// How many bytes of a stream were taken from the application and wait for QUIC to take them.
+    #[must_use]
+    pub fn unsent(&self, id: StreamId) -> usize {
+        self.tcp.get(&id).map_or(0, |tcp| tcp.unsent.len())
+    }
+
     /// Starts a UDP session: a port of its own on the server.
     pub fn open_udp(&mut self) -> SessionId {
         let id = SessionId(self.next_session);
@@ -334,7 +340,6 @@ impl<S: Copy + Ord> Tcp<S> {
             }
         };
         self.send(quic, stream, entry);
-        entry.is_sending = !self.unsent.is_empty();
         if let Some(head) = &mut self.head {
             // The answer first; what follows it is already the target's.
             loop {
