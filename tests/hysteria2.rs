@@ -500,6 +500,23 @@ async fn an_early_end_loses_nothing() {
     let _ = std::io::stderr().write_all(line.as_bytes());
     assert!(results.iter().all(|result| result.0 == LENGTH && result.1));
 
+    // Read late, when nothing else wakes the connection: the end follows two seconds after
+    // that, not after the connection's next look at the stream.
+    let direct = dial(&server.link(""));
+    let mut stream = direct.connect_tcp(&echo, &opening()).await.unwrap();
+    stream.write_all(b"question").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut back = Vec::new();
+    let reading = stream.read_to_end(&mut back);
+    let read = tokio::time::timeout(LIMIT, reading).await;
+    read.expect("the end").unwrap();
+    assert_eq!(back, b"question");
+    let took = started.elapsed();
+    let _ = std::io::stderr().write_all(format!("late read: {took:?}\n").as_bytes());
+    assert!(took < Duration::from_millis(3_500), "{took:?}");
+
     // It drops the stream at once: the target still gets everything, and the end.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = Target::from(listener.local_addr().unwrap());
