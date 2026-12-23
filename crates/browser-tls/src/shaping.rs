@@ -1,11 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! How the stream looks after the handshake: record sizes, padding, the first flight and
 //! idle behaviour, taken from captured browser flows (`tests/fixtures/flows`).
 //!
@@ -88,6 +80,11 @@ const BROWSER_SMALL_RECORDS: &[usize] = &[
 /// records; larger records stay as they are (bulk transfers are 16 KiB records in browsers
 /// too).
 pub fn browser_padded_len(len: usize) -> Result<usize, Error> {
+    browser_padded_len_with(len, &mut rng::Os)
+}
+
+/// [`browser_padded_len`] with the caller's randomness.
+pub fn browser_padded_len_with(len: usize, source: &mut dyn rng::Source) -> Result<usize, Error> {
     // Content + content type byte + tag = wire length.
     let wire = len + 1 + crate::crypto::TAG_LEN;
     let candidates: Vec<usize> = BROWSER_SMALL_RECORDS
@@ -99,14 +96,14 @@ pub fn browser_padded_len(len: usize) -> Result<usize, Error> {
     if candidates.is_empty() {
         return Ok(len);
     }
-    let pick = candidates[rng::range(0, candidates.len() as u64 - 1)? as usize];
+    let pick = candidates[rng::range(source, 0, candidates.len() as u64 - 1)? as usize];
     Ok(pick - 1 - crate::crypto::TAG_LEN)
 }
 
 /// The first application bytes of a FakeTLS stream, cut into records like the browser's
 /// first flight after its handshake (wire lengths; FakeTLS records carry no AEAD overhead, so
 /// payload = wire length): Chrome's Finished (53) and preface (87), then the rest; Safari's
-/// Finished (53) then the rest.
+/// and Firefox's Finished (53), then the rest.
 #[derive(Clone, Debug)]
 pub struct FirstFlight {
     sizes: Vec<usize>,
@@ -117,10 +114,11 @@ impl FirstFlight {
     pub fn new(profile: Profile) -> Self {
         Self {
             sizes: match profile {
-                Profile::Chrome | Profile::AndroidWebView | Profile::TelegramAndroid => {
-                    vec![53, 87]
-                }
-                Profile::Safari => vec![53],
+                Profile::Chrome
+                | Profile::Edge
+                | Profile::AndroidWebView
+                | Profile::TelegramAndroid => vec![53, 87],
+                Profile::Firefox | Profile::Safari => vec![53],
             },
         }
     }
@@ -163,11 +161,11 @@ pub fn keepalive_interval(base: Duration) -> Duration {
     let millis = base.as_millis() as u64;
     let low = millis * 3 / 4;
     let high = millis * 3 / 2;
-    let chosen = rng::range(low, high.max(low)).unwrap_or(millis);
+    let chosen = rng::range(&mut rng::Os, low, high.max(low)).unwrap_or(millis);
     Duration::from_millis(chosen)
 }
 
 /// A short random delay that breaks up bursts of back-to-back small writes (0..=`max_ms`).
 pub fn jitter(max_ms: u64) -> Duration {
-    Duration::from_millis(rng::range(0, max_ms).unwrap_or(0))
+    Duration::from_millis(rng::range(&mut rng::Os, 0, max_ms).unwrap_or(0))
 }

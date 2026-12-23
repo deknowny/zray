@@ -1,0 +1,16 @@
+[package]
+name = "zray-simnet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "A network in memory for sans-IO machines: losses, censors, address changes and sleep, repeated from a seed"
+
+# Only tests and benches depend on it; products never do.
+
+[dependencies]
+# Segments share the bytes written once.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# The machines it runs.
+zray-machine = { path = "../machine" }

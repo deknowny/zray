@@ -1,0 +1,25 @@
+[package]
+name = "zray-hysteria2-tokio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Hysteria 2 as a Z-Ray outbound: the sans-IO client and QUIC on tokio sockets"
+
+# A separate crate: zray-hysteria2 stays free of IO and of everything not written from the
+# public description.
+
+[dependencies]
+zray-hysteria2 = { path = "../hysteria2", features = ["quic"] }
+zray-quic = { path = "../quic", features = ["tokio"] }
+zray-machine = { path = "../machine" }
+# The contract this crate implements, and the host's sockets and resolver.
+zray-outbound = { path = "../outbound" }
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio", "webpki-roots"] }

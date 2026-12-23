@@ -1,20 +1,13 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Written beside a Rust port of Xray-core (https://github.com/XTLS/Xray-core) and not yet compared
-// with it file by file. See NOTICE.
-
 //! Browser TLS: one implementation of how a connection looks on the wire, for REALITY, MTProxy
 //! FakeTLS and TLS transports.
 //!
-//! - [`profile`]: browser fingerprints taken from captures of real browsers (Chrome 153,
+//! - [`profile`]: browser fingerprints taken from captures of real browsers (Chrome 159,
 //!   Safari 27; fixtures in `tests/fixtures`): cipher suites, extension order and
 //!   permutation, GREASE, groups (X25519MLKEM768, X25519, P-256), ALPN, ALPS, certificate
 //!   compression, ECH GREASE, padding.
 //! - [`hello`]: the ClientHello generator for a profile, with real key shares.
-//! - [`client`]: a TLS 1.3 client on that hello: key exchange (X25519MLKEM768 / X25519 /
+//! - [`handshake`]: a TLS 1.3 client on that hello, without IO ([`layer`]: the same with the
+//!   records after it, as a sans-IO layer; [`client`]: over a tokio stream): key exchange (X25519MLKEM768 / X25519 /
 //!   P-256 / P-384 on HelloRetryRequest), key schedule, AES-GCM and ChaCha20-Poly1305 records,
 //!   certificate verification ([`verify`]), session resumption ([`session`]), ALPN.
 //! - [`faketls`]: MTProxy's FakeTLS: the same hello byte for byte with the proxy's signature in
@@ -27,11 +20,15 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod config;
 pub mod crypto;
+mod delegated;
 pub mod error;
 pub mod faketls;
+pub mod handshake;
 pub mod hello;
 pub mod keyshare;
+pub mod layer;
 pub mod profile;
 pub mod record;
 pub mod rng;
@@ -45,10 +42,12 @@ pub mod client;
 #[cfg(feature = "tokio")]
 pub mod stream;
 
+pub use config::{ClientConfig, HelloMutator};
 pub use error::Error;
+pub use layer::Tls;
 pub use profile::Profile;
 
 #[cfg(feature = "tokio")]
-pub use client::{ClientConfig, HelloMutator, connect};
+pub use client::connect;
 #[cfg(feature = "tokio")]
 pub use stream::TlsStream;

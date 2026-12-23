@@ -1,16 +1,13 @@
-// SPDX-License-Identifier: MPL-2.0
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
-// If a copy of the MPL was not distributed with this file, You can obtain one at
-// https://mozilla.org/MPL/2.0/.
-//
-// Descends from a Rust port of Xray-core (https://github.com/XTLS/Xray-core). See NOTICE.
+//! The `zray` command.
 
-//! Command-line entry point for the zray runtime.
+use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = zray::cli::run_from_env().await {
-        eprintln!("zray: {error}");
-        std::process::exit(1);
+fn main() -> ExitCode {
+    match zray::cli::main(std::env::args_os().skip(1)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

@@ -1,0 +1,316 @@
+use zray_outbound::Host;
+
+use super::*;
+use crate::client::settings::{Protocol, Security, Transport, VmessCipher, XhttpMode};
+use crate::client::{ServerSettings, StreamServer};
+
+const USER: &str = "6f1d3b52-0000-4000-8000-0123456789ab";
+const KEY: &str = "fHk5KUVZ-PeaREBdetGQJIwPsEpaiiuR-zSMhUFnjAQ";
+
+fn stream(text: &str) -> StreamServer {
+    match Link::parse(text).unwrap().settings {
+        ServerSettings::Stream(server) => *server,
+        other => panic!("not a stream server: {other:?}"),
+    }
+}
+
+#[test]
+fn reality_with_vision() {
+    let link = Link::parse(&format!(
+        "vless://{USER}@192.0.2.1:443/?type=raw&encryption=none&flow=xtls-rprx-vision\
+         &sni=example.com&fp=firefox&security=reality&pbk={KEY}&sid=0a1b&spx=%2F#Name%20%F0%9F%87%AA"
+    ))
+    .unwrap();
+    assert_eq!(link.name, "Name 🇪");
+    let ServerSettings::Stream(server) = link.settings else {
+        panic!("stream");
+    };
+    assert_eq!(server.server.to_string(), "192.0.2.1:443");
+    assert_eq!(server.transport, Transport::Raw);
+    let Security::Reality(reality) = &server.security else {
+        panic!("reality");
+    };
+    assert_eq!(reality.server_name, "example.com");
+    assert_eq!(reality.fingerprint, "firefox");
+    assert_eq!(reality.short_id.to_hex(), "0a1b");
+    let Protocol::Vless(vless) = &server.protocol else {
+        panic!("vless");
+    };
+    assert!(vless.vision.is_some_and(|vision| !vision.allow_udp443));
+}
+
+/// Expected values: `xray uuid -i`, version 26.11.9.
+#[test]
+fn a_short_name_stands_for_a_uuid() {
+    let user = |id: &str| {
+        let link = format!("vless://{id}@192.0.2.1:443");
+        Link::parse(&link).map(|link| match link.settings {
+            ServerSettings::Stream(server) => match server.protocol {
+                Protocol::Vless(vless) => vless.user.to_string(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        })
+    };
+    assert_eq!(
+        user("hello").unwrap(),
+        "b7502f40-1152-59f2-ba10-69aeed522cdf"
+    );
+    assert_eq!(
+        user("telegram%2Dx").unwrap(),
+        "91316dfe-b609-5c0e-8f4b-940d96d4fe28"
+    );
+    // 32 hexadecimal digits are a UUID without its dashes, not a name.
+    let digits = "0123456789abcdef0123456789abcdef";
+    assert_eq!(user(digits).unwrap().replace('-', ""), digits);
+    assert!(user(&"z".repeat(30)).is_ok());
+    let error = user(&"z".repeat(31)).unwrap_err();
+    assert!(matches!(error, LinkError::Malformed(_)), "{error}");
+}
+
+#[test]
+fn a_spider_path_starts_with_a_slash() {
+    let link = |path: &str| {
+        Link::parse(&format!(
+            "vless://{USER}@192.0.2.1:443?security=reality&sni=example.com&pbk={KEY}&spx={path}"
+        ))
+    };
+    for path in ["", "/", "%2Fnews%3Fpage%3D2"] {
+        assert!(link(path).is_ok(), "{path}");
+    }
+    assert_eq!(link("news").unwrap_err(), LinkError::bad("spx", "news"));
+}
+
+#[test]
+fn websocket_takes_early_data_out_of_the_path() {
+    let server = stream(&format!(
+        "vless://{USER}@cdn.example:443?type=ws&security=tls&host=site.example\
+         &path=%2Fchat%3Fed%3D2560%26a%3D1"
+    ));
+    let Transport::WebSocket(ws) = &server.transport else {
+        panic!("ws");
+    };
+    assert_eq!(
+        (ws.path.as_str(), ws.early_data, ws.host.as_str()),
+        ("/chat?a=1", 2560, "site.example")
+    );
+    // Without sni the HTTP host is the name.
+    assert_eq!(server.security.server_name(), Some("site.example"));
+}
+
+#[test]
+fn unknown_parameters_are_named() {
+    let link = |query: &str| Link::parse(&format!("vless://{USER}@192.0.2.1:443?{query}"));
+    assert_eq!(
+        link("type=tcp&quantum=1"),
+        Err(LinkError::UnknownParameter("quantum".to_owned()))
+    );
+    assert_eq!(
+        link("security=false"),
+        Err(LinkError::bad("security", "false"))
+    );
+    assert_eq!(link("security=reality"), Err(LinkError::Missing("pbk")));
+    assert!(matches!(
+        link("security=tls&ech=abc"),
+        Err(LinkError::Unsupported { name, .. }) if name == "ech"
+    ));
+    // Two different answers to one question.
+    assert!(link("security=tls&allowInsecure=0&allow_insecure=1").is_err());
+}
+
+#[test]
+fn decoration_is_listed_not_refused() {
+    let link = Link::parse(&format!(
+        "vless://{USER}@192.0.2.1:443?type=tcp&_t=5&Telegram=x&https://t.me/x=&sni=&foo="
+    ))
+    .unwrap();
+    let mut ignored = link.ignored;
+    ignored.sort();
+    assert_eq!(ignored, ["Telegram", "_t", "foo", "https://t.me/x"]);
+}
+
+#[test]
+fn certificate_checks_are_off_only_when_the_link_says_so() {
+    let insecure = |query: &str| {
+        let server = stream(&format!("trojan://pw@192.0.2.1:443?{query}"));
+        let Security::Tls(tls) = server.security else {
+            panic!("trojan is TLS by default");
+        };
+        tls.insecure
+    };
+    assert!(!insecure(""));
+    assert!(!insecure("allowInsecure=0&insecure=0"));
+    assert!(insecure("allowInsecure=1"));
+}
+
+#[test]
+fn vmess_json() {
+    let json = format!(
+        r#"{{"v":"2","ps":"n","add":"cdn.example","port":443,"id":"{USER}","aid":"0","scy":"auto",
+        "net":"ws","type":"none","host":"h.example","path":"/p","tls":"tls","sni":"","alpn":"","fp":""}}"#
+    );
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    let link = Link::parse(&format!("vmess://{encoded}")).unwrap();
+    assert_eq!(link.name, "n");
+    let ServerSettings::Stream(server) = link.settings else {
+        panic!("stream");
+    };
+    assert!(
+        matches!(&server.protocol, Protocol::Vmess(vmess) if vmess.cipher == VmessCipher::Auto)
+    );
+    assert!(matches!(&server.transport, Transport::WebSocket(ws) if ws.path == "/p"));
+    assert_eq!(server.security.server_name(), Some("h.example"));
+}
+
+#[test]
+fn shadowsocks_in_all_three_spellings() {
+    use base64::Engine;
+    let base64 = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    let expected = stream("ss://aes-256-gcm:p%40ss@192.0.2.1:8388#x");
+    for text in [
+        format!("ss://{}@192.0.2.1:8388#x", base64("aes-256-gcm:p@ss")),
+        format!("ss://{}#x", base64("aes-256-gcm:p@ss@192.0.2.1:8388")),
+        "ss://aes-256-gcm:p%40ss@192.0.2.1:8388/?type=tcp#x".to_owned(),
+    ] {
+        assert_eq!(stream(&text), expected, "{text}");
+    }
+    assert!(Link::parse("ss://rc4-md5:x@192.0.2.1:1").is_err());
+}
+
+#[test]
+fn xhttp_extra_keeps_only_what_says_something() {
+    let server = stream(&format!(
+        "vless://{USER}@192.0.2.1:443?type=xhttp&mode=packet-up&path=p\
+         &extra=%7B%22headers%22%3Anull%2C%22xPaddingBytes%22%3A%22100-1000%22%7D"
+    ));
+    let Transport::Xhttp(xhttp) = &server.transport else {
+        panic!("xhttp");
+    };
+    assert_eq!(xhttp.mode, XhttpMode::PacketUp);
+    assert_eq!(xhttp.path, "/p");
+    let extra = xhttp.extra.as_ref().unwrap();
+    assert_eq!(extra.len(), 1);
+    assert_eq!(extra["xPaddingBytes"], "100-1000");
+}
+
+#[test]
+fn hysteria2_ports_and_obfuscation() {
+    let link = Link::parse(
+        "hy2://name:user@example.com:443,5000-6000/?obfs=salamander&obfs-password=x&insecure=1#n",
+    )
+    .unwrap();
+    let ServerSettings::Hysteria2(settings) = link.settings else {
+        panic!("hysteria2");
+    };
+    assert_eq!(settings.auth, "name:user");
+    assert_eq!(settings.ports.len(), 2);
+    assert_eq!(
+        (settings.ports[1].first, settings.ports[1].last),
+        (5000, 6000)
+    );
+    assert_eq!(settings.salamander.as_deref(), Some("x"));
+    assert!(settings.tls.insecure);
+}
+
+#[test]
+fn tuic_link() {
+    let link = Link::parse(&format!(
+        "tuic://{USER}:p%3Aw@[2001:db8::1]:443?congestion_control=bbr&udp_relay_mode=quic&alpn=h3"
+    ))
+    .unwrap();
+    let ServerSettings::Tuic(settings) = link.settings else {
+        panic!("tuic");
+    };
+    assert_eq!(settings.password, "p:w");
+    assert_eq!(settings.server.host, Host::parse("2001:db8::1"));
+    assert_eq!(settings.congestion_control, CongestionControl::Bbr);
+}
+
+#[test]
+fn a_base64_subscription_keeps_order_and_errors() {
+    use base64::Engine;
+    let text = format!("vless://{USER}@192.0.2.1:443\n\n# note\nfoo://x\n");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&text);
+    for text in [text, encoded] {
+        let links = parse_subscription(&text);
+        assert_eq!(links.len(), 2);
+        assert!(links[0].1.is_ok());
+        assert_eq!(links[1].1, Err(LinkError::UnknownScheme("foo".to_owned())));
+    }
+}
+
+/// Damaged links end in an error, never in a panic.
+#[test]
+fn damaged_links_do_not_panic() {
+    let samples = [
+        format!(
+            "vless://{USER}@[2001:db8::1]:443?type=ws&security=reality&pbk={KEY}&path=%2F%3Fed%3D1#é"
+        ),
+        "ss://YWVzLTI1Ni1nY206cA@h:1?plugin=x#%F0%9F".to_owned(),
+        "hy2://a@h:1-2,3?obfs=salamander".to_owned(),
+        format!("tuic://{USER}:p@h:1?alpn=h3"),
+        "vmess://eyJhZGQiOiJoIiwicG9ydCI6MX0=".to_owned(),
+    ];
+    let mut state = 1u32;
+    for sample in samples {
+        for _ in 0..4000 {
+            let mut bytes = sample.clone().into_bytes();
+            for _ in 0..3 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let at = (state >> 8) as usize % bytes.len();
+                match state >> 30 {
+                    0 => bytes.truncate(at.max(1)),
+                    1 => bytes[at] = b"%:@/?#[]&= \xff"[(state >> 4) as usize % 12],
+                    _ => bytes[at] = (state >> 16) as u8,
+                }
+            }
+            let _ = Link::parse(&String::from_utf8_lossy(&bytes));
+        }
+    }
+}
+
+#[test]
+fn unverified_links_are_marked_and_checked_without_permission() {
+    use crate::client::{Platform, outbound};
+    use zray_outbound::SystemDialer;
+
+    const USER: &str = "5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a";
+    let pin = "ab".repeat(32);
+    let vless = |query: &str| format!("vless://{USER}@example.com:443?security=tls&{query}");
+    let cases = [
+        (vless("sni=example.com"), false),
+        (vless("allowInsecure=1"), true),
+        // A pin or a name of its own keeps the check.
+        (vless(&format!("allowInsecure=1&pcs={pin}")), false),
+        (vless("allowInsecure=1&vcn=example.com"), false),
+        ("hy2://user@example.com:443/?insecure=1".to_owned(), true),
+        (
+            format!("hy2://user@example.com:443/?insecure=1&pinSHA256={pin}"),
+            false,
+        ),
+        (
+            format!("tuic://{USER}:user@example.com:443?insecure=1"),
+            true,
+        ),
+    ];
+    let mut platform = Platform::new(std::sync::Arc::new(SystemDialer));
+    for (text, unverified) in cases {
+        let link = Link::parse(&text).unwrap();
+        assert_eq!(link.unverified, unverified, "{text}");
+        let checked = link.settings.with_certificate_check();
+        assert!(!checked.is_unverified(), "{text}");
+        if matches!(link.settings, ServerSettings::Tuic(_)) {
+            continue;
+        }
+        platform.allow_unverified = false;
+        let outbound = |platform: &Platform| format!("{:?}", outbound(&link.settings, platform));
+        assert_eq!(
+            outbound(&platform).starts_with("Ok(Checked"),
+            unverified,
+            "{text}"
+        );
+        platform.allow_unverified = true;
+        assert!(!outbound(&platform).contains("Checked"), "{text}");
+    }
+}
