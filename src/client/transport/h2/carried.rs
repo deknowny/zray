@@ -1,5 +1,6 @@
 //! HTTP/2 connections for the pool and the tunnels.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use zray_machine::{DialError, Duplex, Env, LinkId, LinkState, Links, Multiplexer, Pipe, Streams};
@@ -22,8 +23,12 @@ impl Lines for Links {
     }
 
     fn get(&mut self, id: LinkId) -> Option<(&LinkState, Option<&mut Duplex>)> {
-        let entry = self.get_mut(id)?;
+        let entry = self.serve(id)?;
         Some((&entry.state, Some(&mut entry.pipes)))
+    }
+
+    fn take_touched(&mut self) -> Option<BTreeSet<LinkId>> {
+        Some(Self::take_touched(self))
     }
 }
 
@@ -53,6 +58,14 @@ impl Carrier for Connection {
 
     fn receive(&mut self, now: Instant, wire: &mut Duplex) -> Result<(), DialError> {
         Self::receive(self, now, wire)
+    }
+
+    fn rest(&mut self, now: Instant) -> bool {
+        Self::rest(self, now)
+    }
+
+    fn is_calm(&self) -> bool {
+        Self::is_calm(self)
     }
 
     fn fail(&mut self, now: Instant, _error: &DialError, wire: Option<&mut Duplex>) {
@@ -96,6 +109,11 @@ impl Carrier for Connection {
             body: &mut exchange.body,
             broken: exchange.broken.as_ref(),
         })
+    }
+
+    fn take_changed(&mut self, changed: &mut Vec<u64>) -> bool {
+        changed.extend(Self::take_changed(self).into_iter().map(u64::from));
+        true
     }
 
     fn forget(&mut self, id: u64, wire: &mut Duplex) {

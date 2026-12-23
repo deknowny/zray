@@ -320,6 +320,21 @@ fn anytls_links() {
     }
 }
 
+/// `pqv` is a key of 1952 bytes. Another length must not turn into a link without the check.
+#[test]
+fn the_key_of_the_second_reality_signature() {
+    let link = |key: &str| {
+        Link::parse(&format!(
+            "vless://{USER}@192.0.2.1:443?security=reality&sni=example.com&pbk={KEY}&pqv={key}"
+        ))
+    };
+    let of = |length: usize| "A".repeat(length.div_ceil(3) * 4 - (3 - length % 3) % 3);
+    assert!(link(&of(1952)).is_ok());
+    for key in [of(32), of(1951), of(1953), "not*base64".to_owned()] {
+        assert_eq!(link(&key), Err(LinkError::bad("pqv", &key)));
+    }
+}
+
 #[test]
 fn hysteria1_link() {
     let link = Link::parse(

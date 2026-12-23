@@ -9,7 +9,7 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local -- --ignored --nocapture --test-threads=1
+    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
     run --test protocols -- --ignored --nocapture --test-threads=1 xray
     ;;
   sing-box)

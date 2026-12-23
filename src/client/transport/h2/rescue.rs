@@ -214,6 +214,16 @@ impl<C: Carrier> Rescued<C> {
         Ok(moved)
     }
 
+    /// See [`Tunnel::is_restless`]. After [`Rescued::advance`].
+    pub(super) fn is_restless(&self, entry: &StreamEntry) -> bool {
+        let is_unanswered = entry.replay.as_ref().is_some_and(|sent| !sent.is_empty());
+        self.second.is_some()
+            || is_unanswered
+            || !entry.pipes.up.is_empty()
+            || self.tunnel.request().is_none()
+            || self.tunnel.is_restless()
+    }
+
     pub(super) fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         if let Some(mut second) = self.second.take() {
             second.tunnel.close(scene);

@@ -3,7 +3,7 @@
 //! Its first bytes and its flow control windows are Chrome's: the TLS below introduces itself
 //! as that browser, and a CDN in the middle sees both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
@@ -135,6 +135,10 @@ pub(crate) struct Exchange {
     is_sent: bool,
     /// Body bytes the server was not yet given new window for.
     owed: usize,
+    /// The part of [`Connection::queued`] that is in `body`.
+    queued: usize,
+    /// Counted in [`Connection::running`].
+    is_running: bool,
 }
 
 impl Exchange {
@@ -265,6 +269,15 @@ pub(crate) struct Connection {
     incoming: Option<Incoming>,
     block: Option<Block>,
     exchanges: BTreeMap<u32, Exchange>,
+    /// How many of them are not over.
+    running: usize,
+    /// Bytes in the bodies of all, as they were at the last [`Connection::credit`].
+    queued: usize,
+    /// Whose bodies may have changed since then. Most exchanges are silent: nothing done for every
+    /// frame may go over all of them.
+    stirred: BTreeSet<u32>,
+    /// See [`Connection::take_changed`].
+    changed: BTreeSet<u32>,
     next_id: u32,
     window: i64,
     peer_stream_window: i64,
@@ -337,6 +350,10 @@ impl Connection {
             incoming: None,
             block: None,
             exchanges: BTreeMap::new(),
+            running: 0,
+            queued: 0,
+            stirred: BTreeSet::new(),
+            changed: BTreeSet::new(),
             next_id: 1,
             window: INITIAL_WINDOW,
             peer_stream_window: INITIAL_WINDOW,
@@ -382,8 +399,7 @@ impl Connection {
 
     /// Whether the server takes one more request now.
     pub(crate) fn has_place(&self) -> bool {
-        let active = self.exchanges.values().filter(|one| !one.is_over()).count();
-        !self.is_leaving && active < self.peer_max_streams as usize
+        !self.is_leaving && self.running < self.peer_max_streams as usize
     }
 
     /// Whether it has seen no request yet.
@@ -609,8 +625,11 @@ impl Connection {
                 window: self.peer_stream_window,
                 is_sent: is_last,
                 owed: 0,
+                queued: 0,
+                is_running: true,
             },
         );
+        self.running += 1;
         self.ask_along(wire);
         // Too many `PING`s already: then the request itself is the question.
         if self.question.is_none() && self.asks >= MAX_ASKS {
@@ -627,7 +646,28 @@ impl Connection {
     }
 
     pub(crate) fn exchange(&mut self, id: u32) -> Option<&mut Exchange> {
-        self.exchanges.get_mut(&id)
+        let one = self.exchanges.get_mut(&id)?;
+        self.stirred.insert(id);
+        Some(one)
+    }
+
+    /// The exchanges something came for, or that broke, since the last time.
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<u32> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Something happened to the exchange. Called after every change but those of its window.
+    fn note(&mut self, id: u32) {
+        let Some(one) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        self.changed.insert(id);
+        self.stirred.insert(id);
+        // What is over does not begin again.
+        if one.is_running && one.is_over() {
+            one.is_running = false;
+            self.running -= 1;
+        }
     }
 
     /// How much of the request's body may go out now.
@@ -657,6 +697,9 @@ impl Connection {
         one.is_sent = is_last;
         let flags = if is_last { flag::END_STREAM } else { 0 };
         push_frame(wire, kind::DATA, flags, id, data);
+        if is_last {
+            self.note(id);
+        }
         if self.is_quiet() {
             self.ask_along(wire);
         }
@@ -696,6 +739,11 @@ impl Connection {
         !self.is_suspect && self.is_doubtful()
     }
 
+    /// See [`Carrier::is_calm`](super::super::carrier::Carrier::is_calm).
+    pub(super) const fn is_calm(&self) -> bool {
+        self.question.is_none() && !self.is_suspect && !self.is_shunned && !self.is_replacement
+    }
+
     /// The network under it changed, and it has not answered since.
     pub(crate) const fn is_suspect(&self) -> bool {
         self.is_suspect
@@ -721,9 +769,14 @@ impl Connection {
 
     /// Nobody needs the exchange any more.
     pub(crate) fn forget(&mut self, id: u32, wire: &mut Duplex) {
-        if let Some(one) = self.exchanges.remove(&id)
-            && !one.is_over()
-        {
+        let Some(one) = self.exchanges.remove(&id) else {
+            return;
+        };
+        self.queued -= one.queued;
+        self.stirred.remove(&id);
+        self.changed.remove(&id);
+        if one.is_running {
+            self.running -= 1;
             push_frame(wire, kind::RST_STREAM, 0, id, &CANCEL.to_be_bytes());
         }
     }
@@ -810,6 +863,22 @@ impl Connection {
         Ok(())
     }
 
+    /// The same as [`Connection::receive`] when nothing happened to the wire and nobody waits for an
+    /// answer. `false`: something is due.
+    pub(super) fn rest(&mut self, now: Instant) -> bool {
+        let is_due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
+        if self.question.is_some()
+            || self.must_ask
+            || is_due(self.keep_alive_at())
+            || is_due(self.unconfirmed_at())
+        {
+            return false;
+        }
+        self.now = now;
+        self.has_news = false;
+        true
+    }
+
     /// Whether the last [`Connection::receive`] found something new from the server. The next
     /// one may be at the same moment, and then it is old.
     pub(super) const fn has_news(&self) -> bool {
@@ -856,7 +925,7 @@ impl Connection {
 
     fn keep_alive_at(&self) -> Option<Instant> {
         // An idle connection may die in peace: `check` finds out when it is needed.
-        let is_used = self.exchanges.values().any(|one| !one.is_over());
+        let is_used = self.running > 0;
         self.keep_alive
             .filter(|_| is_used)
             .map(|period| self.last_heard + period)
@@ -865,7 +934,7 @@ impl Connection {
     /// When an upload has waited long enough for a word of the server. A target that reads slowly
     /// keeps the server silent as well, so this asks and proves nothing.
     fn unconfirmed_at(&self) -> Option<Instant> {
-        let is_used = self.exchanges.values().any(|one| !one.is_over());
+        let is_used = self.running > 0;
         let is_unconfirmed = self.uploads.sent > self.uploads.arrived;
         (is_used && is_unconfirmed && self.question.is_none())
             .then(|| self.last_heard + UNCONFIRMED_FOR)
@@ -892,10 +961,12 @@ impl Connection {
                     return Ok(false);
                 };
                 incoming.data -= data.len();
-                if let Some(one) = self.exchanges.get_mut(&incoming.id)
+                let id = incoming.id;
+                if let Some(one) = self.exchanges.get_mut(&id)
                     && one.broken.is_none()
                 {
                     one.body.push(data);
+                    self.note(id);
                 }
                 return Ok(true);
             }
@@ -904,10 +975,10 @@ impl Connection {
                 incoming.padding -= skipped;
                 return Ok(skipped > 0);
             }
-            if incoming.is_last
-                && let Some(one) = self.exchanges.get_mut(&incoming.id)
-            {
+            let (id, is_last) = (incoming.id, incoming.is_last);
+            if is_last && let Some(one) = self.exchanges.get_mut(&id) {
                 one.body.finish();
+                self.note(id);
             }
             self.incoming = None;
             return Ok(true);
@@ -1048,6 +1119,7 @@ impl Connection {
                             format!("the server reset the HTTP/2 stream: {}", error_name(code)),
                         ));
                     }
+                    self.note(id);
                 }
             }
             kind::SETTINGS => self.settings(flags, id, payload, wire)?,
@@ -1076,14 +1148,19 @@ impl Connection {
                 let last = number(payload.get(..4).unwrap_or_default())? & 0x7fff_ffff;
                 let code = number(payload.get(4..8).unwrap_or_default())?;
                 self.is_leaving = true;
-                for (_, one) in self.exchanges.range_mut(last.saturating_add(1)..) {
+                let mut refused = Vec::new();
+                for (id, one) in self.exchanges.range_mut(last.saturating_add(1)..) {
                     if !one.is_over() {
                         one.broken = Some(DialError::new(
                             Stage::Transport,
                             Reason::Closed,
                             format!("the server is leaving: {}", error_name(code)),
                         ));
+                        refused.push(*id);
                     }
+                }
+                for id in refused {
+                    self.note(id);
                 }
             }
             kind::WINDOW_UPDATE => {
@@ -1174,6 +1251,7 @@ impl Connection {
             one.broken = Some(error);
             push_frame(wire, kind::RST_STREAM, 0, block.id, &1_u32.to_be_bytes());
         }
+        self.note(block.id);
         Ok(())
     }
 
@@ -1193,9 +1271,13 @@ impl Connection {
     }
 
     fn return_window(&mut self, wire: &mut Duplex) {
-        let mut waiting = 0;
-        for (id, one) in &mut self.exchanges {
-            waiting += one.body.len();
+        for id in std::mem::take(&mut self.stirred) {
+            let Some(one) = self.exchanges.get_mut(&id) else {
+                continue;
+            };
+            self.queued -= one.queued;
+            one.queued = one.body.len();
+            self.queued += one.queued;
             let taken = one.owed.saturating_sub(one.body.len());
             if taken >= STREAM_WINDOW / 2 && !one.body.is_ended() && one.broken.is_none() {
                 one.owed -= taken;
@@ -1203,12 +1285,19 @@ impl Connection {
                     wire,
                     kind::WINDOW_UPDATE,
                     0,
-                    *id,
+                    id,
                     &(taken as u32).to_be_bytes(),
                 );
             }
         }
-        let taken = self.owed.saturating_sub(waiting);
+        debug_assert_eq!(
+            (self.queued, self.running),
+            self.exchanges.values().fold((0, 0), |(bytes, count), one| {
+                (bytes + one.body.len(), count + usize::from(!one.is_over()))
+            }),
+            "the counts follow the exchanges"
+        );
+        let taken = self.owed.saturating_sub(self.queued);
         if taken >= CONNECTION_WINDOW / 2 {
             self.owed -= taken;
             push_frame(

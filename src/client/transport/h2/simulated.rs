@@ -16,6 +16,7 @@ use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, T
 
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
+use super::tunnels::TURNS;
 use crate::client::{Limits, Second, ServerSettings};
 use crate::link::Link;
 
@@ -259,6 +260,8 @@ struct Phone {
     is_full: bool,
     /// A failed request is only counted.
     endures: bool,
+    /// Every tunnel gets its turn every time, whether it has something to do or not.
+    is_thorough: bool,
     /// How long TCP may take to connect, as with the real connector.
     dial_limit: Duration,
     dialed: BTreeMap<ConnectionId, Instant>,
@@ -293,6 +296,7 @@ impl Phone {
             replays: false,
             is_full: false,
             endures: false,
+            is_thorough: false,
             dial_limit: Duration::from_secs(8),
             dialed: BTreeMap::new(),
             now: None,
@@ -301,9 +305,10 @@ impl Phone {
     }
 
     /// Changes when the machine moves data of an application or drops a stream.
-    fn versions(&mut self) -> Vec<u64> {
-        let streams = self.streams.iter_mut();
-        streams.map(|(_, entry)| entry.pipes.version()).collect()
+    fn versions(&self) -> Vec<u64> {
+        let ids = self.tasks.iter().filter_map(|task| task.stream);
+        let entries = ids.filter_map(|id| self.streams.get(id));
+        entries.map(|entry| entry.pipes.version()).collect()
     }
 
     /// Applications read and write what they can.
@@ -313,15 +318,21 @@ impl Phone {
                 continue;
             }
             let id = *task.stream.get_or_insert_with(|| self.streams.add());
-            let entry = self.streams.get_mut(id).unwrap();
+            let allowed = task.size.min(task.pause_after);
+            // As in the real driver, an application that does nothing is not noticed.
+            let entry = self.streams.get(id).unwrap();
             if let StreamState::Failed(error) = &entry.state {
                 if self.endures {
                     continue;
                 }
                 panic!("task {number} at {now:?}: {error}");
             }
+            let may_send = entry.pipes.up.room() > 0 && task.sent < allowed;
+            if !may_send && entry.pipes.down.is_empty() {
+                continue;
+            }
+            let entry = self.streams.get_mut(id).unwrap();
             let byte = |place: usize| (place * 7 + number) as u8;
-            let allowed = task.size.min(task.pause_after);
             while entry.pipes.up.room() > 0 && task.sent < allowed {
                 let size = (allowed - task.sent).min(5_000);
                 let part: BytesMut = (task.sent..task.sent + size).map(byte).collect();
@@ -361,6 +372,10 @@ impl Client for Phone {
             assert!(round < 10_000, "the machine turns without end");
             self.work(host.elapsed());
             let before = self.versions();
+            if self.is_thorough {
+                self.streams.iter_mut().for_each(drop);
+                self.links.iter_mut().for_each(drop);
+            }
             self.machine
                 .advance(&mut host.env(), &mut self.streams, &mut self.links);
             // The applications have something to read or room to write.
@@ -373,52 +388,58 @@ impl Client for Phone {
                 }
                 is_needed
             });
-            for (id, entry) in links.iter_mut() {
-                if matches!(entry.state, LinkState::Failed(_)) {
-                    continue;
-                }
-                if !self.connections.contains_key(&id) {
-                    if self.allowed == 0 {
-                        let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
+            let ids: Vec<_> = links.ids().collect();
+            for id in ids {
+                // As with the real driver, the machine hears only of connections that changed.
+                links.drive(id, |entry| {
+                    if matches!(entry.state, LinkState::Failed(_)) {
+                        return false;
+                    }
+                    if !self.connections.contains_key(&id) {
+                        if self.allowed == 0 {
+                            let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
+                            entry.state = LinkState::Failed(error);
+                            moved = true;
+                            return true;
+                        }
+                        self.allowed -= 1;
+                    }
+                    let connection = *self
+                        .connections
+                        .entry(id)
+                        .or_insert_with(|| host.connect(ServerId(0)));
+                    let dialed = *self.dialed.entry(connection).or_insert(host.now());
+                    if entry.state == LinkState::Connecting
+                        && host.now() >= dialed + self.dial_limit
+                    {
+                        let error = DialError::new(Stage::Connect, Reason::Timeout, "no answer");
                         entry.state = LinkState::Failed(error);
                         moved = true;
-                        continue;
+                        return true;
                     }
-                    self.allowed -= 1;
-                }
-                let connection = *self
-                    .connections
-                    .entry(id)
-                    .or_insert_with(|| host.connect(ServerId(0)));
-                let dialed = *self.dialed.entry(connection).or_insert(host.now());
-                if entry.state == LinkState::Connecting && host.now() >= dialed + self.dial_limit {
-                    let error = DialError::new(Stage::Connect, Reason::Timeout, "no answer");
-                    entry.state = LinkState::Failed(error);
-                    moved = true;
-                    continue;
-                }
-                if self.silent.contains(&connection) {
-                    // The system still takes what it has room for.
-                    if self.replays && !self.is_full {
-                        entry.pipes.up.skip(usize::MAX);
+                    if self.silent.contains(&connection) {
+                        // The system still takes what it has room for.
+                        let has_room = self.replays && !self.is_full;
+                        return has_room && entry.pipes.up.skip(usize::MAX) > 0;
                     }
-                    continue;
-                }
-                let before = entry.pipes.version();
-                match host.pump(connection, &mut entry.pipes) {
-                    Ok(TcpState::Open) if entry.state == LinkState::Connecting => {
-                        entry.state = LinkState::Open {
-                            alpn: Some("h2".to_owned()),
-                        };
-                        moved = true;
+                    let (before, state) = (entry.pipes.version(), entry.state.clone());
+                    match host.pump(connection, &mut entry.pipes) {
+                        Ok(TcpState::Open) if entry.state == LinkState::Connecting => {
+                            entry.state = LinkState::Open {
+                                alpn: Some("h2".to_owned()),
+                            };
+                            moved = true;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            entry.state = LinkState::Failed(error);
+                            moved = true;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(error) => {
-                        entry.state = LinkState::Failed(error);
-                        moved = true;
-                    }
-                }
-                moved |= entry.pipes.version() != before;
+                    let has_changed = entry.pipes.version() != before || entry.state != state;
+                    moved |= has_changed;
+                    has_changed
+                });
             }
             if !moved {
                 break;
@@ -1350,6 +1371,110 @@ fn a_long_time_away_takes_one_more_try() {
         // The one there was, one for the first who came, and one more.
         assert_eq!(world.usage().connections, 3, "{transport}");
         assert_eq!(failed(&mut world), 3, "{transport}");
+    }
+}
+
+/// Whatever is left alone would have done nothing: with a turn for every tunnel every time the same
+/// packets go out at the same moments. Silent tunnels, uploads that wait for the server's window,
+/// lost requests, a network that goes away and one that changes.
+#[test]
+fn silent_tunnels_miss_nothing() {
+    let bad = Path {
+        loss: 30,
+        loss_run: 300,
+        jitter: Duration::from_millis(30),
+        rate: Some(400_000),
+        ..Path::default()
+    };
+    for transport in MODES {
+        for seed in 0..12 {
+            let run = |is_thorough| {
+                let mut tasks: Vec<_> = (0..30).map(|number| (number * 40, 2_000)).collect();
+                tasks.extend([(1_500, 200_000), (1_500, 90_000), (1_600, 1_000)]);
+                tasks.extend([(1_990, 1_000), (2_400, 1_000), (30_000, 60_000)]);
+                let path = if seed % 2 == 0 {
+                    Path::default()
+                } else {
+                    bad.clone()
+                };
+                let mut world = world(seed, transport, path, &tasks);
+                world.client.is_thorough = is_thorough;
+                world.client.replays = seed % 3 > 0;
+                world.client.endures = true;
+                for (number, task) in world.client.tasks[..30].iter_mut().enumerate() {
+                    if number % 5 > 0 {
+                        task.pause_after = 1_000;
+                    }
+                }
+                if seed % 4 > 1 {
+                    world.client.silence_at = Duration::from_secs(2);
+                    world.client.is_told = seed % 4 == 3;
+                }
+                world.run(Duration::from_secs(8));
+                for task in &mut world.client.tasks[..10] {
+                    task.pause_after = usize::MAX;
+                }
+                world.net().set_offline(seed % 5 == 4);
+                world.run(Duration::from_secs(20));
+                world.net().set_offline(false);
+                world.run(Duration::from_secs(90));
+                let tasks = world.client.tasks.iter();
+                let ends: Vec<_> = tasks.map(|task| (task.received, task.done)).collect();
+                (world.net().trace().digest(), ends)
+            };
+            assert_eq!(run(false), run(true), "{transport}, seed {seed}");
+        }
+    }
+}
+
+/// How many turns tunnels get while one carries a megabyte beside `silent` others.
+fn turns_beside(transport: &str, silent: usize) -> usize {
+    let mut tasks = vec![(0, 2_000); silent];
+    tasks.push((5_000, 1_000_000));
+    let mut world = world(1, transport, Path::default(), &tasks);
+    for task in &mut world.client.tasks[..silent] {
+        task.pause_after = 1_000;
+    }
+    world.run(Duration::from_millis(4_900));
+    let answered = world.client.tasks[..silent].iter();
+    assert!(answered.clone().all(|task| task.received == 1_000));
+    let before = TURNS.with(std::cell::Cell::get);
+    world.run(Duration::from_secs(30));
+    assert!(world.client.tasks[silent].done.is_some(), "{transport}");
+    TURNS.with(std::cell::Cell::get) - before
+}
+
+/// What a frame costs does not grow with the number of tunnels that have nothing to do.
+#[test]
+fn silent_tunnels_cost_nothing() {
+    for transport in MODES {
+        let (few, many) = (turns_beside(transport, 10), turns_beside(transport, 1_000));
+        // The dice fall in another way, but there are a hundred times as many tunnels.
+        assert!(many < few * 3 / 2, "{transport}: {few}, then {many}");
+    }
+}
+
+/// Uploads use the whole window of the connection up. Nothing but the window comes back to those who
+/// wait for it, and that belongs to no tunnel.
+#[test]
+fn who_waits_for_the_window_is_not_forgotten() {
+    for transport in MODES {
+        let mut tasks = vec![(0, 300_000); 6];
+        tasks.extend([(300, 1_000), (400, 20_000)]);
+        let path = Path {
+            rate: Some(400_000),
+            ..Path::default()
+        };
+        let mut world = world(1, transport, path, &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        world.run(Duration::from_secs(60));
+        for (number, task) in world.client.tasks.iter().enumerate() {
+            assert!(
+                task.done.is_some(),
+                "{transport}, task {number}: {}",
+                task.received
+            );
+        }
     }
 }
 

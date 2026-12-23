@@ -30,6 +30,8 @@ pub struct VerifyContext<'a> {
     pub ocsp: Option<&'a [u8]>,
     /// The first ClientHello message (REALITY derives its key from its random).
     pub client_hello: &'a [u8],
+    /// The ServerHello message (REALITY's post-quantum signature covers it).
+    pub server_hello: &'a [u8],
     /// The standalone X25519 private key of the hello (REALITY).
     pub x25519_private: Option<[u8; 32]>,
     /// Wall-clock time since the Unix epoch, for validity periods.

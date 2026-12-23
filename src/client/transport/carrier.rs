@@ -3,6 +3,7 @@
 //! The pool chooses between connections, the tunnels send requests on them. What a question to
 //! the server is and what counts as an answer is each connection's own.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use zray_machine::{DialError, LinkId, LinkState, Pipe};
@@ -21,6 +22,12 @@ pub(crate) trait Lines {
     fn close(&mut self, id: LinkId, code: u32);
     /// The wire may be missing until the connection is open.
     fn get(&mut self, id: LinkId) -> Option<(&LinkState, Option<&mut Self::Wire>)>;
+
+    /// The connections something may have happened to since the last time, but for what was done
+    /// through [`Lines::get`]. `None`: not known, it may be any.
+    fn take_touched(&mut self) -> Option<BTreeSet<LinkId>> {
+        None
+    }
 
     fn wire(&mut self, id: LinkId) -> Option<&mut Self::Wire> {
         self.get(id)?.1
@@ -74,6 +81,16 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     /// Reads what came. An error is the end of the connection; what arrived before it is in the
     /// replies.
     fn receive(&mut self, now: Instant, wire: &mut Wire<Self>) -> Result<(), DialError>;
+    /// Instead of [`Carrier::receive`] when nothing happened to the wire: only time went by. `false`:
+    /// this is not enough, somebody waits for something.
+    fn rest(&mut self, _now: Instant) -> bool {
+        false
+    }
+    /// Asked nothing, in no doubt and no [`Carrier::set_replacement`]: what happens to the others does
+    /// not matter to it. `false`: it may.
+    fn is_calm(&self) -> bool {
+        false
+    }
     /// Whether the last [`Carrier::receive`] found something new from the server. The next one, even
     /// at the same moment, does not find it again.
     fn has_news(&self) -> bool;
@@ -99,6 +116,11 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     /// Whether the request can take no more body: all sent, or the server does not want it.
     fn is_sent(&self, id: u64) -> bool;
     fn reply(&mut self, id: u64) -> Option<Reply<'_>>;
+    /// The requests something came for, or whose response ended or broke, since the last time.
+    /// `false`: the connection does not know, it may be any.
+    fn take_changed(&mut self, _changed: &mut Vec<u64>) -> bool {
+        false
+    }
     /// Nobody needs the request any more.
     fn forget(&mut self, id: u64, wire: &mut Wire<Self>);
 

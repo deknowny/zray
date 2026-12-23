@@ -32,6 +32,9 @@ With and without Vision, fingerprints chrome, firefox, safari, android, edge, qq
 With a site of the second kind chrome, firefox, safari, edge and qq were tried, with Vision. For `android` this
 client sends the hello of Android's WebView, which has TLS 1.3.
 
+The second, post-quantum signature of the server (ML-DSA-65, `pqv` in links) was tried with Xray 26.11.9 only, in
+`tests/signature.rs`: it is accepted, and with another key, or from a server that does not sign, refused.
+
 ## Trojan, VLESS with Vision over TLS, VMess, Shadowsocks (23.12.2026)
 
 Over plain TCP. Shadowsocks: aes-256-gcm, chacha20-ietf-poly1305 and 2022-blake3-aes-128-gcm with all

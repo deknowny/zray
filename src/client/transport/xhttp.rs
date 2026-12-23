@@ -616,6 +616,10 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         self.wake_at
     }
 
+    fn is_restless(&self) -> bool {
+        !self.waiting.is_empty() || self.sending.is_some()
+    }
+
     fn request(&self) -> Option<Request> {
         self.download
     }

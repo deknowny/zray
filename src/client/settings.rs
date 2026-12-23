@@ -7,7 +7,7 @@ use std::fmt;
 use uuid::Uuid;
 use zray_outbound::{Hysteria1Settings, Hysteria2Settings, Target, TuicSettings};
 
-use crate::reality::{PublicKeyBytes, ShortId};
+use crate::reality::{PublicKeyBytes, ShortId, SignatureKey};
 
 /// A proxy server.
 #[derive(Clone, Debug, PartialEq)]
@@ -338,7 +338,7 @@ pub struct RealitySettings {
     /// for servers and networks that did not take the full one.
     pub post_quantum: bool,
     /// `pqv`: the ML-DSA-65 key that must have signed the certificate too.
-    pub mldsa65_verify: Option<Vec<u8>>,
+    pub mldsa65_verify: Option<SignatureKey>,
 }
 
 impl fmt::Debug for RealitySettings {

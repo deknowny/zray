@@ -1,10 +1,11 @@
 //! What a link or a server's settings say about REALITY: keys and short IDs, and their spelling.
 
 use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rock::x25519;
+use rock::{mldsa, x25519};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -53,6 +54,35 @@ impl PublicKeyBytes {
     #[must_use]
     pub fn to_base64_url(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.0)
+    }
+}
+
+/// The key of the server's second, post-quantum signature (ML-DSA-65), `pqv` in links.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignatureKey(Arc<mldsa::PublicKey>);
+
+impl SignatureKey {
+    /// # Errors
+    ///
+    /// When there are not 1952 bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BadParameter> {
+        mldsa::PublicKey::from_bytes(bytes)
+            .map(|key| Self(Arc::new(key)))
+            .map_err(|_| BadParameter {
+                parameter: "ML-DSA-65 key",
+                expected: "1952 bytes",
+            })
+    }
+
+    /// Whether `signature` over `message` was made with this key's private half.
+    pub(super) fn has_signed(&self, message: &[u8], signature: &[u8]) -> bool {
+        self.0.verify(message, b"", signature).is_ok()
+    }
+}
+
+impl fmt::Debug for SignatureKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SignatureKey(..)")
     }
 }
 

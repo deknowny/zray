@@ -3,13 +3,17 @@
 //! The certificate is made for the connection and holds an Ed25519 key. Where a CA's signature
 //! belongs, it has HMAC-SHA512 of that key, under the secret of the hello. Names, dates and
 //! issuers mean nothing here. The TLS client then checks the handshake against the key as usual.
+//!
+//! X25519 is all this rests on. A server may add a post-quantum signature, ML-DSA-65: the first
+//! extension of the certificate signs the HMAC-SHA512, under the same secret, of the Ed25519 key,
+//! the ClientHello and the ServerHello.
 
 use rock::hmac;
 use rock::sha2::Sha512;
 use zray_browser_tls::Error;
 use zray_browser_tls::verify::{ServerCertVerifier, ServerKey, VerifyContext};
 
-use super::keys::PublicKeyBytes;
+use super::keys::{PublicKeyBytes, SignatureKey};
 use super::mark::secret;
 use crate::der::{find, tag};
 
@@ -20,6 +24,8 @@ const ED25519: [u8; 3] = [0x2b, 0x65, 0x70];
 #[derive(Debug)]
 pub(super) struct Verifier {
     pub server: PublicKeyBytes,
+    /// Who must have signed the handshake too, if anybody.
+    pub signature: Option<SignatureKey>,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -28,19 +34,42 @@ impl ServerCertVerifier for Verifier {
             "REALITY: a hello without an X25519 key",
         ))?;
         let secret = secret(context.client_hello, &private, &self.server)?;
-        context
+        let (certificate, key) = context
             .chain
             .first()
-            .and_then(|certificate| proven_key(certificate, &secret))
-            .map(ServerKey::Ed25519)
+            .and_then(|certificate| Some((certificate, proven_key(certificate, &secret)?)))
             .ok_or_else(|| {
                 Error::Certificate(
                     "not the REALITY server but a website: pbk or sid is wrong, the clock is off, \
                      or somebody is in between"
                         .into(),
                 )
-            })
+            })?;
+        if let Some(signer) = &self.signature {
+            let message = [&key[..], context.client_hello, context.server_hello].concat();
+            let digest = hmac::sign(&hmac::Key::<Sha512>::new(&secret[..]), &message);
+            if !first_extension(certificate)
+                .is_some_and(|signature| signer.has_signed(digest.as_bytes(), signature))
+            {
+                return Err(Error::Certificate(
+                    "the REALITY server did not sign with the ML-DSA-65 key of the link: pqv is \
+                     wrong, the server has no such key, or somebody is in between"
+                        .into(),
+                ));
+            }
+        }
+        Ok(ServerKey::Ed25519(key))
     }
+}
+
+/// What the first extension of the certificate holds (RFC 5280, 4.1). Its name does not matter.
+fn first_extension(mut certificate: &[u8]) -> Option<&[u8]> {
+    let mut signed = find(&mut certificate, tag::SEQUENCE)?;
+    let mut body = find(&mut signed, tag::SEQUENCE)?;
+    let mut wrapper = find(&mut body, tag::EXTENSIONS)?;
+    let mut extensions = find(&mut wrapper, tag::SEQUENCE)?;
+    let mut extension = find(&mut extensions, tag::SEQUENCE)?;
+    find(&mut extension, tag::OCTET_STRING)
 }
 
 /// The certificate's key, if whoever made the certificate knows the secret.
@@ -137,14 +166,24 @@ mod tests {
     }
 
     fn judge(chain: &[Vec<u8>], private: Option<[u8; 32]>) -> Result<ServerKey, Error> {
+        judge_signed(chain, private, None)
+    }
+
+    fn judge_signed(
+        chain: &[Vec<u8>],
+        private: Option<[u8; 32]>,
+        signature: Option<SignatureKey>,
+    ) -> Result<ServerKey, Error> {
         let verifier = Verifier {
             server: PrivateKey::from_bytes(SERVER).public_key(),
+            signature,
         };
         verifier.verify(&VerifyContext {
             chain,
             server_name: "site.test",
             ocsp: None,
             client_hello: &hello(),
+            server_hello: &[2; 90],
             x25519_private: private,
             unix_time: Duration::ZERO,
         })
@@ -196,6 +235,40 @@ mod tests {
             Err(Error::Certificate(_))
         ));
         assert!(matches!(judge(&chain, None), Err(Error::InvalidInput(_))));
+    }
+
+    /// The server that signs is in `tests/signature.rs`; here are those that do not.
+    #[test]
+    fn a_server_without_the_second_signature_is_refused_when_it_is_asked_for() {
+        let signer = SignatureKey::from_bytes(&[5; 1952]).unwrap();
+        let bare = certificate(&ED25519, &KEY, &proof(&KEY));
+        for signature in [&[][..], &[0; 64], &[0; 3309]] {
+            let extension = der(
+                tag::SEQUENCE,
+                &[
+                    &der(tag::OBJECT_ID, &[&[0]]),
+                    &der(tag::OCTET_STRING, &[signature]),
+                ],
+            );
+            let list = der(tag::SEQUENCE, &[&extension]);
+            let extended = extended(&bare, &der(tag::EXTENSIONS, &[&list]));
+            assert_eq!(first_extension(&extended), Some(signature));
+            assert!(judge(std::slice::from_ref(&extended), Some(CLIENT)).is_ok());
+            let verdict = judge_signed(&[extended], Some(CLIENT), Some(signer.clone()));
+            assert!(matches!(verdict, Err(Error::Certificate(text)) if text.contains("pqv")));
+        }
+        assert_eq!(first_extension(&bare), None);
+        assert!(judge_signed(&[bare], Some(CLIENT), Some(signer)).is_err());
+    }
+
+    /// `certificate` with one more element at the end of its body.
+    fn extended(mut certificate: &[u8], element: &[u8]) -> Vec<u8> {
+        let mut outer = find(&mut certificate, tag::SEQUENCE).unwrap();
+        let body = find(&mut outer, tag::SEQUENCE).unwrap();
+        der(
+            tag::SEQUENCE,
+            &[&der(tag::SEQUENCE, &[body, element]), outer],
+        )
     }
 
     #[test]

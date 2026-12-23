@@ -117,6 +117,8 @@ struct Member<C> {
     is_replacement: bool,
     /// Opened beside another one for speed.
     is_second: bool,
+    /// Its wire was used since the last [`Pool::settle`].
+    is_stirred: bool,
     begun: Instant,
     opened: Option<Instant>,
     users: u32,
@@ -137,6 +139,23 @@ impl<C: Carrier> Member<C> {
             || self.requests == 0
             || self.until.is_some_and(|until| now >= until)
             || self.connection.as_ref().is_some_and(C::is_leaving)
+    }
+
+    /// Nothing the others do or hear matters to it, and it does not matter to them.
+    fn is_calm(&self) -> bool {
+        self.failed.is_none()
+            && !self.is_replacement
+            && self.connection.as_ref().is_none_or(C::is_calm)
+    }
+
+    /// When it wants its turn even if nothing happens.
+    fn wake_at(&self) -> Option<Instant> {
+        let connection = self.connection.as_ref();
+        let own = connection
+            .filter(|_| self.failed.is_none())
+            .and_then(C::wake_at);
+        let end = (self.users == 0).then(|| self.ends_at());
+        own.into_iter().chain(end).min()
     }
 
     fn accepts(&self, now: Instant) -> bool {
@@ -194,6 +213,8 @@ pub(crate) struct Pool<C> {
     /// How many further tries have begun since the server was last heard. An open TCP connection
     /// alone is no word from it.
     tries: u32,
+    /// The first of the members' wakes as [`Pool::settle`] left them; `None`: changed since.
+    first_wake: Option<Option<Instant>>,
 }
 
 impl<C: Carrier> Pool<C> {
@@ -211,13 +232,19 @@ impl<C: Carrier> Pool<C> {
             is_away: false,
             try_at: None,
             tries: 0,
+            first_wake: None,
         }
     }
 
     /// Reads what came on every connection.
     pub(super) fn receive(&mut self, now: Instant, links: &mut C::Lines) {
-        self.receive_all(now, links);
+        self.first_wake = None;
+        let is_calm = self.receive_all(now, links);
         self.try_at = self.try_at.filter(|at| self.is_away && now < *at);
+        // The usual case, and with many connections every walk over them costs.
+        if is_calm {
+            return;
+        }
         self.compare(now);
         self.watch_for_trouble(now);
         let late: Vec<LinkId> = self.late().collect();
@@ -257,14 +284,27 @@ impl<C: Carrier> Pool<C> {
         }
     }
 
-    fn receive_all(&mut self, now: Instant, links: &mut C::Lines) {
+    /// `true`: every member is calm.
+    fn receive_all(&mut self, now: Instant, links: &mut C::Lines) -> bool {
+        // Most connections are silent, and to look one up for every frame costs.
+        let touched = links.take_touched();
+        let mut is_calm = true;
         for (id, member) in &mut self.members {
-            let Some((state, mut wire)) = links.get(*id) else {
-                continue;
-            };
             if member.failed.is_some() {
+                is_calm = false;
                 continue;
             }
+            if touched.as_ref().is_some_and(|ids| !ids.contains(id))
+                && member.connection.as_mut().is_none_or(|one| one.rest(now))
+            {
+                is_calm &= member.is_calm();
+                continue;
+            }
+            let Some((state, mut wire)) = links.get(*id) else {
+                is_calm = false;
+                continue;
+            };
+            member.is_stirred = true;
             if member.connection.is_none()
                 && let LinkState::Open { alpn } = state
                 && let Some(wire) = &mut wire
@@ -296,7 +336,27 @@ impl<C: Carrier> Pool<C> {
                 self.has_worked = true;
                 self.tries = 0;
             }
+            is_calm &= member.is_calm();
         }
+        is_calm
+    }
+
+    /// The requests something happened to since the last time: `None` stands for all of the
+    /// connection's.
+    pub(super) fn take_changed(&mut self) -> Vec<(LinkId, Option<u64>)> {
+        let (mut changed, mut ids) = (Vec::new(), Vec::new());
+        for (link, member) in &mut self.members {
+            let Some(connection) = &mut member.connection else {
+                continue;
+            };
+            if connection.take_changed(&mut ids) && member.failed.is_none() {
+                changed.extend(ids.drain(..).map(|id| (*link, Some(id))));
+            } else {
+                ids.clear();
+                changed.push((*link, None));
+            }
+        }
+        changed
     }
 
     /// Finds a connection ready for a request; `place` remembers which one between the calls,
@@ -386,6 +446,7 @@ impl<C: Carrier> Pool<C> {
                 && connection.has_place()
                 && let Some(wire) = links.wire(id)
             {
+                member.is_stirred = true;
                 match connection.check(wire) {
                     Health::Good => return Ok(Some(id)),
                     Health::Asked => {
@@ -450,6 +511,7 @@ impl<C: Carrier> Pool<C> {
             if member.failed.is_none()
                 && let (Some(connection), Some(wire)) = (&mut member.connection, links.wire(*id))
             {
+                member.is_stirred = true;
                 connection.check(wire);
             }
         }
@@ -475,6 +537,7 @@ impl<C: Carrier> Pool<C> {
         else {
             return Pulse::Alive;
         };
+        member.is_stirred = true;
         let pulse = connection.pulse(since, wire);
         let now = connection.now();
         // The others are asked at the same time: what killed this one may have killed them too,
@@ -487,6 +550,7 @@ impl<C: Carrier> Pool<C> {
                 // One just opened, for this or another lost request, has its time.
                 && !connection.is_unheard()
             {
+                member.is_stirred = true;
                 match connection.pulse(since, wire) {
                     Pulse::Alive => {}
                     Pulse::Unknown(at) => undecided.push((*other, at)),
@@ -542,6 +606,7 @@ impl<C: Carrier> Pool<C> {
         self.is_away = false;
         self.try_at = None;
         self.tries = 0;
+        self.first_wake = None;
         for member in self.members.values_mut() {
             match &mut member.connection {
                 Some(connection) => connection.question(true),
@@ -555,6 +620,7 @@ impl<C: Carrier> Pool<C> {
 
     /// The process slept. New requests wait until the connections answer.
     pub(super) fn revive(&mut self) {
+        self.first_wake = None;
         for member in self.members.values_mut() {
             if let Some(connection) = &mut member.connection {
                 connection.question(false);
@@ -755,6 +821,7 @@ impl<C: Carrier> Pool<C> {
                 is_outdated: false,
                 is_replacement,
                 is_second: false,
+                is_stirred: true,
                 begun: now,
                 opened: None,
                 users: 0,
@@ -811,8 +878,9 @@ impl<C: Carrier> Pool<C> {
         links: &'a mut C::Lines,
         id: LinkId,
     ) -> Option<(&'a mut C, &'a mut Wire<C>)> {
-        let connection = self.members.get_mut(&id)?.connection.as_mut()?;
-        Some((connection, links.wire(id)?))
+        let member = self.members.get_mut(&id)?;
+        member.is_stirred = true;
+        Some((member.connection.as_mut()?, links.wire(id)?))
     }
 
     /// Counts a request.
@@ -854,30 +922,30 @@ impl<C: Carrier> Pool<C> {
                 member.is_second = false;
             }
         }
+        let mut first_wake: Option<Instant> = None;
         self.members.retain(|id, member| {
             let is_needed = member.users > 0 || (!member.is_retired(now) && now < member.ends_at());
             if !is_needed {
                 links.close(*id, member.connection.as_ref().map_or(0, C::close_code));
-            } else if member.failed.is_none()
+            } else if std::mem::take(&mut member.is_stirred)
+                && member.failed.is_none()
                 && let (Some(connection), Some(wire)) = (&mut member.connection, links.wire(*id))
             {
                 connection.credit(wire);
             }
+            if is_needed {
+                first_wake = first_wake.into_iter().chain(member.wake_at()).min();
+            }
             is_needed
         });
+        self.first_wake = Some(first_wake);
     }
 
     pub(super) fn wake_at(&self) -> Option<Instant> {
-        let member_wakes = |member: &Member<C>| {
-            let own = member
-                .connection
-                .as_ref()
-                .filter(|_| member.failed.is_none())
-                .and_then(C::wake_at);
-            let end = (member.users == 0).then(|| member.ends_at());
-            own.into_iter().chain(end).min()
-        };
-        let members = self.members.values().filter_map(member_wakes);
+        let members = || self.members.values().filter_map(Member::wake_at).min();
+        let first = self.first_wake.unwrap_or_else(members);
+        debug_assert_eq!(first, members(), "changed since it was settled");
+        let members = first.into_iter();
         members.chain(self.head_start).chain(self.try_at).min()
     }
 }
