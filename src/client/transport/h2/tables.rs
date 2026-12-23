@@ -1,4 +1,5 @@
 //! Tables of RFC 7541: the static header table (Appendix A) and the Huffman code (Appendix B).
+//! Taken from the RFC, see `NOTICE`.
 
 /// Index 1 is the first entry.
 pub(super) const STATIC: [(&str, &str); 61] = [

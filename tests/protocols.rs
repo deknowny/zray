@@ -4,6 +4,7 @@
 //! Needs `XRAY_BIN`, `SHOES_BIN`, `SING_BOX_BIN` (a server without its program is skipped) and
 //! `openssl`; no internet. Run with `cargo test --test protocols -- --ignored --nocapture`.
 
+mod ends;
 mod ports;
 
 use std::ffi::{OsStr, OsString};
@@ -552,7 +553,7 @@ impl Inner {
 }
 
 async fn verdict(step: impl Future<Output = Result<(), DialError>>) -> String {
-    match tokio::time::timeout(Duration::from_secs(12), step).await {
+    match tokio::time::timeout(Duration::from_secs(20), step).await {
         Ok(Ok(())) => "ok".to_owned(),
         Ok(Err(error)) => error.to_string(),
         Err(_) => "hangs".to_owned(),
@@ -572,6 +573,10 @@ async fn traffic(program: Program) {
         let mut steps = vec![
             ("tcp", verdict(there_and_back(&*outbound, tcp)).await),
             ("half-close", verdict(half_close(&*outbound, tcp)).await),
+            (
+                "both ends",
+                verdict(ends::both(&format!("{case:?}"), &*outbound, opening)).await,
+            ),
             ("a name", verdict(request_by_name(&*outbound, site)).await),
         ];
         if case.has_udp_in(program) {

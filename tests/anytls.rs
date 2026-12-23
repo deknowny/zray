@@ -212,6 +212,28 @@ async fn half_close(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialE
     Ok(())
 }
 
+/// The target thinks in the middle of its answer, long after our end.
+async fn a_pause(client: &dyn Outbound) -> Result<(), DialError> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        stream.read_exact(&mut [0; 8]).await?;
+        for part in ["one ", "two ", "three"] {
+            stream.write_all(part.as_bytes()).await?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let mut stream = client.connect_tcp(&target.into(), &opening()).await?;
+    stream.write_all(b"question").await.map_err(failed)?;
+    stream.shutdown().await.map_err(failed)?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.map_err(failed)?;
+    assert_eq!(answer, "one two three");
+    Ok(())
+}
+
 async fn by_name(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialError> {
     let target = Target::new(Host::parse("localhost"), echo.port());
     let mut stream = client.connect_tcp(&target, &opening()).await?;
@@ -265,6 +287,7 @@ async fn traffic(program: Program, scheme: &[&str]) {
     assert_eq!(connections.load(Ordering::Relaxed), 1, "{}", server.log());
     step(&server, "big", there_and_back(&*client, echo, BIG)).await;
     step(&server, "half-close", half_close(&*client, echo)).await;
+    step(&server, "an answer with pauses", a_pause(&*client)).await;
     step(&server, "a name", by_name(&*client, echo)).await;
     let peers = [udp_echo().await, udp_echo().await];
     step(&server, "udp", datagrams(&*client, peers)).await;

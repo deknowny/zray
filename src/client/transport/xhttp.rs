@@ -674,10 +674,11 @@ impl PacketUp {
         if scene.pool.takes(now, first) {
             return Ok(Some(first));
         }
-        if self
-            .upload_place
-            .is_some_and(|link| scene.pool.is_retired(now, link))
-        {
+        // One that failed stays until `ready` has said why: without the reason another would be
+        // begun, and where that fails at once, another, without end.
+        if self.upload_place.is_some_and(|link| {
+            scene.pool.is_retired(now, link) && scene.pool.failure(link).is_none()
+        }) {
             self.former_places.extend(self.upload_place.take());
         }
         let has_room = scene.pool.has_room(first);

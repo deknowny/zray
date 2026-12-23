@@ -1,6 +1,7 @@
 zray
 
-Every file is under the MIT license, see LICENSE-MIT.
+The code is under the MIT license, see LICENSE-MIT. Some files contain parts of documents of the IETF,
+code, pseudocode or tables; they are listed below with their notices, and each of them names its source.
 
 History. zray started as a Rust port of Xray-core, https://github.com/XTLS/Xray-core (Mozilla Public
 License 2.0), and of REALITY, https://github.com/XTLS/REALITY (Mozilla Public License 2.0; a fork of
@@ -11,3 +12,50 @@ https://github.com/apernet/hysteria (MIT).
 The ported files were removed or written anew and compared with the originals. Earlier revisions in
 this repository's history still contain them; there they stay under the licenses named in the NOTICE
 of that revision.
+
+Parts of IETF documents
+-----------------------
+
+RFC 7541, HPACK, by R. Peon and H. Ruellan: the static table and the Huffman code (appendices A and B),
+the integer representation (section 5.1).
+    src/client/transport/h2/tables.rs
+    src/client/transport/h2/hpack.rs
+    crates/http3/src/qpack/tables.rs
+    crates/http3/src/qpack/mod.rs
+Copyright (c) 2015 IETF Trust and the persons identified as authors of the code. All rights reserved.
+
+RFC 9204, QPACK, by C. Krasic, M. Bishop and A. Frindell (editor): the static table (appendix A).
+    crates/http3/src/qpack/tables.rs
+Copyright (c) 2022 IETF Trust and the persons identified as authors of the code. All rights reserved.
+
+RFC 9000, QUIC, by J. Iyengar and M. Thomson (editors): reading a variable-length integer (appendix A.1).
+    crates/machine/src/varint.rs
+Copyright (c) 2021 IETF Trust and the persons identified as authors of the code. All rights reserved.
+
+The license of these parts, the Revised BSD License:
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided
+that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice, this list of conditions and the
+  following disclaimer.
+- Redistributions in binary form must reproduce the above copyright notice, this list of conditions and
+  the following disclaimer in the documentation and/or other materials provided with the distribution.
+- Neither the name of Internet Society, IETF or IETF Trust, nor the names of specific contributors, may be
+  used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+BLAKE2b
+-------
+
+crates/hysteria2/src/blake2b.rs follows the C code of RFC 7693 (appendices C and E), by M-J. Saarinen
+(editor) and J-P. Aumasson. Its author also published the hash under CC0 1.0, which asks for no notice:
+https://github.com/mjosaarinen/blake2_mjosref
