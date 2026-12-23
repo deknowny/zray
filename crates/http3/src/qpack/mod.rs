@@ -1,5 +1,7 @@
 //! QPACK (RFC 9204) without the dynamic table: our SETTINGS leave its capacity at zero, so the
 //! server must not use it either, and nothing depends on the encoder and decoder streams.
+//!
+//! Integers follow the pseudocode of RFC 7541, section 5.1, see `NOTICE`.
 
 mod huffman;
 mod tables;

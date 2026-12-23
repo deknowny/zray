@@ -88,4 +88,4 @@ Cryptography comes from [rock](https://github.com/deknowny/rock-crypto) and Rust
 
 ## License
 
-[MIT](LICENSE-MIT).
+[MIT](LICENSE-MIT). A few files contain parts of RFCs; [NOTICE](NOTICE) has the list and their license.
