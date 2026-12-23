@@ -461,6 +461,8 @@ pub struct Handshake {
     x25519_private: Option<[u8; 32]>,
     ticket: Option<Ticket>,
     first_hello: Vec<u8>,
+    /// The ServerHello message, once it is here.
+    server_hello: Vec<u8>,
     transcript: Vec<u8>,
     /// Bytes from the server that are not a whole record yet.
     incoming: Vec<u8>,
@@ -531,6 +533,7 @@ impl Handshake {
             ticket,
             transcript: hello.message.clone(),
             first_hello: hello.message,
+            server_hello: Vec::new(),
             incoming: Vec::new(),
             plain: HandshakeBuffer::default(),
             client_keys: None,
@@ -679,6 +682,7 @@ impl Handshake {
                 self.retry(&server_hello, &message, at, random)?;
             } else {
                 self.server_hello(&server_hello, &message)?;
+                self.server_hello = message;
             }
         }
         if !self.plain.is_empty() {
@@ -896,6 +900,7 @@ impl Handshake {
                     chain: &chain,
                     ocsp: ocsp.as_deref(),
                     client_hello: &self.first_hello,
+                    server_hello: &self.server_hello,
                     x25519_private: self.x25519_private,
                     unix_time: at.unix_time,
                 })?;

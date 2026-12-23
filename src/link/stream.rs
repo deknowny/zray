@@ -18,7 +18,7 @@ use crate::client::settings::{
     Vision, VlessSettings, VmessCipher, VmessSettings, WebSocketSettings, XhttpMode, XhttpSettings,
 };
 use crate::named_id::id_from_text;
-use crate::reality::{BrowserChoice, PublicKeyBytes, ShortId};
+use crate::reality::{BrowserChoice, PublicKeyBytes, ShortId, SignatureKey};
 
 /// Base64 as found in links: either alphabet, padding or not, stray whitespace.
 pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -444,7 +444,11 @@ fn security(
             let short_id = parameters.take("sid").unwrap_or_default();
             let mldsa65_verify = parameters
                 .take("pqv")
-                .map(|key| decode_base64(&key).ok_or_else(|| LinkError::bad("pqv", &key)))
+                .map(|key| {
+                    decode_base64(&key)
+                        .and_then(|bytes| SignatureKey::from_bytes(&bytes).ok())
+                        .ok_or_else(|| LinkError::bad("pqv", &key))
+                })
                 .transpose()?;
             Ok(Security::Reality(RealitySettings {
                 server_name,

@@ -48,7 +48,7 @@ As a client, from a share link:
 - No VPN: no TUN device, no system proxy, no graphical client.
 - No routing by site or country, no GeoIP, no FakeDNS.
 - Not a server.
-- Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3, REALITY's ML-DSA-65 check.
+- Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3.
 - No JSON configuration files.
 - It does not repeat requests: one that was lost with its connection is the application's to send again.
 

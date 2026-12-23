@@ -18,7 +18,7 @@ default = []
 zray-browser-tls = { path = "crates/browser-tls", default-features = false, features = ["tokio", "webpki-roots"] }
 # Our cryptographic primitives (pure Rust and assembly, no C): what the client side uses for
 # hashes, AEADs and key derivation. The same revision as zray-browser-tls.
-rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "8900ac56", default-features = false, features = ["asm", "std"] }
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
 # The sans-IO building blocks every protocol is written with.
 zray-machine = { path = "crates/machine" }
 # The contract every outbound protocol implements (targets, dial errors, sockets); shared with

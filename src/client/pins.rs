@@ -234,6 +234,7 @@ mod tests {
                 chain: &chain,
                 ocsp: None,
                 client_hello: &[],
+                server_hello: &[],
                 x25519_private: None,
                 unix_time: UNIX_EPOCH.elapsed().unwrap(),
             })
