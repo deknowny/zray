@@ -173,6 +173,8 @@ impl Options {
                 | "scStreamUpServerSecs"
                 | "scMaxConcurrentPosts"
                 | "serverMaxHeaderBytes" => {}
+                // Out of place, and it only tells how long our own connections are kept.
+                "hKeepAlivePeriod" | "concurrency" => {}
                 // The link says these outside `extra`, and only that counts.
                 "host" | "path" | "mode" => {}
                 _ if DISGUISE.contains(&&**name) || is_nothing(value) => {}
@@ -404,12 +406,15 @@ fn headers(value: &Value) -> Option<Vec<Field>> {
     Some(fields)
 }
 
+/// Limits in `xmux` that other clients have or had. Current Xray takes such a link and does nothing
+/// about them; they concern the client's own connections, and the server never learns.
+const UNUSED_LIMITS: [&str; 3] = ["cMaxLifetimeMs", "keepAlivePeriod", "xudpProxyUDP443"];
+
 /// `xmux`. The defaults hold only while everything in it is zero: `None`.
 fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
-    if xmux
-        .values()
-        .all(|value| span(value) == Some(Span::default()))
-    {
+    if xmux.iter().all(|(name, value)| {
+        UNUSED_LIMITS.contains(&&**name) || span(value) == Some(Span::default())
+    }) {
         return Ok(None);
     }
     let mut sharing = Sharing {
@@ -435,7 +440,7 @@ fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
                 }
                 continue;
             }
-            _ if is_nothing(value) => continue,
+            _ if UNUSED_LIMITS.contains(&&**name) || is_nothing(value) => continue,
             _ => return Err(refuse()),
         };
         *field = span(value).ok_or_else(refuse)?;
@@ -725,6 +730,9 @@ mod tests {
         assert_eq!(sharing.concurrency, Span::default());
         assert_eq!(sharing.requests, Span::default());
         assert_eq!(sharing.keep_alive, None);
+        // Limits nobody uses change nothing, not even whether the defaults hold.
+        let unused = r#"{"hKeepAlivePeriod":30,"xmux":{"cMaxLifetimeMs":"180000-300000"}}"#;
+        assert_eq!(parse(unused).unwrap(), Options::default());
         for (extra, name) in [
             (r#"{"xPaddingObfsMode":"maybe"}"#, "xPaddingObfsMode"),
             (

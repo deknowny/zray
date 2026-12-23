@@ -59,6 +59,10 @@ enum Down {
 /// A connection attempt's side here.
 struct Line {
     flow: FlowId,
+    route: usize,
+    hello: usize,
+    /// `None`: the settings did not make one.
+    server: Option<Arc<dyn Outbound>>,
     up: UnboundedSender<Bytes>,
     task: AbortHandle,
     proven: bool,
@@ -80,7 +84,8 @@ struct Flow {
 struct Server {
     settings: ServerSettings,
     hellos: Vec<Shape>,
-    /// By hello: connections that carry several streams are shared through it.
+    /// By hello: connections that carry several streams are shared through it. One that left an
+    /// attempt without an answer is not here any more.
     outbounds: HashMap<usize, Arc<dyn Outbound>>,
 }
 
@@ -274,7 +279,21 @@ impl Engine {
         }
     }
 
+    /// The pilot tries again because what the flow has is silent. Whoever comes next must not
+    /// wait on the same connection: they start with a new outbound, once for all of them.
+    fn forget_silent(&mut self, flow: FlowId) {
+        for line in self.lines.values().filter(|line| line.flow == flow) {
+            let known = &mut self.servers[line.route].outbounds;
+            if let (Some(silent), Some(kept)) = (&line.server, known.get(&line.hello))
+                && Arc::ptr_eq(silent, kept)
+            {
+                known.remove(&line.hello);
+            }
+        }
+    }
+
     fn dial(&mut self, id: AttemptId, flow: FlowId, route: usize, hello: usize) {
+        self.forget_silent(flow);
         let server = &mut self.servers[route];
         let mut settings = server.settings.clone();
         if let (ServerSettings::Stream(stream), Some(name)) =
@@ -307,6 +326,7 @@ impl Engine {
                 server.outbounds.insert(hello, made.clone());
             }),
         };
+        let kept = made.as_ref().ok().cloned();
         let task = tokio::spawn(async move {
             let done = match made {
                 Ok(server) => carry(id, &*server, work, requests, &events).await,
@@ -320,6 +340,9 @@ impl Engine {
             id,
             Line {
                 flow,
+                route,
+                hello,
+                server: kept,
                 up,
                 task: task.abort_handle(),
                 proven: false,
@@ -765,5 +788,14 @@ mod tests {
         assert_eq!(engine.servers[0].outbounds.len(), 1);
         engine.take(Event::NetworkChanged);
         assert_eq!(counted.told.load(Ordering::Relaxed), 1);
+
+        // The first flow asks again: it and the second one leave the silent outbound together.
+        let flows: Vec<FlowId> = engine.flows.keys().copied().collect();
+        engine.dial(AttemptId(1000), flows[0], 0, 0);
+        let fresh = engine.servers[0].outbounds[&0].clone();
+        engine.dial(AttemptId(1001), flows[1], 0, 0);
+        assert!(Arc::ptr_eq(&fresh, &engine.servers[0].outbounds[&0]));
+        tokio::task::yield_now().await;
+        assert_eq!(counted.opened.load(Ordering::Relaxed), 2);
     }
 }
