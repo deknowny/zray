@@ -10,7 +10,8 @@ use zray_machine::{CongestionControl, PortRange, TuicSettings, TuicUdpMode};
 use zray_outbound::{
     BoxFuture, BoxStream, DialError, Dialer, Opening, Outbound, Reason, Stage, Target, UdpSession,
 };
-use zray_quic::congestion::{BbrConfig, ControllerFactory, CubicConfig, NewRenoConfig};
+use zray_quic::bbr::BbrConfig;
+use zray_quic::congestion::{ControllerFactory, CubicConfig, NewRenoConfig};
 use zray_quic::{Config, Quic, Sockets, TransportConfig};
 use zray_quic_chrome::chrome::{self, ChromeHello};
 use zray_quic_chrome::flight::ChromeFlight;
@@ -102,11 +103,12 @@ impl Attempt {
             if !settings.tls.alpn.is_empty() {
                 hello = hello.offering(&settings.tls.alpn);
             }
+            let seed = u64::from_ne_bytes(env.bytes());
             let config = Config {
                 verify_name: name.clone(),
                 verifier: self.verifier.clone(),
                 hello: Box::new(hello),
-                transport: Arc::new(transport(settings.congestion_control)),
+                transport: Arc::new(transport(settings.congestion_control, seed)),
                 first_id_len: 8,
                 mask: Some(Box::new(ChromeFlight::default())),
                 ports: vec![PortRange {
@@ -137,11 +139,11 @@ impl Attempt {
 }
 
 /// What the hello promises, and what stays inside.
-fn transport(congestion_control: CongestionControl) -> TransportConfig {
+fn transport(congestion_control: CongestionControl, seed: u64) -> TransportConfig {
     let controller: Arc<dyn ControllerFactory + Send + Sync> = match congestion_control {
         CongestionControl::Cubic => Arc::new(CubicConfig::default()),
         CongestionControl::NewReno => Arc::new(NewRenoConfig::default()),
-        CongestionControl::Bbr => Arc::new(BbrConfig::default()),
+        CongestionControl::Bbr => Arc::new(BbrConfig { seed }),
     };
     let mut transport = chrome::transport_config(0);
     transport

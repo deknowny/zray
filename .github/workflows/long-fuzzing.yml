@@ -1,0 +1,62 @@
+# Every fuzzing target for hours instead of a minute.
+name: Long fuzzing
+
+on:
+  push:
+    branches: ["run/fuzz*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long-fuzzing-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  fuzz:
+    name: ${{ matrix.targets }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        targets: [link client packets, hysteria2 http3 quic_tls]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal && rustup default nightly
+      - uses: ./.github/actions/prepare
+        with:
+          manifest: fuzz/Cargo.toml
+      - run: python3 ci/tools.py cargo-fuzz
+      - run: .tools/cargo-fuzz build --target x86_64-unknown-linux-gnu
+      - name: Two hours for each target, side by side
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          # The log is public, and a crash prints the input that causes it: only the place and
+          # the reason are shown, and nothing is uploaded.
+          for target in $TARGETS; do
+            (
+              if .tools/cargo-fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=7200 -max_len=8192 -timeout=5 -rss_limit_mb=3000 > "$target.log" 2>&1; then
+                echo ok > "$target.result"
+              fi
+            ) &
+          done
+          wait
+          for target in $TARGETS; do
+            echo "== $target"
+            if [ -f "$target.result" ]; then
+              grep -E '^Done|DONE' "$target.log" | tail -2 || true
+            else
+              echo "::error::$target failed"
+              grep -E '^#[0-9]+' "$target.log" | tail -1 | cut -c1-120 || true
+              grep -E -A1 'panicked at|^SUMMARY|^ +#[0-9]+ .* in zray|^error' "$target.log" | head -60 || true
+              failed=1
+            fi
+          done
+          test -z "${failed:-}"

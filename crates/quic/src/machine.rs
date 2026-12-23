@@ -77,7 +77,7 @@ pub struct Config {
     pub hop_interval: Duration,
     /// The handshake is given up then at the latest, whatever our own limits are.
     pub deadline: Option<Instant>,
-    /// Bytes per second to send at, shared with the congestion controller; 0: quinn paces.
+    /// Bytes per second to send at, whatever the congestion controller says; 0: it decides.
     pub pace: Arc<AtomicU64>,
 }
 
@@ -518,7 +518,12 @@ impl Quic {
     /// none, or its time has not come.
     fn next_packet(&mut self, env: &mut Env<'_>) -> bool {
         self.paced_until = None;
-        let rate = self.rate.load(Ordering::Relaxed);
+        let mut rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            // quinn itself paces by the window alone and only reports what the controller asks.
+            let metrics = self.connection.congestion_state().metrics();
+            rate = metrics.pacing_rate.unwrap_or(0) / 8;
+        }
         if rate > 0
             && !self.closed
             && let Err(at) = self.pace.check(rate, env.now)
