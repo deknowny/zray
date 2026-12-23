@@ -52,8 +52,7 @@ async fn server(
     key_update: bool,
 ) -> Server {
     let pki = pki(algorithm);
-    // The groups and suites are chosen below; the test needs no post-quantum default.
-    #[allow(deprecated)]
+    #[allow(deprecated)] // the server's groups are chosen by each test
     let mut provider: CryptoProvider = ring::default_provider();
     if let Some(groups) = groups {
         provider.kx_groups = groups;

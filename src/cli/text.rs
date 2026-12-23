@@ -1,17 +1,17 @@
-//! What the `zray` command says about itself: help pages, the version line, the config verdict.
+//! What the `zray` command says about itself: help pages and the version line.
 //!
 //! Every page ends with a newline and is meant for standard output.
 
 /// Shown for `zray help` and when the command is unknown.
 pub const OVERVIEW: &str = "\
-zray carries connections over VLESS and REALITY. It reads Xray-compatible JSON settings.
+zray carries connections through one share link: a local SOCKS5 and HTTP proxy.
 
-  zray run -c client.json    start with the settings in client.json
+  zray run -links links.txt  start the proxy with the first link of links.txt
+  zray check links.txt       tell which share links of a file work
   zray uuid                  make a user ID
   zray x25519                make a REALITY key pair
   zray version               tell which zray this is
 
-`zray` without a command does the same as `zray run`.
 `zray help <command>` explains one command.
 
 Exit code: 0 when the command did its job, 1 when it failed; the reason goes to stderr.
@@ -19,24 +19,22 @@ Exit code: 0 when the command did its job, 1 when it failed; the reason goes to 
 
 /// Help for `run`.
 pub const RUN: &str = "\
-zray run [-c FILE] [-format auto|json] [-test | -dump]
+zray run -links FILE [-index N] [-listen IP:PORT] [-user U -password P] [-allow-unverified]
 
-Starts zray and keeps it running until it is interrupted.
+Starts a local SOCKS5 and HTTP proxy that sends everything through one share link, and keeps
+it running until it is interrupted.
 
-  -c FILE, -config FILE   settings to use; `stdin:` reads them from standard input
-  -format auto|json       how the settings are written; JSON is the only format zray reads
-  -test                   check the settings and exit without opening any connection
-  -dump                   print the settings as zray understood them, in JSON, and exit
+  -links FILE             links, one per line, or a base64 subscription
+  -index N                which link to use, from 0 (default 0)
+  -listen IP:PORT         where to listen (default 127.0.0.1:1080)
+  -user U, -password P    what clients must give; required beyond this computer
+  -allow-unverified       use a link that turns the certificate check off (insecure=1)
 
-One settings file per run. Without -c, zray takes config.json from the current folder;
-if there is none, it reads standard input.
+Try the links first, then start:
+  zray check links.txt
+  zray run -links links.txt
 
-Try the settings first, then start:
-  zray run -test -c client.json
-  zray run -c client.json
-
-Exit code: 0 after a normal stop or a passed check, 1 when the settings are bad or zray
-could not start.
+Exit code: 0 after a normal stop, 1 when the link is bad or zray could not start.
 ";
 
 /// Help for `uuid`.
@@ -80,13 +78,11 @@ Prints the name and the version of this program.
 Exit code: 0.
 ";
 
-/// Printed by `zray run -test` when the settings can be used.
-pub const SETTINGS_ACCEPTED: &str = "zray: the settings are valid";
-
 /// The page for a command, or `None` for a command zray does not have.
 pub fn help_for(command: &str) -> Option<&'static str> {
     Some(match command {
         "run" => RUN,
+        "check" => super::check::HELP,
         "uuid" => UUID,
         "x25519" => X25519,
         "version" => VERSION,
@@ -109,7 +105,7 @@ mod tests {
             .lines()
             .filter_map(|line| line.strip_prefix("  zray ")?.split_whitespace().next())
             .collect();
-        assert_eq!(listed, ["run", "uuid", "x25519", "version"]);
+        assert_eq!(listed, ["run", "check", "uuid", "x25519", "version"]);
         for command in listed {
             let page = help_for(command).unwrap();
             assert!(page.starts_with(&format!("zray {command}")), "{command}");
@@ -122,6 +118,5 @@ mod tests {
     #[test]
     fn the_program_calls_itself_zray() {
         assert_eq!(version_line(), concat!("zray ", env!("CARGO_PKG_VERSION")));
-        assert!(SETTINGS_ACCEPTED.starts_with("zray"));
     }
 }

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The tests against one reference program. They are marked #[ignore], read the program's path from the
+# environment and may skip themselves without it, so look first that it is there.
+set -euo pipefail
+
+need() { test -x "${!1}"; }
+run() { cargo test --locked "$@"; }
+
+case "$1" in
+  xray)
+    need XRAY_BIN
+    run --no-fail-fast --test client --test transports --test vless_reference --test local -- --ignored --test-threads=1
+    run --test protocols -- --ignored --test-threads=1 xray
+    ;;
+  sing-box)
+    need SING_BOX_BIN
+    run --test transports -- --ignored --test-threads=1 every_transport
+    run --test protocols -- --ignored --test-threads=1 sing_box
+    ;;
+  shoes)
+    need SHOES_BIN
+    run --no-fail-fast --test shoes -- --ignored --test-threads=1
+    run --test transports -- --ignored --test-threads=1 every_transport
+    run --test protocols -- --ignored --test-threads=1 shoes
+    ;;
+  hysteria)
+    need HYSTERIA_BIN
+    run --test hysteria2 -- --ignored --test-threads=1
+    run -p zray-quic --test reference -- --ignored --test-threads=1
+    HYSTERIA_REF="$HYSTERIA_BIN" run -p zray-hysteria2 --test reference -- --ignored --test-threads=1 --skip tuning_sweep
+    ;;
+  itself) run --lib -- --ignored ;;
+  *) echo "no tests against this program" >&2; exit 2 ;;
+esac

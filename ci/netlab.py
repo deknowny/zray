@@ -31,10 +31,9 @@ SMALL, LIST, PHOTO, VIDEO = 200, 60_000, 400_000, 2_000_000
 CASES = {
     "open": {},
     "ip-list, server listed": {"nft": [f"ip daddr {OTHER} drop"]},
-    "ip-list, server not listed": {"server": OTHER, "nft": [f"ip daddr {OTHER} drop"], "fails": STEPS,
-                                   "may_hang": True},
+    "ip-list, server not listed": {"server": OTHER, "nft": [f"ip daddr {OTHER} drop"], "fails": STEPS},
     "name-list, name listed": {"name_list": SITE},
-    "name-list, name not listed": {"name_list": "another.example.com", "fails": STEPS, "may_hang": True},
+    "name-list, name not listed": {"name_list": "another.example.com", "fails": STEPS},
     "udp closed": {"nft": ["meta l4proto udp drop"]},
     "only port 443": {"nft": ["tcp dport != 443 ct direction original drop", "meta l4proto udp drop"]},
     "silence after 16 KB": {"nft": ["tcp sport 443 ct reply bytes > 16384 drop"], "fails": ("list", "video", "call"),
@@ -44,10 +43,6 @@ CASES = {
     "edge, 200 kbit": {"netem": "delay 250ms rate 200kbit limit 200", "sizes": 0.05},
     "outage for 4 s": {"netem": "delay 40ms rate 8mbit limit 2000", "outage": (1.0, 4.0)},
 }
-
-# Printed but not judged: `zray run` handles one SOCKS datagram at a time, a round trip each.
-# It has no deadline for a connection either, hence `may_hang` where no way leads to the server.
-UNJUDGED = {"call"}
 
 
 def run(*args, stdin=None, check=True):
@@ -275,14 +270,9 @@ def server_config(private):
     }], "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
 
 
-def client_config(server, public):
-    return {"inbounds": [{"listen": "127.0.0.1", "port": 1080, "protocol": "socks",
-                          "settings": {"auth": "noauth", "udp": True}}],
-            "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
-                "address": server, "port": 443,
-                "users": [{"id": UUID, "flow": "xtls-rprx-vision", "encryption": "none"}]}]},
-                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-                    "serverName": SITE, "publicKey": public, "shortId": SHORT_ID, "fingerprint": "chrome"}}}]}
+def client_link(server, public):
+    return (f"vless://{UUID}@{server}:443?type=tcp&flow=xtls-rprx-vision&security=reality&sni={SITE}"
+            f"&pbk={public}&sid={SHORT_ID}&fp=chrome#netlab\n")
 
 
 @contextlib.contextmanager
@@ -340,9 +330,9 @@ def main():
                 if options.only and options.only not in name:
                     continue
                 operator(case)
-                config = folder / "client.json"
-                config.write_text(json.dumps(client_config(case.get("server", LISTED), public)))
-                with program("phone", "zray", [options.zray, "run", "-c", str(config)], folder, 1080):
+                links = folder / "links.txt"
+                links.write_text(client_link(case.get("server", LISTED), public))
+                with program("phone", "zray", [options.zray, "run", "-links", str(links)], folder, 1080):
                     # Steps are independent: run them together, as a messenger does.
                     results = {}
                     workers = [threading.Thread(target=lambda s=s: results.update({s: step(s, case.get("sizes", 1))}))
@@ -357,7 +347,7 @@ def main():
                     result, must_fail = results[s], s in case.get("fails", ())
                     good = (result["state"] == "error" or (result["state"] == "stuck" and case.get("may_hang"))
                             ) if must_fail else result["state"] == "ok"
-                    mark = "ok  " if good else "note" if s in UNJUDGED or s in case.get("either", ()) else "FAIL"
+                    mark = "ok  " if good else "note" if s in case.get("either", ()) else "FAIL"
                     line = f"{mark} {name:28} {s:8} {result['state']:6} {result['seconds']:6} s {result.get('why', '')}"
                     print(line, flush=True)
                     summary.append(line)

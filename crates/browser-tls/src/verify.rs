@@ -13,6 +13,7 @@
 //!   Ed25519 certificate and returns [`ServerKey::Ed25519`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 
@@ -31,6 +32,8 @@ pub struct VerifyContext<'a> {
     pub client_hello: &'a [u8],
     /// The standalone X25519 private key of the hello (REALITY).
     pub x25519_private: Option<[u8; 32]>,
+    /// Wall-clock time since the Unix epoch, for validity periods.
+    pub unix_time: Duration,
 }
 
 /// The key CertificateVerify must verify under.
@@ -127,7 +130,7 @@ impl ServerCertVerifier for WebPkiVerifier {
             &self.anchors,
             context.server_name,
             context.chain,
-            UnixTime::now(),
+            UnixTime::since_unix_epoch(context.unix_time),
         )?;
         Ok(ServerKey::Certificate(context.chain[0].clone()))
     }
