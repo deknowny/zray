@@ -95,6 +95,9 @@ All steps pass, with these remarks:
   and XHTTP. haproxy refuses HTTPUpgrade without `Sec-WebSocket-Key`; the reference sends it, and sing-box
   refuses the reference, so the two servers seem to want opposite things. This client asks without the key and,
   when refused, once more with it, and passes both.
+- `cdn` in the table is nginx set up the way a CDN treats a site: requests are taken whole before the origin
+  sees them, the origin is asked over HTTP/1.1 except for gRPC, 100 s without an answer end a request. All
+  four pass. It is an imitation: no real CDN was tried, nor silence longer than 30 s.
 - WebSocket, HTTPUpgrade and XHTTP over TLS cannot tell the server that our end closed: all bytes return
   and the connection stays open. With VMess over WebSocket sing-box and mihomo do the same, while Xray,
   v2ray-core and shoes end the stream.
