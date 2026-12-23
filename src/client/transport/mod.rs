@@ -4,6 +4,7 @@
 //! of its own, or a [`Multiplexer`] that shares connections between many.
 
 mod browser;
+mod carrier;
 pub mod grpc;
 mod h1;
 mod h2;
@@ -16,7 +17,7 @@ pub mod xhttp;
 use zray_machine::{DialError, Layer, Multiplexer};
 
 use super::protocol::anytls;
-use super::security::Alpn;
+use super::security::{Alpn, Limits};
 use super::settings::{Protocol, StreamServer, Transport};
 
 /// Makes a transport's layer for a new connection.
@@ -41,8 +42,9 @@ pub enum Plan {
     },
 }
 
-/// The plan for a server's transport.
-pub fn plan(server: &StreamServer) -> Result<Plan, DialError> {
+/// The plan for a server's transport. Of the limits it takes [`Limits::second`],
+/// [`Limits::tries`] and [`Limits::silence`].
+pub fn plan(server: &StreamServer, limits: &Limits) -> Result<Plan, DialError> {
     if let Protocol::AnyTls(settings) = &server.protocol {
         return anytls::plan(settings, server);
     }
@@ -51,8 +53,8 @@ pub fn plan(server: &StreamServer) -> Result<Plan, DialError> {
         Transport::RawHttp { hosts, paths } => raw_http::plan(hosts, paths),
         Transport::WebSocket(settings) => websocket::plan(settings, server),
         Transport::HttpUpgrade { host, path } => httpupgrade::plan(host, path, server),
-        Transport::Grpc(settings) => grpc::plan(settings, server),
-        Transport::Xhttp(settings) => xhttp::plan(settings, server),
-        Transport::Http2 { hosts, path } => http2::plan(hosts, path, server),
+        Transport::Grpc(settings) => grpc::plan(settings, server, limits),
+        Transport::Xhttp(settings) => xhttp::plan(settings, server, limits),
+        Transport::Http2 { hosts, path } => http2::plan(hosts, path, server, limits),
     }
 }

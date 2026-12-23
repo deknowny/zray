@@ -197,6 +197,12 @@ impl<S: Copy + Ord> Client<S> {
         id
     }
 
+    /// How many bytes of a stream were taken from the application and wait for QUIC to take them.
+    #[must_use]
+    pub fn unsent(&self, id: StreamId) -> usize {
+        self.tcp.get(&id).map_or(0, |tcp| tcp.question.unsent.len())
+    }
+
     /// Starts a UDP session: a port of its own on the server. Packets wait for its answer.
     pub fn open_udp(&mut self) -> SessionId {
         let id = SessionId(self.next_session);
@@ -376,7 +382,6 @@ impl<S: Copy + Ord> Tcp<S> {
             return Ok(());
         };
         self.send(quic, stream, entry);
-        entry.is_sending = !self.question.unsent.is_empty();
         if !self.answered {
             // The answer first; what follows it is already the target's.
             let take = message::take_answer_to_request;
@@ -622,8 +627,9 @@ mod tests {
                 .unwrap();
             let entry = bed.streams.get_mut(id).unwrap();
             let is_sent = bed.quic.sent.get(&1).is_some_and(|sent| sent.0 == request);
-            assert_eq!(entry.pipes.up.is_empty() && !entry.is_sending, is_sent);
-            waits += u32::from(entry.pipes.up.is_empty() && entry.is_sending);
+            let (is_taken, unsent) = (entry.pipes.up.is_empty(), bed.client.unsent(id));
+            assert_eq!(is_taken && unsent == 0, is_sent);
+            waits += u32::from(is_taken && unsent > 0);
         }
         assert!(waits > 0, "all of it was taken at once");
     }
