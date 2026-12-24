@@ -1,0 +1,1686 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e6707e9..fe26a26 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1105,15 +1105,12 @@ dependencies = [
+  "bytes",
+  "hex",
+  "miniz_oxide",
+- "rcgen",
+  "rock",
+- "rustls",
+  "serde",
+  "serde_json",
+  "subtle",
+  "thiserror",
+  "tokio",
+- "tokio-rustls",
+  "tracing",
+  "uuid",
+  "zeroize",
+diff --git a/Cargo.toml b/Cargo.toml
+index fad2c70..1541c83 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -86,7 +86,3 @@ tokio = { version = "1.52.3", default-features = false, features = ["test-util"]
+ zray-simnet = { path = "crates/simnet" }
+ # Fixtures.
+ serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+-# An independent TLS server. Test-only: zray itself links no ring.
+-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+-rcgen = { version = "0.13.2", default-features = false, features = ["ring", "crypto"] }
+diff --git a/crates/machine/src/layer.rs b/crates/machine/src/layer.rs
+index 8ee1dc6..e089d34 100644
+--- a/crates/machine/src/layer.rs
++++ b/crates/machine/src/layer.rs
+@@ -37,13 +37,6 @@ pub trait Layer: Send {
+     fn is_replayable(&self) -> bool {
+         false
+     }
+-
+-    /// The most of the application's bytes that one frame carries: a write takes no more, so an
+-    /// upload is full frames and not full ones with a tiny one behind each. `below` is what one
+-    /// frame of the wire's carries; without frames both are `usize::MAX`.
+-    fn max_piece(&self, below: usize) -> usize {
+-        below
+-    }
+ }
+ 
+ impl<L: Layer + ?Sized> Layer for Box<L> {
+@@ -64,10 +57,6 @@ impl<L: Layer + ?Sized> Layer for Box<L> {
+         (**self).is_open()
+     }
+ 
+-    fn max_piece(&self, below: usize) -> usize {
+-        (**self).max_piece(below)
+-    }
+-
+     fn is_replayable(&self) -> bool {
+         (**self).is_replayable()
+     }
+@@ -173,10 +162,6 @@ impl<U: Layer, L: Layer> Layer for Stack<U, L> {
+     fn is_open(&self) -> bool {
+         self.lower.is_open() && self.upper.is_open()
+     }
+-
+-    fn max_piece(&self, below: usize) -> usize {
+-        self.upper.max_piece(self.lower.max_piece(below))
+-    }
+ }
+ 
+ impl<U: PacketLayer, L: Layer> PacketLayer for Stack<U, L> {
+diff --git a/crates/machine/src/multiplexer.rs b/crates/machine/src/multiplexer.rs
+index 39fdbae..5fe3af9 100644
+--- a/crates/machine/src/multiplexer.rs
++++ b/crates/machine/src/multiplexer.rs
+@@ -36,12 +36,6 @@ pub trait Multiplexer: Send {
+     /// The process was suspended and runs again: the present connections may be dead. `advance`
+     /// follows.
+     fn revive(&mut self, _now: Instant) {}
+-
+-    /// The most bytes of a stream that one frame carries, see
+-    /// [`Layer::max_piece`](crate::Layer::max_piece). The same for all streams at all times.
+-    fn max_piece(&self) -> usize {
+-        usize::MAX
+-    }
+ }
+ 
+ /// How a stream is doing, set by the multiplexer.
+diff --git a/crates/outbound/src/lib.rs b/crates/outbound/src/lib.rs
+index 6d29c5d..0b481e4 100644
+--- a/crates/outbound/src/lib.rs
++++ b/crates/outbound/src/lib.rs
+@@ -34,19 +34,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+ ///
+ /// `shutdown` ends our direction only: the peer sees the end of data and may keep sending
+ /// (half-close), as far as the protocol can express it.
+-///
+-/// A type of your own that you hand out as a [`BoxStream`] needs a line: `impl Stream for X {}`.
+-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
+-    /// The most that one write takes, if the bytes travel in frames. Whoever copies an upload reads
+-    /// that much at a time: each read is a full frame then, without a tiny one behind it.
+-    fn max_piece(&self) -> usize {
+-        usize::MAX
+-    }
+-}
++pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+ 
+-impl Stream for tokio::net::TcpStream {}
+-impl Stream for tokio::io::DuplexStream {}
+-impl Stream for tokio::io::Empty {}
++impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+ 
+ /// An owned stream of any protocol.
+ pub type BoxStream = Box<dyn Stream>;
+diff --git a/crates/quic-tokio/src/stream.rs b/crates/quic-tokio/src/stream.rs
+index 4ba1c97..5b3264c 100644
+--- a/crates/quic-tokio/src/stream.rs
++++ b/crates/quic-tokio/src/stream.rs
+@@ -92,8 +92,6 @@ impl AsyncRead for ProxiedStream {
+     }
+ }
+ 
+-impl zray_outbound::Stream for ProxiedStream {}
+-
+ impl AsyncWrite for ProxiedStream {
+     fn poll_write(
+         self: Pin<&mut Self>,
+diff --git a/src/cli/local.rs b/src/cli/local.rs
+index 568cf56..f76696d 100644
+--- a/src/cli/local.rs
++++ b/src/cli/local.rs
+@@ -462,7 +462,6 @@ async fn relay(
+         }
+         Some(request) => remote.write_all(&request).await?,
+     }
+-    let up_buffer = remote.max_piece().min(UP_BUFFER);
+     let mut remote = Answering {
+         stream: remote,
+         is_deaf: false,
+@@ -472,7 +471,7 @@ async fn relay(
+         failure: None,
+     };
+     let copied =
+-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
++        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
+             .await;
+     if let Some(failure) = remote.failure {
+         // Dropped as it is, the client's socket would say that the answer was whole.
+@@ -704,7 +703,7 @@ mod tests {
+     use std::task::Waker;
+ 
+     use zray_opener::Lesson;
+-    use zray_outbound::{BoxFuture, Stream};
++    use zray_outbound::BoxFuture;
+ 
+     use super::*;
+ 
+@@ -851,59 +850,6 @@ mod tests {
+         }
+     }
+ 
+-    impl Stream for Refusing {}
+-
+-    /// Takes a frame at a time and notes the sizes.
+-    struct Framed(Arc<Mutex<Vec<usize>>>);
+-
+-    impl AsyncRead for Framed {
+-        fn poll_read(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            _buffer: &mut ReadBuf<'_>,
+-        ) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl AsyncWrite for Framed {
+-        fn poll_write(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            bytes: &[u8],
+-        ) -> Poll<io::Result<usize>> {
+-            self.0.lock().unwrap().push(bytes.len());
+-            Poll::Ready(Ok(bytes.len()))
+-        }
+-
+-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-
+-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl Stream for Framed {
+-        fn max_piece(&self) -> usize {
+-            16_367
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn an_upload_is_read_a_frame_at_a_time() {
+-        let (mut application, client) = pair().await;
+-        application.write_all(&vec![7; 100_000]).await.unwrap();
+-        application.shutdown().await.unwrap();
+-        let sizes = Arc::new(Mutex::new(Vec::new()));
+-        let framed = Box::new(Framed(sizes.clone()));
+-        relay(client, framed, Some(Vec::new())).await.unwrap();
+-        let sizes = sizes.lock().unwrap();
+-        assert_eq!(sizes.iter().sum::<usize>(), 100_000);
+-        assert_eq!(sizes.iter().max(), Some(&16_367), "{sizes:?}");
+-    }
+-
+     #[tokio::test]
+     async fn a_whole_answer_arrives_when_the_request_was_not_taken() {
+         let (mut application, client) = pair().await;
+@@ -966,8 +912,6 @@ mod tests {
+         }
+     }
+ 
+-    impl Stream for Doubtful {}
+-
+     /// The application hears of the end at once, goes on sending, and its own end breaks.
+     #[tokio::test]
+     async fn an_upload_goes_on_after_an_empty_answer_and_ends_in_a_reset() {
+diff --git a/src/client/driver.rs b/src/client/driver.rs
+index cad5a26..7c9f402 100644
+--- a/src/client/driver.rs
++++ b/src/client/driver.rs
+@@ -19,10 +19,10 @@ use tokio::net::UdpSocket;
+ use tokio::time::Sleep;
+ use zray_machine::{
+     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
+-    Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
++    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
+     StreamId, StreamState, Streams, Target,
+ };
+-use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
++use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
+ 
+ use super::harmless::{MAX_START, is_harmless};
+ use super::parting::{Ours, Parting};
+@@ -50,17 +50,6 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
+     }
+ }
+ 
+-/// How much of a write of `size` bytes a pipe takes now. With frames it counts as full when it has no
+-/// room for a whole piece, not only for the last byte: the few that still fit would travel as a tiny
+-/// frame.
+-fn accepted(up: &Pipe, size: usize, piece: usize) -> usize {
+-    let count = size.min(piece);
+-    if piece != usize::MAX && up.room() < count && !up.is_empty() {
+-        return 0;
+-    }
+-    count.min(up.room())
+-}
+-
+ /// What a machine's wire can be put on.
+ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+     /// Writes go around this stream's own framing from now on; see
+@@ -78,10 +67,6 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+     fn moves(&self) -> u64 {
+         0
+     }
+-    /// See [`Layer::max_piece`].
+-    fn max_piece(&self) -> usize {
+-        usize::MAX
+-    }
+ }
+ 
+ impl Below for zray_quic_tokio::SharedStream {
+@@ -110,17 +95,7 @@ impl Below for SecureStream {
+ 
+ impl Below for tokio::io::DuplexStream {}
+ 
+-impl<S: Below> Stream for LayerStream<S> {
+-    fn max_piece(&self) -> usize {
+-        self.piece()
+-    }
+-}
+-
+ impl<S: Below> Below for LayerStream<S> {
+-    fn max_piece(&self) -> usize {
+-        self.piece()
+-    }
+-
+     fn has_arrived(&self) -> bool {
+         self.app.up.is_empty() && self.wire.has_arrived()
+     }
+@@ -383,11 +358,6 @@ impl<S: Below> LayerStream<S> {
+         }
+     }
+ 
+-    /// See [`Layer::max_piece`].
+-    fn piece(&self) -> usize {
+-        self.layer.max_piece(self.wire.io.max_piece())
+-    }
+-
+     /// The stream does not wait for the server's end for ever after the application's.
+     #[must_use]
+     pub(super) fn parting(mut self, parting: Parting) -> Self {
+@@ -558,13 +528,13 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
+         if this.app.up.is_ended() {
+             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+         }
+-        if accepted(&this.app.up, data.len(), this.piece()) == 0 {
++        if this.app.up.room() == 0 {
+             this.drive();
+         }
+         if let Some(error) = this.refusal() {
+             return Poll::Ready(Err(error));
+         }
+-        let count = accepted(&this.app.up, data.len(), this.piece());
++        let count = this.app.up.room().min(data.len());
+         if count == 0 && !data.is_empty() {
+             return Poll::Pending;
+         }
+@@ -912,7 +882,6 @@ impl Shared {
+                 state: self.state.clone(),
+                 id,
+                 wakers,
+-                max_piece: state.machine.max_piece(),
+             }
+         };
+         let opened = std::future::poll_fn(|cx| {
+@@ -964,7 +933,6 @@ pub struct SharedStream {
+     state: Arc<Mutex<MuxState>>,
+     id: StreamId,
+     wakers: Arc<BothWakers>,
+-    max_piece: usize,
+ }
+ 
+ impl Below for SharedStream {
+@@ -987,10 +955,6 @@ impl Below for SharedStream {
+         let entry = state.streams.get_mut(self.id);
+         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+     }
+-
+-    fn max_piece(&self) -> usize {
+-        self.max_piece
+-    }
+ }
+ 
+ impl Drop for SharedStream {
+@@ -1073,7 +1037,7 @@ impl AsyncWrite for SharedStream {
+     ) -> Poll<io::Result<usize>> {
+         self.poll_up(cx, |entry| {
+             let up = &mut entry.pipes.up;
+-            let count = accepted(up, data.len(), self.max_piece);
++            let count = up.room().min(data.len());
+             if count == 0 && !data.is_empty() {
+                 return Poll::Pending;
+             }
+@@ -1497,11 +1461,6 @@ mod tests {
+     struct OneEach(BTreeMap<StreamId, LinkId>);
+ 
+     impl Multiplexer for OneEach {
+-        /// As gRPC has it.
+-        fn max_piece(&self) -> usize {
+-            16_367
+-        }
+-
+         fn advance(&mut self, _env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+             for (id, entry) in streams.iter_mut() {
+                 let link = *self.0.entry(id).or_insert_with(|| links.open());
+@@ -1613,138 +1572,6 @@ mod tests {
+         assert_eq!(opening.spent(), 0);
+     }
+ 
+-    /// A transport with frames that notes how much came at once.
+-    struct Framed(Vec<usize>);
+-
+-    impl AsyncRead for Framed {
+-        fn poll_read(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            _buffer: &mut ReadBuf<'_>,
+-        ) -> Poll<io::Result<()>> {
+-            Poll::Pending
+-        }
+-    }
+-
+-    impl AsyncWrite for Framed {
+-        fn poll_write(
+-            mut self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            data: &[u8],
+-        ) -> Poll<io::Result<usize>> {
+-            self.0.push(data.len());
+-            Poll::Ready(Ok(data.len()))
+-        }
+-
+-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-
+-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl Below for Framed {
+-        fn max_piece(&self) -> usize {
+-            1_000
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn a_large_write_becomes_full_frames() {
+-        let mut stream = LayerStream::new(Box::new(Transparent), Framed(Vec::new()));
+-        stream.write_all(&vec![1; 128 * 1024]).await.unwrap();
+-        let mut expected = vec![1_000; 131];
+-        expected.push(72);
+-        assert_eq!(stream.wire.io.0, expected);
+-        // Short ones go as they come, nothing waits for more.
+-        for size in [5, 999, 1] {
+-            stream.write_all(&vec![1; size]).await.unwrap();
+-            assert_eq!(stream.wire.io.0.last(), Some(&size));
+-        }
+-    }
+-
+-    /// The server takes nothing, so everything on the way fills up.
+-    #[tokio::test]
+-    async fn no_pipe_ends_in_a_piece_of_a_frame() {
+-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+-        let shared = Shared::new(Box::new(OneEach::default()));
+-        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+-        let connector = connector(&listener);
+-        let stream = shared.open(&connector, Alpn::Default, &opening);
+-        let mut stream = LayerStream::new(Box::new(Transparent), stream.await.unwrap());
+-        let cx = &mut Context::from_waker(Waker::noop());
+-        let data = vec![1; 20_000];
+-        let mut count = 0;
+-        while let Poll::Ready(taken) = Pin::new(&mut stream).poll_write(cx, &data) {
+-            assert_eq!(taken.unwrap(), 16_367);
+-            count += 1;
+-        }
+-        assert!(count >= 4);
+-        let id = stream.wire.io.id;
+-        let mut sizes = Vec::new();
+-        {
+-            let mut state = locked(&shared.state);
+-            let entry = state.streams.get_mut(id).unwrap();
+-            while let Some(chunk) = entry.pipes.up.pop() {
+-                sizes.push(chunk.len());
+-            }
+-        }
+-        assert_eq!(sizes, [16_367; 4]);
+-        // There is room again.
+-        let next = Pin::new(&mut stream).poll_write(cx, &data);
+-        assert!(matches!(next, Poll::Ready(Ok(16_367))));
+-    }
+-
+-    /// Takes a piece of every stream when told about the network.
+-    #[derive(Default)]
+-    struct TakesOnSignal {
+-        inner: OneEach,
+-        is_told: bool,
+-    }
+-
+-    impl Multiplexer for TakesOnSignal {
+-        fn max_piece(&self) -> usize {
+-            self.inner.max_piece()
+-        }
+-
+-        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+-            self.inner.advance(env, streams, links);
+-            if std::mem::take(&mut self.is_told) {
+-                for (_, entry) in streams.iter_mut() {
+-                    entry.pipes.up.pop();
+-                }
+-            }
+-        }
+-
+-        fn network_changed(&mut self, _now: Instant) {
+-            self.is_told = true;
+-        }
+-    }
+-
+-    /// It sleeps though there is room for a few bytes, and wakes up by itself.
+-    #[tokio::test]
+-    async fn a_writer_wakes_up_when_a_piece_was_taken() {
+-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+-        let shared = Shared::new(Box::new(TakesOnSignal::default()));
+-        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+-        let connector = connector(&listener);
+-        let stream = shared.open(&connector, Alpn::Default, &opening);
+-        let mut stream = stream.await.unwrap();
+-        stream.write_all(&vec![1; 4 * 16_367]).await.unwrap();
+-        let mut writer = tokio::spawn(async move {
+-            stream.write_all(&vec![1; 16_367]).await.unwrap();
+-            stream
+-        });
+-        let quiet = Duration::from_millis(50);
+-        let written = tokio::time::timeout(quiet, &mut writer).await;
+-        assert!(written.is_err(), "there was no room");
+-        shared.network_changed();
+-        let written = tokio::time::timeout(Duration::from_secs(5), writer).await;
+-        written.expect("the writer woke up").unwrap();
+-    }
+-
+     /// What is kept to be sent again after an application wrote `parts`.
+     async fn kept(parts: &[&[u8]], opening: Opening) -> Option<Vec<u8>> {
+         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+@@ -1767,9 +1594,6 @@ mod tests {
+         let opening = || Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+         let hello = &record(&hello(&[(0, b"name")]))[..];
+         assert_eq!(kept(&[hello], opening()).await.as_deref(), Some(hello));
+-        // One with a post-quantum key is far below a frame.
+-        let large = &record(&super::super::harmless::tests::hello(&[(51, &[7; 1_250])]))[..];
+-        assert_eq!(kept(&[large], opening()).await.as_deref(), Some(large));
+         let nots: [&[&[u8]]; 6] = [
+             &[&hello[..10], &hello[10..]],
+             &[hello, hello],
+diff --git a/src/client/probe.rs b/src/client/probe.rs
+index 0814cfe..f69a92c 100644
+--- a/src/client/probe.rs
++++ b/src/client/probe.rs
+@@ -3,19 +3,14 @@
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use zray_browser_tls::verify::WebPkiVerifier;
+ use zray_browser_tls::{ClientConfig, Profile};
+-use zray_outbound::{DialError, Host, Opening, Outbound, Reason, Stage, Target};
++use zray_outbound::{BoxStream, DialError, Host, Opening, Outbound, Reason, Stage, Target};
+ 
+ use super::HANDSHAKES;
+ use super::driver::within;
+ 
+-/// The proxied connection, or TLS on it.
+-trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+-
+-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+-
+ /// An HTTP(S) address to ask for.
+ #[derive(Clone, Debug)]
+ pub struct Probe {
+@@ -76,11 +71,11 @@ impl Probe {
+     async fn request(&self, outbound: &dyn Outbound) -> Result<ProbeAnswer, DialError> {
+         let start = Instant::now();
+         let opening = Opening::silent(start + self.limit, HANDSHAKES);
+-        let connected = outbound.connect_tcp(&self.target, &opening).await?;
++        let mut stream = outbound.connect_tcp(&self.target, &opening).await?;
+         let host = self.target.host.to_string();
+-        let mut stream: Box<dyn Duplex> = if let Some(config) = &self.tls {
++        if let Some(config) = &self.tls {
+             // An error of the proxy itself comes up here, wrapped as IO.
+-            let secured = zray_browser_tls::connect(connected, &host, config)
++            let secured = zray_browser_tls::connect(stream, &host, config)
+                 .await
+                 .map_err(|error| match &error {
+                     zray_browser_tls::Error::Io(io) => DialError::from_io(Stage::Proxy, io),
+@@ -88,10 +83,8 @@ impl Probe {
+                         DialError::new(Stage::Proxy, Reason::Protocol, format!("inner {other}"))
+                     }
+                 })?;
+-            Box::new(secured)
+-        } else {
+-            Box::new(connected)
+-        };
++            stream = Box::new(secured) as BoxStream;
++        }
+         let request = format!(
+             "GET {} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+             self.path
+diff --git a/src/client/protocol/anytls.rs b/src/client/protocol/anytls.rs
+index a02d1aa..032b868 100644
+--- a/src/client/protocol/anytls.rs
++++ b/src/client/protocol/anytls.rs
+@@ -65,7 +65,7 @@ pub fn plan(settings: &AnyTlsSettings, server: &StreamServer) -> Result<Plan, Di
+         ));
+     }
+     Ok(Plan::Multiplexer {
+-        alpn: Alpn::DefaultOrNone,
++        alpn: Alpn::Default,
+         machine: Box::new(Sessions {
+             token: sha256(settings.password.as_bytes()),
+             scheme: Arc::default(),
+diff --git a/src/client/protocol/sealed.rs b/src/client/protocol/sealed.rs
+index c16a270..8ea85f8 100644
+--- a/src/client/protocol/sealed.rs
++++ b/src/client/protocol/sealed.rs
+@@ -9,14 +9,6 @@ pub const TAG_LEN: usize = 16;
+ pub const NONCE_LEN: usize = 12;
+ pub const LONG_NONCE_LEN: usize = xchacha20poly1305::NONCE_LEN;
+ 
+-/// How much to seal at once, so that with `added` bytes around it it fits a frame of `below`.
+-pub fn within(below: usize, added: usize) -> usize {
+-    if below == usize::MAX {
+-        return below;
+-    }
+-    below.saturating_sub(added).max(1)
+-}
+-
+ /// The only error of sealing is a length far above any buffer here.
+ const FITS: &str = "a unit is shorter than the cipher's limit";
+ 
+@@ -237,14 +229,4 @@ mod tests {
+         assert_eq!((&first[..], &second[..]), (&b"first"[..], &b"second"[..]));
+         assert_eq!(opener.open(&mut BytesMut::from(&b"short"[..])), Err(Forged));
+     }
+-
+-    #[test]
+-    fn a_limit_stays_a_limit_and_none_stays_none() {
+-        assert_eq!(within(usize::MAX, 34), usize::MAX);
+-        assert_eq!(within(16_376, 34), 16_342);
+-        // Never nothing: a write would wait for ever.
+-        for below in [0, 1, 33, 34, 35] {
+-            assert_eq!(within(below, 34), 1, "{below}");
+-        }
+-    }
+ }
+diff --git a/src/client/protocol/shadowsocks.rs b/src/client/protocol/shadowsocks.rs
+index 2bd0cf6..521e8e4 100644
+--- a/src/client/protocol/shadowsocks.rs
++++ b/src/client/protocol/shadowsocks.rs
+@@ -37,7 +37,7 @@ use zray_machine::{
+ };
+ 
+ use super::late_end::LateEnd;
+-use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN, within};
++use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN};
+ use super::{ProxyProtocol, Udp, address};
+ use crate::client::head::Head;
+ use crate::client::settings::{ShadowsocksMethod, ShadowsocksSettings};
+@@ -47,9 +47,6 @@ mod udp_2022;
+ /// The largest payload of a chunk; the 2022 methods allow more, but only receiving it.
+ const MAX_CHUNK: usize = 0x3fff;
+ 
+-/// What sealing adds to a chunk: its length, and a tag for each of both.
+-const CHUNK_ADDS: usize = 2 + 2 * TAG_LEN;
+-
+ const SUBKEY_INFO: &[u8] = b"ss-subkey";
+ const SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+ const IDENTITY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
+@@ -375,7 +372,7 @@ enum Next {
+ 
+ /// Appends `data` as chunks.
+ fn seal_chunks(key: &mut Counting, data: &[u8], out: &mut BytesMut) {
+-    out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * CHUNK_ADDS);
++    out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * (2 + 2 * TAG_LEN));
+     for chunk in data.chunks(MAX_CHUNK) {
+         key.seal_onto(&(chunk.len() as u16).to_be_bytes(), out);
+         key.seal_onto(chunk, out);
+@@ -527,10 +524,6 @@ impl Down {
+ }
+ 
+ impl Layer for Sealed {
+-    fn max_piece(&self, below: usize) -> usize {
+-        within(below, CHUNK_ADDS)
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+diff --git a/src/client/protocol/shadowsocks/tests.rs b/src/client/protocol/shadowsocks/tests.rs
+index 092cd66..0ed43c8 100644
+--- a/src/client/protocol/shadowsocks/tests.rs
++++ b/src/client/protocol/shadowsocks/tests.rs
+@@ -591,21 +591,3 @@ fn the_end_of_the_question_waits_for_the_answer() {
+         }
+     }
+ }
+-
+-/// Over WebSocket and gRPC, whose frames are limited.
+-#[test]
+-fn a_sealed_piece_fills_the_frame_below() {
+-    for method in METHODS {
+-        let mut client = layer(method);
+-        assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        app.up.push_slice(b"first");
+-        with_env(|env| {
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-            wire.up.skip(wire.up.len());
+-            app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-        });
+-        assert_eq!(wire.up.len(), 16_376, "{method:?}");
+-    }
+-}
+diff --git a/src/client/protocol/vless_encryption.rs b/src/client/protocol/vless_encryption.rs
+index 6a56339..fbf9559 100644
+--- a/src/client/protocol/vless_encryption.rs
++++ b/src/client/protocol/vless_encryption.rs
+@@ -32,7 +32,7 @@ use rock::{blake3, mlkem, x25519};
+ use zeroize::Zeroizing;
+ use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage};
+ 
+-use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN, within};
++use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN};
+ 
+ const NAME: &str = "mlkem768x25519plus";
+ 
+@@ -863,10 +863,6 @@ impl Drop for Encrypted {
+ }
+ 
+ impl Layer for Encrypted {
+-    fn max_piece(&self, below: usize) -> usize {
+-        within(below, HEADER + TAG_LEN)
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+diff --git a/src/client/protocol/vless_encryption/tests.rs b/src/client/protocol/vless_encryption/tests.rs
+index fe005a6..569cd0a 100644
+--- a/src/client/protocol/vless_encryption/tests.rs
++++ b/src/client/protocol/vless_encryption/tests.rs
+@@ -578,25 +578,3 @@ fn direct_bytes_pass_unsealed() {
+         }
+     }
+ }
+-
+-/// Over WebSocket and gRPC, whose frames are limited.
+-#[test]
+-fn a_sealed_piece_fills_the_frame_below() {
+-    for look in LOOKS {
+-        let (shared, client) = server(look, "x", ".100-50-50", 0);
+-        let mut layer = client.layer();
+-        assert_eq!(layer.max_piece(usize::MAX), usize::MAX);
+-        let mut server = Server::new(shared, Arc::default());
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        with_env(3, |env| {
+-            for _ in 0..3 {
+-                layer.advance(env, &mut app, &mut wire).unwrap();
+-                server.receive(env, &mut wire).unwrap();
+-            }
+-            wire.up.skip(wire.up.len());
+-            app.up.push_slice(&vec![1; layer.max_piece(16_376)]);
+-            layer.advance(env, &mut app, &mut wire).unwrap();
+-        });
+-        assert_eq!(wire.up.len(), 16_376, "{look}");
+-    }
+-}
+diff --git a/src/client/protocol/vmess.rs b/src/client/protocol/vmess.rs
+index b85c751..fbbcf83 100644
+--- a/src/client/protocol/vmess.rs
++++ b/src/client/protocol/vmess.rs
+@@ -28,7 +28,7 @@ use rock::sha2::{Sha256, sha256};
+ use rock::sha3::Shake128;
+ use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage, Target};
+ 
+-use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN, within};
++use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN};
+ use super::vless::{mux, put_target};
+ use super::{ProxyProtocol, Udp};
+ use crate::client::head::Head;
+@@ -545,21 +545,6 @@ impl Open {
+ }
+ 
+ impl Layer for Connection {
+-    fn max_piece(&self, below: usize) -> usize {
+-        // At most: the padding is random.
+-        let added = match self.body {
+-            Body::Raw => 0,
+-            Body::Plain => 2,
+-            Body::Aes128Gcm | Body::Chacha20Poly1305 => 2 + TAG_LEN + PADDING_LIMIT - 1,
+-        };
+-        let piece = within(below, added);
+-        if below == usize::MAX || self.body == Body::Raw {
+-            return piece;
+-        }
+-        // Or it is cut in two.
+-        piece.min(MAX_CHUNK)
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+diff --git a/src/client/protocol/vmess/tests.rs b/src/client/protocol/vmess/tests.rs
+index 4d26f0d..3ba100a 100644
+--- a/src/client/protocol/vmess/tests.rs
++++ b/src/client/protocol/vmess/tests.rs
+@@ -324,30 +324,3 @@ fn the_chunk_counter_wraps() {
+         }
+     });
+ }
+-
+-/// Over WebSocket and gRPC, whose frames are limited.
+-#[test]
+-fn a_sealed_piece_fits_the_frame_below() {
+-    for body in BODIES {
+-        let mut client = layer(body);
+-        assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        app.up.push_slice(b"first");
+-        with_env(5, |env| {
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-            // The padding is random.
+-            for _ in 0..200 {
+-                wire.up.skip(wire.up.len());
+-                app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+-                client.advance(env, &mut app, &mut wire).unwrap();
+-                let size = wire.up.len();
+-                let least = match body {
+-                    Body::Raw => 16_376,
+-                    Body::Plain => 2 + MAX_CHUNK,
+-                    _ => 16_376 - (PADDING_LIMIT - 1),
+-                };
+-                assert!((least..=16_376).contains(&size), "{body:?}: {size}");
+-            }
+-        });
+-    }
+-}
+diff --git a/src/client/security.rs b/src/client/security.rs
+index 6c44fc3..10db6fe 100644
+--- a/src/client/security.rs
++++ b/src/client/security.rs
+@@ -2,7 +2,6 @@
+ 
+ use std::io;
+ use std::pin::Pin;
+-use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::task::{Context, Poll};
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+@@ -92,16 +91,11 @@ impl Default for Limits {
+     }
+ }
+ 
+-/// The alert `no_application_protocol` (RFC 7301).
+-const NO_ALPN: u8 = 120;
+-
+ /// Which ALPN a transport needs.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Alpn {
+     /// The link's, else the browser's own (`h2`, `http/1.1`).
+     Default,
+-    /// The same; and none at all if the server refuses the browser's.
+-    DefaultOrNone,
+     /// Exactly these, whatever the link says (WebSocket cannot run over `h2`).
+     Only(&'static [&'static str]),
+ }
+@@ -196,8 +190,6 @@ pub struct Connector {
+     link_notes: Mutex<LinkNotes>,
+     network_notes: Arc<Mutex<NetworkNotes>>,
+     probing: Probing,
+-    /// The server refused the browser's own ALPN, and a handshake without any succeeded.
+-    without_alpn: AtomicBool,
+ }
+ 
+ /// One connection at a time finds out whether another hello helps where the first is silent.
+@@ -361,7 +353,6 @@ impl Connector {
+             fragments: Vec::new(),
+             hellos,
+             link_notes: Mutex::default(),
+-            without_alpn: AtomicBool::new(false),
+             network_notes: platform.network.clone(),
+             probing: Probing {
+                 turn: Semaphore::new(1),
+@@ -554,30 +545,8 @@ impl Connector {
+                     let step = Box::pin(async move {
+                         let socket = Socket::new(tcp, &self.fragments, told)
+                             .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
+-                        let short = self.is_short(hello);
+-                        let is_known = alpn == Alpn::DefaultOrNone
+-                            && self.without_alpn.load(Ordering::Relaxed);
+-                        let offered = if is_known { Alpn::Only(&[]) } else { alpn };
+-                        let first = self.secure(socket, offered, short).await;
+-                        if is_known && first.is_err() {
+-                            self.without_alpn.store(false, Ordering::Relaxed);
+-                        }
+-                        if let Some(connection) = first? {
+-                            return Ok(Step::Secured(connection));
+-                        }
+-                        // Nothing protects the refusal: anyone on the way can say it. So it is
+-                        // believed for this once, and later only if it led to the server.
+-                        opening.begin(Instant::now())?;
+-                        let limit = opening.remaining(Instant::now(), self.limits.connect);
+-                        let tcp = connect_tcp(&*self.dialer, &self.server, limit).await?;
+-                        let socket = Socket::new(tcp, &self.fragments, None)
+-                            .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
+-                        let connection = self.secure(socket, Alpn::Only(&[]), short).await?;
+-                        self.without_alpn
+-                            .store(connection.is_some(), Ordering::Relaxed);
+-                        connection.map(Step::Secured).ok_or_else(|| {
+-                            DialError::new(Stage::Security, Reason::Tls, "no common ALPN")
+-                        })
++                        let connection = self.secure(socket, alpn, self.is_short(hello)).await?;
++                        Ok(Step::Secured(connection))
+                     });
+                     attempts.push(Attempt {
+                         id,
+@@ -649,19 +618,18 @@ impl Connector {
+         self.hellos.get(hello).is_some_and(|hello| !hello.big)
+     }
+ 
+-    /// `None`: the server knows none of the browser's protocols and may be offered none.
+     async fn secure(
+         &self,
+         socket: Socket,
+         alpn: Alpn,
+         short: bool,
+-    ) -> Result<Option<Connection>, DialError> {
++    ) -> Result<Connection, DialError> {
+         let mut stream = match &self.layer {
+             Layer::None => {
+-                return Ok(Some(Connection {
++                return Ok(Connection {
+                     stream: SecureStream::Plain(socket),
+                     alpn: None,
+-                }));
++                });
+             }
+             Layer::Tls {
+                 server_name,
+@@ -673,12 +641,6 @@ impl Connector {
+                     config.alpn = Some(protocols.iter().map(|&p| p.to_owned()).collect());
+                 }
+                 let result = zray_browser_tls::connect(socket, server_name, &config).await;
+-                if alpn == Alpn::DefaultOrNone
+-                    && config.alpn.is_none()
+-                    && matches!(result, Err(zray_browser_tls::Error::PeerAlert(NO_ALPN)))
+-                {
+-                    return Ok(None);
+-                }
+                 result.map_err(|error| tls_error(&error, Reason::Certificate))?
+             }
+             Layer::Reality(client) => client
+@@ -687,10 +649,10 @@ impl Connector {
+                 .map_err(|error| tls_error(&error, Reason::RealityRejected))?,
+         };
+         stream.set_close_notify(true);
+-        Ok(Some(Connection {
++        Ok(Connection {
+             alpn: stream.alpn().map(str::to_owned),
+             stream: SecureStream::Tls(Box::new(stream)),
+-        }))
++        })
+     }
+ }
+ 
+@@ -733,7 +695,7 @@ pub(super) fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::sync::atomic::AtomicUsize;
++    use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+     use tokio::net::TcpListener;
+@@ -922,87 +884,6 @@ mod tests {
+         assert!(took < Duration::from_millis(150), "{took:?}");
+     }
+ 
+-    /// Whether the hellos of some openings, one after another, offered the browser's protocols. The
+-    /// server refuses those that do; to the others it is a TLS server, or closes them.
+-    async fn offers(link: &str, alpn: Alpn, is_real: bool) -> Vec<bool> {
+-        let made = rcgen::generate_simple_self_signed(vec!["a.example".to_owned()]).unwrap();
+-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
+-        #[allow(deprecated)] // the test needs no post-quantum groups
+-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+-            .with_protocol_versions(&[&rustls::version::TLS13])
+-            .unwrap()
+-            .with_no_client_auth()
+-            .with_single_cert(vec![made.cert.der().clone()], key.into())
+-            .unwrap();
+-        config.alpn_protocols = vec![b"own".to_vec()];
+-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+-        let port = listener.local_addr().unwrap().port();
+-        let hellos = Arc::new(Mutex::new(Vec::new()));
+-        let seen = hellos.clone();
+-        tokio::spawn(async move {
+-            while let Ok((stream, _)) = listener.accept().await {
+-                let mut start = vec![0; 4096];
+-                let has_alpn = loop {
+-                    let count = stream.peek(&mut start).await.unwrap();
+-                    let length = usize::from(u16::from_be_bytes([start[3], start[4]]));
+-                    if count >= 5 + length {
+-                        break start[..count].windows(3).any(|part| part == b"\x02h2");
+-                    }
+-                    tokio::time::sleep(Duration::from_millis(5)).await;
+-                };
+-                locked(&seen).push(has_alpn);
+-                if is_real || has_alpn {
+-                    let acceptor = acceptor.clone();
+-                    tokio::spawn(async move {
+-                        if let Ok(mut stream) = acceptor.accept(stream).await {
+-                            let _ = stream.read_to_end(&mut Vec::new()).await;
+-                        }
+-                    });
+-                }
+-            }
+-        });
+-        let link = ShareLink::parse(&link.replace("PORT", &port.to_string())).unwrap();
+-        let ServerSettings::Stream(server) = link.settings else {
+-            panic!("a stream server");
+-        };
+-        let platform = Platform::new(Arc::new(SystemDialer));
+-        let connector = Connector::new(server.server, &server.security, &platform).unwrap();
+-        for _ in 0..2 {
+-            let opening = Opening::silent(Instant::now() + Duration::from_secs(5), 2);
+-            let result = connector.connect(alpn, &opening).await;
+-            let is_open =
+-                is_real && alpn == Alpn::DefaultOrNone && !locked(&hellos).ends_with(&[true]);
+-            assert_eq!(result.is_ok(), is_open, "{:?}", result.err());
+-        }
+-        locked(&hellos).clone()
+-    }
+-
+-    #[tokio::test]
+-    async fn a_refused_alpn_is_left_out_only_where_that_helped() {
+-        let link = "anytls://pw@127.0.0.1:PORT?sni=a.example&insecure=1";
+-        let server = offers(link, Alpn::DefaultOrNone, true).await;
+-        assert_eq!(server, [true, false, false], "a server that needs it");
+-        // Said by somebody on the way, or in vain: the next opening is a browser's again.
+-        let forged = offers(link, Alpn::DefaultOrNone, false).await;
+-        assert_eq!(
+-            forged,
+-            [true, false, true, false],
+-            "a refusal that led nowhere"
+-        );
+-        for (link, alpn) in [
+-            (link.to_owned(), Alpn::Default),
+-            (format!("{link}&alpn=h2"), Alpn::DefaultOrNone),
+-        ] {
+-            let hellos = offers(&link, alpn, true).await;
+-            assert!(
+-                hellos.iter().all(|&has_alpn| has_alpn),
+-                "{alpn:?}: {hellos:?}"
+-            );
+-        }
+-    }
+-
+     #[tokio::test]
+     async fn one_connection_probes_a_silent_server_for_all() {
+         let (sent, took) = hellos_sent(false).await;
+diff --git a/src/client/transport/grpc.rs b/src/client/transport/grpc.rs
+index 643ad98..077ee70 100644
+--- a/src/client/transport/grpc.rs
++++ b/src/client/transport/grpc.rs
+@@ -13,7 +13,7 @@ use super::h2::Field;
+ use super::h2::connection::{Connection, MAX_DATA, value};
+ use super::h2::pool::Sharing;
+ use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
+-use super::{Plan, browser, whole_piece};
++use super::{Plan, browser};
+ use crate::client::protocol::late_end::LateEnd;
+ use crate::client::security::{Alpn, Limits};
+ use crate::client::settings::{GrpcSettings, StreamServer};
+@@ -22,10 +22,8 @@ use crate::client::settings::{GrpcSettings, StreamServer};
+ /// while no data goes (gRPC's keepalive guide).
+ const KEEP_ALIVE: Duration = Duration::from_secs(330);
+ 
+-/// A message's prefix (5), the field's tag (1) and its length (2 for anything that fits a frame).
+-const MAX_OVERHEAD: usize = 8;
+-/// A message that fills a frame.
+-const MAX_PIECE: usize = MAX_DATA - MAX_OVERHEAD;
++/// A message's prefix (5), the field's tag (1) and its length (3 at most here).
++const MAX_OVERHEAD: usize = 9;
+ 
+ pub(super) fn plan(
+     settings: &GrpcSettings,
+@@ -69,7 +67,7 @@ pub(super) fn plan(
+     Ok(Plan::Multiplexer {
+         // gRPC runs over nothing else, whatever the link says; Xray's client ignores it as well.
+         alpn: Alpn::Only(&["h2", "http/1.1"]),
+-        machine: Box::new(Tunnels::new(sharing, Box::new(new)).with_max_piece(MAX_PIECE)),
++        machine: Box::new(Tunnels::new(sharing, Box::new(new))),
+     })
+ }
+ 
+@@ -134,7 +132,7 @@ impl Tunnel<Connection> for Call {
+         };
+ 
+         if self.framed.is_empty()
+-            && let Some(data) = whole_piece(&mut entry.pipes.up, MAX_PIECE)
++            && let Some(data) = entry.pipes.up.pop_up_to(MAX_DATA - MAX_OVERHEAD)
+         {
+             self.framed.push(message(&data));
+         }
+@@ -398,12 +396,6 @@ mod tests {
+         Ok(to.take(to.len()).unwrap().to_vec())
+     }
+ 
+-    #[test]
+-    fn the_largest_message_fills_a_frame() {
+-        assert_eq!(message(&[0; MAX_PIECE]).len(), MAX_DATA);
+-        assert_eq!(MAX_DATA + 9, 16_384);
+-    }
+-
+     #[test]
+     fn messages_come_back_from_any_pieces() {
+         let data: Vec<u8> = (0..20_000).map(|place| place as u8).collect();
+diff --git a/src/client/transport/h2/carried.rs b/src/client/transport/h2/carried.rs
+index 58f1266..9cc8642 100644
+--- a/src/client/transport/h2/carried.rs
++++ b/src/client/transport/h2/carried.rs
+@@ -202,10 +202,6 @@ impl Multiplexer for Tunnels<Connection> {
+         self.wake_up();
+     }
+ 
+-    fn max_piece(&self) -> usize {
+-        self.max_piece
+-    }
+-
+     fn wake_at(&self) -> Option<Instant> {
+         self.next_wake()
+     }
+diff --git a/src/client/transport/h2/connection.rs b/src/client/transport/h2/connection.rs
+index 23ca669..68e7211 100644
+--- a/src/client/transport/h2/connection.rs
++++ b/src/client/transport/h2/connection.rs
+@@ -10,7 +10,6 @@ use bytes::{BufMut, BytesMut};
+ use zray_machine::{DialError, Duplex, Pipe, Reason, Stage};
+ 
+ use super::super::carrier::{Health, Pulse};
+-use super::super::whole_piece;
+ use super::hpack::{Decoder, Encoder, Field};
+ 
+ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+@@ -761,15 +760,7 @@ impl Connection {
+ 
+     /// Moves a request's body from a pipe, one frame at most; the pipe's end ends the request.
+     pub(crate) fn send_from(&mut self, id: u32, from: &mut Pipe, wire: &mut Duplex) -> bool {
+-        // A body that is all there goes in frames as large as the server lets in. One that still comes
+-        // goes as it comes: joined chunks would leave a few bytes of a window that opens in the
+-        // size of a chunk.
+-        let quota = self.quota(id, wire);
+-        let data = if from.is_ended() {
+-            whole_piece(from, quota)
+-        } else {
+-            from.pop_up_to(quota)
+-        };
++        let data = from.pop_up_to(self.quota(id, wire));
+         let is_last = from.is_finished();
+         if data.is_none() && (!is_last || self.is_sent(id)) {
+             return false;
+@@ -1503,80 +1494,6 @@ mod tests {
+         }
+     }
+ 
+-    /// The sizes of the frames that go out now.
+-    fn sent(connection: &mut Connection, body: &mut Pipe, wire: &mut Duplex) -> Vec<usize> {
+-        let mut sizes = Vec::new();
+-        while connection.send_from(1, body, wire) {
+-            sizes.push(wire.up.pop().unwrap().len() - FRAME_HEADER);
+-        }
+-        sizes
+-    }
+-
+-    fn widen(connection: &mut Connection, wire: &mut Duplex, now: Instant, by: u32) {
+-        for id in [0, 1] {
+-            come(wire, kind::WINDOW_UPDATE, 0, id, &by.to_be_bytes());
+-        }
+-        connection.receive(now, wire).unwrap();
+-    }
+-
+-    #[test]
+-    fn a_body_that_is_all_there_goes_in_full_frames() {
+-        let (mut connection, mut wire, _) = start();
+-        let mut body = Pipe::default();
+-        for _ in 0..2 {
+-            body.push(BytesMut::zeroed(16_384));
+-        }
+-        body.push(BytesMut::zeroed(100));
+-        body.finish();
+-        let sizes = sent(&mut connection, &mut body, &mut wire);
+-        assert_eq!(sizes, [MAX_DATA, MAX_DATA, 9 + 9, 100]);
+-        assert!(connection.is_sent(1));
+-    }
+-
+-    /// Whether the application still writes or has written all.
+-    #[test]
+-    fn a_window_that_opens_in_halves_makes_no_tiny_frames() {
+-        for is_ended in [false, true] {
+-            let (mut connection, mut wire, now) = start();
+-            let mut body = Pipe::new(1 << 20);
+-            body.push(BytesMut::zeroed(65_535));
+-            sent(&mut connection, &mut body, &mut wire);
+-            for _ in 0..8 {
+-                body.push(BytesMut::zeroed(16_384));
+-            }
+-            if is_ended {
+-                body.finish();
+-            }
+-            for _ in 0..16 {
+-                widen(&mut connection, &mut wire, now, 8_192);
+-                assert_eq!(sent(&mut connection, &mut body, &mut wire), [8_192]);
+-            }
+-            assert!(body.is_empty());
+-            assert_eq!(connection.is_sent(1), is_ended);
+-        }
+-    }
+-
+-    #[test]
+-    fn no_window_holds_the_body_for_ever() {
+-        for step in [1_000, 8_192, 16_375, 16_384, 20_000, 32_750, 40_000] {
+-            let (mut connection, mut wire, now) = start();
+-            let mut body = Pipe::new(1 << 20);
+-            for _ in 0..20 {
+-                body.push(BytesMut::zeroed(16_384));
+-            }
+-            body.finish();
+-            let mut total: usize = sent(&mut connection, &mut body, &mut wire).iter().sum();
+-            while total < 20 * 16_384 {
+-                widen(&mut connection, &mut wire, now, step);
+-                let now_sent: usize = sent(&mut connection, &mut body, &mut wire).iter().sum();
+-                // All that the server lets in.
+-                assert_eq!(now_sent, (step as usize).min(20 * 16_384 - total));
+-                total += now_sent;
+-            }
+-            assert!(connection.is_sent(1));
+-        }
+-    }
+-
+     #[test]
+     fn the_body_waits_for_window() {
+         let (mut connection, mut wire, now) = start();
+diff --git a/src/client/transport/h2/tunnels.rs b/src/client/transport/h2/tunnels.rs
+index f089a86..98d6cc1 100644
+--- a/src/client/transport/h2/tunnels.rs
++++ b/src/client/transport/h2/tunnels.rs
+@@ -222,16 +222,9 @@ pub(crate) struct Tunnels<C: Carrier> {
+     wakes: BTreeSet<(Instant, StreamId)>,
+     /// Something happened to the whole device.
+     is_stirred: bool,
+-    /// See [`Layer::max_piece`](zray_machine::Layer::max_piece).
+-    pub(super) max_piece: usize,
+ }
+ 
+ impl<C: Carrier> Tunnels<C> {
+-    pub(crate) const fn with_max_piece(mut self, max_piece: usize) -> Self {
+-        self.max_piece = max_piece;
+-        self
+-    }
+-
+     pub(crate) fn new(sharing: Sharing, new: NewTunnel<C>) -> Self {
+         Self {
+             pool: Pool::new(sharing),
+@@ -242,7 +235,6 @@ impl<C: Carrier> Tunnels<C> {
+             restless: BTreeSet::new(),
+             wakes: BTreeSet::new(),
+             is_stirred: false,
+-            max_piece: usize::MAX,
+         }
+     }
+ 
+diff --git a/src/client/transport/mod.rs b/src/client/transport/mod.rs
+index 4eb51e7..8df385c 100644
+--- a/src/client/transport/mod.rs
++++ b/src/client/transport/mod.rs
+@@ -16,9 +16,8 @@ pub mod raw_http;
+ pub mod websocket;
+ pub mod xhttp;
+ 
+-use bytes::BytesMut;
+ use zray_machine::quic::QuicMultiplexer;
+-use zray_machine::{DialError, Layer, Multiplexer, Pipe};
++use zray_machine::{DialError, Layer, Multiplexer};
+ use zray_quic::Quic;
+ 
+ use super::protocol::anytls;
+@@ -67,18 +66,3 @@ pub fn plan(server: &StreamServer, limits: &Limits) -> Result<Plan, DialError> {
+         Transport::Http2 { hosts, path } => http2::plan(hosts, path, server, limits),
+     }
+ }
+-
+-/// Up to `limit` bytes for one frame. If enough for a full one waits, it is full, from however many
+-/// chunks; else it is the next chunk, as the application wrote it.
+-fn whole_piece(from: &mut Pipe, limit: usize) -> Option<BytesMut> {
+-    let first = from.pop_up_to(limit)?;
+-    if first.len() == limit || first.len() + from.len() < limit {
+-        return Some(first);
+-    }
+-    let mut piece = BytesMut::with_capacity(limit);
+-    piece.extend_from_slice(&first);
+-    while let Some(more) = from.pop_up_to(limit - piece.len()) {
+-        piece.extend_from_slice(&more);
+-    }
+-    Some(piece)
+-}
+diff --git a/src/client/transport/websocket.rs b/src/client/transport/websocket.rs
+index 06e8bdf..788c5fd 100644
+--- a/src/client/transport/websocket.rs
++++ b/src/client/transport/websocket.rs
+@@ -15,14 +15,12 @@ use zray_machine::{DialError, Duplex, Env, Layer, Reason, Stage};
+ 
+ use super::deflate::{Inflater, stored};
+ use super::h1::{BAD_REQUEST, OtherWay};
+-use super::{Plan, browser, h1, whole_piece};
++use super::{Plan, browser, h1};
+ use crate::client::security::Alpn;
+ use crate::client::settings::{StreamServer, WebSocketSettings};
+ 
+-/// A frame of ours with its header (2, the length 2, the mask 4) fills one TLS record.
+-const MAX_PAYLOAD: usize = 16_384 - 8;
+-/// What stands around a message in a frame that may be compressed.
+-const STORED: usize = 6;
++/// A frame of ours with its header fills one TLS record.
++const MAX_PAYLOAD: usize = 16_384 - 14;
+ /// More does not fit into the headers servers accept.
+ const MAX_EARLY_DATA: usize = 8192;
+ 
+@@ -87,11 +85,6 @@ enum Incoming {
+ }
+ 
+ impl WebSocket {
+-    /// The most of the application's bytes in one frame.
+-    fn max_payload(&self) -> usize {
+-        MAX_PAYLOAD - if self.inflater.is_some() { STORED } else { 0 }
+-    }
+-
+     const fn new(scheme: &'static str, settings: WebSocketSettings, plainly: OtherWay) -> Self {
+         Self {
+             scheme,
+@@ -296,7 +289,7 @@ impl WebSocket {
+             return Ok(());
+         }
+         while wire.up.room() > 0 {
+-            let Some(data) = whole_piece(&mut app.up, self.max_payload()) else {
++            let Some(data) = app.up.pop_up_to(MAX_PAYLOAD) else {
+                 break;
+             };
+             wire.up.push(if self.inflater.is_some() {
+@@ -312,10 +305,6 @@ impl WebSocket {
+ }
+ 
+ impl Layer for WebSocket {
+-    fn max_piece(&self, _below: usize) -> usize {
+-        self.max_payload()
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+@@ -427,11 +416,9 @@ fn protocol(detail: &str) -> DialError {
+ mod tests {
+     use std::time::{Duration, Instant};
+ 
+-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+     use zray_machine::SeededRandom;
+     use zray_simnet::hostile::{End, play};
+ 
+-    use super::super::super::driver::LayerStream;
+     use super::super::deflate::tests::Deflater;
+     use super::*;
+ 
+@@ -502,51 +489,6 @@ mod tests {
+         out
+     }
+ 
+-    /// From the application's write to the frame.
+-    #[tokio::test]
+-    async fn a_long_upload_is_full_records() {
+-        for (more, payload) in [("", 16_376), (AGREED, 16_370)] {
+-            let (near, mut far) = tokio::io::duplex(1 << 20);
+-            let mut stream = LayerStream::new(Box::new(layer(0)), near);
+-            let server = async {
+-                let mut request = Vec::new();
+-                while !request.ends_with(b"\r\n\r\n") {
+-                    request.push(far.read_u8().await.unwrap());
+-                }
+-                let request = String::from_utf8(request).unwrap();
+-                let key = request
+-                    .lines()
+-                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+-                    .unwrap();
+-                let answer = format!(
+-                    "HTTP/1.1 101 Sure\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+-                     Sec-WebSocket-Accept: {}\r\n{more}\r\n",
+-                    accept(key)
+-                );
+-                far.write_all(answer.as_bytes()).await.unwrap();
+-            };
+-            let (opened, ()) = tokio::join!(stream.opened(), server);
+-            opened.unwrap();
+-            stream.write_all(&vec![7; 128 * 1024]).await.unwrap();
+-            stream.write_all(b"short").await.unwrap();
+-            stream.flush().await.unwrap();
+-            let around = 16_376 - payload;
+-            let last = 128 * 1024 % payload + around;
+-            let mut expected = vec![16_376; 128 * 1024 / payload];
+-            expected.extend([last, 5 + around]);
+-            for size in expected {
+-                far.read_u8().await.unwrap();
+-                let short = usize::from(far.read_u8().await.unwrap() & 0x7f);
+-                let length = match short {
+-                    126 => usize::from(far.read_u16().await.unwrap()),
+-                    _ => short,
+-                };
+-                assert_eq!(length, size, "{more}");
+-                far.read_exact(&mut vec![0; 4 + length]).await.unwrap();
+-            }
+-        }
+-    }
+-
+     #[test]
+     fn frames_there_and_back() {
+         let mut layer = layer(0);
+@@ -695,7 +637,7 @@ mod tests {
+         let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+         layer.state = State::Open;
+         layer.inflater = Some(Inflater::new());
+-        app.up.push_slice(&[1; MAX_PAYLOAD - STORED + 1]);
++        app.up.push_slice(&[1; MAX_PAYLOAD + 1]);
+         step(&mut layer, &mut app, &mut wire).unwrap();
+         assert_eq!(wire.up.pop().unwrap().len(), 16_384);
+         assert_eq!(wire.up.pop().unwrap().len(), 1 + 6 + 6);
+diff --git a/src/link/mod.rs b/src/link/mod.rs
+index 2e38442..6453f18 100644
+--- a/src/link/mod.rs
++++ b/src/link/mod.rs
+@@ -131,14 +131,15 @@ impl Link {
+ 
+ /// The TLS parameters QUIC protocols share.
+ fn quic_tls(parameters: &mut Parameters) -> Result<QuicTls, LinkError> {
+-    // Here a fingerprint is the certificate's, not a browser.
+-    let names = ["pinSHA256", "pcs", "fingerprint", "tls_fingerprint"];
+-    let pin_sha256 = match stream::same(parameters, &names)? {
++    let pin_sha256 = match parameters
++        .take("pinSHA256")
++        .or_else(|| parameters.take("pcs"))
++    {
+         Some(pin) => Some(stream::sha256_pin("pinSHA256", &pin)?),
+         None => None,
+     };
+     Ok(QuicTls {
+-        server_name: stream::same(parameters, &["sni", "peer", "servername"])?,
++        server_name: parameters.take("sni").or_else(|| parameters.take("peer")),
+         disable_sni: parameters.flag("disable_sni")?,
+         alpn: parameters.list("alpn"),
+         insecure: parameters.flag("insecure")? | parameters.flag("allowInsecure")?,
+@@ -163,18 +164,9 @@ fn hopping_ports(uri: &Uri, parameters: &mut Parameters) -> Result<Vec<PortRange
+ fn hysteria1(uri: &Uri) -> Result<Link, LinkError> {
+     let mut parameters = Parameters::from_query(&uri.query)?;
+     let ports = hopping_ports(uri, &mut parameters)?;
+-    // The format has `auth`; many links have it where Hysteria 2 does, or call it a password.
+-    let user = Some(uri.user.clone()).filter(|user| !user.is_empty());
+-    let mut auth = user;
+-    for name in ["auth", "auth_str", "password"] {
+-        if let Some(other) = parameters.take(name) {
+-            if auth.as_ref().is_some_and(|auth| *auth != other) {
+-                return Err(LinkError::Malformed("auth: two different ones"));
+-            }
+-            auth = Some(other);
+-        }
++    if !uri.user.is_empty() {
++        return Err(LinkError::Malformed("user: hysteria:// has auth for it"));
+     }
+-    always_tls(&mut parameters)?;
+     // The others look like WeChat's video calls or like TCP.
+     if let Some(protocol) = parameters.take("protocol")
+         && protocol != "udp"
+@@ -193,7 +185,7 @@ fn hysteria1(uri: &Uri) -> Result<Link, LinkError> {
+         hop_interval: parameters
+             .number::<u64>("hopInterval")?
+             .map(Duration::from_secs),
+-        auth: auth.unwrap_or_default(),
++        auth: parameters.take("auth").unwrap_or_default(),
+         tls: quic_tls(&mut parameters)?,
+         xplus,
+         upload_bps: megabits(&mut parameters, "upmbps")?.ok_or(LinkError::Missing("upmbps"))?,
+@@ -222,7 +214,11 @@ fn hysteria2(uri: &Uri) -> Result<Link, LinkError> {
+         ),
+         Some(other) => return Err(LinkError::unsupported("obfs", other)),
+     };
+-    always_tls(&mut parameters)?;
++    if let Some(security) = parameters.take("security")
++        && security != "tls"
++    {
++        return Err(LinkError::bad("security", &security));
++    }
+     // The hello inside QUIC is the QUIC stack's own.
+     parameters.ignore("fp");
+     stream::no_masks(&mut parameters)?;
+@@ -245,25 +241,11 @@ fn hysteria2(uri: &Uri) -> Result<Link, LinkError> {
+     ))
+ }
+ 
+-/// What links say of a protocol that has no other security, and UDP that always goes through.
+-fn always_tls(parameters: &mut Parameters) -> Result<(), LinkError> {
+-    if let Some(security) = parameters.take("security")
+-        && security != "tls"
+-    {
+-        return Err(LinkError::bad("security", &security));
+-    }
+-    parameters.ignore("udp");
+-    Ok(())
+-}
+-
+ fn megabits(parameters: &mut Parameters, name: &'static str) -> Result<Option<u64>, LinkError> {
+-    let Some(text) = parameters.take(name) else {
+-        return Ok(None);
+-    };
+-    let lower = text.to_ascii_lowercase();
+-    let number = lower.strip_suffix("mbps").unwrap_or(&lower).trim_end();
+-    let value: u32 = number.parse().map_err(|_| LinkError::bad(name, &text))?;
+-    Ok((value > 0).then(|| u64::from(value) * 1_000_000))
++    Ok(parameters
++        .number::<u32>(name)?
++        .filter(|&value| value > 0)
++        .map(|value| u64::from(value) * 1_000_000))
+ }
+ 
+ fn port_ranges(name: &str, text: &str) -> Result<Vec<PortRange>, LinkError> {
+@@ -285,14 +267,7 @@ fn tuic(uri: &Uri) -> Result<Link, LinkError> {
+         .user
+         .split_once(':')
+         .ok_or(LinkError::Malformed("user: expected uuid:password"))?;
+-    always_tls(&mut parameters)?;
+-    if let Some(version) = parameters.take("version")
+-        && version != "5"
+-    {
+-        return Err(LinkError::unsupported("version", &version));
+-    }
+-    let names = ["congestion_control", "congestion_controller"];
+-    let congestion_control = match stream::same(&mut parameters, &names)?.as_deref() {
++    let congestion_control = match parameters.take("congestion_control").as_deref() {
+         None | Some("cubic") => CongestionControl::Cubic,
+         Some("new_reno") => CongestionControl::NewReno,
+         Some("bbr") => CongestionControl::Bbr,
+diff --git a/src/link/parameters.rs b/src/link/parameters.rs
+index 82bdf30..2f0ef25 100644
+--- a/src/link/parameters.rs
++++ b/src/link/parameters.rs
+@@ -27,7 +27,6 @@ const DECORATION: &[&str] = &[
+     "serverport",
+     "serverdescription",
+     "survivedpasses",
+-    "subtag",
+ ];
+ 
+ /// Named values with bookkeeping of what was used.
+@@ -124,9 +123,7 @@ impl Parameters {
+     /// names left out.
+     pub fn finish(mut self) -> Result<Vec<String>, LinkError> {
+         for (name, folded, value) in std::mem::take(&mut self.entries) {
+-            // `x_`: what a converter noted for itself.
+-            let is_advertising =
+-                name.contains("://") || name.contains('@') || name.starts_with("x_");
++            let is_advertising = name.contains("://") || name.contains('@');
+             if value.is_empty() || is_advertising || DECORATION.contains(&folded.as_str()) {
+                 self.ignored.push(name);
+             } else {
+diff --git a/src/link/stream.rs b/src/link/stream.rs
+index 0d09e6c..cf24383 100644
+--- a/src/link/stream.rs
++++ b/src/link/stream.rs
+@@ -108,23 +108,20 @@ pub(super) fn anytls(uri: &Uri) -> Result<Link, LinkError> {
+     }
+     // UDP always goes through the server.
+     parameters.ignore("udp");
+-    // AnyTLS is always inside TLS. Some links say `none`, their servers speak TLS all the same.
+-    if parameters
+-        .take("security")
+-        .is_some_and(|security| security != "none" && security != "tls")
+-    {
+-        return Err(LinkError::unsupported("security", "not tls"));
+-    }
+     let port = uri.port.as_deref().map_or(Ok(443), parse_port)?;
+     let protocol = Protocol::AnyTls(AnyTlsSettings {
+         password: uri.user.clone(),
+     });
+     let server = Target::new(uri.host.clone(), port);
+     let link = finish(uri.name.clone(), server, protocol, "tls", parameters)?;
+-    if let ServerSettings::Stream(server) = &link.settings
+-        && server.transport != Transport::Raw
+-    {
+-        return Err(LinkError::unsupported("type", "not tcp"));
++    if let ServerSettings::Stream(server) = &link.settings {
++        // The password's hash would be there for all to read.
++        if server.security == Security::None {
++            return Err(LinkError::unsupported("security", "none"));
++        }
++        if server.transport != Transport::Raw {
++            return Err(LinkError::unsupported("type", "not tcp"));
++        }
+     }
+     Ok(link)
+ }
+@@ -332,10 +329,7 @@ pub(super) fn is_empty(value: &Value) -> bool {
+ }
+ 
+ /// One value under several names, some of which may repeat it: in other case, and hashes with colons.
+-pub(super) fn same(
+-    parameters: &mut Parameters,
+-    names: &[&str],
+-) -> Result<Option<String>, LinkError> {
++fn same(parameters: &mut Parameters, names: &[&str]) -> Result<Option<String>, LinkError> {
+     let plain = |value: &str| value.replace(':', "").to_ascii_lowercase();
+     let mut value: Option<String> = None;
+     for name in names {
+diff --git a/src/link/tests.rs b/src/link/tests.rs
+index 0cb475f..010ec8d 100644
+--- a/src/link/tests.rs
++++ b/src/link/tests.rs
+@@ -304,8 +304,8 @@ fn anytls_links() {
+             LinkError::UnknownParameter("what".to_owned()),
+         ),
+         (
+-            "anytls://pw@example.com?security=reality",
+-            LinkError::unsupported("security", "not tls"),
++            "anytls://pw@example.com?security=none",
++            LinkError::unsupported("security", "none"),
+         ),
+         (
+             "anytls://pw@example.com?type=ws&path=%2F",
+@@ -368,78 +368,7 @@ fn hysteria1_link() {
+         let error = Link::parse(&format!("hysteria://192.0.2.1:443?{query}")).unwrap_err();
+         assert!(error.to_string().contains(name), "{query}: {error}");
+     }
+-}
+-
+-/// How links in the wild differ from the formats' descriptions.
+-#[test]
+-fn other_spellings_of_hysteria_1_tuic_and_anytls() {
+-    let rest = "upmbps=1&downmbps=1&security=tls&udp=true&sub_tag=a&x_some-client=b";
+-    for (user, query) in [
+-        ("p%3Aw@", ""),
+-        ("", "&auth=p%3Aw"),
+-        ("", "&password=p%3Aw"),
+-        ("", "&auth_str=p%3Aw"),
+-        (
+-            "p%3Aw@",
+-            "&auth=p%3Aw&sni=a.test&peer=a.test&servername=a.test",
+-        ),
+-    ] {
+-        let text = format!("hysteria://{user}192.0.2.1:443?{rest}{query}");
+-        let ServerSettings::Hysteria1(settings) = Link::parse(&text).unwrap().settings else {
+-            panic!("hysteria");
+-        };
+-        assert_eq!(settings.auth, "p:w", "{text}");
+-    }
+-    for (speed, expected) in [
+-        ("20%20Mbps", Some(20)),
+-        ("20mbps", Some(20)),
+-        ("20 Gbps", None),
+-    ] {
+-        let link = Link::parse(&format!(
+-            "hysteria://pw@192.0.2.1:443?upmbps=1&downmbps={speed}"
+-        ));
+-        let found = link.ok().map(|link| match link.settings {
+-            ServerSettings::Hysteria1(settings) => settings.download_bps / 1_000_000,
+-            _ => panic!("hysteria"),
+-        });
+-        assert_eq!(found, expected, "{speed}");
+-    }
+-    for query in ["&auth=other", "&sni=a.test&peer=b.test", "&security=none"] {
+-        let text = format!("hysteria://pw@192.0.2.1:443?upmbps=1&downmbps=1{query}");
+-        assert!(Link::parse(&text).is_err(), "{text}");
+-    }
+-
+-    let tuic = format!("tuic://{USER}:pw@192.0.2.1:443?");
+-    let link = Link::parse(&format!(
+-        "{tuic}version=5&congestion_controller=bbr&servername=a.test&udp=true&sub_tag=a"
+-    ));
+-    let ServerSettings::Tuic(settings) = link.unwrap().settings else {
+-        panic!("tuic");
+-    };
+-    assert_eq!(settings.congestion_control, CongestionControl::Bbr);
+-    assert_eq!(settings.tls.server_name.as_deref(), Some("a.test"));
+-    for query in [
+-        "version=4",
+-        "congestion_control=cubic&congestion_controller=bbr",
+-    ] {
+-        assert!(Link::parse(&format!("{tuic}{query}")).is_err(), "{query}");
+-    }
+-    // A certificate's fingerprint is a check asked for: followed, or refused aloud.
+-    for name in ["fingerprint", "tls_fingerprint", "pinSHA256"] {
+-        let pin = "ab".repeat(32);
+-        let link = Link::parse(&format!("{tuic}{name}={pin}")).unwrap();
+-        let ServerSettings::Tuic(settings) = link.settings else {
+-            panic!("tuic");
+-        };
+-        assert!(settings.tls.pin_sha256.is_some(), "{name}");
+-        assert!(Link::parse(&format!("{tuic}{name}=chrome")).is_err());
+-    }
+-
+-    // Never without TLS, whatever the link says: the password's hash would be there to read.
+-    for security in ["none", "tls"] {
+-        let server = stream(&format!("anytls://pw@example.com?security={security}"));
+-        assert_eq!(server.security.server_name(), Some("example.com"));
+-    }
++    assert!(Link::parse("hysteria://user@192.0.2.1:443?upmbps=1&downmbps=1").is_err());
+ }
+ 
+ #[test]

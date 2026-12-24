@@ -881,15 +881,23 @@ async fn narrow_after(server: u16, rate: usize, before: usize) -> u16 {
                 );
                 let mut buffer = vec![0; rate / 10];
                 let mut carried = 0;
+                let mut reads = Reads(port, Vec::new());
                 loop {
                     let count = near_reader.read(&mut buffer).await?;
+                    reads.1.push((now_ms(), count));
                     if count == 0 {
                         return far_writer.shutdown().await;
                     }
                     far_writer.write_all(&buffer[..count]).await?;
                     carried += count;
                     if carried > before {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // For the bytes read, not for the read: on loopback they come in pieces of
+                        // one segment, 64 KB, and what is left of one is a short read.
+                        let pause = Duration::from_secs(1) * u32::try_from(count).unwrap();
+                        let pause = pause / u32::try_from(rate).unwrap();
+                        let before = Duration::from_millis(100);
+                        let is_old = std::env::var("OLD_PAUSE").is_ok();
+                        tokio::time::sleep(if is_old { before } else { pause }).await;
                     }
                 }
             });
@@ -1225,10 +1233,11 @@ async fn every_transport_uploads_to_a_silent_target() {
             let (port, after) = after.split_once('?').unwrap();
             let server = port.trim_end_matches('/').parse().unwrap();
             let port = if row.link.contains("alpn=h3") {
-                over_udp(server, 1_000_000).await.0
+                over_udp(server, 2_000_000).await.0
             } else {
-                narrow(server, 1_000_000).await
+                narrow(server, 2_000_000).await
             };
+            println!("ROW {port} {}", row.name);
             let slow = client(&format!("{before}@127.0.0.1:{port}?{after}"));
             let carries = carries(&row.name);
             receiver::check(&row.name, &*client(&row.link), &*slow, opening, carries).await
@@ -1505,4 +1514,18 @@ async fn transport_sni_host_and_certificate_have_their_own_names() {
     let error = attempt("sni=edge.test&host=other.test&vcn=cert.test").await;
     let error = error.unwrap_err();
     assert_eq!(error.stage, Stage::Transport, "{error}");
+}
+
+fn now_ms() -> u128 {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    at.unwrap().as_millis()
+}
+
+/// For the lab only: what one connection's way read, and when.
+struct Reads(u16, Vec<(u128, usize)>);
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        println!("READS {} {:?}", self.0, self.1);
+    }
 }

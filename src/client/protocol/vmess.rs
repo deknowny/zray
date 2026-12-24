@@ -28,7 +28,7 @@ use rock::sha2::{Sha256, sha256};
 use rock::sha3::Shake128;
 use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage, Target};
 
-use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN};
+use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN, within};
 use super::vless::{mux, put_target};
 use super::{ProxyProtocol, Udp};
 use crate::client::head::Head;
@@ -545,6 +545,21 @@ impl Open {
 }
 
 impl Layer for Connection {
+    fn max_piece(&self, below: usize) -> usize {
+        // At most: the padding is random.
+        let added = match self.body {
+            Body::Raw => 0,
+            Body::Plain => 2,
+            Body::Aes128Gcm | Body::Chacha20Poly1305 => 2 + TAG_LEN + PADDING_LIMIT - 1,
+        };
+        let piece = within(below, added);
+        if below == usize::MAX || self.body == Body::Raw {
+            return piece;
+        }
+        // Or it is cut in two.
+        piece.min(MAX_CHUNK)
+    }
+
     fn advance(
         &mut self,
         env: &mut Env<'_>,

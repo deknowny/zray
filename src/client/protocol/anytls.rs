@@ -65,7 +65,7 @@ pub fn plan(settings: &AnyTlsSettings, server: &StreamServer) -> Result<Plan, Di
         ));
     }
     Ok(Plan::Multiplexer {
-        alpn: Alpn::Default,
+        alpn: Alpn::DefaultOrNone,
         machine: Box::new(Sessions {
             token: sha256(settings.password.as_bytes()),
             scheme: Arc::default(),

@@ -32,7 +32,7 @@ use rock::{blake3, mlkem, x25519};
 use zeroize::Zeroizing;
 use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage};
 
-use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN};
+use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN, within};
 
 const NAME: &str = "mlkem768x25519plus";
 
@@ -863,6 +863,10 @@ impl Drop for Encrypted {
 }
 
 impl Layer for Encrypted {
+    fn max_piece(&self, below: usize) -> usize {
+        within(below, HEADER + TAG_LEN)
+    }
+
     fn advance(
         &mut self,
         env: &mut Env<'_>,

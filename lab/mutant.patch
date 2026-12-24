@@ -1,0 +1,22 @@
+diff --git a/src/client/transport/xhttp.rs b/src/client/transport/xhttp.rs
+index e3c2a8f..8acfbc9 100644
+--- a/src/client/transport/xhttp.rs
++++ b/src/client/transport/xhttp.rs
+@@ -706,6 +706,17 @@ impl PacketUp {
+         scene: &mut Scene<'_, '_, C>,
+         first: LinkId,
+     ) -> Result<bool, DialError> {
++        static BEGUN: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
++        let mut begun = BEGUN.lock().unwrap();
++        let known = begun.iter().find(|(session, _)| *session == self.session);
++        let since = known.map_or(scene.env.now, |(_, at)| *at);
++        if known.is_none() {
++            begun.push((self.session.clone(), since));
++        }
++        drop(begun);
++        if scene.env.now > since + Duration::from_secs(1) {
++            self.waiting.skip(self.waiting.len());
++        }
+         for _ in 0..self.unanswered.len() {
+             let Some((request, number)) = self.unanswered.pop_front() else {
+                 break;
