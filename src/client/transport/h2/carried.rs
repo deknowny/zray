@@ -18,6 +18,10 @@ impl Lines for Links {
         Self::open(self)
     }
 
+    fn renew(&mut self) -> LinkId {
+        Self::renew(self)
+    }
+
     fn close(&mut self, id: LinkId, _code: u32) {
         Self::close(self, id);
     }

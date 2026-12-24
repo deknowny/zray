@@ -862,6 +862,11 @@ async fn every_transport_carries_traffic() {
 
 /// A way to the server that carries so many bytes a second up, and any number down.
 async fn narrow(server: u16, rate: usize) -> u16 {
+    narrow_after(server, rate, 0).await
+}
+
+/// The same, but each connection carries so much at full speed before.
+async fn narrow_after(server: u16, rate: usize, before: usize) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     println!("PORT {port} | a slow way to {server}");
@@ -875,13 +880,17 @@ async fn narrow(server: u16, rate: usize) -> u16 {
                     async move { tokio::io::copy(&mut far_reader, &mut near_writer).await },
                 );
                 let mut buffer = vec![0; rate / 10];
+                let mut carried = 0;
                 loop {
                     let count = near_reader.read(&mut buffer).await?;
                     if count == 0 {
                         return far_writer.shutdown().await;
                     }
                     far_writer.write_all(&buffer[..count]).await?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    carried += count;
+                    if carried > before {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
             });
         }
@@ -946,6 +955,66 @@ async fn a_slow_upload_is_not_cut() {
         took - ended > Duration::from_secs(30),
         "too fast to prove anything"
     );
+}
+
+/// A fast line gets slow in the middle of an upload, and the target has ended its side at once:
+/// everything arrives. With 1 MB in each `POST`, 5 of 12 such uploads broke off.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires openssl and XRAY_BIN"]
+async fn an_upload_survives_a_line_that_gets_slow() {
+    const SIZE: usize = 26_000_000;
+    let Some(stand) = Stand::start("slower").await else {
+        return;
+    };
+    let mut rows = stand.rows.iter();
+    let Some(row) = rows.find(|row| row.name == "xray, xhttp packet-up tls") else {
+        println!("skipped: only Xray's row is tried");
+        return;
+    };
+    let (user, after) = row.link.split_once("@127.0.0.1:").unwrap();
+    let (server, after) = after.split_once('?').unwrap();
+    let server = server.trim_end_matches('/').parse().unwrap();
+    let mut all = JoinSet::new();
+    for turn in 0..5 {
+        let port = narrow_after(server, 700_000, 20_000_000 + turn * 200_000).await;
+        let link = format!("{user}@127.0.0.1:{port}?{after}");
+        all.spawn(async move {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let hearing = async {
+                let (mut arrival, _) = listener.accept().await.unwrap();
+                arrival.shutdown().await.unwrap();
+                let (mut buffer, mut got) = (vec![0; 65_536], 0);
+                while got < SIZE
+                    && let Ok(more @ 1..) = arrival.read(&mut buffer).await
+                {
+                    got += more;
+                }
+                got
+            };
+            let sending = async {
+                let outbound = client(&link);
+                let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
+                stream.write_all(&vec![7; SIZE]).await.map_err(failed)?;
+                stream.flush().await.map_err(failed)?;
+                // Open until the target has everything.
+                let _ = stream.read(&mut [0; 1]).await;
+                Ok::<_, DialError>(())
+            };
+            let work = async { tokio::join!(hearing, sending) };
+            let result = tokio::time::timeout(Duration::from_secs(60), work).await;
+            (turn, result)
+        });
+    }
+    let mut wrong = String::new();
+    while let Some(row) = all.join_next().await {
+        let (turn, result) = row.unwrap();
+        println!("{turn}: {result:?}");
+        if !matches!(result, Ok((SIZE, _))) {
+            writeln!(wrong, "{turn}: {result:?}").unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
 }
 
 /// The application has said its last, and the answer goes on with pauses for longer than any one
@@ -1436,4 +1505,119 @@ async fn transport_sni_host_and_certificate_have_their_own_names() {
     let error = attempt("sni=edge.test&host=other.test&vcn=cert.test").await;
     let error = error.unwrap_err();
     assert_eq!(error.stage, Stage::Transport, "{error}");
+}
+
+/// A measurement: uploads of many `POST`s through a web server that takes 1000 requests over one
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires openssl, docker, XRAY_BIN and LONG_UPLOAD"]
+async fn long_upload_over_http3() {
+    if std::env::var_os("LONG_UPLOAD").is_none() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("zray-long-{}", std::process::id()));
+    std::fs::create_dir_all(&path).unwrap();
+    let folder = Folder(path);
+    let dir = &folder.0;
+    let pin = certificate(dir);
+    let (inside, front) = (free_port(), free_port());
+    let config = json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": inside, "protocol": "vless",
+            "settings": { "decryption": "none", "clients": [{ "id": USER }] },
+            "streamSettings": { "network": "xhttp", "xhttpSettings": { "path": "/x" } },
+        }],
+        "outbounds": [{
+            "protocol": "freedom",
+            "settings": { "finalRules": [{ "action": "allow" }] },
+        }],
+    });
+    std::fs::write(dir.join("xray.json"), config.to_string()).unwrap();
+    let mut command = Command::new(std::env::var_os("XRAY_BIN").unwrap());
+    let _xray = start("xray", command.args(["run", "-c", "xray.json"]), dir);
+    assert!(listens(inside).await);
+    let text = format!(
+        "user root;\nerror_log stderr info;\nevents {{}}\nhttp {{ access_log off; server {{\n\
+         listen 127.0.0.1:{front} quic; listen 127.0.0.1:{front} ssl; http2 on; http3 on;\n\
+         ssl_certificate /stand/cert.pem; ssl_certificate_key /stand/key.pem;\n\
+         client_max_body_size 0; client_body_timeout 300s;\n\
+         location / {{ grpc_pass grpc://127.0.0.1:{inside}; grpc_read_timeout 300s; grpc_send_timeout 300s; }}\n\
+         }} }}\n"
+    );
+    std::fs::write(dir.join("nginx.conf"), text).unwrap();
+    let mount = format!("{}:/stand:ro", dir.display());
+    let name = format!("front{}", std::process::id());
+    let mut command = Command::new("docker");
+    let nginx = start(
+        "nginx",
+        command
+            .args(["run", "--rm", "--name", &name, "--network", "host"])
+            .args(["-v", &mount, "nginx:1.29", "nginx", "-c"])
+            .args(["/stand/nginx.conf", "-g", "daemon off;"]),
+        dir,
+    );
+    let is_there = listens(front).await;
+    let said = std::fs::read(dir.join("nginx.log")).unwrap_or_default();
+    assert!(is_there, "{}", String::from_utf8_lossy(&said));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let small = escape(&json!({ "scMaxEachPostBytes": 50_000 }).to_string());
+    for (name, extra, size) in [
+        ("50 KB each", format!("&extra={small}"), 250_000_000),
+        ("usual", String::new(), 1_300_000_000),
+    ] {
+        let (port, count) = over_udp(front, u32::MAX).await;
+        let guard = format!("security=tls&sni=front.test&pcs={pin}&alpn=h3");
+        let transport = format!("type=xhttp&path=/x&mode=packet-up{extra}");
+        let outbound = client(&link(port, &guard, &transport));
+        let begun = Instant::now();
+        let mut stream = outbound
+            .connect_tcp(&target.into(), &opening())
+            .await
+            .unwrap();
+        let taking = async {
+            let (mut far, _) = listener.accept().await.unwrap();
+            let (mut buffer, mut got) = (vec![0; 1 << 18], 0_usize);
+            while got < size {
+                match tokio::time::timeout(Duration::from_secs(100), far.read(&mut buffer)).await {
+                    Ok(Ok(count)) if count > 0 => got += count,
+                    _ => break,
+                }
+            }
+            got
+        };
+        let giving = async {
+            let data = vec![7; 65_536];
+            let mut sent = 0;
+            while sent < size {
+                match tokio::time::timeout(Duration::from_secs(100), stream.write_all(&data)).await
+                {
+                    Ok(Ok(())) => sent += data.len(),
+                    Ok(Err(error)) => return format!("{error} after {:?}", begun.elapsed()),
+                    Err(_) => return "stuck".to_owned(),
+                }
+            }
+            "all written".to_owned()
+        };
+        // An error of the application's side leaves the target waiting.
+        let mut taking = std::pin::pin!(taking);
+        let (told, early) = tokio::join!(giving, async {
+            tokio::time::timeout(Duration::from_secs(300), &mut taking).await
+        });
+        println!(
+            "LONG {name}: {told}; the target has {early:?} of {size}; connections {}; {:?}",
+            count.lock().unwrap(),
+            begun.elapsed()
+        );
+    }
+    let _ = Command::new("docker")
+        .args(["stop", "-t", "1", &name])
+        .output();
+    drop(nginx);
+    println!("{}", logs(dir));
+    let said = std::fs::read(dir.join("nginx.log")).unwrap_or_default();
+    let tail = &said[said.len().saturating_sub(3000)..];
+    println!("---- nginx\n{}", String::from_utf8_lossy(tail));
 }
