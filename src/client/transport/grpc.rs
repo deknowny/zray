@@ -12,7 +12,7 @@ use zray_machine::{DialError, LinkId, Pipe, Reason, Stage, StreamEntry, StreamSt
 use super::h2::Field;
 use super::h2::connection::{Connection, MAX_DATA, value};
 use super::h2::pool::Sharing;
-use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
+use super::h2::tunnels::{Following, Request, Scene, Tunnel, Tunnels};
 use super::{Plan, browser, whole_piece};
 use crate::client::protocol::late_end::LateEnd;
 use crate::client::security::{Alpn, Limits};
@@ -56,6 +56,7 @@ pub(super) fn plan(
             framed: Pipe::default(),
             end: LateEnd::default(),
             reader: Reader::Prefix,
+            following: Following::default(),
         })
     };
     let sharing = Sharing {
@@ -111,6 +112,7 @@ struct Call {
     /// Xray's client tells it after 2 s without data as well.
     end: LateEnd,
     reader: Reader,
+    following: Following,
 }
 
 impl Tunnel<Connection> for Call {
@@ -138,7 +140,7 @@ impl Tunnel<Connection> for Call {
         {
             self.framed.push(message(&data));
         }
-        let mut moved = scene.send_from(request, &mut self.framed);
+        let (mut moved, is_lost) = scene.upload_from(request, &mut self.framed);
 
         let down = &mut entry.pipes.down;
         while down.room() > 0 && !down.is_ended() {
@@ -165,6 +167,9 @@ impl Tunnel<Connection> for Call {
             self.framed.finish();
             moved |= scene.send_from(request, &mut self.framed);
         }
+        let has_left = entry.pipes.up.is_empty() && self.framed.is_empty();
+        self.following
+            .follow(scene.env.now, entry, is_lost, has_left);
         Ok(moved)
     }
 
@@ -176,11 +181,12 @@ impl Tunnel<Connection> for Call {
     }
 
     fn wake_at(&self) -> Option<Instant> {
-        self.end.wake_at().filter(|_| !self.framed.is_ended())
+        let end = self.end.wake_at().filter(|_| !self.framed.is_ended());
+        end.into_iter().chain(self.following.wake_at()).min()
     }
 
     fn is_restless(&self) -> bool {
-        !self.framed.is_empty()
+        !self.framed.is_empty() || self.following.is_waiting()
     }
 
     fn request(&self) -> Option<Request> {
@@ -230,7 +236,7 @@ impl Call {
 }
 
 /// One message with `data` in field 1.
-fn message(data: &[u8]) -> BytesMut {
+pub(super) fn message(data: &[u8]) -> BytesMut {
     let mut field = [0; 5];
     let mut length = 0;
     let mut rest = data.len();

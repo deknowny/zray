@@ -317,6 +317,27 @@ fn a_server_that_stops_reading_may_still_answer() {
     assert!(up.is_empty() && connection.is_sent(id));
     connection.advance(&mut server).unwrap();
     assert_eq!(body(&mut connection, id), b"enough");
+    assert!(connection.is_cut(id));
+}
+
+#[test]
+fn only_what_did_not_go_out_is_cut() {
+    for (window, is_cut) in [(usize::MAX, false), (10, true)] {
+        let mut server = Server::new();
+        let mut connection = started(&mut server);
+        let id = connection.request(&fields("/"), false, &mut server);
+        server.window = window;
+        let mut up = Pipe::default();
+        up.push_slice(&[7; 100]);
+        connection.send_from(id, &mut up, &mut server);
+        assert!(up.is_empty());
+        assert_eq!(connection.has_unsent(id), is_cut);
+        server.stream(0).refuses = true;
+        server.answer(0, b"200", b"enough");
+        connection.advance(&mut server).unwrap();
+        assert_eq!(connection.is_cut(id), is_cut);
+        assert_eq!(body(&mut connection, id), b"enough");
+    }
 }
 
 #[test]

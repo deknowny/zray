@@ -273,6 +273,14 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
         self.http.is_sent(RequestId(id))
     }
 
+    fn is_cut(&self, id: u64) -> bool {
+        self.http.is_cut(RequestId(id))
+    }
+
+    fn has_unsent(&self, id: u64) -> bool {
+        self.http.has_unsent(RequestId(id))
+    }
+
     fn reply(&mut self, id: u64) -> Option<Reply<'_>> {
         let exchange = self.http.exchange(RequestId(id))?;
         let answer = exchange.answer.as_ref();
