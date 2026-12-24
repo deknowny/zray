@@ -25,11 +25,13 @@ fn failed(error: std::io::Error) -> DialError {
     DialError::from_io(Stage::Proxy, &error)
 }
 
-/// Two parts with `pause` between them. How much of 2 MB the target got, and whether the
+/// Two parts with `pause` between them. How much of both the target got, and whether the
 /// application heard of an error.
 async fn upload(
+    label: String,
     outbound: &dyn Outbound,
     opening: fn() -> Opening,
+    part: usize,
     pause: Duration,
 ) -> (usize, Result<(), DialError>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -38,11 +40,22 @@ async fn upload(
     let mut hearing = tokio::spawn(async move {
         let (mut arrival, _) = listener.accept().await.unwrap();
         arrival.shutdown().await.unwrap();
+        let ended = Instant::now();
+        let mut comes: Vec<(u128, usize)> = Vec::new();
         let (mut buffer, mut got) = (vec![0; 65_536], 0);
         while let Ok(more @ 1..) = arrival.read(&mut buffer).await {
             assert!(buffer[..more].iter().all(|byte| *byte == 7));
             got += more;
+            let at = ended.elapsed().as_millis();
+            match comes.last_mut() {
+                Some((last, sum)) if at - *last < 20 => (*last, *sum) = (at, *sum + more),
+                _ => comes.push((at, more)),
+            }
         }
+        println!(
+            "TARGET {label} | {comes:?} | {}",
+            ended.elapsed().as_millis()
+        );
         got
     });
     let step = Mutex::new("opening");
@@ -53,11 +66,11 @@ async fn upload(
         let (reader, writer) = held.insert(tokio::io::split(stream));
         let writing = async {
             *step.lock().unwrap() = "the first part";
-            writer.write_all(&vec![7; PART]).await.map_err(failed)?;
+            writer.write_all(&vec![7; part]).await.map_err(failed)?;
             writer.flush().await.map_err(failed)?;
             tokio::time::sleep(pause).await;
             *step.lock().unwrap() = "the second part";
-            writer.write_all(&vec![7; PART]).await.map_err(failed)?;
+            writer.write_all(&vec![7; part]).await.map_err(failed)?;
             *step.lock().unwrap() = "our end";
             writer.shutdown().await.map_err(failed)
         };
@@ -169,7 +182,8 @@ async fn enough(outbound: &dyn Outbound, opening: fn() -> Opening) -> Result<(),
     })
 }
 
-/// All of it, the upload also with a pause of a minute. `narrow`: the same server over a slow way.
+/// All of it, the upload also with a pause of a minute. `narrow`: the same server over a slow way,
+/// which needs longer for its 4 MB than a server waits for a silent target.
 /// What does not arrive must be told.
 pub async fn check(
     name: &str,
@@ -178,10 +192,17 @@ pub async fn check(
     opening: fn() -> Opening,
     carries: Carries,
 ) -> Result<(), String> {
-    let minute = Duration::from_secs(60);
+    let pause = std::env::var("PAUSE").map_or(60, |text| text.parse().unwrap());
+    let minute = Duration::from_secs(pause);
     let (slow, paused, (opened, heard, refused), enough) = tokio::join!(
-        upload(narrow, opening, Duration::ZERO),
-        upload(outbound, opening, minute),
+        upload(
+            format!("{name} | slow"),
+            narrow,
+            opening,
+            2 * PART,
+            Duration::ZERO
+        ),
+        upload(format!("{name} | paused"), outbound, opening, PART, minute),
         request(outbound, opening),
         enough(outbound, opening),
     );
@@ -195,7 +216,7 @@ pub async fn check(
         .all(|end| matches!(end, Err(error) if error.reason != Reason::Timeout));
     let whole = 2 * PART;
     // One that cuts the upload may still have taken all of it before: that is a matter of time.
-    let is_expected = slow.0 == whole || carries == Carries::Nothing;
+    let is_expected = slow.0 == 2 * whole || carries == Carries::Nothing;
     let is_expected = is_expected && (paused.0 == whole) == (carries == Carries::Everything);
     if is_told && is_expected && enough.is_ok() && heard < Duration::from_secs(3) {
         return Ok(());

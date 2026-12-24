@@ -1,0 +1,1137 @@
+diff --git a/crates/machine/src/layer.rs b/crates/machine/src/layer.rs
+index 8ee1dc6..e089d34 100644
+--- a/crates/machine/src/layer.rs
++++ b/crates/machine/src/layer.rs
+@@ -37,13 +37,6 @@ pub trait Layer: Send {
+     fn is_replayable(&self) -> bool {
+         false
+     }
+-
+-    /// The most of the application's bytes that one frame carries: a write takes no more, so an
+-    /// upload is full frames and not full ones with a tiny one behind each. `below` is what one
+-    /// frame of the wire's carries; without frames both are `usize::MAX`.
+-    fn max_piece(&self, below: usize) -> usize {
+-        below
+-    }
+ }
+ 
+ impl<L: Layer + ?Sized> Layer for Box<L> {
+@@ -64,10 +57,6 @@ impl<L: Layer + ?Sized> Layer for Box<L> {
+         (**self).is_open()
+     }
+ 
+-    fn max_piece(&self, below: usize) -> usize {
+-        (**self).max_piece(below)
+-    }
+-
+     fn is_replayable(&self) -> bool {
+         (**self).is_replayable()
+     }
+@@ -173,10 +162,6 @@ impl<U: Layer, L: Layer> Layer for Stack<U, L> {
+     fn is_open(&self) -> bool {
+         self.lower.is_open() && self.upper.is_open()
+     }
+-
+-    fn max_piece(&self, below: usize) -> usize {
+-        self.upper.max_piece(self.lower.max_piece(below))
+-    }
+ }
+ 
+ impl<U: PacketLayer, L: Layer> PacketLayer for Stack<U, L> {
+diff --git a/crates/machine/src/multiplexer.rs b/crates/machine/src/multiplexer.rs
+index 39fdbae..5fe3af9 100644
+--- a/crates/machine/src/multiplexer.rs
++++ b/crates/machine/src/multiplexer.rs
+@@ -36,12 +36,6 @@ pub trait Multiplexer: Send {
+     /// The process was suspended and runs again: the present connections may be dead. `advance`
+     /// follows.
+     fn revive(&mut self, _now: Instant) {}
+-
+-    /// The most bytes of a stream that one frame carries, see
+-    /// [`Layer::max_piece`](crate::Layer::max_piece). The same for all streams at all times.
+-    fn max_piece(&self) -> usize {
+-        usize::MAX
+-    }
+ }
+ 
+ /// How a stream is doing, set by the multiplexer.
+diff --git a/crates/outbound/src/lib.rs b/crates/outbound/src/lib.rs
+index 6d29c5d..0b481e4 100644
+--- a/crates/outbound/src/lib.rs
++++ b/crates/outbound/src/lib.rs
+@@ -34,19 +34,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+ ///
+ /// `shutdown` ends our direction only: the peer sees the end of data and may keep sending
+ /// (half-close), as far as the protocol can express it.
+-///
+-/// A type of your own that you hand out as a [`BoxStream`] needs a line: `impl Stream for X {}`.
+-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
+-    /// The most that one write takes, if the bytes travel in frames. Whoever copies an upload reads
+-    /// that much at a time: each read is a full frame then, without a tiny one behind it.
+-    fn max_piece(&self) -> usize {
+-        usize::MAX
+-    }
+-}
++pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+ 
+-impl Stream for tokio::net::TcpStream {}
+-impl Stream for tokio::io::DuplexStream {}
+-impl Stream for tokio::io::Empty {}
++impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+ 
+ /// An owned stream of any protocol.
+ pub type BoxStream = Box<dyn Stream>;
+diff --git a/crates/quic-tokio/src/stream.rs b/crates/quic-tokio/src/stream.rs
+index 4ba1c97..5b3264c 100644
+--- a/crates/quic-tokio/src/stream.rs
++++ b/crates/quic-tokio/src/stream.rs
+@@ -92,8 +92,6 @@ impl AsyncRead for ProxiedStream {
+     }
+ }
+ 
+-impl zray_outbound::Stream for ProxiedStream {}
+-
+ impl AsyncWrite for ProxiedStream {
+     fn poll_write(
+         self: Pin<&mut Self>,
+diff --git a/src/cli/local.rs b/src/cli/local.rs
+index 568cf56..f76696d 100644
+--- a/src/cli/local.rs
++++ b/src/cli/local.rs
+@@ -462,7 +462,6 @@ async fn relay(
+         }
+         Some(request) => remote.write_all(&request).await?,
+     }
+-    let up_buffer = remote.max_piece().min(UP_BUFFER);
+     let mut remote = Answering {
+         stream: remote,
+         is_deaf: false,
+@@ -472,7 +471,7 @@ async fn relay(
+         failure: None,
+     };
+     let copied =
+-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
++        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
+             .await;
+     if let Some(failure) = remote.failure {
+         // Dropped as it is, the client's socket would say that the answer was whole.
+@@ -704,7 +703,7 @@ mod tests {
+     use std::task::Waker;
+ 
+     use zray_opener::Lesson;
+-    use zray_outbound::{BoxFuture, Stream};
++    use zray_outbound::BoxFuture;
+ 
+     use super::*;
+ 
+@@ -851,59 +850,6 @@ mod tests {
+         }
+     }
+ 
+-    impl Stream for Refusing {}
+-
+-    /// Takes a frame at a time and notes the sizes.
+-    struct Framed(Arc<Mutex<Vec<usize>>>);
+-
+-    impl AsyncRead for Framed {
+-        fn poll_read(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            _buffer: &mut ReadBuf<'_>,
+-        ) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl AsyncWrite for Framed {
+-        fn poll_write(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            bytes: &[u8],
+-        ) -> Poll<io::Result<usize>> {
+-            self.0.lock().unwrap().push(bytes.len());
+-            Poll::Ready(Ok(bytes.len()))
+-        }
+-
+-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-
+-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl Stream for Framed {
+-        fn max_piece(&self) -> usize {
+-            16_367
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn an_upload_is_read_a_frame_at_a_time() {
+-        let (mut application, client) = pair().await;
+-        application.write_all(&vec![7; 100_000]).await.unwrap();
+-        application.shutdown().await.unwrap();
+-        let sizes = Arc::new(Mutex::new(Vec::new()));
+-        let framed = Box::new(Framed(sizes.clone()));
+-        relay(client, framed, Some(Vec::new())).await.unwrap();
+-        let sizes = sizes.lock().unwrap();
+-        assert_eq!(sizes.iter().sum::<usize>(), 100_000);
+-        assert_eq!(sizes.iter().max(), Some(&16_367), "{sizes:?}");
+-    }
+-
+     #[tokio::test]
+     async fn a_whole_answer_arrives_when_the_request_was_not_taken() {
+         let (mut application, client) = pair().await;
+@@ -966,8 +912,6 @@ mod tests {
+         }
+     }
+ 
+-    impl Stream for Doubtful {}
+-
+     /// The application hears of the end at once, goes on sending, and its own end breaks.
+     #[tokio::test]
+     async fn an_upload_goes_on_after_an_empty_answer_and_ends_in_a_reset() {
+diff --git a/src/client/driver.rs b/src/client/driver.rs
+index cad5a26..7c9f402 100644
+--- a/src/client/driver.rs
++++ b/src/client/driver.rs
+@@ -19,10 +19,10 @@ use tokio::net::UdpSocket;
+ use tokio::time::Sleep;
+ use zray_machine::{
+     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
+-    Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
++    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
+     StreamId, StreamState, Streams, Target,
+ };
+-use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
++use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
+ 
+ use super::harmless::{MAX_START, is_harmless};
+ use super::parting::{Ours, Parting};
+@@ -50,17 +50,6 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
+     }
+ }
+ 
+-/// How much of a write of `size` bytes a pipe takes now. With frames it counts as full when it has no
+-/// room for a whole piece, not only for the last byte: the few that still fit would travel as a tiny
+-/// frame.
+-fn accepted(up: &Pipe, size: usize, piece: usize) -> usize {
+-    let count = size.min(piece);
+-    if piece != usize::MAX && up.room() < count && !up.is_empty() {
+-        return 0;
+-    }
+-    count.min(up.room())
+-}
+-
+ /// What a machine's wire can be put on.
+ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+     /// Writes go around this stream's own framing from now on; see
+@@ -78,10 +67,6 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+     fn moves(&self) -> u64 {
+         0
+     }
+-    /// See [`Layer::max_piece`].
+-    fn max_piece(&self) -> usize {
+-        usize::MAX
+-    }
+ }
+ 
+ impl Below for zray_quic_tokio::SharedStream {
+@@ -110,17 +95,7 @@ impl Below for SecureStream {
+ 
+ impl Below for tokio::io::DuplexStream {}
+ 
+-impl<S: Below> Stream for LayerStream<S> {
+-    fn max_piece(&self) -> usize {
+-        self.piece()
+-    }
+-}
+-
+ impl<S: Below> Below for LayerStream<S> {
+-    fn max_piece(&self) -> usize {
+-        self.piece()
+-    }
+-
+     fn has_arrived(&self) -> bool {
+         self.app.up.is_empty() && self.wire.has_arrived()
+     }
+@@ -383,11 +358,6 @@ impl<S: Below> LayerStream<S> {
+         }
+     }
+ 
+-    /// See [`Layer::max_piece`].
+-    fn piece(&self) -> usize {
+-        self.layer.max_piece(self.wire.io.max_piece())
+-    }
+-
+     /// The stream does not wait for the server's end for ever after the application's.
+     #[must_use]
+     pub(super) fn parting(mut self, parting: Parting) -> Self {
+@@ -558,13 +528,13 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
+         if this.app.up.is_ended() {
+             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+         }
+-        if accepted(&this.app.up, data.len(), this.piece()) == 0 {
++        if this.app.up.room() == 0 {
+             this.drive();
+         }
+         if let Some(error) = this.refusal() {
+             return Poll::Ready(Err(error));
+         }
+-        let count = accepted(&this.app.up, data.len(), this.piece());
++        let count = this.app.up.room().min(data.len());
+         if count == 0 && !data.is_empty() {
+             return Poll::Pending;
+         }
+@@ -912,7 +882,6 @@ impl Shared {
+                 state: self.state.clone(),
+                 id,
+                 wakers,
+-                max_piece: state.machine.max_piece(),
+             }
+         };
+         let opened = std::future::poll_fn(|cx| {
+@@ -964,7 +933,6 @@ pub struct SharedStream {
+     state: Arc<Mutex<MuxState>>,
+     id: StreamId,
+     wakers: Arc<BothWakers>,
+-    max_piece: usize,
+ }
+ 
+ impl Below for SharedStream {
+@@ -987,10 +955,6 @@ impl Below for SharedStream {
+         let entry = state.streams.get_mut(self.id);
+         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+     }
+-
+-    fn max_piece(&self) -> usize {
+-        self.max_piece
+-    }
+ }
+ 
+ impl Drop for SharedStream {
+@@ -1073,7 +1037,7 @@ impl AsyncWrite for SharedStream {
+     ) -> Poll<io::Result<usize>> {
+         self.poll_up(cx, |entry| {
+             let up = &mut entry.pipes.up;
+-            let count = accepted(up, data.len(), self.max_piece);
++            let count = up.room().min(data.len());
+             if count == 0 && !data.is_empty() {
+                 return Poll::Pending;
+             }
+@@ -1497,11 +1461,6 @@ mod tests {
+     struct OneEach(BTreeMap<StreamId, LinkId>);
+ 
+     impl Multiplexer for OneEach {
+-        /// As gRPC has it.
+-        fn max_piece(&self) -> usize {
+-            16_367
+-        }
+-
+         fn advance(&mut self, _env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+             for (id, entry) in streams.iter_mut() {
+                 let link = *self.0.entry(id).or_insert_with(|| links.open());
+@@ -1613,138 +1572,6 @@ mod tests {
+         assert_eq!(opening.spent(), 0);
+     }
+ 
+-    /// A transport with frames that notes how much came at once.
+-    struct Framed(Vec<usize>);
+-
+-    impl AsyncRead for Framed {
+-        fn poll_read(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            _buffer: &mut ReadBuf<'_>,
+-        ) -> Poll<io::Result<()>> {
+-            Poll::Pending
+-        }
+-    }
+-
+-    impl AsyncWrite for Framed {
+-        fn poll_write(
+-            mut self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            data: &[u8],
+-        ) -> Poll<io::Result<usize>> {
+-            self.0.push(data.len());
+-            Poll::Ready(Ok(data.len()))
+-        }
+-
+-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-
+-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl Below for Framed {
+-        fn max_piece(&self) -> usize {
+-            1_000
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn a_large_write_becomes_full_frames() {
+-        let mut stream = LayerStream::new(Box::new(Transparent), Framed(Vec::new()));
+-        stream.write_all(&vec![1; 128 * 1024]).await.unwrap();
+-        let mut expected = vec![1_000; 131];
+-        expected.push(72);
+-        assert_eq!(stream.wire.io.0, expected);
+-        // Short ones go as they come, nothing waits for more.
+-        for size in [5, 999, 1] {
+-            stream.write_all(&vec![1; size]).await.unwrap();
+-            assert_eq!(stream.wire.io.0.last(), Some(&size));
+-        }
+-    }
+-
+-    /// The server takes nothing, so everything on the way fills up.
+-    #[tokio::test]
+-    async fn no_pipe_ends_in_a_piece_of_a_frame() {
+-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+-        let shared = Shared::new(Box::new(OneEach::default()));
+-        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+-        let connector = connector(&listener);
+-        let stream = shared.open(&connector, Alpn::Default, &opening);
+-        let mut stream = LayerStream::new(Box::new(Transparent), stream.await.unwrap());
+-        let cx = &mut Context::from_waker(Waker::noop());
+-        let data = vec![1; 20_000];
+-        let mut count = 0;
+-        while let Poll::Ready(taken) = Pin::new(&mut stream).poll_write(cx, &data) {
+-            assert_eq!(taken.unwrap(), 16_367);
+-            count += 1;
+-        }
+-        assert!(count >= 4);
+-        let id = stream.wire.io.id;
+-        let mut sizes = Vec::new();
+-        {
+-            let mut state = locked(&shared.state);
+-            let entry = state.streams.get_mut(id).unwrap();
+-            while let Some(chunk) = entry.pipes.up.pop() {
+-                sizes.push(chunk.len());
+-            }
+-        }
+-        assert_eq!(sizes, [16_367; 4]);
+-        // There is room again.
+-        let next = Pin::new(&mut stream).poll_write(cx, &data);
+-        assert!(matches!(next, Poll::Ready(Ok(16_367))));
+-    }
+-
+-    /// Takes a piece of every stream when told about the network.
+-    #[derive(Default)]
+-    struct TakesOnSignal {
+-        inner: OneEach,
+-        is_told: bool,
+-    }
+-
+-    impl Multiplexer for TakesOnSignal {
+-        fn max_piece(&self) -> usize {
+-            self.inner.max_piece()
+-        }
+-
+-        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+-            self.inner.advance(env, streams, links);
+-            if std::mem::take(&mut self.is_told) {
+-                for (_, entry) in streams.iter_mut() {
+-                    entry.pipes.up.pop();
+-                }
+-            }
+-        }
+-
+-        fn network_changed(&mut self, _now: Instant) {
+-            self.is_told = true;
+-        }
+-    }
+-
+-    /// It sleeps though there is room for a few bytes, and wakes up by itself.
+-    #[tokio::test]
+-    async fn a_writer_wakes_up_when_a_piece_was_taken() {
+-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+-        let shared = Shared::new(Box::new(TakesOnSignal::default()));
+-        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+-        let connector = connector(&listener);
+-        let stream = shared.open(&connector, Alpn::Default, &opening);
+-        let mut stream = stream.await.unwrap();
+-        stream.write_all(&vec![1; 4 * 16_367]).await.unwrap();
+-        let mut writer = tokio::spawn(async move {
+-            stream.write_all(&vec![1; 16_367]).await.unwrap();
+-            stream
+-        });
+-        let quiet = Duration::from_millis(50);
+-        let written = tokio::time::timeout(quiet, &mut writer).await;
+-        assert!(written.is_err(), "there was no room");
+-        shared.network_changed();
+-        let written = tokio::time::timeout(Duration::from_secs(5), writer).await;
+-        written.expect("the writer woke up").unwrap();
+-    }
+-
+     /// What is kept to be sent again after an application wrote `parts`.
+     async fn kept(parts: &[&[u8]], opening: Opening) -> Option<Vec<u8>> {
+         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+@@ -1767,9 +1594,6 @@ mod tests {
+         let opening = || Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+         let hello = &record(&hello(&[(0, b"name")]))[..];
+         assert_eq!(kept(&[hello], opening()).await.as_deref(), Some(hello));
+-        // One with a post-quantum key is far below a frame.
+-        let large = &record(&super::super::harmless::tests::hello(&[(51, &[7; 1_250])]))[..];
+-        assert_eq!(kept(&[large], opening()).await.as_deref(), Some(large));
+         let nots: [&[&[u8]]; 6] = [
+             &[&hello[..10], &hello[10..]],
+             &[hello, hello],
+diff --git a/src/client/probe.rs b/src/client/probe.rs
+index 0814cfe..f69a92c 100644
+--- a/src/client/probe.rs
++++ b/src/client/probe.rs
+@@ -3,19 +3,14 @@
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use zray_browser_tls::verify::WebPkiVerifier;
+ use zray_browser_tls::{ClientConfig, Profile};
+-use zray_outbound::{DialError, Host, Opening, Outbound, Reason, Stage, Target};
++use zray_outbound::{BoxStream, DialError, Host, Opening, Outbound, Reason, Stage, Target};
+ 
+ use super::HANDSHAKES;
+ use super::driver::within;
+ 
+-/// The proxied connection, or TLS on it.
+-trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+-
+-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+-
+ /// An HTTP(S) address to ask for.
+ #[derive(Clone, Debug)]
+ pub struct Probe {
+@@ -76,11 +71,11 @@ impl Probe {
+     async fn request(&self, outbound: &dyn Outbound) -> Result<ProbeAnswer, DialError> {
+         let start = Instant::now();
+         let opening = Opening::silent(start + self.limit, HANDSHAKES);
+-        let connected = outbound.connect_tcp(&self.target, &opening).await?;
++        let mut stream = outbound.connect_tcp(&self.target, &opening).await?;
+         let host = self.target.host.to_string();
+-        let mut stream: Box<dyn Duplex> = if let Some(config) = &self.tls {
++        if let Some(config) = &self.tls {
+             // An error of the proxy itself comes up here, wrapped as IO.
+-            let secured = zray_browser_tls::connect(connected, &host, config)
++            let secured = zray_browser_tls::connect(stream, &host, config)
+                 .await
+                 .map_err(|error| match &error {
+                     zray_browser_tls::Error::Io(io) => DialError::from_io(Stage::Proxy, io),
+@@ -88,10 +83,8 @@ impl Probe {
+                         DialError::new(Stage::Proxy, Reason::Protocol, format!("inner {other}"))
+                     }
+                 })?;
+-            Box::new(secured)
+-        } else {
+-            Box::new(connected)
+-        };
++            stream = Box::new(secured) as BoxStream;
++        }
+         let request = format!(
+             "GET {} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+             self.path
+diff --git a/src/client/protocol/sealed.rs b/src/client/protocol/sealed.rs
+index c16a270..8ea85f8 100644
+--- a/src/client/protocol/sealed.rs
++++ b/src/client/protocol/sealed.rs
+@@ -9,14 +9,6 @@ pub const TAG_LEN: usize = 16;
+ pub const NONCE_LEN: usize = 12;
+ pub const LONG_NONCE_LEN: usize = xchacha20poly1305::NONCE_LEN;
+ 
+-/// How much to seal at once, so that with `added` bytes around it it fits a frame of `below`.
+-pub fn within(below: usize, added: usize) -> usize {
+-    if below == usize::MAX {
+-        return below;
+-    }
+-    below.saturating_sub(added).max(1)
+-}
+-
+ /// The only error of sealing is a length far above any buffer here.
+ const FITS: &str = "a unit is shorter than the cipher's limit";
+ 
+@@ -237,14 +229,4 @@ mod tests {
+         assert_eq!((&first[..], &second[..]), (&b"first"[..], &b"second"[..]));
+         assert_eq!(opener.open(&mut BytesMut::from(&b"short"[..])), Err(Forged));
+     }
+-
+-    #[test]
+-    fn a_limit_stays_a_limit_and_none_stays_none() {
+-        assert_eq!(within(usize::MAX, 34), usize::MAX);
+-        assert_eq!(within(16_376, 34), 16_342);
+-        // Never nothing: a write would wait for ever.
+-        for below in [0, 1, 33, 34, 35] {
+-            assert_eq!(within(below, 34), 1, "{below}");
+-        }
+-    }
+ }
+diff --git a/src/client/protocol/shadowsocks.rs b/src/client/protocol/shadowsocks.rs
+index 2bd0cf6..521e8e4 100644
+--- a/src/client/protocol/shadowsocks.rs
++++ b/src/client/protocol/shadowsocks.rs
+@@ -37,7 +37,7 @@ use zray_machine::{
+ };
+ 
+ use super::late_end::LateEnd;
+-use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN, within};
++use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN};
+ use super::{ProxyProtocol, Udp, address};
+ use crate::client::head::Head;
+ use crate::client::settings::{ShadowsocksMethod, ShadowsocksSettings};
+@@ -47,9 +47,6 @@ mod udp_2022;
+ /// The largest payload of a chunk; the 2022 methods allow more, but only receiving it.
+ const MAX_CHUNK: usize = 0x3fff;
+ 
+-/// What sealing adds to a chunk: its length, and a tag for each of both.
+-const CHUNK_ADDS: usize = 2 + 2 * TAG_LEN;
+-
+ const SUBKEY_INFO: &[u8] = b"ss-subkey";
+ const SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+ const IDENTITY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
+@@ -375,7 +372,7 @@ enum Next {
+ 
+ /// Appends `data` as chunks.
+ fn seal_chunks(key: &mut Counting, data: &[u8], out: &mut BytesMut) {
+-    out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * CHUNK_ADDS);
++    out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * (2 + 2 * TAG_LEN));
+     for chunk in data.chunks(MAX_CHUNK) {
+         key.seal_onto(&(chunk.len() as u16).to_be_bytes(), out);
+         key.seal_onto(chunk, out);
+@@ -527,10 +524,6 @@ impl Down {
+ }
+ 
+ impl Layer for Sealed {
+-    fn max_piece(&self, below: usize) -> usize {
+-        within(below, CHUNK_ADDS)
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+diff --git a/src/client/protocol/shadowsocks/tests.rs b/src/client/protocol/shadowsocks/tests.rs
+index 092cd66..0ed43c8 100644
+--- a/src/client/protocol/shadowsocks/tests.rs
++++ b/src/client/protocol/shadowsocks/tests.rs
+@@ -591,21 +591,3 @@ fn the_end_of_the_question_waits_for_the_answer() {
+         }
+     }
+ }
+-
+-/// Over WebSocket and gRPC, whose frames are limited.
+-#[test]
+-fn a_sealed_piece_fills_the_frame_below() {
+-    for method in METHODS {
+-        let mut client = layer(method);
+-        assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        app.up.push_slice(b"first");
+-        with_env(|env| {
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-            wire.up.skip(wire.up.len());
+-            app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-        });
+-        assert_eq!(wire.up.len(), 16_376, "{method:?}");
+-    }
+-}
+diff --git a/src/client/protocol/vless_encryption.rs b/src/client/protocol/vless_encryption.rs
+index 6a56339..fbf9559 100644
+--- a/src/client/protocol/vless_encryption.rs
++++ b/src/client/protocol/vless_encryption.rs
+@@ -32,7 +32,7 @@ use rock::{blake3, mlkem, x25519};
+ use zeroize::Zeroizing;
+ use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage};
+ 
+-use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN, within};
++use super::sealed::{Aead, Collector, Forged, NONCE_LEN, TAG_LEN};
+ 
+ const NAME: &str = "mlkem768x25519plus";
+ 
+@@ -863,10 +863,6 @@ impl Drop for Encrypted {
+ }
+ 
+ impl Layer for Encrypted {
+-    fn max_piece(&self, below: usize) -> usize {
+-        within(below, HEADER + TAG_LEN)
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+diff --git a/src/client/protocol/vless_encryption/tests.rs b/src/client/protocol/vless_encryption/tests.rs
+index fe005a6..569cd0a 100644
+--- a/src/client/protocol/vless_encryption/tests.rs
++++ b/src/client/protocol/vless_encryption/tests.rs
+@@ -578,25 +578,3 @@ fn direct_bytes_pass_unsealed() {
+         }
+     }
+ }
+-
+-/// Over WebSocket and gRPC, whose frames are limited.
+-#[test]
+-fn a_sealed_piece_fills_the_frame_below() {
+-    for look in LOOKS {
+-        let (shared, client) = server(look, "x", ".100-50-50", 0);
+-        let mut layer = client.layer();
+-        assert_eq!(layer.max_piece(usize::MAX), usize::MAX);
+-        let mut server = Server::new(shared, Arc::default());
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        with_env(3, |env| {
+-            for _ in 0..3 {
+-                layer.advance(env, &mut app, &mut wire).unwrap();
+-                server.receive(env, &mut wire).unwrap();
+-            }
+-            wire.up.skip(wire.up.len());
+-            app.up.push_slice(&vec![1; layer.max_piece(16_376)]);
+-            layer.advance(env, &mut app, &mut wire).unwrap();
+-        });
+-        assert_eq!(wire.up.len(), 16_376, "{look}");
+-    }
+-}
+diff --git a/src/client/protocol/vmess.rs b/src/client/protocol/vmess.rs
+index b85c751..fbbcf83 100644
+--- a/src/client/protocol/vmess.rs
++++ b/src/client/protocol/vmess.rs
+@@ -28,7 +28,7 @@ use rock::sha2::{Sha256, sha256};
+ use rock::sha3::Shake128;
+ use zray_machine::{DialError, Duplex, Env, Layer, Pipe, Reason, Stage, Target};
+ 
+-use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN, within};
++use super::sealed::{Aead, Collector, NONCE_LEN, TAG_LEN};
+ use super::vless::{mux, put_target};
+ use super::{ProxyProtocol, Udp};
+ use crate::client::head::Head;
+@@ -545,21 +545,6 @@ impl Open {
+ }
+ 
+ impl Layer for Connection {
+-    fn max_piece(&self, below: usize) -> usize {
+-        // At most: the padding is random.
+-        let added = match self.body {
+-            Body::Raw => 0,
+-            Body::Plain => 2,
+-            Body::Aes128Gcm | Body::Chacha20Poly1305 => 2 + TAG_LEN + PADDING_LIMIT - 1,
+-        };
+-        let piece = within(below, added);
+-        if below == usize::MAX || self.body == Body::Raw {
+-            return piece;
+-        }
+-        // Or it is cut in two.
+-        piece.min(MAX_CHUNK)
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+diff --git a/src/client/protocol/vmess/tests.rs b/src/client/protocol/vmess/tests.rs
+index 4d26f0d..3ba100a 100644
+--- a/src/client/protocol/vmess/tests.rs
++++ b/src/client/protocol/vmess/tests.rs
+@@ -324,30 +324,3 @@ fn the_chunk_counter_wraps() {
+         }
+     });
+ }
+-
+-/// Over WebSocket and gRPC, whose frames are limited.
+-#[test]
+-fn a_sealed_piece_fits_the_frame_below() {
+-    for body in BODIES {
+-        let mut client = layer(body);
+-        assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        app.up.push_slice(b"first");
+-        with_env(5, |env| {
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-            // The padding is random.
+-            for _ in 0..200 {
+-                wire.up.skip(wire.up.len());
+-                app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+-                client.advance(env, &mut app, &mut wire).unwrap();
+-                let size = wire.up.len();
+-                let least = match body {
+-                    Body::Raw => 16_376,
+-                    Body::Plain => 2 + MAX_CHUNK,
+-                    _ => 16_376 - (PADDING_LIMIT - 1),
+-                };
+-                assert!((least..=16_376).contains(&size), "{body:?}: {size}");
+-            }
+-        });
+-    }
+-}
+diff --git a/src/client/transport/grpc.rs b/src/client/transport/grpc.rs
+index 643ad98..077ee70 100644
+--- a/src/client/transport/grpc.rs
++++ b/src/client/transport/grpc.rs
+@@ -13,7 +13,7 @@ use super::h2::Field;
+ use super::h2::connection::{Connection, MAX_DATA, value};
+ use super::h2::pool::Sharing;
+ use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
+-use super::{Plan, browser, whole_piece};
++use super::{Plan, browser};
+ use crate::client::protocol::late_end::LateEnd;
+ use crate::client::security::{Alpn, Limits};
+ use crate::client::settings::{GrpcSettings, StreamServer};
+@@ -22,10 +22,8 @@ use crate::client::settings::{GrpcSettings, StreamServer};
+ /// while no data goes (gRPC's keepalive guide).
+ const KEEP_ALIVE: Duration = Duration::from_secs(330);
+ 
+-/// A message's prefix (5), the field's tag (1) and its length (2 for anything that fits a frame).
+-const MAX_OVERHEAD: usize = 8;
+-/// A message that fills a frame.
+-const MAX_PIECE: usize = MAX_DATA - MAX_OVERHEAD;
++/// A message's prefix (5), the field's tag (1) and its length (3 at most here).
++const MAX_OVERHEAD: usize = 9;
+ 
+ pub(super) fn plan(
+     settings: &GrpcSettings,
+@@ -69,7 +67,7 @@ pub(super) fn plan(
+     Ok(Plan::Multiplexer {
+         // gRPC runs over nothing else, whatever the link says; Xray's client ignores it as well.
+         alpn: Alpn::Only(&["h2", "http/1.1"]),
+-        machine: Box::new(Tunnels::new(sharing, Box::new(new)).with_max_piece(MAX_PIECE)),
++        machine: Box::new(Tunnels::new(sharing, Box::new(new))),
+     })
+ }
+ 
+@@ -134,7 +132,7 @@ impl Tunnel<Connection> for Call {
+         };
+ 
+         if self.framed.is_empty()
+-            && let Some(data) = whole_piece(&mut entry.pipes.up, MAX_PIECE)
++            && let Some(data) = entry.pipes.up.pop_up_to(MAX_DATA - MAX_OVERHEAD)
+         {
+             self.framed.push(message(&data));
+         }
+@@ -398,12 +396,6 @@ mod tests {
+         Ok(to.take(to.len()).unwrap().to_vec())
+     }
+ 
+-    #[test]
+-    fn the_largest_message_fills_a_frame() {
+-        assert_eq!(message(&[0; MAX_PIECE]).len(), MAX_DATA);
+-        assert_eq!(MAX_DATA + 9, 16_384);
+-    }
+-
+     #[test]
+     fn messages_come_back_from_any_pieces() {
+         let data: Vec<u8> = (0..20_000).map(|place| place as u8).collect();
+diff --git a/src/client/transport/h2/carried.rs b/src/client/transport/h2/carried.rs
+index 58f1266..9cc8642 100644
+--- a/src/client/transport/h2/carried.rs
++++ b/src/client/transport/h2/carried.rs
+@@ -202,10 +202,6 @@ impl Multiplexer for Tunnels<Connection> {
+         self.wake_up();
+     }
+ 
+-    fn max_piece(&self) -> usize {
+-        self.max_piece
+-    }
+-
+     fn wake_at(&self) -> Option<Instant> {
+         self.next_wake()
+     }
+diff --git a/src/client/transport/h2/connection.rs b/src/client/transport/h2/connection.rs
+index 23ca669..68e7211 100644
+--- a/src/client/transport/h2/connection.rs
++++ b/src/client/transport/h2/connection.rs
+@@ -10,7 +10,6 @@ use bytes::{BufMut, BytesMut};
+ use zray_machine::{DialError, Duplex, Pipe, Reason, Stage};
+ 
+ use super::super::carrier::{Health, Pulse};
+-use super::super::whole_piece;
+ use super::hpack::{Decoder, Encoder, Field};
+ 
+ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+@@ -761,15 +760,7 @@ impl Connection {
+ 
+     /// Moves a request's body from a pipe, one frame at most; the pipe's end ends the request.
+     pub(crate) fn send_from(&mut self, id: u32, from: &mut Pipe, wire: &mut Duplex) -> bool {
+-        // A body that is all there goes in frames as large as the server lets in. One that still comes
+-        // goes as it comes: joined chunks would leave a few bytes of a window that opens in the
+-        // size of a chunk.
+-        let quota = self.quota(id, wire);
+-        let data = if from.is_ended() {
+-            whole_piece(from, quota)
+-        } else {
+-            from.pop_up_to(quota)
+-        };
++        let data = from.pop_up_to(self.quota(id, wire));
+         let is_last = from.is_finished();
+         if data.is_none() && (!is_last || self.is_sent(id)) {
+             return false;
+@@ -1503,80 +1494,6 @@ mod tests {
+         }
+     }
+ 
+-    /// The sizes of the frames that go out now.
+-    fn sent(connection: &mut Connection, body: &mut Pipe, wire: &mut Duplex) -> Vec<usize> {
+-        let mut sizes = Vec::new();
+-        while connection.send_from(1, body, wire) {
+-            sizes.push(wire.up.pop().unwrap().len() - FRAME_HEADER);
+-        }
+-        sizes
+-    }
+-
+-    fn widen(connection: &mut Connection, wire: &mut Duplex, now: Instant, by: u32) {
+-        for id in [0, 1] {
+-            come(wire, kind::WINDOW_UPDATE, 0, id, &by.to_be_bytes());
+-        }
+-        connection.receive(now, wire).unwrap();
+-    }
+-
+-    #[test]
+-    fn a_body_that_is_all_there_goes_in_full_frames() {
+-        let (mut connection, mut wire, _) = start();
+-        let mut body = Pipe::default();
+-        for _ in 0..2 {
+-            body.push(BytesMut::zeroed(16_384));
+-        }
+-        body.push(BytesMut::zeroed(100));
+-        body.finish();
+-        let sizes = sent(&mut connection, &mut body, &mut wire);
+-        assert_eq!(sizes, [MAX_DATA, MAX_DATA, 9 + 9, 100]);
+-        assert!(connection.is_sent(1));
+-    }
+-
+-    /// Whether the application still writes or has written all.
+-    #[test]
+-    fn a_window_that_opens_in_halves_makes_no_tiny_frames() {
+-        for is_ended in [false, true] {
+-            let (mut connection, mut wire, now) = start();
+-            let mut body = Pipe::new(1 << 20);
+-            body.push(BytesMut::zeroed(65_535));
+-            sent(&mut connection, &mut body, &mut wire);
+-            for _ in 0..8 {
+-                body.push(BytesMut::zeroed(16_384));
+-            }
+-            if is_ended {
+-                body.finish();
+-            }
+-            for _ in 0..16 {
+-                widen(&mut connection, &mut wire, now, 8_192);
+-                assert_eq!(sent(&mut connection, &mut body, &mut wire), [8_192]);
+-            }
+-            assert!(body.is_empty());
+-            assert_eq!(connection.is_sent(1), is_ended);
+-        }
+-    }
+-
+-    #[test]
+-    fn no_window_holds_the_body_for_ever() {
+-        for step in [1_000, 8_192, 16_375, 16_384, 20_000, 32_750, 40_000] {
+-            let (mut connection, mut wire, now) = start();
+-            let mut body = Pipe::new(1 << 20);
+-            for _ in 0..20 {
+-                body.push(BytesMut::zeroed(16_384));
+-            }
+-            body.finish();
+-            let mut total: usize = sent(&mut connection, &mut body, &mut wire).iter().sum();
+-            while total < 20 * 16_384 {
+-                widen(&mut connection, &mut wire, now, step);
+-                let now_sent: usize = sent(&mut connection, &mut body, &mut wire).iter().sum();
+-                // All that the server lets in.
+-                assert_eq!(now_sent, (step as usize).min(20 * 16_384 - total));
+-                total += now_sent;
+-            }
+-            assert!(connection.is_sent(1));
+-        }
+-    }
+-
+     #[test]
+     fn the_body_waits_for_window() {
+         let (mut connection, mut wire, now) = start();
+diff --git a/src/client/transport/h2/tunnels.rs b/src/client/transport/h2/tunnels.rs
+index f089a86..98d6cc1 100644
+--- a/src/client/transport/h2/tunnels.rs
++++ b/src/client/transport/h2/tunnels.rs
+@@ -222,16 +222,9 @@ pub(crate) struct Tunnels<C: Carrier> {
+     wakes: BTreeSet<(Instant, StreamId)>,
+     /// Something happened to the whole device.
+     is_stirred: bool,
+-    /// See [`Layer::max_piece`](zray_machine::Layer::max_piece).
+-    pub(super) max_piece: usize,
+ }
+ 
+ impl<C: Carrier> Tunnels<C> {
+-    pub(crate) const fn with_max_piece(mut self, max_piece: usize) -> Self {
+-        self.max_piece = max_piece;
+-        self
+-    }
+-
+     pub(crate) fn new(sharing: Sharing, new: NewTunnel<C>) -> Self {
+         Self {
+             pool: Pool::new(sharing),
+@@ -242,7 +235,6 @@ impl<C: Carrier> Tunnels<C> {
+             restless: BTreeSet::new(),
+             wakes: BTreeSet::new(),
+             is_stirred: false,
+-            max_piece: usize::MAX,
+         }
+     }
+ 
+diff --git a/src/client/transport/mod.rs b/src/client/transport/mod.rs
+index 4eb51e7..8df385c 100644
+--- a/src/client/transport/mod.rs
++++ b/src/client/transport/mod.rs
+@@ -16,9 +16,8 @@ pub mod raw_http;
+ pub mod websocket;
+ pub mod xhttp;
+ 
+-use bytes::BytesMut;
+ use zray_machine::quic::QuicMultiplexer;
+-use zray_machine::{DialError, Layer, Multiplexer, Pipe};
++use zray_machine::{DialError, Layer, Multiplexer};
+ use zray_quic::Quic;
+ 
+ use super::protocol::anytls;
+@@ -67,18 +66,3 @@ pub fn plan(server: &StreamServer, limits: &Limits) -> Result<Plan, DialError> {
+         Transport::Http2 { hosts, path } => http2::plan(hosts, path, server, limits),
+     }
+ }
+-
+-/// Up to `limit` bytes for one frame. If enough for a full one waits, it is full, from however many
+-/// chunks; else it is the next chunk, as the application wrote it.
+-fn whole_piece(from: &mut Pipe, limit: usize) -> Option<BytesMut> {
+-    let first = from.pop_up_to(limit)?;
+-    if first.len() == limit || first.len() + from.len() < limit {
+-        return Some(first);
+-    }
+-    let mut piece = BytesMut::with_capacity(limit);
+-    piece.extend_from_slice(&first);
+-    while let Some(more) = from.pop_up_to(limit - piece.len()) {
+-        piece.extend_from_slice(&more);
+-    }
+-    Some(piece)
+-}
+diff --git a/src/client/transport/websocket.rs b/src/client/transport/websocket.rs
+index 06e8bdf..788c5fd 100644
+--- a/src/client/transport/websocket.rs
++++ b/src/client/transport/websocket.rs
+@@ -15,14 +15,12 @@ use zray_machine::{DialError, Duplex, Env, Layer, Reason, Stage};
+ 
+ use super::deflate::{Inflater, stored};
+ use super::h1::{BAD_REQUEST, OtherWay};
+-use super::{Plan, browser, h1, whole_piece};
++use super::{Plan, browser, h1};
+ use crate::client::security::Alpn;
+ use crate::client::settings::{StreamServer, WebSocketSettings};
+ 
+-/// A frame of ours with its header (2, the length 2, the mask 4) fills one TLS record.
+-const MAX_PAYLOAD: usize = 16_384 - 8;
+-/// What stands around a message in a frame that may be compressed.
+-const STORED: usize = 6;
++/// A frame of ours with its header fills one TLS record.
++const MAX_PAYLOAD: usize = 16_384 - 14;
+ /// More does not fit into the headers servers accept.
+ const MAX_EARLY_DATA: usize = 8192;
+ 
+@@ -87,11 +85,6 @@ enum Incoming {
+ }
+ 
+ impl WebSocket {
+-    /// The most of the application's bytes in one frame.
+-    fn max_payload(&self) -> usize {
+-        MAX_PAYLOAD - if self.inflater.is_some() { STORED } else { 0 }
+-    }
+-
+     const fn new(scheme: &'static str, settings: WebSocketSettings, plainly: OtherWay) -> Self {
+         Self {
+             scheme,
+@@ -296,7 +289,7 @@ impl WebSocket {
+             return Ok(());
+         }
+         while wire.up.room() > 0 {
+-            let Some(data) = whole_piece(&mut app.up, self.max_payload()) else {
++            let Some(data) = app.up.pop_up_to(MAX_PAYLOAD) else {
+                 break;
+             };
+             wire.up.push(if self.inflater.is_some() {
+@@ -312,10 +305,6 @@ impl WebSocket {
+ }
+ 
+ impl Layer for WebSocket {
+-    fn max_piece(&self, _below: usize) -> usize {
+-        self.max_payload()
+-    }
+-
+     fn advance(
+         &mut self,
+         env: &mut Env<'_>,
+@@ -427,11 +416,9 @@ fn protocol(detail: &str) -> DialError {
+ mod tests {
+     use std::time::{Duration, Instant};
+ 
+-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+     use zray_machine::SeededRandom;
+     use zray_simnet::hostile::{End, play};
+ 
+-    use super::super::super::driver::LayerStream;
+     use super::super::deflate::tests::Deflater;
+     use super::*;
+ 
+@@ -502,51 +489,6 @@ mod tests {
+         out
+     }
+ 
+-    /// From the application's write to the frame.
+-    #[tokio::test]
+-    async fn a_long_upload_is_full_records() {
+-        for (more, payload) in [("", 16_376), (AGREED, 16_370)] {
+-            let (near, mut far) = tokio::io::duplex(1 << 20);
+-            let mut stream = LayerStream::new(Box::new(layer(0)), near);
+-            let server = async {
+-                let mut request = Vec::new();
+-                while !request.ends_with(b"\r\n\r\n") {
+-                    request.push(far.read_u8().await.unwrap());
+-                }
+-                let request = String::from_utf8(request).unwrap();
+-                let key = request
+-                    .lines()
+-                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+-                    .unwrap();
+-                let answer = format!(
+-                    "HTTP/1.1 101 Sure\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+-                     Sec-WebSocket-Accept: {}\r\n{more}\r\n",
+-                    accept(key)
+-                );
+-                far.write_all(answer.as_bytes()).await.unwrap();
+-            };
+-            let (opened, ()) = tokio::join!(stream.opened(), server);
+-            opened.unwrap();
+-            stream.write_all(&vec![7; 128 * 1024]).await.unwrap();
+-            stream.write_all(b"short").await.unwrap();
+-            stream.flush().await.unwrap();
+-            let around = 16_376 - payload;
+-            let last = 128 * 1024 % payload + around;
+-            let mut expected = vec![16_376; 128 * 1024 / payload];
+-            expected.extend([last, 5 + around]);
+-            for size in expected {
+-                far.read_u8().await.unwrap();
+-                let short = usize::from(far.read_u8().await.unwrap() & 0x7f);
+-                let length = match short {
+-                    126 => usize::from(far.read_u16().await.unwrap()),
+-                    _ => short,
+-                };
+-                assert_eq!(length, size, "{more}");
+-                far.read_exact(&mut vec![0; 4 + length]).await.unwrap();
+-            }
+-        }
+-    }
+-
+     #[test]
+     fn frames_there_and_back() {
+         let mut layer = layer(0);
+@@ -695,7 +637,7 @@ mod tests {
+         let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+         layer.state = State::Open;
+         layer.inflater = Some(Inflater::new());
+-        app.up.push_slice(&[1; MAX_PAYLOAD - STORED + 1]);
++        app.up.push_slice(&[1; MAX_PAYLOAD + 1]);
+         step(&mut layer, &mut app, &mut wire).unwrap();
+         assert_eq!(wire.up.pop().unwrap().len(), 16_384);
+         assert_eq!(wire.up.pop().unwrap().len(), 1 + 6 + 6);

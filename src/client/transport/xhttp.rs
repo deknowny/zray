@@ -613,6 +613,9 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
             self.waiting.skip(self.waiting.len());
             // Others may wait for its turn or for the answer to its last `POST`.
             scene.pool.leave_line(scene.stream);
+            if let Some((request, left)) = &self.sending {
+                say("dropped", *request, &left.len().to_string());
+            }
             let sending = self.sending.take().map(|(request, _)| request);
             let posts = self.unanswered.drain(..).map(|(request, _)| request);
             for request in posts.chain(sending) {
@@ -680,6 +683,17 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
     }
 }
 
+/// For the lab only: what became of each `POST`.
+fn say(what: &str, request: Request, rest: &str) {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    println!(
+        "POST {} {what} {:?}/{} {rest}",
+        at.unwrap().as_millis(),
+        request.link,
+        request.id
+    );
+}
+
 impl PacketUp {
     /// How many are out since the oldest one without an answer, with that one.
     fn ahead(&self) -> u64 {
@@ -700,6 +714,7 @@ impl PacketUp {
             self.unanswered.push_back((request, number));
             while scene.receive(request)?.is_some() {}
             if scene.is_received(request) {
+                say("answered", request, &self.session);
                 scene.forget(request);
                 self.unanswered.pop_back();
             }
@@ -721,7 +736,11 @@ impl PacketUp {
             is_needed
         });
         if let Some((request, body)) = &mut self.sending {
+            let before = body.len();
             let moved = scene.send_from(*request, body);
+            if moved {
+                say("frame", *request, &(before - body.len()).to_string());
+            }
             if scene.is_sent(*request) {
                 // `number` is already that of the next one.
                 self.unanswered.push_back((*request, self.number - 1));
@@ -768,6 +787,11 @@ impl PacketUp {
         );
         self.number += 1;
         let request = scene.request(link, &fields, is_in_headers);
+        say(
+            "begins",
+            request,
+            &format!("{} {} {}", body.len(), self.number - 1, self.session),
+        );
         scene.pool.note_post(link, request.id, scene.stream);
         if is_in_headers {
             self.unanswered.push_back((request, self.number - 1));

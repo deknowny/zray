@@ -1,0 +1,47 @@
+# One test of three builds in turns on the same machine, many times.
+name: Rough
+
+on:
+  push:
+    branches: ["run/rough-silent*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rough:
+    name: silent ${{ matrix.way }} ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+        way: [twice, twicemtu]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - name: Two builds
+        run: |
+          build() {
+            cargo test --locked --no-run --test transports --message-format=json > built.json
+            cp "$(python3 -c 'import json;print([x["executable"] for x in map(json.loads,open("built.json")) if x.get("executable") and x["target"]["name"]=="transports"][-1])')" "test-$1"
+          }
+          build batch
+          git apply lab/main.patch && build main && git apply -R lab/main.patch
+      - name: In turns
+        run: |
+          if [ "${{ matrix.way }}" = twicemtu ]; then sudo ip link set lo mtu 1500; fi
+          python3 -I lab/silent.py 3 25
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: silent-${{ matrix.way }}-${{ matrix.shard }}
+          path: logs
+          retention-days: 30

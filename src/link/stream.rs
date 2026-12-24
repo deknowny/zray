@@ -108,20 +108,23 @@ pub(super) fn anytls(uri: &Uri) -> Result<Link, LinkError> {
     }
     // UDP always goes through the server.
     parameters.ignore("udp");
+    // AnyTLS is always inside TLS. Some links say `none`, their servers speak TLS all the same.
+    if parameters
+        .take("security")
+        .is_some_and(|security| security != "none" && security != "tls")
+    {
+        return Err(LinkError::unsupported("security", "not tls"));
+    }
     let port = uri.port.as_deref().map_or(Ok(443), parse_port)?;
     let protocol = Protocol::AnyTls(AnyTlsSettings {
         password: uri.user.clone(),
     });
     let server = Target::new(uri.host.clone(), port);
     let link = finish(uri.name.clone(), server, protocol, "tls", parameters)?;
-    if let ServerSettings::Stream(server) = &link.settings {
-        // The password's hash would be there for all to read.
-        if server.security == Security::None {
-            return Err(LinkError::unsupported("security", "none"));
-        }
-        if server.transport != Transport::Raw {
-            return Err(LinkError::unsupported("type", "not tcp"));
-        }
+    if let ServerSettings::Stream(server) = &link.settings
+        && server.transport != Transport::Raw
+    {
+        return Err(LinkError::unsupported("type", "not tcp"));
     }
     Ok(link)
 }
@@ -329,7 +332,10 @@ pub(super) fn is_empty(value: &Value) -> bool {
 }
 
 /// One value under several names, some of which may repeat it: in other case, and hashes with colons.
-fn same(parameters: &mut Parameters, names: &[&str]) -> Result<Option<String>, LinkError> {
+pub(super) fn same(
+    parameters: &mut Parameters,
+    names: &[&str],
+) -> Result<Option<String>, LinkError> {
     let plain = |value: &str| value.replace(':', "").to_ascii_lowercase();
     let mut value: Option<String> = None;
     for name in names {

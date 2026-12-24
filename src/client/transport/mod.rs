@@ -16,8 +16,9 @@ pub mod raw_http;
 pub mod websocket;
 pub mod xhttp;
 
+use bytes::BytesMut;
 use zray_machine::quic::QuicMultiplexer;
-use zray_machine::{DialError, Layer, Multiplexer};
+use zray_machine::{DialError, Layer, Multiplexer, Pipe};
 use zray_quic::Quic;
 
 use super::protocol::anytls;
@@ -65,4 +66,19 @@ pub fn plan(server: &StreamServer, limits: &Limits) -> Result<Plan, DialError> {
         Transport::Xhttp(settings) => xhttp::plan(settings, server, limits),
         Transport::Http2 { hosts, path } => http2::plan(hosts, path, server, limits),
     }
+}
+
+/// Up to `limit` bytes for one frame. If enough for a full one waits, it is full, from however many
+/// chunks; else it is the next chunk, as the application wrote it.
+fn whole_piece(from: &mut Pipe, limit: usize) -> Option<BytesMut> {
+    let first = from.pop_up_to(limit)?;
+    if first.len() == limit || first.len() + from.len() < limit {
+        return Some(first);
+    }
+    let mut piece = BytesMut::with_capacity(limit);
+    piece.extend_from_slice(&first);
+    while let Some(more) = from.pop_up_to(limit - piece.len()) {
+        piece.extend_from_slice(&more);
+    }
+    Some(piece)
 }

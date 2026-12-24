@@ -13,7 +13,7 @@ use super::h2::Field;
 use super::h2::connection::{Connection, MAX_DATA, value};
 use super::h2::pool::Sharing;
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
-use super::{Plan, browser};
+use super::{Plan, browser, whole_piece};
 use crate::client::protocol::late_end::LateEnd;
 use crate::client::security::{Alpn, Limits};
 use crate::client::settings::{GrpcSettings, StreamServer};
@@ -22,8 +22,10 @@ use crate::client::settings::{GrpcSettings, StreamServer};
 /// while no data goes (gRPC's keepalive guide).
 const KEEP_ALIVE: Duration = Duration::from_secs(330);
 
-/// A message's prefix (5), the field's tag (1) and its length (3 at most here).
-const MAX_OVERHEAD: usize = 9;
+/// A message's prefix (5), the field's tag (1) and its length (2 for anything that fits a frame).
+const MAX_OVERHEAD: usize = 8;
+/// A message that fills a frame.
+const MAX_PIECE: usize = MAX_DATA - MAX_OVERHEAD;
 
 pub(super) fn plan(
     settings: &GrpcSettings,
@@ -67,7 +69,7 @@ pub(super) fn plan(
     Ok(Plan::Multiplexer {
         // gRPC runs over nothing else, whatever the link says; Xray's client ignores it as well.
         alpn: Alpn::Only(&["h2", "http/1.1"]),
-        machine: Box::new(Tunnels::new(sharing, Box::new(new))),
+        machine: Box::new(Tunnels::new(sharing, Box::new(new)).with_max_piece(MAX_PIECE)),
     })
 }
 
@@ -132,7 +134,7 @@ impl Tunnel<Connection> for Call {
         };
 
         if self.framed.is_empty()
-            && let Some(data) = entry.pipes.up.pop_up_to(MAX_DATA - MAX_OVERHEAD)
+            && let Some(data) = whole_piece(&mut entry.pipes.up, MAX_PIECE)
         {
             self.framed.push(message(&data));
         }
@@ -394,6 +396,12 @@ mod tests {
         }
         assert!(matches!(reader, Reader::Prefix), "{reader:?}");
         Ok(to.take(to.len()).unwrap().to_vec())
+    }
+
+    #[test]
+    fn the_largest_message_fills_a_frame() {
+        assert_eq!(message(&[0; MAX_PIECE]).len(), MAX_DATA);
+        assert_eq!(MAX_DATA + 9, 16_384);
     }
 
     #[test]
