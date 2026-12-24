@@ -116,6 +116,7 @@ fn accept(request: &mut Pipe, body: Body) -> Option<Open> {
             Next::Length
         },
         collector: Collector::default(),
+        waiting: 0,
     })
 }
 
@@ -327,7 +328,7 @@ fn the_chunk_counter_wraps() {
 
 /// Over WebSocket and gRPC, whose frames are limited.
 #[test]
-fn a_sealed_piece_fits_the_frame_below() {
+fn a_sealed_piece_fills_the_frame_below() {
     for body in BODIES {
         let mut client = layer(body);
         assert_eq!(client.max_piece(usize::MAX), usize::MAX);
@@ -335,19 +336,110 @@ fn a_sealed_piece_fits_the_frame_below() {
         app.up.push_slice(b"first");
         with_env(5, |env| {
             client.advance(env, &mut app, &mut wire).unwrap();
-            // The padding is random.
-            for _ in 0..200 {
+            for below in [16_376, 16_367, 1_000].repeat(100) {
                 wire.up.skip(wire.up.len());
-                app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+                app.up.push_slice(&vec![1; client.max_piece(below)]);
                 client.advance(env, &mut app, &mut wire).unwrap();
-                let size = wire.up.len();
-                let least = match body {
-                    Body::Raw => 16_376,
-                    Body::Plain => 2 + MAX_CHUNK,
-                    _ => 16_376 - (PADDING_LIMIT - 1),
-                };
-                assert!((least..=16_376).contains(&size), "{body:?}: {size}");
+                assert_eq!(wire.up.len(), below, "{body:?}");
             }
+        });
+    }
+}
+
+/// While the wire is full, pieces wait; each was measured for its own place in the line.
+#[test]
+fn pieces_that_wait_fill_their_frames_too() {
+    const FRAME: usize = 16_376;
+    for body in BODIES {
+        let mut client = layer(body);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(b"first");
+        with_env(6, |env| {
+            client.advance(env, &mut app, &mut wire).unwrap();
+            wire.up.skip(wire.up.len());
+            let mut sent = 0;
+            for _ in 0..50 {
+                while app.up.room() > 0 {
+                    app.up.push_slice(&vec![1; client.max_piece(FRAME)]);
+                    sent += 1;
+                    client.advance(env, &mut app, &mut wire).unwrap();
+                }
+                assert!(app.up.chunks() > 1, "{body:?}: nothing waits");
+                for _ in 0..3 {
+                    assert_eq!(wire.up.pop().unwrap().len(), FRAME, "{body:?}");
+                    sent -= 1;
+                }
+                client.advance(env, &mut app, &mut wire).unwrap();
+            }
+            while let Some(frame) = wire.up.pop() {
+                assert_eq!(frame.len(), FRAME, "{body:?}");
+                sent -= 1;
+                client.advance(env, &mut app, &mut wire).unwrap();
+            }
+            assert_eq!(sent, 0, "{body:?}");
+        });
+    }
+}
+
+/// A look ahead changes nothing for the server: it draws the same numbers in the same order.
+#[test]
+fn looking_ahead_keeps_the_order() {
+    for is_padded in [true, false] {
+        let mut usual = Shape::new(&[7; 16], is_padded);
+        let mut looking = Shape::new(&[7; 16], is_padded);
+        for round in 0..200 {
+            looking.look(round % 5);
+            let padding = looking.padding_after(0);
+            let next = looking.next();
+            assert_eq!((next, padding), (usual.next(), next.0), "{round}");
+        }
+    }
+}
+
+/// Of any length, waiting or not, in one frame or without frames.
+#[test]
+fn a_server_reads_chunks_of_every_length() {
+    for body in [Body::Aes128Gcm, Body::Chacha20Poly1305, Body::Plain] {
+        let (key, iv) = ([1; 16], [2; 16]);
+        with_env(8, |env| {
+            let mut out = BytesMut::new();
+            let mut open = Open {
+                up: Direction::new(body, &key, iv),
+                down: Direction::new(body, &key, iv),
+                answer_key: key,
+                mark: 0,
+                next: Next::AnswerLength,
+                collector: Collector::default(),
+                waiting: 0,
+            };
+            let mut sent = Vec::new();
+            for size in [
+                1,
+                100,
+                MAX_CHUNK,
+                MAX_CHUNK + 1,
+                16_300,
+                16_330,
+                16_358,
+                16_368,
+                16_384,
+                70_000,
+            ] {
+                let data = vec![size as u8; size];
+                sent.extend_from_slice(&data);
+                open.put(body, env, BytesMut::from(&data[..]), &mut out);
+            }
+            let mut got = Vec::new();
+            while !out.is_empty() {
+                let (padding, mask) = open.down.shape.next();
+                let length = usize::from(u16::from_be_bytes([out[0], out[1]]) ^ mask);
+                assert!(length <= MAX_SEALED, "{body:?}: {length}");
+                let mut chunk = out.split_to(LENGTH_LEN + length).split_off(LENGTH_LEN);
+                chunk.truncate(length - padding);
+                open.down.open(&mut chunk).unwrap();
+                got.extend_from_slice(&chunk);
+            }
+            assert_eq!(got, sent, "{body:?}");
         });
     }
 }

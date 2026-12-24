@@ -221,6 +221,9 @@ def sing_box_server(ports, stand):
         if is_hy2(kind):
             return out | {"type": "hysteria2", "users": [{"password": USER}], "tls": {
                 "enabled": True, "alpn": ["h3"], "certificate_path": stand.cert, "key_path": stand.key}} | sing_box_mask(kind)
+        if kind == "tuic":
+            return out | {"type": "tuic", "users": [{"uuid": USER, "password": USER}], "congestion_control": "bbr", "tls": {
+                "enabled": True, "alpn": ["h3"], "certificate_path": stand.cert, "key_path": stand.key}}
         if found := transport(kind):
             name, _, settings, _ = found
             out["transport"] = {"type": name} | ({"service_name": "name"} if name == "grpc" else settings)
@@ -395,6 +398,8 @@ def share_link(kind, port, fp, stand, user=USER, key=PUBLIC):
     if is_hy2(kind):
         mask = f"&obfs=salamander&obfs-password={MASK}" if kind == "hy2-obfs" else ""
         return f"hysteria2://{user}@{at}/?sni={NAME}&pinSHA256={stand.pin}{mask}#x"
+    if kind == "tuic":
+        return f"tuic://{user}:{user}@{at}?sni={NAME}&alpn=h3&congestion_control=bbr&insecure=1#x"
     if kind in METHODS:
         return f"ss://{METHODS[kind]}:{urllib.parse.quote(password(kind, user), safe='')}@{at}#x"
     if "vmess" in kind:
@@ -720,6 +725,18 @@ async def verdict(step, limit=WAIT):
         return f"closed after {len(error.partial)} bytes"
     except (OSError, Failed) as error:
         return str(error) or type(error).__name__
+
+
+def check_connections(config):
+    """The reference, told to check its shared connections every 10 s."""
+    stream = config["outbounds"][0]["streamSettings"]
+    if "grpcSettings" in stream:
+        stream["grpcSettings"] = stream["grpcSettings"] | {"idle_timeout": 10, "health_check_timeout": 10}
+    if "xhttpSettings" in stream:
+        stream["xhttpSettings"] = stream["xhttpSettings"] | {"extra": {"xmux": {
+            # One value given, the others lose their defaults, so here they are, as its documentation has them.
+            "maxConcurrency": "16-32", "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 10}}}
+    return config
 
 
 class Cell:
