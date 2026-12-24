@@ -12,13 +12,22 @@ use zray_machine::{DialError, Pipe, Reason, Stage};
 
 use crate::frames::Frames;
 pub use crate::message::Field;
-use crate::message::{self, FRAME_DATA, FRAME_SETTINGS, Part, Response, ResponseReader};
-use crate::qpack::NeverIndex;
+use crate::message::{
+    self, FRAME_DATA, FRAME_SETTINGS, Http3Error, Part, Response, ResponseReader,
+};
+use crate::qpack::{Decoder, Encoder, NeverIndex, QpackError};
 use zray_machine::varint;
 
 const FRAME_GOAWAY: u64 = 0x07;
 const STREAM_PUSH: u64 = 0x01;
+const STREAM_ENCODER: u64 = 0x02;
+const STREAM_DECODER: u64 = 0x03;
+const SETTING_TABLE_CAPACITY: u64 = 0x01;
 const SETTING_MAX_FIELD_SECTION: u64 = 0x06;
+const SETTING_BLOCKED_STREAMS: u64 = 0x07;
+
+/// A DATA frame without data: its type and its length.
+const EMPTY_DATA: &[u8] = &[0, 0];
 
 /// Error codes (RFC 9114, 8.1).
 const H3_NO_ERROR: u32 = 0x100;
@@ -31,6 +40,10 @@ const H3_SETTINGS_ERROR: u32 = 0x109;
 const H3_MISSING_SETTINGS: u32 = 0x10a;
 const H3_REQUEST_CANCELLED: u32 = 0x10c;
 const H3_MESSAGE_ERROR: u32 = 0x10e;
+/// RFC 9204, 6.
+const QPACK_DECOMPRESSION_FAILED: u32 = 0x200;
+const QPACK_ENCODER_STREAM_ERROR: u32 = 0x201;
+const QPACK_DECODER_STREAM_ERROR: u32 = 0x202;
 
 /// Largest DATA frame we send: tunnels on one connection take turns by the frame.
 const MAX_DATA: usize = 16 * 1024;
@@ -64,14 +77,20 @@ struct Active<S> {
     stream: Option<S>,
     /// The ID of its stream.
     number: Option<u64>,
+    /// They are encoded when there is a stream: the table changes with every request.
+    fields: Vec<Field>,
     unsent: VecDeque<Bytes>,
     /// The request ends after `unsent`.
     is_last: bool,
+    /// Its fields say how long the body is.
+    has_length: bool,
     /// It is with QUIC, or the server stopped taking it.
     is_sent: bool,
     reader: ResponseReader,
     /// Nothing more is to be read.
     is_read: bool,
+    /// The body was full before everything that came was read.
+    is_held: bool,
     exchange: Exchange,
 }
 
@@ -88,8 +107,70 @@ enum Kind {
     Unknown,
     /// The type of the present frame, and what has come of it.
     Control(Option<u64>, Vec<u8>),
-    /// QPACK's streams, which have nothing to say without a dynamic table, and unknown ones.
+    /// What the server puts into its table, and what it says about ours.
+    Encoder,
+    Decoder,
     Ignored,
+}
+
+/// A stream of ours that lives as long as the connection.
+#[derive(Debug)]
+struct Outgoing<S> {
+    stream: Option<S>,
+    unsent: Vec<u8>,
+}
+
+impl<S: Copy> Outgoing<S> {
+    const fn new() -> Self {
+        Self {
+            stream: None,
+            unsent: Vec::new(),
+        }
+    }
+
+    fn flush<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) -> Result<(), Broken> {
+        let Some(stream) = self.stream.filter(|_| !self.unsent.is_empty()) else {
+            return Ok(());
+        };
+        match quic.write(stream, &self.unsent) {
+            Ok(count) => {
+                self.unsent.drain(..count);
+                Ok(())
+            }
+            Err(Stopped) => Err(Broken::new(
+                H3_CLOSED_CRITICAL_STREAM,
+                "the server stopped a stream it needs",
+            )),
+        }
+    }
+}
+
+/// QPACK's stream begins with its type, once there is something to say.
+#[derive(Debug)]
+struct TableStream<S> {
+    out: Outgoing<S>,
+    kind: u64,
+    is_begun: bool,
+}
+
+impl<S: Copy> TableStream<S> {
+    const fn new(kind: u64) -> Self {
+        Self {
+            out: Outgoing::new(),
+            kind,
+            is_begun: false,
+        }
+    }
+
+    fn say(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if !std::mem::replace(&mut self.is_begun, true) {
+            varint::put(&mut self.out.unsent, self.kind);
+        }
+        self.out.unsent.extend_from_slice(bytes);
+    }
 }
 
 /// Why the whole connection is over: for the peer, and for us.
@@ -112,8 +193,20 @@ impl Broken {
 #[derive(Debug)]
 pub struct Connection<S> {
     is_started: bool,
+    /// Speak as Chrome does. `None`: settings by default and no tables.
+    chrome: Option<[u8; 16]>,
+    /// The settings have just been written, and Chrome sends them in a packet of their own:
+    /// requests wait for the next [`Connection::advance`].
+    holds: bool,
+    control: Outgoing<S>,
+    encoder: Encoder,
+    encoder_stream: TableStream<S>,
+    decoder: Decoder,
+    decoder_stream: TableStream<S>,
     incoming: Vec<Incoming<S>>,
     has_control: bool,
+    has_encoder: bool,
+    has_decoder: bool,
     has_settings: bool,
     /// Largest header section the server takes.
     max_section: u64,
@@ -133,12 +226,22 @@ impl<S: Copy + Ord> Default for Connection<S> {
 }
 
 impl<S: Copy + Ord> Connection<S> {
+    /// A client that says no more than it must.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             is_started: false,
+            chrome: None,
+            holds: false,
+            control: Outgoing::new(),
+            encoder: Encoder::default(),
+            encoder_stream: TableStream::new(STREAM_ENCODER),
+            decoder: Decoder::new(0, usize::MAX),
+            decoder_stream: TableStream::new(STREAM_DECODER),
             incoming: Vec::new(),
             has_control: false,
+            has_encoder: false,
+            has_decoder: false,
             has_settings: false,
             max_section: u64::MAX,
             active: BTreeMap::new(),
@@ -149,24 +252,57 @@ impl<S: Copy + Ord> Connection<S> {
         }
     }
 
+    /// A client whose settings, tables and priorities are Chrome's. `random` fills what Chrome
+    /// fills at random.
+    #[must_use]
+    pub fn like_chrome(random: [u8; 16]) -> Self {
+        Self {
+            chrome: Some(random),
+            decoder: message::chrome_decoder(),
+            ..Self::new()
+        }
+    }
+
     /// Does whatever is possible now. An error is the whole connection's: every request is broken
     /// with it, later calls repeat it; close the QUIC connection with [`Connection::close_code`].
     pub fn advance<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) -> Result<(), DialError> {
         if self.broken.is_none()
-            && let Err(broken) = self.start(quic).and_then(|()| self.listen(quic))
+            && let Err(broken) = self.work(quic)
         {
             self.fail(broken.error.clone());
             self.broken = Some(broken);
         }
-        if let Some(broken) = &self.broken {
-            return Err(broken.error.clone());
-        }
-        self.open_streams(quic);
+        self.broken
+            .as_ref()
+            .map_or(Ok(()), |broken| Err(broken.error.clone()))
+    }
+
+    fn work<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) -> Result<(), Broken> {
+        self.holds = self.chrome.is_some() && !self.is_started;
+        self.start(quic)?;
+        self.listen(quic)?;
+        self.open_streams(quic)?;
         for active in self.active.values_mut() {
             active.flush(quic);
-            active.receive(quic);
+            active.receive(&mut self.decoder, quic)?;
         }
-        Ok(())
+        let waiting = self.active.values().filter(|one| one.is_waiting()).count();
+        // RFC 9204, 2.1.2. Without a table nothing ever waits.
+        if waiting as u64 > message::MAX_BLOCKED {
+            return Err(Broken::new(
+                QPACK_DECOMPRESSION_FAILED,
+                format!("{waiting} responses wait for the table"),
+            ));
+        }
+        self.flush(quic)
+    }
+
+    /// Our own streams, in the order Chrome writes them.
+    fn flush<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) -> Result<(), Broken> {
+        self.control.flush(quic)?;
+        self.decoder_stream.say(&self.decoder.take_answers());
+        self.decoder_stream.out.flush(quic)?;
+        self.encoder_stream.out.flush(quic)
     }
 
     /// The QUIC connection is gone: no request will get more than it has.
@@ -197,10 +333,6 @@ impl<S: Copy + Ord> Connection<S> {
     ) -> RequestId {
         let id = RequestId(self.next);
         self.next += 1;
-        let lines: Vec<_> = fields
-            .iter()
-            .map(|(name, value)| (&**name, value.as_bytes(), NeverIndex(false)))
-            .collect();
         let size: u64 = fields
             .iter()
             .map(|(name, value)| (name.len() + value.len()) as u64 + FIELD_OVERHEAD)
@@ -208,11 +340,14 @@ impl<S: Copy + Ord> Connection<S> {
         let mut active = Active {
             stream: None,
             number: None,
-            unsent: VecDeque::from([Bytes::from(message::request(&lines))]),
+            fields: fields.to_vec(),
+            unsent: VecDeque::new(),
             is_last,
+            has_length: fields.iter().any(|(name, _)| name == "content-length"),
             is_sent: false,
             reader: ResponseReader::default(),
             is_read: false,
+            is_held: false,
             exchange: Exchange::default(),
         };
         if let Some(broken) = &self.broken {
@@ -230,7 +365,8 @@ impl<S: Copy + Ord> Connection<S> {
             ));
         }
         self.active.insert(id, active);
-        self.open_streams(quic);
+        // What fails here fails again in the next `advance`, which can tell.
+        let _ = self.open_streams(quic);
         if let Some(active) = self.active.get_mut(&id) {
             active.flush(quic);
         }
@@ -265,6 +401,11 @@ impl<S: Copy + Ord> Connection<S> {
         }
         if from.is_finished() {
             active.is_last = true;
+            if !active.has_length {
+                // Some servers lose a body when the end of the stream comes together with it. An
+                // empty frame in between prevents that.
+                active.unsent.push_back(Bytes::from_static(EMPTY_DATA));
+            }
             moved = true;
         }
         active.flush(quic);
@@ -291,14 +432,33 @@ impl<S: Copy + Ord> Connection<S> {
     /// Ends a request, whatever state it is in.
     pub fn forget<Q: QuicStreams<Stream = S>>(&mut self, id: RequestId, quic: &mut Q) {
         if let Some(mut active) = self.active.remove(&id) {
+            if let Some(number) = active.number.filter(|_| !active.is_read) {
+                self.decoder.cancel(number);
+            }
             active.give_up(quic, H3_REQUEST_CANCELLED);
         }
+    }
+
+    /// A full body has room again: there may be more to read, and no packet will tell.
+    #[must_use]
+    pub fn has_room_again(&self) -> bool {
+        self.active
+            .values()
+            .any(|one| one.is_held && one.exchange.body.room() > 0)
+    }
+
+    /// Requests wait only for the packet before them: send it, then call [`Connection::advance`]
+    /// at once.
+    #[must_use]
+    pub fn is_holding(&self) -> bool {
+        self.holds && !self.active.is_empty()
     }
 
     /// The server takes one more request at once, as far as we know.
     #[must_use]
     pub fn has_place(&self) -> bool {
-        !self.is_leaving() && self.active.values().all(|active| active.stream.is_some())
+        let has_streams = || self.active.values().all(|active| active.stream.is_some());
+        !self.is_leaving() && (self.holds || has_streams())
     }
 
     /// New requests need another connection.
@@ -319,15 +479,25 @@ impl<S: Copy + Ord> Connection<S> {
             return Ok(());
         }
         self.is_started = true;
-        let settings = message::control_stream();
-        // A few bytes on a fresh connection: the window has room for them.
-        match quic.open_uni().map(|stream| quic.write(stream, &settings)) {
-            Some(Ok(count)) if count == settings.len() => Ok(()),
-            _ => Err(Broken::new(
+        self.control.unsent = self
+            .chrome
+            .map_or_else(message::control_stream, message::chrome_control_stream);
+        self.control.stream = quic.open_uni();
+        let mut is_whole = self.control.stream.is_some();
+        if self.chrome.is_some() {
+            // Always in this order, so that each has Chrome's stream ID.
+            self.decoder_stream.out.stream = quic.open_uni();
+            self.encoder_stream.out.stream = quic.open_uni();
+            is_whole &= self.encoder_stream.out.stream.is_some();
+        }
+        // RFC 9114, 6.2: a server allows at least three.
+        if !is_whole {
+            return Err(Broken::new(
                 H3_CLOSED_CRITICAL_STREAM,
                 "the server takes no control stream",
-            )),
+            ));
         }
+        self.control.flush(quic)
     }
 
     /// Reads the streams the server opened.
@@ -357,10 +527,10 @@ impl<S: Copy + Ord> Connection<S> {
                     }
                     Read::Blocked => return true,
                     Read::End | Read::Reset => {
-                        if matches!(one.kind, Kind::Control(..)) {
+                        if !matches!(one.kind, Kind::Unknown | Kind::Ignored) {
                             result = Err(Broken::new(
                                 H3_CLOSED_CRITICAL_STREAM,
-                                "the server closed its control stream",
+                                "the server closed a stream it needs",
                             ));
                         }
                         return false;
@@ -378,25 +548,45 @@ impl<S: Copy + Ord> Connection<S> {
             let Some(kind) = one.frames.integer() else {
                 return Ok(());
             };
-            one.kind = match kind {
-                message::STREAM_CONTROL if self.has_control => {
-                    return Err(Broken::new(
-                        H3_STREAM_CREATION_ERROR,
-                        "the server opened a second control stream",
-                    ));
-                }
-                message::STREAM_CONTROL => {
-                    self.has_control = true;
-                    Kind::Control(None, Vec::new())
-                }
+            let (is_second, new) = match kind {
+                message::STREAM_CONTROL => (
+                    std::mem::replace(&mut self.has_control, true),
+                    Kind::Control(None, Vec::new()),
+                ),
+                STREAM_ENCODER => (
+                    std::mem::replace(&mut self.has_encoder, true),
+                    Kind::Encoder,
+                ),
+                STREAM_DECODER => (
+                    std::mem::replace(&mut self.has_decoder, true),
+                    Kind::Decoder,
+                ),
                 // We never allowed any.
                 STREAM_PUSH => return Err(Broken::new(H3_ID_ERROR, "the server pushes")),
-                _ => Kind::Ignored,
+                _ => (false, Kind::Ignored),
             };
+            if is_second {
+                return Err(Broken::new(
+                    H3_STREAM_CREATION_ERROR,
+                    format!("the server opened a second stream of type {kind}"),
+                ));
+            }
+            one.kind = new;
         }
-        let Kind::Control(present, body) = &mut one.kind else {
-            one.frames = Frames::default();
-            return Ok(());
+        let (present, body) = match &mut one.kind {
+            Kind::Control(present, body) => (present, body),
+            Kind::Encoder => {
+                let result = self.decoder.push(&one.frames.rest());
+                return result.map_err(|error| table(QPACK_ENCODER_STREAM_ERROR, error));
+            }
+            Kind::Decoder => {
+                let result = self.encoder.push(&one.frames.rest());
+                return result.map_err(|error| table(QPACK_DECODER_STREAM_ERROR, error));
+            }
+            Kind::Unknown | Kind::Ignored => {
+                one.frames = Frames::default();
+                return Ok(());
+            }
         };
         loop {
             let kind = match *present {
@@ -461,6 +651,7 @@ impl<S: Copy + Ord> Connection<S> {
         self.has_settings = true;
         let wrong = || Broken::new(H3_SETTINGS_ERROR, "the server's settings make no sense");
         let mut seen = Vec::new();
+        let (mut capacity, mut blocked) = (None, 0);
         while !body.is_empty() {
             let (Some(name), Some(value)) = (varint::take(&mut body), varint::take(&mut body))
             else {
@@ -471,9 +662,16 @@ impl<S: Copy + Ord> Connection<S> {
                 return Err(wrong());
             }
             seen.push(name);
-            if name == SETTING_MAX_FIELD_SECTION {
-                self.max_section = value;
+            match name {
+                SETTING_TABLE_CAPACITY => capacity = Some(value),
+                SETTING_MAX_FIELD_SECTION => self.max_section = value,
+                SETTING_BLOCKED_STREAMS => blocked = value,
+                _ => {}
             }
+        }
+        // A server that does not name the table hears nothing about it.
+        if let Some(capacity) = capacity.filter(|_| self.chrome.is_some()) {
+            self.encoder.allow(capacity, blocked);
         }
         Ok(())
     }
@@ -494,21 +692,42 @@ impl<S: Copy + Ord> Connection<S> {
     }
 
     /// Gives streams to the requests that wait, in their order.
-    fn open_streams<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) {
-        if !self.is_started || self.is_leaving() {
-            return;
+    fn open_streams<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) -> Result<(), Broken> {
+        if !self.is_started || self.holds || self.is_leaving() {
+            return Ok(());
         }
         for active in self.active.values_mut() {
             if active.stream.is_none() && active.exchange.broken.is_none() {
                 let Some(stream) = quic.open_bi() else {
-                    return;
+                    break;
                 };
+                let number = self.opened * 4;
                 active.stream = Some(stream);
-                active.number = Some(self.opened * 4);
+                active.number = Some(number);
                 self.opened += 1;
+                let fields = std::mem::take(&mut active.fields);
+                let priority = fields.iter().find(|(name, _)| name == "priority");
+                if let Some((_, priority)) = priority.filter(|_| self.chrome.is_some()) {
+                    let update = message::priority_update(number, priority);
+                    self.control.unsent.extend(update);
+                }
+                let lines: Vec<_> = fields
+                    .iter()
+                    .map(|(name, value)| (&**name, value.as_bytes(), NeverIndex(false)))
+                    .collect();
+                let request = message::request_with(&mut self.encoder, number, &lines);
+                active.unsent.push_front(Bytes::from(request));
+                self.encoder_stream.say(&self.encoder.take_instructions());
+                self.control.flush(quic)?;
+                self.encoder_stream.out.flush(quic)?;
             }
         }
+        Ok(())
     }
+}
+
+fn table(code: u32, error: QpackError) -> Broken {
+    Broken::new(code, error.to_string())
 }
 
 /// Another connection may take the request: the server has not touched it.
@@ -521,6 +740,11 @@ fn leaving() -> DialError {
 }
 
 impl<S: Copy> Active<S> {
+    /// Its headers need table entries that have not come.
+    const fn is_waiting(&self) -> bool {
+        !self.is_read && self.reader.is_waiting()
+    }
+
     fn has_room(&self) -> bool {
         self.stream.is_some() && self.unsent.is_empty() && !self.is_last && !self.is_sent
     }
@@ -557,12 +781,19 @@ impl<S: Copy> Active<S> {
         moved
     }
 
-    fn receive<Q: QuicStreams<Stream = S>>(&mut self, quic: &mut Q) {
-        let Some(stream) = self.stream.filter(|_| !self.is_read) else {
-            return;
+    /// An error is the whole connection's: the tables no longer agree.
+    fn receive<Q: QuicStreams<Stream = S>>(
+        &mut self,
+        decoder: &mut Decoder,
+        quic: &mut Q,
+    ) -> Result<(), Broken> {
+        let (Some(stream), Some(number)) = (self.stream.filter(|_| !self.is_read), self.number)
+        else {
+            return Ok(());
         };
+        self.is_held = false;
         while self.exchange.body.room() > 0 {
-            let error = match self.reader.next_part() {
+            let error = match self.reader.next_part_with(decoder, number) {
                 Ok(Some(Part::Head(head))) => {
                     self.exchange.answer = Some(head);
                     continue;
@@ -571,17 +802,19 @@ impl<S: Copy> Active<S> {
                     self.exchange.body.push(BytesMut::from(data));
                     continue;
                 }
+                // The table entries it needs will come on another stream.
+                Ok(None) if self.reader.is_waiting() => return Ok(()),
                 Ok(None) => match quic.read(stream, READ_SIZE) {
                     Read::Data(data) => {
                         self.reader.push(data);
                         continue;
                     }
-                    Read::Blocked => return,
+                    Read::Blocked => return Ok(()),
                     Read::End => match self.reader.finish() {
                         Ok(()) => {
                             self.exchange.body.finish();
                             self.is_read = true;
-                            return;
+                            return Ok(());
                         }
                         Err(error) => malformed(&error),
                     },
@@ -591,14 +824,20 @@ impl<S: Copy> Active<S> {
                         "the server broke off the response",
                     ),
                 },
+                Err(Http3Error::Qpack(error)) => {
+                    return Err(table(QPACK_DECOMPRESSION_FAILED, error));
+                }
                 // One bad response, or something in between: the others may be fine, so the
                 // connection stays.
                 Err(error) => malformed(&error),
             };
+            decoder.cancel(number);
             self.give_up(quic, H3_MESSAGE_ERROR);
             self.fail(&error);
-            return;
+            return Ok(());
         }
+        self.is_held = true;
+        Ok(())
     }
 
     fn fail(&mut self, error: &DialError) {

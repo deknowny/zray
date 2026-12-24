@@ -1,6 +1,6 @@
 //! One QUIC connection to one server.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,13 @@ use crate::tls::{ClientConfig, Hello};
 const NO_ANSWER: Duration = Duration::from_secs(5);
 /// Limit of the handshake with a server that does answer.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// What waits at least behind the congestion window with [`Quic::keep_queue_short`], so that an
+/// acknowledgement finds something to send. Else it is a quarter of the window.
+const LEAST_AHEAD: u64 = 64 * 1024;
+/// So much of what was written lately a stream may write past the short queue. Of the last bytes no
+/// more than four times as many are remembered.
+const LIGHT_SHARE: usize = 32 * 1024;
+
 /// How long a connection may stay silent after [`Quic::revive`] or [`Quic::network_changed`]
 /// before it is over, and after [`Quic::check`] before it is in doubt.
 const REVIVE_RTTS: u32 = 6;
@@ -209,6 +216,10 @@ pub struct Quic {
     /// When the unanswered check was made.
     checked_at: Option<Instant>,
     in_doubt: bool,
+    /// See [`Quic::keep_queue_short`].
+    most_kept: Option<u64>,
+    /// How much each stream wrote lately, see [`LIGHT_SHARE`].
+    shares: BTreeMap<StreamId, usize>,
     closed: bool,
 }
 
@@ -316,6 +327,8 @@ impl Quic {
             check_until: None,
             checked_at: None,
             in_doubt: false,
+            most_kept: None,
+            shares: BTreeMap::new(),
             closed: false,
         })
     }
@@ -865,6 +878,50 @@ impl Quic {
     }
 
     pub fn write(&mut self, stream: StreamId, data: &[u8]) -> Write {
+        let Some(most) = self.most_kept.filter(|_| !data.is_empty()) else {
+            return self.put(stream, data);
+        };
+        let window = self.connection.congestion_state().window();
+        let short = window.saturating_add((window / 4).max(LEAST_AHEAD));
+        let share = self.shares.get(&stream).copied().unwrap_or_default();
+        let (light, heavy) = data.split_at(LIGHT_SHARE.saturating_sub(share).min(data.len()));
+        let mut taken = 0;
+        for (part, limit) in [(light, most), (heavy, short.min(most))] {
+            if part.is_empty() {
+                continue;
+            }
+            self.connection.set_send_window(limit);
+            match self.put(stream, part) {
+                Write::Accepted(count) => {
+                    taken += count;
+                    self.share(stream, count);
+                    if count < part.len() {
+                        break;
+                    }
+                }
+                Write::Blocked => break,
+                Write::Stopped => return Write::Stopped,
+            }
+        }
+        if taken > 0 {
+            Write::Accepted(taken)
+        } else {
+            Write::Blocked
+        }
+    }
+
+    /// Remembers who writes much. Older bytes count less and less.
+    fn share(&mut self, stream: StreamId, written: usize) {
+        *self.shares.entry(stream).or_default() += written;
+        if self.shares.values().sum::<usize>() > 4 * LIGHT_SHARE {
+            self.shares.retain(|_, share| {
+                *share /= 2;
+                *share > 0
+            });
+        }
+    }
+
+    fn put(&mut self, stream: StreamId, data: &[u8]) -> Write {
         match self.connection.send_stream(stream).write(data) {
             Ok(taken) => {
                 if stream.dir() == Dir::Bi {
@@ -879,6 +936,15 @@ impl Quic {
             Err(WriteError::Blocked) => Write::Blocked,
             Err(WriteError::Stopped(_) | WriteError::ClosedStream) => Write::Stopped,
         }
+    }
+
+    /// From now on [`Quic::write`] takes little more than the network does at present, and never
+    /// more than `most` bytes the server has not confirmed. Streams with something to send take
+    /// turns packet by packet, so of several that were filled one after another none would be whole
+    /// before the last. What is not taken yet the caller can keep in order. Streams that write
+    /// little do not wait for that queue.
+    pub const fn keep_queue_short(&mut self, most: u64) {
+        self.most_kept = Some(most);
     }
 
     /// Ends our side; the other goes on.

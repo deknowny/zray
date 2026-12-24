@@ -19,7 +19,9 @@ use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
-use zray_machine::{Env, LinkId, LinkState, Pipe, StreamId, StreamState, Streams};
+use zray_machine::{
+    Env, LinkId, LinkState, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams,
+};
 use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
 
@@ -174,6 +176,40 @@ impl fmt::Debug for SharedStream {
 }
 
 impl SharedStream {
+    /// Keeps what is sent, so that the machine can send it again elsewhere if the connection
+    /// falls silent, until [`SharedStream::set_replayable`] forbids it.
+    #[must_use]
+    pub fn replayable(self) -> Self {
+        if let Some(entry) = self.core.lock().streams.get_mut(self.id) {
+            entry.replay = Some(BytesMut::new());
+        }
+        self
+    }
+
+    /// `false`: the target must not get what was sent twice. That is final.
+    pub fn set_replayable(&mut self, is_replayable: bool) {
+        if !is_replayable && let Some(entry) = self.core.lock().streams.get_mut(self.id) {
+            entry.replay = None;
+        }
+    }
+
+    /// Nothing written is known to be still on its way to the server. The machine knows, see
+    /// [`StreamEntry::is_sending`].
+    #[must_use]
+    pub fn has_arrived(&self) -> bool {
+        let mut state = self.core.lock();
+        let entry = state.streams.get_mut(self.id);
+        entry.is_none_or(|entry| entry.pipes.up.is_empty() && !entry.is_sending)
+    }
+
+    /// Another number whenever something written has moved on towards the server.
+    #[must_use]
+    pub fn moves(&self) -> u64 {
+        let mut state = self.core.lock();
+        let entry = state.streams.get_mut(self.id);
+        entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
+
     fn poll_open(&self, cx: &Context<'_>) -> Poll<Result<(), DialError>> {
         let mut state = self.core.lock();
         state.wait(self.id, |caller| &mut caller.reader, cx);
@@ -189,7 +225,7 @@ impl SharedStream {
     fn poll_up<T>(
         &self,
         cx: &Context<'_>,
-        with: impl FnOnce(&mut Pipe) -> Poll<io::Result<T>>,
+        with: impl FnOnce(&mut StreamEntry) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let mut state = self.core.lock();
         state.wait(self.id, |caller| &mut caller.writer, cx);
@@ -200,7 +236,7 @@ impl SharedStream {
             return Poll::Ready(Err(error.clone().into_io()));
         }
         let before = entry.pipes.up.version();
-        let result = with(&mut entry.pipes.up);
+        let result = with(entry);
         if entry.pipes.up.version() != before {
             self.core.work.notify_one();
         }
@@ -255,7 +291,8 @@ impl AsyncWrite for SharedStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_up(cx, |up| {
+        self.poll_up(cx, |entry| {
+            let up = &mut entry.pipes.up;
             if up.is_ended() {
                 return Poll::Ready(Err(gone().into_io()));
             }
@@ -264,6 +301,12 @@ impl AsyncWrite for SharedStream {
                 return Poll::Pending;
             }
             up.push_slice(&data[..count]);
+            if let Some(replay) = &mut entry.replay {
+                replay.extend_from_slice(&data[..count]);
+                if replay.len() > MAX_REPLAY {
+                    entry.replay = None;
+                }
+            }
             Poll::Ready(Ok(count))
         })
     }
@@ -274,8 +317,8 @@ impl AsyncWrite for SharedStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_up(cx, |up| {
-            up.finish();
+        self.poll_up(cx, |entry| {
+            entry.pipes.up.finish();
             Poll::Ready(Ok(()))
         })
     }

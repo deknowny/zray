@@ -47,6 +47,9 @@ pub enum StreamState {
     Failed(DialError),
 }
 
+/// The most that [`StreamEntry::replay`] keeps.
+pub const MAX_REPLAY: usize = 16 * 1024;
+
 /// A stream's entry.
 pub struct StreamEntry {
     pub pipes: Duplex,

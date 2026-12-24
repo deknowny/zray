@@ -8,7 +8,8 @@ mod ends;
 mod ports;
 mod receiver;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -83,6 +84,18 @@ async fn listens(port: u16) -> bool {
     false
 }
 
+/// The same for a server on QUIC: its port is taken.
+async fn listens_on_udp(port: u16) -> bool {
+    for _ in 0..150 {
+        let address = (Ipv4Addr::LOCALHOST, port);
+        if tokio::net::UdpSocket::bind(address).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
 /// Makes `cert.pem` and `key.pem`; returns the certificate's SHA-256.
 fn certificate(folder: &Path) -> String {
     let status = Command::new("openssl")
@@ -111,6 +124,8 @@ fn certificate(folder: &Path) -> String {
 enum Guard {
     None,
     Tls,
+    /// TLS inside QUIC, for HTTP/3.
+    Quic,
     Reality,
 }
 
@@ -127,6 +142,7 @@ impl Keys {
         match guard {
             Guard::None => "security=none".to_owned(),
             Guard::Tls => format!("security=tls&sni=front.test&pcs={}", self.pin),
+            Guard::Quic => format!("{}&alpn=h3", self.query(Guard::Tls)),
             Guard::Reality => {
                 let key = URL_SAFE_NO_PAD.encode(self.private.public_key().as_bytes());
                 format!("security=reality&sni=front.test&pbk={key}&sid=c0de&fp=chrome")
@@ -141,7 +157,7 @@ impl Keys {
     }
 
     /// Starts the sites asked for since the last time.
-    async fn open_sites(&self, dir: &Path, processes: &mut Vec<Process>) {
+    async fn open_sites(&self, dir: &Path, processes: &mut Vec<Process>) -> Result<(), String> {
         for port in self.sites.take() {
             let site = format!("127.0.0.1:{port}");
             processes.push(start(
@@ -151,8 +167,12 @@ impl Keys {
                     .args(["-cert", "cert.pem", "-key", "key.pem", "-accept", &site]),
                 dir,
             ));
-            assert!(listens(port).await);
+            if !listens(port).await {
+                let log = std::fs::read(dir.join(format!("site{port}.log"))).unwrap_or_default();
+                return Err(format!("the site: {}", String::from_utf8_lossy(&log)));
+            }
         }
+        Ok(())
     }
 
     fn private(&self) -> String {
@@ -179,7 +199,11 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
         "type": "http", "request": { "path": ["/h"] },
     } } });
     let mut kinds = Vec::new();
-    for (guard, name) in [(Guard::Tls, "tls"), (Guard::Reality, "reality")] {
+    for (guard, name) in [
+        (Guard::Tls, "tls"),
+        (Guard::Quic, "h3"),
+        (Guard::Reality, "reality"),
+    ] {
         for (mode, half_close) in [
             // Over TLS it is `packet-up`, which has no way to say that the upload ended.
             ("auto", matches!(guard, Guard::Reality)),
@@ -191,9 +215,23 @@ fn xray_kinds() -> Vec<(&'static str, Guard, Value, &'static str, bool)> {
             let link = format!("type=xhttp&path=/x&mode={mode}").leak();
             kinds.push((&*name, guard, xhttp.clone(), &*link, half_close));
         }
+        if guard == Guard::Quic {
+            continue;
+        }
         let name = format!("grpc {name}").leak();
         let link = "type=grpc&serviceName=a%20b";
         kinds.push((&*name, guard, grpc("a b"), link, true));
+    }
+    // A long upload wears out one connection after another.
+    for (guard, name) in [
+        (Guard::Tls, "xhttp short-lived connections tls"),
+        (Guard::Quic, "xhttp short-lived connections h3"),
+    ] {
+        let extra = json!({ "xmux": { "hMaxRequestTimes": 8 }, "scMinPostsIntervalMs": 1,
+            "scMaxEachPostBytes": 20_000 });
+        let extra = escape(&extra.to_string());
+        let link = format!("type=xhttp&path=/x&mode=packet-up&extra={extra}");
+        kinds.push((name, guard, xhttp.clone(), link.leak(), false));
     }
     // One `extra` for both sides, as a link carries it.
     for (name, extra) in [
@@ -309,11 +347,14 @@ fn xray(dir: &Path, keys: &Keys) -> (Value, Vec<(u16, Row)>) {
         let port = free_port();
         match guard {
             Guard::None => {}
-            Guard::Tls => {
+            Guard::Tls | Guard::Quic => {
                 stream["security"] = "tls".into();
                 stream["tlsSettings"] = json!({ "certificates": [{
                     "certificateFile": dir.join("cert.pem"), "keyFile": dir.join("key.pem"),
                 }] });
+                if guard == Guard::Quic {
+                    stream["tlsSettings"]["alpn"] = json!(["h3"]);
+                }
             }
             Guard::Reality => {
                 stream["security"] = "reality".into();
@@ -498,19 +539,54 @@ impl Stand {
             private: PrivateKey::from_bytes([0x42; 32]),
             sites: RefCell::default(),
         };
+        let mut attempt = 1;
+        loop {
+            let started = Self::start_servers(dir, &keys, &programs).await;
+            let is_taken = is_port_taken(dir);
+            match started {
+                Ok((processes, rows)) if !is_taken => {
+                    return Some(Self {
+                        _processes: processes,
+                        folder,
+                        rows,
+                        tcp_echo: tcp_echo().await,
+                        udp_echo: udp_echo().await,
+                    });
+                }
+                _ if is_taken && attempt < ATTEMPTS => {
+                    println!(
+                        "attempt {attempt}: a port of the servers was taken, again with others"
+                    );
+                    attempt += 1;
+                }
+                Err(error) => panic!("{error}"),
+                Ok(_) => panic!("a port is taken in every attempt\n{}", logs(dir)),
+            }
+        }
+    }
+
+    /// All the servers, each on ports of its own that were free a moment ago.
+    async fn start_servers(
+        dir: &Path,
+        keys: &Keys,
+        programs: &[Option<OsString>; 3],
+    ) -> Result<(Vec<Process>, Vec<Row>), String> {
+        for name in log_files(dir) {
+            std::fs::remove_file(name).unwrap();
+        }
         let mut processes = Vec::new();
         let mut started = Vec::new();
         let [xray_bin, sing_box_bin, shoes_bin] = programs;
         if let Some(program) = xray_bin {
-            let (config, rows) = xray(dir, &keys);
-            keys.open_sites(dir, &mut processes).await;
+            let (config, rows) = xray(dir, keys);
+            keys.open_sites(dir, &mut processes).await?;
             std::fs::write(dir.join("xray.json"), config.to_string()).unwrap();
             let mut command = Command::new(program);
             processes.push(start("xray", command.args(["run", "-c", "xray.json"]), dir));
             started.extend(rows);
         }
         if let Some(program) = sing_box_bin {
-            let (config, rows) = sing_box(&keys);
+            let (config, rows) = sing_box(keys);
             std::fs::write(dir.join("box.json"), config.to_string()).unwrap();
             let mut command = Command::new(program);
             processes.push(start(
@@ -521,37 +597,62 @@ impl Stand {
             started.extend(rows);
         }
         if let Some(program) = shoes_bin {
-            let (config, rows) = shoes(&keys);
-            keys.open_sites(dir, &mut processes).await;
+            let (config, rows) = shoes(keys);
+            keys.open_sites(dir, &mut processes).await?;
             std::fs::write(dir.join("shoes.yaml"), config).unwrap();
             let mut command = Command::new(program);
             let args = ["--threads", "2", "--no-reload", "shoes.yaml"];
             processes.push(start("shoes", command.args(args), dir));
             started.extend(rows);
         }
-        let mut stand = Self {
-            _processes: processes,
-            folder,
-            rows: Vec::new(),
-            tcp_echo: tcp_echo().await,
-            udp_echo: udp_echo().await,
-        };
+        let mut rows = Vec::new();
         for (port, row) in started {
-            assert!(listens(port).await, "{}: {}", row.name, stand.logs());
-            stand.rows.push(row);
+            let is_there = if row.link.contains("alpn=h3") {
+                listens_on_udp(port).await
+            } else {
+                listens(port).await
+            };
+            if !is_there {
+                return Err(format!("{}: {}", row.name, logs(dir)));
+            }
+            rows.push(row);
         }
-        Some(stand)
+        Ok((processes, rows))
     }
 
     fn logs(&self) -> String {
-        let mut out = String::new();
-        for name in ["xray", "sing-box", "shoes"] {
-            let log = std::fs::read(self.folder.0.join(format!("{name}.log"))).unwrap_or_default();
-            let tail = &log[log.len().saturating_sub(6000)..];
-            writeln!(out, "---- {name}\n{}", String::from_utf8_lossy(tail)).unwrap();
-        }
-        out
+        logs(&self.folder.0)
     }
+}
+
+/// How often the servers are started when somebody took one of their ports in the meantime.
+const ATTEMPTS: usize = 3;
+
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(dir).unwrap();
+    let files = files.map(|file| file.unwrap().path());
+    files
+        .filter(|path| path.extension().is_some_and(|end| end == "log"))
+        .collect()
+}
+
+/// A server says that it could not have its port.
+fn is_port_taken(dir: &Path) -> bool {
+    log_files(dir).iter().any(|path| {
+        let log = std::fs::read(path).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log).to_lowercase();
+        log.contains("address already in use")
+    })
+}
+
+fn logs(dir: &Path) -> String {
+    let mut out = String::new();
+    for name in ["xray", "sing-box", "shoes"] {
+        let log = std::fs::read(dir.join(format!("{name}.log"))).unwrap_or_default();
+        let tail = &log[log.len().saturating_sub(6000)..];
+        writeln!(out, "---- {name}\n{}", String::from_utf8_lossy(tail)).unwrap();
+    }
+    out
 }
 
 /// Sends everything back; the end of the input ends the output.
@@ -763,6 +864,7 @@ async fn every_transport_carries_traffic() {
 async fn narrow(server: u16, rate: usize) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    println!("PORT {port} | a slow way to {server}");
     tokio::spawn(async move {
         while let Ok((near, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -952,7 +1054,12 @@ async fn every_transport_names_the_refusal() {
 /// Uploads `size` bytes to a target that says nothing: what it got, and how that ended here.
 async fn unanswered(link: &str, size: usize, is_there: bool) -> (usize, Option<DialError>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target = listener.local_addr().unwrap();
+    let (_kept, missing) = receiver::nobody();
+    let target = if is_there {
+        listener.local_addr().unwrap()
+    } else {
+        missing
+    };
     let taking = tokio::spawn(async move {
         if !is_there {
             return 0;
@@ -967,11 +1074,6 @@ async fn unanswered(link: &str, size: usize, is_there: bool) -> (usize, Option<D
         }
         all
     });
-    if !is_there {
-        while !taking.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    }
     let outbound = client(link);
     let work = async {
         let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
@@ -1052,7 +1154,12 @@ async fn every_transport_uploads_to_a_silent_target() {
         all.spawn(async move {
             let (before, after) = row.link.split_once("@127.0.0.1:").unwrap();
             let (port, after) = after.split_once('?').unwrap();
-            let port = narrow(port.trim_end_matches('/').parse().unwrap(), 1_000_000).await;
+            let server = port.trim_end_matches('/').parse().unwrap();
+            let port = if row.link.contains("alpn=h3") {
+                over_udp(server, 1_000_000).await.0
+            } else {
+                narrow(server, 1_000_000).await
+            };
             let slow = client(&format!("{before}@127.0.0.1:{port}?{after}"));
             let carries = carries(&row.name);
             receiver::check(&row.name, &*client(&row.link), &*slow, opening, carries).await
@@ -1085,6 +1192,57 @@ async fn counted(server: u16) -> (u16, Arc<Mutex<usize>>) {
     (port, count)
 }
 
+/// The same for QUIC, where each connection has a socket of its own. Carries `rate` bytes a second
+/// up, in their order, and any number down. What would wait for longer than 2 s is lost.
+async fn over_udp(server: u16, rate: u32) -> (u16, Arc<Mutex<usize>>) {
+    let near = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let port = near.local_addr().unwrap().port();
+    let count = Arc::new(Mutex::new(0));
+    let counter = count.clone();
+    let (sender, mut queue) =
+        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Arc<UdpSocket>, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Some((at, far, datagram)) = queue.recv().await {
+            tokio::time::sleep_until(at).await;
+            let _ = far.send(&datagram).await;
+        }
+    });
+    tokio::spawn(async move {
+        let mut clients: Vec<(SocketAddr, Arc<UdpSocket>)> = Vec::new();
+        let mut free_at = tokio::time::Instant::now();
+        let mut buffer = vec![0; 65_536];
+        loop {
+            let Ok((size, from)) = near.recv_from(&mut buffer).await else {
+                continue;
+            };
+            let known = clients.iter().find(|(client, _)| *client == from);
+            let far = if let Some((_, far)) = known {
+                far.clone()
+            } else {
+                let far = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+                far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
+                clients.push((from, far.clone()));
+                *counter.lock().unwrap() += 1;
+                let (near, far_reader) = (near.clone(), far.clone());
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 65_536];
+                    while let Ok(size) = far_reader.recv(&mut buffer).await {
+                        let _ = near.send_to(&buffer[..size], from).await;
+                    }
+                });
+                far
+            };
+            let now = tokio::time::Instant::now();
+            let at = free_at.max(now);
+            if at <= now + Duration::from_secs(2) {
+                free_at = at + Duration::from_secs(1) * u32::try_from(size).unwrap() / rate;
+                let _ = sender.send((at, far, buffer[..size].to_vec()));
+            }
+        }
+    });
+    (port, count)
+}
+
 /// Where streams share a connection, one to a missing target harms neither its neighbour nor the
 /// connection.
 #[tokio::test(flavor = "multi_thread")]
@@ -1099,13 +1257,20 @@ async fn every_transport_that_shares_goes_on_after_a_missing_target() {
         let is_shared = ["grpc", "xhttp", "h2"]
             .iter()
             .any(|kind| row.name.contains(kind));
-        if !is_shared {
+        // Some connections are given up after a few requests, whatever became of those.
+        if !is_shared || row.name.contains("short-lived") {
             continue;
         }
         let (before, after) = row.link.split_once("@127.0.0.1:").unwrap();
         let (port, after) = after.split_once('?').unwrap();
-        let (port, count) = counted(port.trim_end_matches('/').parse().unwrap()).await;
+        let server = port.trim_end_matches('/').parse().unwrap();
+        let (port, count) = if row.link.contains("alpn=h3") {
+            over_udp(server, u32::MAX).await
+        } else {
+            counted(server).await
+        };
         let outbound = client(&format!("{before}@127.0.0.1:{port}?{after}"));
+        let step = Cell::new("the neighbour");
         let work = async {
             let mut neighbour = outbound.connect_tcp(&echo.into(), &opening()).await?;
             let mut data = [7; 1000];
@@ -1113,28 +1278,36 @@ async fn every_transport_that_shares_goes_on_after_a_missing_target() {
             neighbour.read_exact(&mut data).await.map_err(failed)?;
             let first = *count.lock().unwrap();
 
-            let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let missing = gone.local_addr().unwrap();
-            drop(gone);
+            let (_kept, missing) = receiver::nobody();
+            step.set("the lost stream opens");
             let mut lost = outbound.connect_tcp(&missing.into(), &opening()).await?;
-            lost.write_all(&data).await.map_err(failed)?;
-            lost.shutdown().await.map_err(failed)?;
-            let end = lost.read(&mut data).await;
+            // The refusal may be here before all is written.
+            let mut told = "nowhere";
+            if lost.write_all(&data).await.is_err() {
+                told = "a write";
+            } else if lost.shutdown().await.is_err() {
+                told = "our end";
+            } else if lost.read(&mut data).await.is_err() {
+                told = "a read";
+            }
             drop(lost);
 
+            step.set("the neighbour goes on");
             neighbour.write_all(&data).await.map_err(failed)?;
             neighbour.read_exact(&mut data).await.map_err(failed)?;
+            step.set("a new stream");
             there_and_back(&*outbound, echo, 100_000).await?;
             let last = *count.lock().unwrap();
-            Ok::<_, DialError>((end.is_err(), first, last))
+            Ok::<_, DialError>((told, first, last))
         };
         let result = tokio::time::timeout(Duration::from_secs(20), work).await;
         println!(
-            "{}: told, connections before and after: {result:?}",
-            row.name
+            "{}: told, connections before and after: {result:?}, the last step: {}",
+            row.name,
+            step.get()
         );
-        if !matches!(result, Ok(Ok((true, first, last))) if first == last) {
-            writeln!(wrong, "{}: {result:?}", row.name).unwrap();
+        if !matches!(result, Ok(Ok((told, first, last))) if told != "nowhere" && first == last) {
+            writeln!(wrong, "{}, {}: {result:?}", row.name, step.get()).unwrap();
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());

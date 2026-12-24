@@ -32,8 +32,8 @@ const AFTER_ANSWER: Duration = Duration::from_secs(7);
 /// (`100 Continue`), and the target may still be working on what it was sent.
 const BEFORE_ANSWER: Duration = Duration::from_secs(30);
 
-/// Silence while something of ours is still on its way. Slow uploads take their time, but a
-/// forgotten connection costs a socket.
+/// Silence while something of ours is still on its way and nothing of it moves. Slow uploads take
+/// their time, but a forgotten connection costs a socket.
 const FORGOTTEN: Duration = Duration::from_secs(300);
 
 /// How often to look whether everything has arrived.
@@ -88,7 +88,7 @@ pub struct Parting {
     /// Since when, besides, everything we sent has arrived.
     arrived_since: Option<Instant>,
     looks_at: Option<Instant>,
-    /// After an empty answer: since when nothing of ours has moved, and [`Ours::moves`] then.
+    /// Since when nothing of ours has moved, and [`Ours::moves`] then.
     stuck_since: Option<(Instant, u64)>,
     is_over: bool,
 }
@@ -143,7 +143,7 @@ impl Parting {
             (at, at)
         } else {
             self.arrived_since = None;
-            let at = silent_since + FORGOTTEN;
+            let at = silent_since.max(self.stuck_since(now, ours)) + FORGOTTEN;
             (at, at.min(now + LOOK))
         };
         if now < ends_at {
@@ -172,12 +172,7 @@ impl Parting {
             ));
         }
         // A slow upload goes on for as long as the server takes anything.
-        let since = match self.stuck_since {
-            Some((since, moves)) if moves == ours.moves => since,
-            _ => now,
-        };
-        self.stuck_since = Some((since, ours.moves));
-        if now >= since + FORGOTTEN {
+        if now >= self.stuck_since(now, ours) + FORGOTTEN {
             return Err(DialError::new(
                 Stage::Proxy,
                 Reason::Timeout,
@@ -186,6 +181,15 @@ impl Parting {
         }
         self.looks_at = Some(now + LOOK);
         Ok(())
+    }
+
+    fn stuck_since(&mut self, now: Instant, ours: Ours) -> Instant {
+        let since = match self.stuck_since {
+            Some((since, moves)) if moves == ours.moves => since,
+            _ => now,
+        };
+        self.stuck_since = Some((since, ours.moves));
+        since
     }
 
     /// The layers have given the application something. Told before the wire has its turn: that
@@ -362,6 +366,25 @@ mod tests {
                 assert_eq!(bed.at(300), Err(Reason::Timeout));
                 assert!(!bed.app.down.is_ended());
             }
+        }
+    }
+
+    /// The rest leaves little by little for much longer than a standstill may last.
+    #[test]
+    fn a_slow_rest_of_an_upload_arrives() {
+        for is_end_answered in [false, true] {
+            let mut bed = Bed::with(is_end_answered);
+            bed.app.up.finish();
+            bed.has_arrived = false;
+            for second in (0..=10_000).step_by(200) {
+                bed.moves += 1;
+                assert_eq!(bed.at(second), Ok((false, Some(second + 1))));
+            }
+            assert_eq!(bed.at(10_299), Ok((false, Some(10_300))));
+            bed.has_arrived = true;
+            assert_eq!(bed.at(10_299), Ok((false, Some(10_329))));
+            bed.has_arrived = false;
+            assert_eq!(bed.at(10_300), Err(Reason::Timeout));
         }
     }
 

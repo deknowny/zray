@@ -180,9 +180,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = Target::new(Host::Domain("server.test".to_owned()), port);
-        connect_tcp(&DeadFirst, &server, Duration::from_secs(5))
+        // However long the limit is, the next address has its turn after 300 ms.
+        let start = std::time::Instant::now();
+        connect_tcp(&DeadFirst, &server, Duration::from_secs(30))
             .await
             .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]

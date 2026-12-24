@@ -6,7 +6,7 @@
 pub const OVERVIEW: &str = "\
 zray carries connections through one share link: a local SOCKS5 and HTTP proxy.
 
-  zray run -links links.txt  start the proxy with the first link of links.txt
+  zray run -links links.txt  start the proxy with the links of links.txt
   zray check links.txt       tell which share links of a file work
   zray uuid                  make a user ID
   zray x25519                make a REALITY key pair
@@ -21,11 +21,13 @@ Exit code: 0 when the command did its job, 1 when it failed; the reason goes to 
 pub const RUN: &str = "\
 zray run -links FILE [-index N] [-listen IP:PORT] [-user U -password P] [-allow-unverified]
 
-Starts a local SOCKS5 and HTTP proxy that sends everything through one share link, and keeps
-it running until it is interrupted.
+Starts a local SOCKS5 and HTTP proxy that sends everything through one share link at a
+time, and keeps it running until it is interrupted. It begins with the first link of the
+file. When that server refuses, or does not answer for 8 s, the next ones are tried, and
+the first that answers is used from then on.
 
   -links FILE             links, one per line, or a base64 subscription
-  -index N                which link to use, from 0 (default 0)
+  -index N                use this link only, from 0
   -listen IP:PORT         where to listen (default 127.0.0.1:1080)
   -user U, -password P    what clients must give; required beyond this computer
   -allow-unverified       do not check the certificate if the link says so (insecure=1);

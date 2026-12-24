@@ -1065,13 +1065,10 @@ fn pauses_are_survived(name: &str, congestion: &Congestion) {
         let seeds = if pause < 12 { 5 } else { 40 };
         let (stories, times) = after_pauses(congestion, pause, seeds);
         assert!(stories.is_empty(), "{name}: {}", stories.join("\n\n"));
-        // The pool gives a connection up after 20 s of silence. The probes come ever more rarely,
-        // with and without recovery, so after more than 10 s the next one may come later than that.
-        let is_late = |(heard, _): &(Duration, Duration)| *heard >= 20 * SECOND;
-        assert!(
-            pause > 10 || !times.iter().any(is_late),
-            "{name}, {pause} s: {times:?}"
-        );
+        // QUIC gives a connection up after 30 s of silence. The probes come ever more rarely, so there
+        // must be something left.
+        let is_late = |(heard, _): &(Duration, Duration)| *heard >= 25 * SECOND;
+        assert!(!times.iter().any(is_late), "{name}, {pause} s: {times:?}");
     }
 }
 
@@ -1281,4 +1278,187 @@ fn a_slow_path_with_losses_is_not_started_afresh() {
     let (time, _, resets) = way(0, &cubic, (1000, 1000, 10), 200_000).unwrap();
     assert!(time < 20 * SECOND, "{time:?}");
     assert_eq!(resets, (0, 0));
+}
+
+/// Two uploads, the second written as soon as all of the first is taken. When each has come back.
+fn one_after_another(
+    seed: u64,
+    conditions: Conditions,
+    is_short: bool,
+    len: usize,
+) -> [Duration; 2] {
+    let mut world = World::new(Setup {
+        seed,
+        conditions,
+        congestion: Some(Arc::new(Recovering(Arc::new(CubicConfig::default())))),
+        ..Setup::default()
+    });
+    world.connect();
+    if is_short {
+        // As much as quinn keeps by itself.
+        world.client.keep_queue_short(10_000_000);
+    }
+    let (data, start) = (pattern(len), world.now);
+    let streams = [(); 2].map(|()| world.client.open_bi().unwrap());
+    let (mut sent, mut ends) = ([0; 2], [None; 2]);
+    while ends.contains(&None) {
+        for (place, stream) in streams.into_iter().enumerate() {
+            while sent[place] < len
+                && let Write::Accepted(count) = world.client.write(stream, &data[sent[place]..])
+            {
+                sent[place] += count;
+                if sent[place] == len {
+                    world.client.finish(stream);
+                }
+            }
+            if sent[place] < len {
+                break;
+            }
+        }
+        for (end, stream) in ends.iter_mut().zip(streams) {
+            while end.is_none() {
+                match world.client.read(stream, 64 * 1024) {
+                    Read::Data(_) => {}
+                    Read::Blocked => break,
+                    Read::End => *end = Some(world.now - start),
+                    Read::Reset => panic!("reset"),
+                }
+            }
+        }
+        assert!(world.step(start + 600 * SECOND), "{}", world.state());
+    }
+    ends.map(Option::unwrap)
+}
+
+#[test]
+fn with_a_short_queue_uploads_arrive_in_their_order() {
+    for longest in [200, 2_000] {
+        let conditions = Conditions {
+            narrow: Some((1_000_000, Duration::from_millis(longest))),
+            ..Conditions::default()
+        };
+        let long = one_after_another(1, conditions, false, 512 * 1024);
+        let short = one_after_another(1, conditions, true, 512 * 1024);
+        println!("queue {longest} ms: long {long:?}, short {short:?}");
+        assert!(short[0] < short[1].mul_f64(0.75), "{short:?}");
+        assert!(short[1] < long[1].mul_f64(1.05), "{long:?}, {short:?}");
+    }
+}
+
+/// An acknowledgement always finds something to send. Lost packets make single runs differ by much,
+/// so there are many of them.
+#[test]
+fn a_short_queue_costs_no_speed() {
+    let mut wrong = false;
+    for (rate, delay, loss, len, seeds) in [
+        (10_000_000, 10, 0, 5_000_000, 1),
+        (10_000_000, 25, 0, 5_000_000, 1),
+        (10_000_000, 150, 0, 5_000_000, 1),
+        (100_000, 50, 0, 100_000, 1),
+        (10_000_000, 25, 10, 500_000, 60),
+        (2_000_000, 150, 10, 300_000, 60),
+        (100_000, 300, 50, 100_000, 100),
+    ] {
+        let conditions = Conditions {
+            delay: Duration::from_millis(delay),
+            loss,
+            narrow: Some((rate, Duration::from_millis(200))),
+            ..Conditions::default()
+        };
+        let [long, short] = [false, true].map(|is_short| {
+            let all = (0..seeds).map(|seed| one_after_another(seed, conditions, is_short, len)[1]);
+            all.sum::<Duration>() / u32::try_from(seeds).unwrap()
+        });
+        println!("{rate} B/s, {delay} ms, loss {loss}: long {long:?}, short {short:?}");
+        wrong |= short > long.mul_f64(if loss == 0 { 1.03 } else { 1.1 });
+    }
+    assert!(!wrong, "see the times above");
+}
+
+/// Beside an upload that never ends: how long small requests take, on a stream of their own and
+/// on one that stays, on average and at worst.
+fn beside_an_upload(
+    seed: u64,
+    conditions: Conditions,
+    is_short: bool,
+) -> [(Duration, Duration); 2] {
+    const COUNT: u32 = 40;
+    let mut world = World::new(Setup {
+        seed,
+        conditions,
+        congestion: Some(Arc::new(Recovering(Arc::new(CubicConfig::default())))),
+        ..Setup::default()
+    });
+    world.connect();
+    if is_short {
+        // As much as quinn keeps by itself.
+        world.client.keep_queue_short(10_000_000);
+    }
+    let upload = world.client.open_bi().unwrap();
+    let kept = world.client.open_bi().unwrap();
+    let block = pattern(64 * 1024);
+    [false, true].map(|is_kept| {
+        let (mut all, mut worst) = (Duration::ZERO, Duration::ZERO);
+        for _ in 0..COUNT {
+            let begun = world.now;
+            let stream = if is_kept {
+                kept
+            } else {
+                world.client.open_bi().unwrap()
+            };
+            let (mut sent, mut got, mut took) = (0, 0, None);
+            while took.is_none() || world.now < begun + SECOND / 2 {
+                // The upload always has the first word.
+                while matches!(world.client.write(upload, &block), Write::Accepted(_)) {}
+                while matches!(world.client.read(upload, 64 * 1024), Read::Data(_)) {}
+                if sent < 300
+                    && let Write::Accepted(count) = world.client.write(stream, &block[sent..300])
+                {
+                    sent += count;
+                }
+                while let Read::Data(bytes) = world.client.read(stream, 1_000) {
+                    got += bytes.len();
+                }
+                if got == 300 && took.is_none() {
+                    took = Some(world.now - begun);
+                }
+                let limit = begun + 60 * SECOND;
+                assert!(world.step(limit), "{}", world.state());
+            }
+            all += took.unwrap();
+            worst = worst.max(took.unwrap());
+        }
+        (all / COUNT, worst)
+    })
+}
+
+#[test]
+fn a_short_queue_does_not_delay_small_requests() {
+    let mut wrong = false;
+    for (delay, loss) in [(25, 0), (150, 0), (25, 10)] {
+        let conditions = Conditions {
+            delay: Duration::from_millis(delay),
+            loss,
+            narrow: Some((1_000_000, Duration::from_millis(200))),
+            ..Conditions::default()
+        };
+        // On average, and the worst of all.
+        let [long, short] = [false, true].map(|is_short| {
+            let mut sums = [(Duration::ZERO, Duration::ZERO); 2];
+            for seed in 0..4 {
+                for (sum, one) in sums
+                    .iter_mut()
+                    .zip(beside_an_upload(seed, conditions, is_short))
+                {
+                    *sum = (sum.0 + one.0 / 4, sum.1.max(one.1));
+                }
+            }
+            sums
+        });
+        println!("{delay} ms, loss {loss}: long {long:?}, short {short:?}");
+        for (long, short) in long.iter().zip(&short) {
+            wrong |= short.0 > long.0.mul_f64(1.05) + Duration::from_millis(5);
+        }
+    }
+    assert!(!wrong, "see the times above");
 }

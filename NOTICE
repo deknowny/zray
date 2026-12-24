@@ -24,8 +24,10 @@ the integer representation (section 5.1).
     crates/http3/src/qpack/mod.rs
 Copyright (c) 2015 IETF Trust and the persons identified as authors of the code. All rights reserved.
 
-RFC 9204, QPACK, by C. Krasic, M. Bishop and A. Frindell (editor): the static table (appendix A).
+RFC 9204, QPACK, by C. Krasic, M. Bishop and A. Frindell (editor): the static table (appendix A),
+decoding the Required Insert Count (section 4.5.1.1).
     crates/http3/src/qpack/tables.rs
+    crates/http3/src/qpack/decoder.rs
 Copyright (c) 2022 IETF Trust and the persons identified as authors of the code. All rights reserved.
 
 RFC 9000, QUIC, by J. Iyengar and M. Thomson (editors): reading a variable-length integer (appendix A.1).

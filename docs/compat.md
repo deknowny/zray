@@ -98,8 +98,8 @@ All steps pass, with these remarks:
   network for one: then nothing comes any more. This client gives such a connection up with `proxy: timeout`
   after 30 s of silence, with an answer or without. An application that closed its connection altogether looks
   the same to a local proxy as one that only finished sending, so it is waited for just as long; an answer that
-  begins later is lost. What HTTP/2 flow control still holds back of an upload gets 300 s; what waits in
-  the system's send buffer is not seen and counts as sent.
+  begins later is lost. What HTTP/2 flow control still holds back of an upload goes on for as long as it moves, and
+  is given up after 300 s in which none of it does; what waits in the system's send buffer is not seen and counts as sent.
 - The end of our side closes an AnyTLS stream altogether, the answer included. So it is told only after 7 s of
   silence in the answer, or after 30 s without any. A longer pause cuts the answer, and the application sees an
   ordinary end; without any answer it sees `proxy: timeout`. A target that waits for our end hears of it that late.

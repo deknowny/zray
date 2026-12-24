@@ -37,7 +37,8 @@ pub use fragments::{
 };
 pub use layer::{DatagramCodec, Layer, PacketLayer, Stack, Transparent};
 pub use multiplexer::{
-    LinkEntry, LinkId, LinkState, Links, Multiplexer, StreamEntry, StreamId, StreamState, Streams,
+    LinkEntry, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, StreamEntry, StreamId,
+    StreamState, Streams,
 };
 pub use opening::{Observer, Opening, Progress};
 pub use packets::{Packet, PacketDuplex, PacketPipe, SessionId};

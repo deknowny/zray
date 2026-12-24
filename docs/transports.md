@@ -21,11 +21,43 @@ public settings pages, and what this client does about it.
 - Xray offers `h2` and `http/1.1` for gRPC whatever `alpn` the link has; links with
   `alpn=http/1.1` and gRPC exist and work.
 
-Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it) and over HTTP/3 (`alpn=h3`),
-`downloadSettings`, and any word or value of `extra` this client does not know.
+Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it), `downloadSettings`, and
+any word or value of `extra` this client does not know.
 
 - XHTTP over TLS: Xray offers `h2` and `http/1.1` and then speaks HTTP/1.1 only if the link says exactly
   `alpn=http/1.1`. This client speaks what the server chose.
+
+With `packet-up` the target gets a `POST` only when all of it is there. If the target has ended its side without
+a word and reads on, some servers end the tunnel after a second without a whole one. So on a line that needs
+longer for one, a loss included, such an upload is cut, and the application gets an error. `stream-up` and
+`stream-one` have no such pauses.
+
+### Over HTTP/3
+
+XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `mode=auto` is `packet-up` then.
+
+- The ClientHello is Chrome's whatever `fp` the link has, and an unknown `fp` is refused. Xray sent one like
+  Chrome's too without `fp`, with `chrome` and with `firefox`. We have no capture of another browser over QUIC.
+- Connections are shared, doubted and replaced as over HTTP/2, with these differences. A connection in use
+  is asked every 10 s, because QUIC ends one after 30 s of silence. It is not given up sooner either, whatever `Limits::silence`
+  says, while no other connection hears the server; new requests go to another connection long before.
+  When another connection shows that the network was away, a silent one gets no more time than that. A
+  new one that UDP does not answer is given up after 5 s, not 8, and tried once more like one over TCP.
+- No more waits in QUIC's own queue than the network takes soon: a quarter of the congestion window, at least
+  64 KB. Streams take turns there, so with a long queue all `POST`s of `packet-up` arrived at the same time, at
+  the end. 2 MB at 1 MB/s brought the target nothing for 1.8 s, now for 0.6 s, and for 0.8 s where a full
+  queue loses packets. Over TCP it is 0.5 s. 100 MB to a real server on the same machine took 6.0 s before and
+  after, with 50 ms on the way 6.2 and 6.3 s. In the simulator with 5 % loss and 600 ms there and back uploads
+  take 3 % longer.
+- There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
+- An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
+  comes together with it, as when an application sends a few bytes and closes.
+- A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a
+  reserved frame, `PRIORITY_UPDATE` before each request, the numbers of the streams and how the QPACK table is
+  filled. The sources are the QUIC Interop Runner's recordings of Chrome 144 against eight servers (23.12.2026)
+  and our own of Chrome 159; `crates/http3/tests/chrome.txt` is one of ours, and our encoder repeats it byte for byte.
+  The table is used only if the server's settings allow one. The settings leave in a packet of their own, as in
+  all eight recordings; the first request follows in the next one without waiting for the server.
 
 ## Decisions
 
@@ -65,6 +97,9 @@ window was used up, and the server took 95 % of it in at most 1.15 of the connec
 in the background, and nobody waits for it. What runs stays where it is, so the next requests gain. From then on,
 until the network changes, it also opens when a fifth request joins four on the only connection.
 
+- New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
+  not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
+  still downloads counts.
 - Only if the last handshake is a minute old. A network that falls silent takes both connections with it, and the
   handshake after that should be the second within a minute, not the third.
 - Not for 10 minutes after a refused or silent connection. A refused second one does the first no harm.
@@ -237,6 +272,28 @@ rules for silent connections below are all there is.
   10 s cost 9 of 19 requests without it, and none now. A handshake that got stuck later is
   not repeated. When the application says that the network changed, requests do not wait for a connection that
   was still opening: they get a new one at once.
+- `Limits::knock` is for a program that has nothing better to do than to wait, as `zray run`; it is off by default, because a choice between
+  servers wants to hear of a dead one soon. With it a TCP connection that got no answer within `connect` is
+  closed and replaced by a new one until the opening's own time is over, and `tries` has no say. Only silence on TCP
+  is repeated: a refusal is told at once, and no handshake is spent. Requests that share a connection knock with one
+  at a time for all, at most seven a minute in the simulator, however many ask. `zray run` waits 30 s and replaces
+  a connection after 15 s. The price: a dead server is reported after 30 s, not 8, and as many more requests wait
+  at the same time. Over HTTP/3 the silence is that of UDP, also where a port is closed: QUIC does not believe
+  the network's word for that. An attempt takes 5 s there, so there are up to nine a minute, and where UDP is
+  closed altogether `zray run` with a single link says so after 30 s. A server with several addresses does not wait for a silent one: the next address joins after
+  300 ms, whatever the limits are.
+- With several links in its file `zray run` asks the next servers, at most four in one search, when the one in use
+  refused or did not answer for 8 s. One request searches for all. The first server that answers serves them, and
+  takes over if the old one refused or stays silent for 8 s more: after a pause of the network any server may be
+  the first to come back. Until then the old one is asked first and gets 1 s. Without a network nobody answers,
+  and the wait goes on. `-index` keeps it to one link.
+  Two things it does not see: most protocols do not tell that the server does not know the
+  user, so an opened connection counts as an answer; and a shared connection whose server died must first be
+  given up as silent before the 8 s begin. A UDP session of Shadowsocks opens without its server, so it is no
+  answer either: such servers are chosen by TCP only.
+- Without a route, or when the server's name does not resolve, `zray run` tells it at once, as before: only a
+  silent TCP connection is waited out. A server given by name does not survive a pause in which names do not
+  resolve.
 - How many connections that makes with the usual settings, on a good network and on one that loses 3 % of the
   packets, for pauses of 3 to 30 s and for a network that never comes back, in the simulator: up to 12 requests
   that come together take at most 3, with the one that was there before; 28 requests within 20 s take at
