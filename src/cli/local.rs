@@ -932,17 +932,19 @@ mod tests {
         assert!(relay.await.unwrap().is_err());
     }
 
-    /// Ends at once without a word, takes everything, and has something to say about our end.
+    /// Says its answer and ends, takes everything, and has something to say about our end.
     struct Doubtful {
+        answer: &'static [u8],
         taken: Arc<Mutex<usize>>,
     }
 
     impl AsyncRead for Doubtful {
         fn poll_read(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
+            buffer: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            buffer.put_slice(std::mem::take(&mut self.answer));
             Poll::Ready(Ok(()))
         }
     }
@@ -962,7 +964,7 @@ mod tests {
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::Error::other("closed after an empty answer")))
+            Poll::Ready(Err(io::Error::other("not all of it was taken")))
         }
     }
 
@@ -974,6 +976,7 @@ mod tests {
         let (mut application, client) = pair().await;
         let taken = Arc::new(Mutex::new(0));
         let remote = Doubtful {
+            answer: b"",
             taken: taken.clone(),
         };
         let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
@@ -986,6 +989,26 @@ mod tests {
         application.shutdown().await.unwrap();
         assert!(relay.await.unwrap().is_err());
         assert_eq!(*taken.lock().unwrap(), 15_000);
+    }
+
+    /// A browser says goodbye (`close_notify`) after the whole answer. The target has left by then, and
+    /// that nobody takes it is no failure of the connection.
+    #[tokio::test]
+    async fn a_goodbye_after_the_answer_is_no_failure() {
+        let (mut application, client) = pair().await;
+        let remote = Doubtful {
+            answer: b"the answer",
+            taken: Arc::default(),
+        };
+        let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
+        let mut answer = Vec::new();
+        application.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.ends_with(b"\r\n\r\nthe answer"));
+        application.write_all(&[7; 24]).await.unwrap();
+        application.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+        // An ordinary end, no reset.
+        assert_eq!(application.read(&mut [0; 16]).await.unwrap(), 0);
     }
 
     #[test]
