@@ -40,7 +40,8 @@ pub trait Layer: Send {
 
     /// The most of the application's bytes that one frame carries: a write takes no more, so an
     /// upload is full frames and not full ones with a tiny one behind each. `below` is what one
-    /// frame of the wire's carries; without frames both are `usize::MAX`.
+    /// frame of the wire's carries; without frames both are `usize::MAX`. It is about the next write
+    /// and may be another number after it.
     fn max_piece(&self, below: usize) -> usize {
         below
     }

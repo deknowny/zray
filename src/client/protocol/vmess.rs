@@ -17,6 +17,7 @@
 //!
 //! A server that does not know the user, or already saw the ticket, stays silent or hangs up.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use bytes::BytesMut;
@@ -48,8 +49,13 @@ const PADDED: u8 = 8;
 /// Padding of a chunk is shorter than this.
 const PADDING_LIMIT: usize = 64;
 
-/// The largest payload of a chunk: with its tag and padding it stays within 16 KiB.
+/// A longer payload is cut into chunks of this size: with any padding they stay within
+/// [`MAX_SEALED`].
 const MAX_CHUNK: usize = 16 * 1024 - TAG_LEN - PADDING_LIMIT;
+/// The longest chunk, with its tag and padding.
+const MAX_SEALED: usize = 16 * 1024 - 1;
+/// The length before a chunk.
+const LENGTH_LEN: usize = 2;
 
 pub(super) fn protocol(settings: &VmessSettings) -> Result<Box<dyn ProxyProtocol>, DialError> {
     let body = match settings.cipher {
@@ -229,17 +235,41 @@ fn fnv1a(data: &[u8]) -> u32 {
 struct Shape {
     stream: Shake128,
     is_padded: bool,
+    /// Those of the next chunks, as far as somebody looked.
+    ahead: VecDeque<(usize, u16)>,
 }
 
 impl Shape {
     fn new(iv: &[u8; 16], is_padded: bool) -> Self {
         let mut stream = Shake128::new();
         stream.absorb(iv);
-        Self { stream, is_padded }
+        Self {
+            stream,
+            is_padded,
+            ahead: VecDeque::new(),
+        }
     }
 
     /// The padding's length and the length's mask of the next chunk.
     fn next(&mut self) -> (usize, u16) {
+        self.ahead.pop_front().unwrap_or_else(|| self.draw())
+    }
+
+    /// Makes [`Self::padding_after`] know the chunk behind the next `chunks`.
+    fn look(&mut self, chunks: usize) {
+        while self.ahead.len() <= chunks {
+            let drawn = self.draw();
+            self.ahead.push_back(drawn);
+        }
+    }
+
+    /// The padding of the chunk behind the next `chunks`; at most, if nobody looked so far.
+    fn padding_after(&self, chunks: usize) -> usize {
+        let most = if self.is_padded { PADDING_LIMIT - 1 } else { 0 };
+        self.ahead.get(chunks).map_or(most, |(padding, _)| *padding)
+    }
+
+    fn draw(&mut self) -> (usize, u16) {
         let mut number = || {
             let mut bytes = [0; 2];
             self.stream.squeeze(&mut bytes);
@@ -282,10 +312,21 @@ impl Direction {
         nonce
     }
 
+    const fn tag(&self) -> usize {
+        if self.key.is_some() { TAG_LEN } else { 0 }
+    }
+
+    /// The payload that the chunk behind the next `chunks` holds if it is `below` long with
+    /// everything around.
+    fn payload(&self, below: usize, chunks: usize) -> usize {
+        let around = self.tag() + self.shape.padding_after(chunks);
+        within(below.saturating_sub(LENGTH_LEN).min(MAX_SEALED), around)
+    }
+
     /// Appends a chunk; without a payload it ends the direction.
     fn seal(&mut self, env: &mut Env<'_>, payload: &[u8], out: &mut BytesMut) {
         let (padding, mask) = self.shape.next();
-        let tag = if self.key.is_some() { TAG_LEN } else { 0 };
+        let tag = self.tag();
         let length = (payload.len() + tag + padding) as u16 ^ mask;
         out.extend_from_slice(&length.to_be_bytes());
         let start = out.len();
@@ -335,6 +376,8 @@ struct Open {
     mark: u8,
     next: Next,
     collector: Collector,
+    /// Chunks the application wrote and nobody sealed: the next write comes behind them.
+    waiting: usize,
 }
 
 /// What the wire holds next.
@@ -405,6 +448,7 @@ impl Connection {
             mark,
             next: Next::AnswerLength,
             collector: Collector::default(),
+            waiting: 0,
         }
     }
 
@@ -434,6 +478,8 @@ impl Connection {
             open.put(self.body, env, data, &mut out);
             wire.push(out);
         }
+        open.waiting = app.chunks();
+        open.up.shape.look(open.waiting);
         if app.is_finished() {
             if self.body != Body::Raw {
                 let mut out = BytesMut::new();
@@ -455,8 +501,17 @@ impl Open {
             }
             return;
         }
-        for payload in data.chunks(MAX_CHUNK) {
+        let mut rest = &data[..];
+        while !rest.is_empty() {
+            self.up.shape.look(0);
+            let count = if rest.len() <= self.up.payload(usize::MAX, 0) {
+                rest.len()
+            } else {
+                MAX_CHUNK
+            };
+            let (payload, after) = rest.split_at(count);
             self.up.seal(env, payload, out);
+            rest = after;
         }
     }
 
@@ -546,18 +601,14 @@ impl Open {
 
 impl Layer for Connection {
     fn max_piece(&self, below: usize) -> usize {
-        // At most: the padding is random.
-        let added = match self.body {
-            Body::Raw => 0,
-            Body::Plain => 2,
-            Body::Aes128Gcm | Body::Chacha20Poly1305 => 2 + TAG_LEN + PADDING_LIMIT - 1,
-        };
-        let piece = within(below, added);
         if below == usize::MAX || self.body == Body::Raw {
-            return piece;
+            return below;
         }
-        // Or it is cut in two.
-        piece.min(MAX_CHUNK)
+        match &self.open {
+            Some(open) => open.up.payload(below, open.waiting),
+            // Nothing is drawn yet: room for the longest padding.
+            None => within(below, LENGTH_LEN + TAG_LEN + PADDING_LIMIT - 1).min(MAX_CHUNK),
+        }
     }
 
     fn advance(

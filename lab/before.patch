@@ -1,0 +1,676 @@
+diff --git a/crates/machine/src/layer.rs b/crates/machine/src/layer.rs
+index 157634f..8ee1dc6 100644
+--- a/crates/machine/src/layer.rs
++++ b/crates/machine/src/layer.rs
+@@ -40,8 +40,7 @@ pub trait Layer: Send {
+ 
+     /// The most of the application's bytes that one frame carries: a write takes no more, so an
+     /// upload is full frames and not full ones with a tiny one behind each. `below` is what one
+-    /// frame of the wire's carries; without frames both are `usize::MAX`. It is about the next write
+-    /// and may be another number after it.
++    /// frame of the wire's carries; without frames both are `usize::MAX`.
+     fn max_piece(&self, below: usize) -> usize {
+         below
+     }
+diff --git a/crates/machine/src/pipe.rs b/crates/machine/src/pipe.rs
+index 50731b1..65dec66 100644
+--- a/crates/machine/src/pipe.rs
++++ b/crates/machine/src/pipe.rs
+@@ -57,12 +57,6 @@ impl Pipe {
+         self.len == 0
+     }
+ 
+-    /// Chunks waiting: what was written together and not taken yet.
+-    #[must_use]
+-    pub fn chunks(&self) -> usize {
+-        self.chunks.len()
+-    }
+-
+     /// How much the writer may still add; zero: wait until the reader takes some.
+     #[must_use]
+     pub const fn room(&self) -> usize {
+diff --git a/src/cli/local.rs b/src/cli/local.rs
+index 96ef002..568cf56 100644
+--- a/src/cli/local.rs
++++ b/src/cli/local.rs
+@@ -4,7 +4,6 @@
+ use std::io;
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::pin::Pin;
+-use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, PoisonError};
+ use std::task::{Context, Poll};
+ use std::time::{Duration, Instant};
+@@ -463,13 +462,8 @@ async fn relay(
+         }
+         Some(request) => remote.write_all(&request).await?,
+     }
+-    let piece = Arc::new(AtomicUsize::new(remote.max_piece()));
+-    let mut measured = Measured {
+-        stream: &mut client,
+-        piece: piece.clone(),
+-    };
++    let up_buffer = remote.max_piece().min(UP_BUFFER);
+     let mut remote = Answering {
+-        piece,
+         stream: remote,
+         is_deaf: false,
+         has_answer: false,
+@@ -477,13 +471,9 @@ async fn relay(
+         refusal: None,
+         failure: None,
+     };
+-    let copied = tokio::io::copy_bidirectional_with_sizes(
+-        &mut measured,
+-        &mut remote,
+-        UP_BUFFER,
+-        DOWN_BUFFER,
+-    )
+-    .await;
++    let copied =
++        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
++            .await;
+     if let Some(failure) = remote.failure {
+         // Dropped as it is, the client's socket would say that the answer was whole.
+         let _ = client.set_zero_linger();
+@@ -492,67 +482,12 @@ async fn relay(
+     copied.map(drop)
+ }
+ 
+-/// The application's side, of which no more is read than the next frame to the server takes: what
+-/// is left of a longer read would travel in a tiny one. See
+-/// [`Stream::max_piece`](zray_outbound::Stream::max_piece).
+-struct Measured<'a> {
+-    stream: &'a mut TcpStream,
+-    /// How much of what is still to be read goes into that frame.
+-    piece: Arc<AtomicUsize>,
+-}
+-
+-impl AsyncRead for Measured<'_> {
+-    fn poll_read(
+-        mut self: Pin<&mut Self>,
+-        cx: &mut Context<'_>,
+-        buffer: &mut ReadBuf<'_>,
+-    ) -> Poll<io::Result<()>> {
+-        let piece = self.piece.load(Ordering::Relaxed);
+-        if piece == usize::MAX {
+-            return Pin::new(&mut *self.stream).poll_read(cx, buffer);
+-        }
+-        if piece == 0 {
+-            // The frame's bytes are all here and wait to be written. That write wakes the copying,
+-            // and nothing read would mean the end.
+-            return Poll::Pending;
+-        }
+-        let most = piece.min(buffer.remaining());
+-        let mut part = ReadBuf::new(buffer.initialize_unfilled_to(most));
+-        let result = Pin::new(&mut *self.stream).poll_read(cx, &mut part);
+-        let count = part.filled().len();
+-        buffer.advance(count);
+-        // Another read may come before the write.
+-        self.piece.store(piece - count, Ordering::Relaxed);
+-        result
+-    }
+-}
+-
+-impl AsyncWrite for Measured<'_> {
+-    fn poll_write(
+-        mut self: Pin<&mut Self>,
+-        cx: &mut Context<'_>,
+-        bytes: &[u8],
+-    ) -> Poll<io::Result<usize>> {
+-        Pin::new(&mut *self.stream).poll_write(cx, bytes)
+-    }
+-
+-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-        Pin::new(&mut *self.stream).poll_flush(cx)
+-    }
+-
+-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-        Pin::new(&mut *self.stream).poll_shutdown(cx)
+-    }
+-}
+-
+ /// The server's side, of which only the answer counts: a server may refuse a long request with
+ /// a whole answer and take no more of it. What it does not take is dropped, and how the answer
+ /// ends tells how the connection does. Without a byte of an answer there is nothing to count: then
+ /// what the server does not take is a failure.
+ struct Answering {
+     stream: BoxStream,
+-    /// See [`Measured`].
+-    piece: Arc<AtomicUsize>,
+     /// It takes nothing any more.
+     is_deaf: bool,
+     has_answer: bool,
+@@ -612,24 +547,10 @@ impl AsyncWrite for Answering {
+         bytes: &[u8],
+     ) -> Poll<io::Result<usize>> {
+         if self.is_deaf {
+-            // It may have become so in a flush.
+-            self.piece.store(usize::MAX, Ordering::Relaxed);
+             return Poll::Ready(Ok(bytes.len()));
+         }
+         let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+-        let taken = match &result {
+-            Poll::Ready(Ok(count)) => *count,
+-            _ => 0,
+-        };
+-        let result = self.sent(result, bytes.len());
+-        let piece = if self.is_deaf {
+-            usize::MAX
+-        } else {
+-            let left = bytes.len() - taken;
+-            self.stream.max_piece().saturating_sub(left)
+-        };
+-        self.piece.store(piece, Ordering::Relaxed);
+-        result
++        self.sent(result, bytes.len())
+     }
+ 
+     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+@@ -983,201 +904,6 @@ mod tests {
+         assert_eq!(sizes.iter().max(), Some(&16_367), "{sizes:?}");
+     }
+ 
+-    /// Every frame carries another number of bytes, and a write has to wait several times.
+-    struct Uneven {
+-        /// What was offered for a frame, and what it carries.
+-        frames: Arc<Mutex<Vec<(usize, usize)>>>,
+-        /// How often each write waits, how long each time, and how often this one has.
+-        waits: usize,
+-        pause: Duration,
+-        waited: usize,
+-    }
+-
+-    impl AsyncRead for Uneven {
+-        fn poll_read(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            _buffer: &mut ReadBuf<'_>,
+-        ) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl AsyncWrite for Uneven {
+-        fn poll_write(
+-            mut self: Pin<&mut Self>,
+-            cx: &mut Context<'_>,
+-            bytes: &[u8],
+-        ) -> Poll<io::Result<usize>> {
+-            if self.waited < self.waits {
+-                self.waited += 1;
+-                let (waker, pause) = (cx.waker().clone(), self.pause);
+-                tokio::spawn(async move {
+-                    tokio::time::sleep(pause).await;
+-                    waker.wake();
+-                });
+-                return Poll::Pending;
+-            }
+-            self.waited = 0;
+-            let piece = self.max_piece();
+-            self.frames.lock().unwrap().push((bytes.len(), piece));
+-            Poll::Ready(Ok(bytes.len().min(piece)))
+-        }
+-
+-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-
+-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl Stream for Uneven {
+-        fn max_piece(&self) -> usize {
+-            16_295 + self.frames.lock().unwrap().len() * 37 % 64
+-        }
+-    }
+-
+-    /// Sends `total` bytes by `write` through [`relay`]; the frames they went in.
+-    async fn frames_of(
+-        total: usize,
+-        write: usize,
+-        waits: usize,
+-        pause: Duration,
+-    ) -> Vec<(usize, usize)> {
+-        let (mut application, client) = pair().await;
+-        let frames = Arc::new(Mutex::new(Vec::new()));
+-        let uneven = Box::new(Uneven {
+-            frames: frames.clone(),
+-            waits,
+-            pause,
+-            waited: 0,
+-        });
+-        let relay = tokio::spawn(relay(client, uneven, Some(Vec::new())));
+-        for part in vec![7; total].chunks(write) {
+-            application.write_all(part).await.unwrap();
+-            if write < total {
+-                tokio::time::sleep(Duration::from_millis(1)).await;
+-            }
+-        }
+-        application.shutdown().await.unwrap();
+-        relay.await.unwrap().unwrap();
+-        let frames = frames.lock().unwrap().clone();
+-        assert_eq!(
+-            frames.iter().map(|(offered, _)| offered).sum::<usize>(),
+-            total
+-        );
+-        assert!(
+-            frames.iter().all(|(offered, piece)| offered <= piece),
+-            "{frames:?}"
+-        );
+-        assert!(
+-            frames.iter().any(|(offered, piece)| offered == piece),
+-            "{frames:?}"
+-        );
+-        frames
+-    }
+-
+-    #[tokio::test]
+-    async fn a_read_is_never_longer_than_the_next_frame() {
+-        for waits in [0, 1, 3] {
+-            frames_of(2_000_000, 2_000_000, waits, Duration::ZERO).await;
+-        }
+-    }
+-
+-    /// The copying may read twice before it writes: with several threads more comes in between.
+-    #[tokio::test]
+-    async fn reads_without_a_write_between_share_a_frame() {
+-        let (mut application, mut client) = pair().await;
+-        application.write_all(&[7; 5_000]).await.unwrap();
+-        client.readable().await.unwrap();
+-        // Shorter than the buffer, and longer than what is left of it after the first read.
+-        for (piece, size) in [(1_000, 4_000), (1_000, 1_500)] {
+-            let left = Arc::new(AtomicUsize::new(piece));
+-            let mut measured = Measured {
+-                stream: &mut client,
+-                piece: left.clone(),
+-            };
+-            let mut space = vec![0; size];
+-            let mut buffer = ReadBuf::new(&mut space);
+-            let mut cx = Context::from_waker(std::task::Waker::noop());
+-            let first = Pin::new(&mut measured).poll_read(&mut cx, &mut buffer);
+-            assert!(first.is_ready());
+-            assert_eq!(buffer.filled().len(), piece);
+-            let second = Pin::new(&mut measured).poll_read(&mut cx, &mut buffer);
+-            assert!(second.is_pending(), "nothing read would mean the end");
+-            assert_eq!(buffer.filled().len(), piece);
+-            // A write that takes everything makes room for the next frame.
+-            left.store(500, Ordering::Relaxed);
+-            let third = Pin::new(&mut measured).poll_read(&mut cx, &mut buffer);
+-            assert!(third.is_ready());
+-            assert_eq!(buffer.filled().len(), piece + 500);
+-        }
+-    }
+-
+-    /// While a write waits, more comes and is read, again and again: together no more than a frame.
+-    #[tokio::test]
+-    async fn reads_while_a_write_waits_stay_within_its_frame() {
+-        let frames = frames_of(600_000, 3_000, 12, Duration::from_millis(2)).await;
+-        assert!(
+-            frames.len() < 100,
+-            "nothing was read while a write waited: {frames:?}"
+-        );
+-    }
+-
+-    /// The server's side goes deaf outside a write: the rest is still read, and dropped.
+-    #[tokio::test]
+-    async fn an_upload_ends_when_a_flush_was_refused() {
+-        /// Refuses a flush, after an answer.
+-        struct Deaf(&'static [u8]);
+-
+-        impl AsyncRead for Deaf {
+-            fn poll_read(
+-                mut self: Pin<&mut Self>,
+-                _cx: &mut Context<'_>,
+-                buffer: &mut ReadBuf<'_>,
+-            ) -> Poll<io::Result<()>> {
+-                buffer.put_slice(std::mem::take(&mut self.0));
+-                Poll::Ready(Ok(()))
+-            }
+-        }
+-
+-        impl AsyncWrite for Deaf {
+-            fn poll_write(
+-                self: Pin<&mut Self>,
+-                _cx: &mut Context<'_>,
+-                bytes: &[u8],
+-            ) -> Poll<io::Result<usize>> {
+-                Poll::Ready(Ok(bytes.len().min(1_000)))
+-            }
+-
+-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+-            }
+-
+-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-                Poll::Ready(Ok(()))
+-            }
+-        }
+-
+-        impl Stream for Deaf {
+-            fn max_piece(&self) -> usize {
+-                1_000
+-            }
+-        }
+-
+-        let (mut application, client) = pair().await;
+-        let relay = tokio::spawn(relay(client, Box::new(Deaf(b"answer")), Some(Vec::new())));
+-        for _ in 0..50 {
+-            application.write_all(&[7; 700]).await.unwrap();
+-            tokio::time::sleep(Duration::from_millis(1)).await;
+-        }
+-        application.shutdown().await.unwrap();
+-        let done = tokio::time::timeout(Duration::from_secs(10), relay).await;
+-        done.expect("the copying hangs").unwrap().unwrap();
+-    }
+-
+     #[tokio::test]
+     async fn a_whole_answer_arrives_when_the_request_was_not_taken() {
+         let (mut application, client) = pair().await;
+diff --git a/src/client/protocol/vmess.rs b/src/client/protocol/vmess.rs
+index cca0364..b85c751 100644
+--- a/src/client/protocol/vmess.rs
++++ b/src/client/protocol/vmess.rs
+@@ -17,7 +17,6 @@
+ //!
+ //! A server that does not know the user, or already saw the ticket, stays silent or hangs up.
+ 
+-use std::collections::VecDeque;
+ use std::time::Instant;
+ 
+ use bytes::BytesMut;
+@@ -49,13 +48,8 @@ const PADDED: u8 = 8;
+ /// Padding of a chunk is shorter than this.
+ const PADDING_LIMIT: usize = 64;
+ 
+-/// A longer payload is cut into chunks of this size: with any padding they stay within
+-/// [`MAX_SEALED`].
++/// The largest payload of a chunk: with its tag and padding it stays within 16 KiB.
+ const MAX_CHUNK: usize = 16 * 1024 - TAG_LEN - PADDING_LIMIT;
+-/// The longest chunk, with its tag and padding.
+-const MAX_SEALED: usize = 16 * 1024 - 1;
+-/// The length before a chunk.
+-const LENGTH_LEN: usize = 2;
+ 
+ pub(super) fn protocol(settings: &VmessSettings) -> Result<Box<dyn ProxyProtocol>, DialError> {
+     let body = match settings.cipher {
+@@ -235,41 +229,17 @@ fn fnv1a(data: &[u8]) -> u32 {
+ struct Shape {
+     stream: Shake128,
+     is_padded: bool,
+-    /// Those of the next chunks, as far as somebody looked.
+-    ahead: VecDeque<(usize, u16)>,
+ }
+ 
+ impl Shape {
+     fn new(iv: &[u8; 16], is_padded: bool) -> Self {
+         let mut stream = Shake128::new();
+         stream.absorb(iv);
+-        Self {
+-            stream,
+-            is_padded,
+-            ahead: VecDeque::new(),
+-        }
++        Self { stream, is_padded }
+     }
+ 
+     /// The padding's length and the length's mask of the next chunk.
+     fn next(&mut self) -> (usize, u16) {
+-        self.ahead.pop_front().unwrap_or_else(|| self.draw())
+-    }
+-
+-    /// Makes [`Self::padding_after`] know the chunk behind the next `chunks`.
+-    fn look(&mut self, chunks: usize) {
+-        while self.ahead.len() <= chunks {
+-            let drawn = self.draw();
+-            self.ahead.push_back(drawn);
+-        }
+-    }
+-
+-    /// The padding of the chunk behind the next `chunks`; at most, if nobody looked so far.
+-    fn padding_after(&self, chunks: usize) -> usize {
+-        let most = if self.is_padded { PADDING_LIMIT - 1 } else { 0 };
+-        self.ahead.get(chunks).map_or(most, |(padding, _)| *padding)
+-    }
+-
+-    fn draw(&mut self) -> (usize, u16) {
+         let mut number = || {
+             let mut bytes = [0; 2];
+             self.stream.squeeze(&mut bytes);
+@@ -312,21 +282,10 @@ impl Direction {
+         nonce
+     }
+ 
+-    const fn tag(&self) -> usize {
+-        if self.key.is_some() { TAG_LEN } else { 0 }
+-    }
+-
+-    /// The payload that the chunk behind the next `chunks` holds if it is `below` long with
+-    /// everything around.
+-    fn payload(&self, below: usize, chunks: usize) -> usize {
+-        let around = self.tag() + self.shape.padding_after(chunks);
+-        within(below.saturating_sub(LENGTH_LEN).min(MAX_SEALED), around)
+-    }
+-
+     /// Appends a chunk; without a payload it ends the direction.
+     fn seal(&mut self, env: &mut Env<'_>, payload: &[u8], out: &mut BytesMut) {
+         let (padding, mask) = self.shape.next();
+-        let tag = self.tag();
++        let tag = if self.key.is_some() { TAG_LEN } else { 0 };
+         let length = (payload.len() + tag + padding) as u16 ^ mask;
+         out.extend_from_slice(&length.to_be_bytes());
+         let start = out.len();
+@@ -376,8 +335,6 @@ struct Open {
+     mark: u8,
+     next: Next,
+     collector: Collector,
+-    /// Chunks the application wrote and nobody sealed: the next write comes behind them.
+-    waiting: usize,
+ }
+ 
+ /// What the wire holds next.
+@@ -448,7 +405,6 @@ impl Connection {
+             mark,
+             next: Next::AnswerLength,
+             collector: Collector::default(),
+-            waiting: 0,
+         }
+     }
+ 
+@@ -478,8 +434,6 @@ impl Connection {
+             open.put(self.body, env, data, &mut out);
+             wire.push(out);
+         }
+-        open.waiting = app.chunks();
+-        open.up.shape.look(open.waiting);
+         if app.is_finished() {
+             if self.body != Body::Raw {
+                 let mut out = BytesMut::new();
+@@ -501,17 +455,8 @@ impl Open {
+             }
+             return;
+         }
+-        let mut rest = &data[..];
+-        while !rest.is_empty() {
+-            self.up.shape.look(0);
+-            let count = if rest.len() <= self.up.payload(usize::MAX, 0) {
+-                rest.len()
+-            } else {
+-                MAX_CHUNK
+-            };
+-            let (payload, after) = rest.split_at(count);
++        for payload in data.chunks(MAX_CHUNK) {
+             self.up.seal(env, payload, out);
+-            rest = after;
+         }
+     }
+ 
+@@ -601,14 +546,18 @@ impl Open {
+ 
+ impl Layer for Connection {
+     fn max_piece(&self, below: usize) -> usize {
++        // At most: the padding is random.
++        let added = match self.body {
++            Body::Raw => 0,
++            Body::Plain => 2,
++            Body::Aes128Gcm | Body::Chacha20Poly1305 => 2 + TAG_LEN + PADDING_LIMIT - 1,
++        };
++        let piece = within(below, added);
+         if below == usize::MAX || self.body == Body::Raw {
+-            return below;
+-        }
+-        match &self.open {
+-            Some(open) => open.up.payload(below, open.waiting),
+-            // Nothing is drawn yet: room for the longest padding.
+-            None => within(below, LENGTH_LEN + TAG_LEN + PADDING_LIMIT - 1).min(MAX_CHUNK),
++            return piece;
+         }
++        // Or it is cut in two.
++        piece.min(MAX_CHUNK)
+     }
+ 
+     fn advance(
+diff --git a/src/client/protocol/vmess/tests.rs b/src/client/protocol/vmess/tests.rs
+index 42e15d9..4d26f0d 100644
+--- a/src/client/protocol/vmess/tests.rs
++++ b/src/client/protocol/vmess/tests.rs
+@@ -116,7 +116,6 @@ fn accept(request: &mut Pipe, body: Body) -> Option<Open> {
+             Next::Length
+         },
+         collector: Collector::default(),
+-        waiting: 0,
+     })
+ }
+ 
+@@ -328,7 +327,7 @@ fn the_chunk_counter_wraps() {
+ 
+ /// Over WebSocket and gRPC, whose frames are limited.
+ #[test]
+-fn a_sealed_piece_fills_the_frame_below() {
++fn a_sealed_piece_fits_the_frame_below() {
+     for body in BODIES {
+         let mut client = layer(body);
+         assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+@@ -336,110 +335,19 @@ fn a_sealed_piece_fills_the_frame_below() {
+         app.up.push_slice(b"first");
+         with_env(5, |env| {
+             client.advance(env, &mut app, &mut wire).unwrap();
+-            for below in [16_376, 16_367, 1_000].repeat(100) {
++            // The padding is random.
++            for _ in 0..200 {
+                 wire.up.skip(wire.up.len());
+-                app.up.push_slice(&vec![1; client.max_piece(below)]);
++                app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+                 client.advance(env, &mut app, &mut wire).unwrap();
+-                assert_eq!(wire.up.len(), below, "{body:?}");
++                let size = wire.up.len();
++                let least = match body {
++                    Body::Raw => 16_376,
++                    Body::Plain => 2 + MAX_CHUNK,
++                    _ => 16_376 - (PADDING_LIMIT - 1),
++                };
++                assert!((least..=16_376).contains(&size), "{body:?}: {size}");
+             }
+         });
+     }
+ }
+-
+-/// While the wire is full, pieces wait; each was measured for its own place in the line.
+-#[test]
+-fn pieces_that_wait_fill_their_frames_too() {
+-    const FRAME: usize = 16_376;
+-    for body in BODIES {
+-        let mut client = layer(body);
+-        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-        app.up.push_slice(b"first");
+-        with_env(6, |env| {
+-            client.advance(env, &mut app, &mut wire).unwrap();
+-            wire.up.skip(wire.up.len());
+-            let mut sent = 0;
+-            for _ in 0..50 {
+-                while app.up.room() > 0 {
+-                    app.up.push_slice(&vec![1; client.max_piece(FRAME)]);
+-                    sent += 1;
+-                    client.advance(env, &mut app, &mut wire).unwrap();
+-                }
+-                assert!(app.up.chunks() > 1, "{body:?}: nothing waits");
+-                for _ in 0..3 {
+-                    assert_eq!(wire.up.pop().unwrap().len(), FRAME, "{body:?}");
+-                    sent -= 1;
+-                }
+-                client.advance(env, &mut app, &mut wire).unwrap();
+-            }
+-            while let Some(frame) = wire.up.pop() {
+-                assert_eq!(frame.len(), FRAME, "{body:?}");
+-                sent -= 1;
+-                client.advance(env, &mut app, &mut wire).unwrap();
+-            }
+-            assert_eq!(sent, 0, "{body:?}");
+-        });
+-    }
+-}
+-
+-/// A look ahead changes nothing for the server: it draws the same numbers in the same order.
+-#[test]
+-fn looking_ahead_keeps_the_order() {
+-    for is_padded in [true, false] {
+-        let mut usual = Shape::new(&[7; 16], is_padded);
+-        let mut looking = Shape::new(&[7; 16], is_padded);
+-        for round in 0..200 {
+-            looking.look(round % 5);
+-            let padding = looking.padding_after(0);
+-            let next = looking.next();
+-            assert_eq!((next, padding), (usual.next(), next.0), "{round}");
+-        }
+-    }
+-}
+-
+-/// Of any length, waiting or not, in one frame or without frames.
+-#[test]
+-fn a_server_reads_chunks_of_every_length() {
+-    for body in [Body::Aes128Gcm, Body::Chacha20Poly1305, Body::Plain] {
+-        let (key, iv) = ([1; 16], [2; 16]);
+-        with_env(8, |env| {
+-            let mut out = BytesMut::new();
+-            let mut open = Open {
+-                up: Direction::new(body, &key, iv),
+-                down: Direction::new(body, &key, iv),
+-                answer_key: key,
+-                mark: 0,
+-                next: Next::AnswerLength,
+-                collector: Collector::default(),
+-                waiting: 0,
+-            };
+-            let mut sent = Vec::new();
+-            for size in [
+-                1,
+-                100,
+-                MAX_CHUNK,
+-                MAX_CHUNK + 1,
+-                16_300,
+-                16_330,
+-                16_358,
+-                16_368,
+-                16_384,
+-                70_000,
+-            ] {
+-                let data = vec![size as u8; size];
+-                sent.extend_from_slice(&data);
+-                open.put(body, env, BytesMut::from(&data[..]), &mut out);
+-            }
+-            let mut got = Vec::new();
+-            while !out.is_empty() {
+-                let (padding, mask) = open.down.shape.next();
+-                let length = usize::from(u16::from_be_bytes([out[0], out[1]]) ^ mask);
+-                assert!(length <= MAX_SEALED, "{body:?}: {length}");
+-                let mut chunk = out.split_to(LENGTH_LEN + length).split_off(LENGTH_LEN);
+-                chunk.truncate(length - padding);
+-                open.down.open(&mut chunk).unwrap();
+-                got.extend_from_slice(&chunk);
+-            }
+-            assert_eq!(got, sent, "{body:?}");
+-        });
+-    }
+-}
