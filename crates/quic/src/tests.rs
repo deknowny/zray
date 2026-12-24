@@ -274,6 +274,29 @@ fn an_idle_connection_is_kept_and_a_dead_one_noticed() {
     assert!(world.now - before <= 41 * SECOND);
 }
 
+/// It may have heard us later than we heard it, so what is there waits on. New streams do not.
+#[test]
+fn a_connection_the_server_may_have_given_up_takes_no_new_streams() {
+    let mut world = World::new(Setup {
+        patience: 10 * SECOND,
+        ..Setup::default()
+    });
+    world.connect();
+    assert_eq!(world.echo(b"here", SECOND, |_, _| {}), b"here");
+    world.conditions.blocked = true;
+    world.run_for(9 * SECOND);
+    assert!(!world.client.health(world.now).in_doubt);
+    world.run_for(2 * SECOND);
+    let health = world.client.health(world.now);
+    assert!(health.in_doubt && health.silent >= crate::spare::PATIENCE);
+    assert!(world.client.is_in_doubt());
+    assert!(world.failure().is_none());
+    // The server's own probe would have come by now.
+    let begun = world.now;
+    assert!(world.run_until(60 * SECOND, |world| world.failure().is_some()));
+    assert!(world.now - begun < 20 * SECOND);
+}
+
 #[test]
 fn waking_up_tells_quickly_whether_the_connection_lives() {
     // A short sleep: it lives.

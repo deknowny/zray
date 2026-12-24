@@ -109,6 +109,7 @@ mod flag {
 const PROTOCOL_ERROR: u32 = 1;
 const STREAM_CLOSED: u32 = 5;
 const CANCEL: u32 = 8;
+const REFUSED_STREAM: u32 = 7;
 
 /// The final response headers.
 #[derive(Clone, Debug)]
@@ -134,6 +135,10 @@ pub(crate) struct Exchange {
     pub body: Pipe,
     /// The server (or its nonsense) ended the exchange early.
     pub broken: Option<DialError>,
+    /// See [`Connection::is_refused`].
+    is_refused: bool,
+    /// Some headers came, if only of an interim response.
+    is_heard: bool,
     window: i64,
     is_sent: bool,
     /// Body bytes the server was not yet given new window for.
@@ -295,6 +300,9 @@ pub(crate) struct Connection {
     is_unheard: bool,
     /// Bytes that waited to be sent the last time.
     unsent: usize,
+    /// When the system first took some of them after a silence, and since then no word came. Once
+    /// alone proves nothing.
+    took_at: Option<Instant>,
     /// `PING`s so far.
     pings: u64,
     /// `PING`s since the last headers or data.
@@ -376,6 +384,7 @@ impl Connection {
             }),
             is_unheard: true,
             unsent: 0,
+            took_at: None,
             pings: 0,
             asks: 0,
             asked_at: None,
@@ -625,6 +634,8 @@ impl Connection {
                 trailers: Vec::new(),
                 body: Pipe::new(STREAM_WINDOW),
                 broken: None,
+                is_refused: false,
+                is_heard: false,
                 window: self.peer_stream_window,
                 is_sent: is_last,
                 owed: 0,
@@ -671,6 +682,12 @@ impl Connection {
             one.is_running = false;
             self.running -= 1;
         }
+    }
+
+    /// The server has said that it did nothing with the request (RFC 9113, 8.7): its number is above
+    /// the last one a `GOAWAY` names, or the stream was reset with `REFUSED_STREAM`.
+    pub(crate) fn is_refused(&self, id: u32) -> bool {
+        self.exchanges.get(&id).is_some_and(|one| one.is_refused)
     }
 
     /// How much of the request's body may go out now.
@@ -808,7 +825,10 @@ impl Connection {
         }
         // The system takes only a part of what waits: it is full, and gets room from what the
         // server confirms. Our question stands behind all that.
-        let is_draining = !wire.up.is_empty() && wire.up.len() < self.unsent;
+        let is_draining = !wire.up.is_empty() && wire.up.len() < self.unsent && self.is_flowing();
+        if is_news {
+            self.took_at = None;
+        }
         if is_news || is_draining {
             self.last_heard = now;
             self.elsewhere = None;
@@ -888,6 +908,14 @@ impl Connection {
         self.now = now;
         self.has_news = false;
         true
+    }
+
+    /// The system has taken something. After a silence that may be room it had all the time: Linux
+    /// filled half a megabyte 25 s after the server was gone. On a line that is only slow it takes
+    /// again, and from then on every time counts.
+    fn is_flowing(&mut self) -> bool {
+        let is_long = |since| self.now.saturating_duration_since(since) >= QUIET_AFTER;
+        !is_long(self.last_heard) || is_long(*self.took_at.get_or_insert(self.now))
     }
 
     /// Whether the last [`Connection::receive`] found something new from the server. The next
@@ -1135,6 +1163,7 @@ impl Connection {
                         // The response is whole; the server does not want the rest of the body.
                         one.is_sent = true;
                     } else if one.broken.is_none() {
+                        one.is_refused = code == REFUSED_STREAM && !one.is_heard;
                         one.broken = Some(DialError::new(
                             Stage::Transport,
                             Reason::Closed,
@@ -1173,6 +1202,7 @@ impl Connection {
                 let mut refused = Vec::new();
                 for (id, one) in self.exchanges.range_mut(last.saturating_add(1)..) {
                     if !one.is_over() {
+                        one.is_refused = !one.is_heard;
                         one.broken = Some(DialError::new(
                             Stage::Transport,
                             Reason::Closed,
@@ -1266,6 +1296,9 @@ impl Connection {
             .decoder
             .decode(&block.bytes)
             .map_err(|_| protocol("a header block that does not decode"))?;
+        if let Some(one) = self.exchanges.get_mut(&block.id) {
+            one.is_heard = true;
+        }
         if let Some(one) = self.exchanges.get_mut(&block.id)
             && one.broken.is_none()
             && let Err(error) = one.take_block(fields, block.is_last)
@@ -1735,7 +1768,7 @@ mod tests {
         let usual = crate::client::Limits::default().silence;
         let minute = Duration::from_secs(60);
         // Nobody hears anything.
-        assert_eq!(given_up_after(usual, &[]), 20 - QUIET_AFTER.as_secs());
+        assert_eq!(given_up_after(usual, &[]), 30 - QUIET_AFTER.as_secs());
         assert_eq!(given_up_after(minute, &[]), 60 - QUIET_AFTER.as_secs());
         for silence in [usual, minute] {
             // The others work all the time: only this one is dead.
@@ -1746,7 +1779,13 @@ mod tests {
             assert_eq!(given_up_after(silence, &seldom), 15);
         }
         // The network was away and is back. TCP may need as long again.
-        for (silence, back) in [(usual, 8), (usual, 14), (minute, 30), (minute, 50)] {
+        for (silence, back) in [
+            (usual, 8),
+            (usual, 14),
+            (usual, 24),
+            (minute, 30),
+            (minute, 50),
+        ] {
             let later: Vec<u64> = (back..200).collect();
             assert_eq!(given_up_after(silence, &later), back * 2);
         }
@@ -1850,7 +1889,7 @@ mod tests {
         let (mut connection, mut wire, now) = heard();
         // As over gRPC, where nobody asks for minutes.
         connection.keep_alive = Some(Duration::from_secs(330));
-        connection.silence = Duration::from_secs(20);
+        connection.silence = crate::client::Limits::default().silence;
         connection.asks = asked;
         // So little that it needs no time of its own.
         connection.send(1, &[0; 2_000], false, &mut wire);
@@ -1866,11 +1905,104 @@ mod tests {
 
     #[test]
     fn an_upload_that_fell_silent_is_given_up() {
-        assert_eq!(upload_given_up_after(0, false), Some(25));
-        assert_eq!(upload_given_up_after(0, true), Some(25));
+        assert_eq!(upload_given_up_after(0, false), Some(30));
+        assert_eq!(upload_given_up_after(0, true), Some(30));
         // A gRPC server hangs up on one `PING` more. The data that does not leave says it as well.
-        assert_eq!(upload_given_up_after(MAX_ASKS, true), Some(25));
+        assert_eq!(upload_given_up_after(MAX_ASKS, true), Some(30));
         assert_eq!(upload_given_up_after(MAX_ASKS, false), None);
+    }
+
+    /// What the line did before.
+    const FAST: u64 = 100_000_000;
+
+    /// An upload whose last word from the server was at 0 s. The system takes a part of what waits at
+    /// these seconds. When it is given up.
+    fn stuck_given_up_after(asked: u32, takes: &[u64]) -> Option<u64> {
+        given_up_on_line(20, FAST, asked, takes)
+    }
+
+    fn given_up_on_line(silence: u64, rate: u64, asked: u32, takes: &[u64]) -> Option<u64> {
+        let (mut connection, mut wire, now) = heard();
+        connection.silence = Duration::from_secs(silence);
+        connection.keep_alive = Some(Duration::from_secs(330));
+        connection.asks = asked;
+        connection.window = 1 << 20;
+        connection.exchanges.get_mut(&1).unwrap().window = 1 << 20;
+        connection.uploads.rate = Some(rate);
+        connection.send(1, &[0; 500_000], false, &mut wire);
+        connection.credit(&mut wire);
+        (1..300).find(|second| {
+            let time = now + Duration::from_secs(*second);
+            let mut is_over = false;
+            if takes.contains(second) {
+                // In several steps, as the driver does it.
+                for step in 0..4 {
+                    wire.up.skip(300);
+                    let time = time + Duration::from_millis(step);
+                    is_over |= connection.receive(time, &mut wire).is_err();
+                    connection.credit(&mut wire);
+                }
+            }
+            is_over || connection.receive(time, &mut wire).is_err()
+        })
+    }
+
+    #[test]
+    fn room_that_the_system_had_is_no_sign_of_life() {
+        for asked in [0, MAX_ASKS] {
+            let usual = stuck_given_up_after(asked, &[]);
+            assert!(usual.is_some_and(|second| second <= 30), "{usual:?}");
+            for second in [2, 9, 12, 24] {
+                assert_eq!(stuck_given_up_after(asked, &[second]), usual, "{second}");
+            }
+        }
+    }
+
+    /// Nothing but the room it makes tells that the line is alive: the answers stand behind the queue.
+    #[test]
+    fn a_slow_line_that_takes_again_and_again_is_alive() {
+        for asked in [0, MAX_ASKS] {
+            for apart in [1, 3, 11] {
+                let takes: Vec<u64> = (1..300).filter(|second| second % apart == 0).collect();
+                let end = stuck_given_up_after(asked, &takes);
+                assert_eq!(end, None, "every {apart} s, {asked} asked");
+                // It dies after a minute.
+                let takes: Vec<u64> = takes.into_iter().filter(|second| *second < 60).collect();
+                let end = stuck_given_up_after(asked, &takes).unwrap();
+                assert!(
+                    (60..100).contains(&end),
+                    "every {apart} s, {asked} asked: {end}"
+                );
+            }
+        }
+    }
+
+    /// A line that was fast and suddenly is so slow that the second time comes too late looks dead. One
+    /// that was known to be slow has the time its queue needs.
+    #[test]
+    fn how_seldom_a_living_line_may_take() {
+        let lives = |silence, rate, apart: u64| {
+            let takes: Vec<u64> = (1..300).filter(|second| second % apart == 0).collect();
+            given_up_on_line(silence, rate, 0, &takes).is_none()
+        };
+        for (silence, apart, expected) in [
+            (20, 12, true),
+            (20, 14, false),
+            (20, 15, false),
+            (20, 19, false),
+            (30, 14, true),
+            (30, 16, false),
+            (30, 19, false),
+        ] {
+            let found = lives(silence, FAST, apart);
+            assert_eq!(found, expected, "{silence} s, every {apart} s");
+        }
+        for silence in [20, 30] {
+            for apart in [14, 15, 19] {
+                let found = lives(silence, SLOW_RATE, apart);
+                assert!(found, "slow, {silence} s, every {apart} s");
+            }
+        }
     }
 
     /// A slow target: the server is alive and has nothing to say.
@@ -1950,6 +2082,61 @@ mod tests {
         assert!(connection.is_leaving() && !connection.has_place());
         assert!(connection.exchange(1).unwrap().broken.is_none());
         assert!(connection.exchange(3).unwrap().broken.is_some());
+        assert!(!connection.is_refused(1) && connection.is_refused(3));
+    }
+
+    /// Before it closes, a server may name the highest number there is, and the true one later.
+    #[test]
+    fn the_last_goaway_says_what_was_refused() {
+        let (mut connection, mut wire, now) = start();
+        assert_eq!(connection.request(&fields(), true, &mut wire), 3);
+        let (all, one) = (
+            [0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0],
+        );
+        come(&mut wire, kind::GOAWAY, 0, 0, &all);
+        connection.receive(now, &mut wire).unwrap();
+        assert!(!connection.is_refused(1) && !connection.is_refused(3));
+        come(&mut wire, kind::GOAWAY, 0, 0, &one);
+        connection.receive(now, &mut wire).unwrap();
+        assert!(!connection.is_refused(1) && connection.is_refused(3));
+    }
+
+    /// A server that has begun to answer has done something, whatever it says later.
+    #[test]
+    fn a_request_with_a_part_of_an_answer_was_not_refused() {
+        let reset = (kind::RST_STREAM, 1, REFUSED_STREAM.to_be_bytes().to_vec());
+        for (kind, id, payload) in [reset, (kind::GOAWAY, 0, vec![0; 8])] {
+            let (mut connection, mut wire, now) = start();
+            come(&mut wire, kind::HEADERS, flag::END_HEADERS, 1, OK);
+            come(&mut wire, kind, 0, id, &payload);
+            connection.receive(now, &mut wire).unwrap();
+            assert!(connection.exchange(1).unwrap().broken.is_some());
+            assert!(!connection.is_refused(1));
+        }
+    }
+
+    /// What was reset for another reason is not refused by a `GOAWAY` that comes later.
+    #[test]
+    fn leaving_does_not_change_why_a_stream_was_reset() {
+        let (mut connection, mut wire, now) = start();
+        assert_eq!(connection.request(&fields(), true, &mut wire), 3);
+        come(&mut wire, kind::RST_STREAM, 0, 3, &CANCEL.to_be_bytes());
+        come(&mut wire, kind::GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]);
+        connection.receive(now, &mut wire).unwrap();
+        assert!(connection.exchange(3).unwrap().broken.is_some());
+        assert!(!connection.is_refused(3));
+    }
+
+    #[test]
+    fn only_a_refused_stream_was_not_touched() {
+        for code in 0..14_u32 {
+            let (mut connection, mut wire, now) = start();
+            come(&mut wire, kind::RST_STREAM, 0, 1, &code.to_be_bytes());
+            connection.receive(now, &mut wire).unwrap();
+            assert!(connection.exchange(1).unwrap().broken.is_some());
+            assert_eq!(connection.is_refused(1), code == REFUSED_STREAM);
+        }
     }
 
     #[test]

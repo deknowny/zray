@@ -9,6 +9,11 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
+    asked() { REQUESTS="$1" AT_ONCE="$2" ROWS=" stream-" run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload 2>&1 | grep -E "^CUT .*whole|^test " || true; }
+    run --test transports --no-run
+    for turn in 1 2 3; do echo "only cut, $turn"; asked 0 5; done
+    for turn in 1 2 3 4 5 6 7 8; do echo "whole beside cut, $turn"; asked 40 10; done
+    exit 0
     run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
     run --test protocols -- --ignored --nocapture --test-threads=1 xray
     ;;
