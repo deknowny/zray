@@ -3,13 +3,18 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zray_browser_tls::verify::WebPkiVerifier;
 use zray_browser_tls::{ClientConfig, Profile};
-use zray_outbound::{BoxStream, DialError, Host, Opening, Outbound, Reason, Stage, Target};
+use zray_outbound::{DialError, Host, Opening, Outbound, Reason, Stage, Target};
 
 use super::HANDSHAKES;
 use super::driver::within;
+
+/// The proxied connection, or TLS on it.
+trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 
 /// An HTTP(S) address to ask for.
 #[derive(Clone, Debug)]
@@ -71,11 +76,11 @@ impl Probe {
     async fn request(&self, outbound: &dyn Outbound) -> Result<ProbeAnswer, DialError> {
         let start = Instant::now();
         let opening = Opening::silent(start + self.limit, HANDSHAKES);
-        let mut stream = outbound.connect_tcp(&self.target, &opening).await?;
+        let connected = outbound.connect_tcp(&self.target, &opening).await?;
         let host = self.target.host.to_string();
-        if let Some(config) = &self.tls {
+        let mut stream: Box<dyn Duplex> = if let Some(config) = &self.tls {
             // An error of the proxy itself comes up here, wrapped as IO.
-            let secured = zray_browser_tls::connect(stream, &host, config)
+            let secured = zray_browser_tls::connect(connected, &host, config)
                 .await
                 .map_err(|error| match &error {
                     zray_browser_tls::Error::Io(io) => DialError::from_io(Stage::Proxy, io),
@@ -83,8 +88,10 @@ impl Probe {
                         DialError::new(Stage::Proxy, Reason::Protocol, format!("inner {other}"))
                     }
                 })?;
-            stream = Box::new(secured) as BoxStream;
-        }
+            Box::new(secured)
+        } else {
+            Box::new(connected)
+        };
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             self.path

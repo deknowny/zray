@@ -304,8 +304,8 @@ fn anytls_links() {
             LinkError::UnknownParameter("what".to_owned()),
         ),
         (
-            "anytls://pw@example.com?security=none",
-            LinkError::unsupported("security", "none"),
+            "anytls://pw@example.com?security=reality",
+            LinkError::unsupported("security", "not tls"),
         ),
         (
             "anytls://pw@example.com?type=ws&path=%2F",
@@ -368,7 +368,78 @@ fn hysteria1_link() {
         let error = Link::parse(&format!("hysteria://192.0.2.1:443?{query}")).unwrap_err();
         assert!(error.to_string().contains(name), "{query}: {error}");
     }
-    assert!(Link::parse("hysteria://user@192.0.2.1:443?upmbps=1&downmbps=1").is_err());
+}
+
+/// How links in the wild differ from the formats' descriptions.
+#[test]
+fn other_spellings_of_hysteria_1_tuic_and_anytls() {
+    let rest = "upmbps=1&downmbps=1&security=tls&udp=true&sub_tag=a&x_some-client=b";
+    for (user, query) in [
+        ("p%3Aw@", ""),
+        ("", "&auth=p%3Aw"),
+        ("", "&password=p%3Aw"),
+        ("", "&auth_str=p%3Aw"),
+        (
+            "p%3Aw@",
+            "&auth=p%3Aw&sni=a.test&peer=a.test&servername=a.test",
+        ),
+    ] {
+        let text = format!("hysteria://{user}192.0.2.1:443?{rest}{query}");
+        let ServerSettings::Hysteria1(settings) = Link::parse(&text).unwrap().settings else {
+            panic!("hysteria");
+        };
+        assert_eq!(settings.auth, "p:w", "{text}");
+    }
+    for (speed, expected) in [
+        ("20%20Mbps", Some(20)),
+        ("20mbps", Some(20)),
+        ("20 Gbps", None),
+    ] {
+        let link = Link::parse(&format!(
+            "hysteria://pw@192.0.2.1:443?upmbps=1&downmbps={speed}"
+        ));
+        let found = link.ok().map(|link| match link.settings {
+            ServerSettings::Hysteria1(settings) => settings.download_bps / 1_000_000,
+            _ => panic!("hysteria"),
+        });
+        assert_eq!(found, expected, "{speed}");
+    }
+    for query in ["&auth=other", "&sni=a.test&peer=b.test", "&security=none"] {
+        let text = format!("hysteria://pw@192.0.2.1:443?upmbps=1&downmbps=1{query}");
+        assert!(Link::parse(&text).is_err(), "{text}");
+    }
+
+    let tuic = format!("tuic://{USER}:pw@192.0.2.1:443?");
+    let link = Link::parse(&format!(
+        "{tuic}version=5&congestion_controller=bbr&servername=a.test&udp=true&sub_tag=a"
+    ));
+    let ServerSettings::Tuic(settings) = link.unwrap().settings else {
+        panic!("tuic");
+    };
+    assert_eq!(settings.congestion_control, CongestionControl::Bbr);
+    assert_eq!(settings.tls.server_name.as_deref(), Some("a.test"));
+    for query in [
+        "version=4",
+        "congestion_control=cubic&congestion_controller=bbr",
+    ] {
+        assert!(Link::parse(&format!("{tuic}{query}")).is_err(), "{query}");
+    }
+    // A certificate's fingerprint is a check asked for: followed, or refused aloud.
+    for name in ["fingerprint", "tls_fingerprint", "pinSHA256"] {
+        let pin = "ab".repeat(32);
+        let link = Link::parse(&format!("{tuic}{name}={pin}")).unwrap();
+        let ServerSettings::Tuic(settings) = link.settings else {
+            panic!("tuic");
+        };
+        assert!(settings.tls.pin_sha256.is_some(), "{name}");
+        assert!(Link::parse(&format!("{tuic}{name}=chrome")).is_err());
+    }
+
+    // Never without TLS, whatever the link says: the password's hash would be there to read.
+    for security in ["none", "tls"] {
+        let server = stream(&format!("anytls://pw@example.com?security={security}"));
+        assert_eq!(server.security.server_name(), Some("example.com"));
+    }
 }
 
 #[test]

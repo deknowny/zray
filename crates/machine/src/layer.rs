@@ -37,6 +37,13 @@ pub trait Layer: Send {
     fn is_replayable(&self) -> bool {
         false
     }
+
+    /// The most of the application's bytes that one frame carries: a write takes no more, so an
+    /// upload is full frames and not full ones with a tiny one behind each. `below` is what one
+    /// frame of the wire's carries; without frames both are `usize::MAX`.
+    fn max_piece(&self, below: usize) -> usize {
+        below
+    }
 }
 
 impl<L: Layer + ?Sized> Layer for Box<L> {
@@ -55,6 +62,10 @@ impl<L: Layer + ?Sized> Layer for Box<L> {
 
     fn is_open(&self) -> bool {
         (**self).is_open()
+    }
+
+    fn max_piece(&self, below: usize) -> usize {
+        (**self).max_piece(below)
     }
 
     fn is_replayable(&self) -> bool {
@@ -161,6 +172,10 @@ impl<U: Layer, L: Layer> Layer for Stack<U, L> {
 
     fn is_open(&self) -> bool {
         self.lower.is_open() && self.upper.is_open()
+    }
+
+    fn max_piece(&self, below: usize) -> usize {
+        self.upper.max_piece(self.lower.max_piece(below))
     }
 }
 
