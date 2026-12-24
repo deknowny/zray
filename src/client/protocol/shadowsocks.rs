@@ -539,7 +539,9 @@ impl Layer for Sealed {
     ) -> Result<(), DialError> {
         self.up
             .advance(&self.master, env, &mut app.up, &mut wire.up);
-        if !app.down.is_ended() {
+        // An answer of 2022 names the request it is for: before the request there is none.
+        let is_early = self.master.outer.is_some() && self.up.key.is_none();
+        if !app.down.is_ended() && !is_early {
             let asked = &self.up.salt;
             self.down
                 .advance(&self.master, asked, env, &mut app.down, &mut wire.down)?;

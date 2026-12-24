@@ -139,7 +139,10 @@ fn known(object: &Map<String, Value>, names: &[&str]) -> Result<(), LinkError> {
 }
 
 fn unsupported(name: &str, value: &Value) -> LinkError {
-    LinkError::unsupported(&format!("fm {}", super::shorten(name)), &value.to_string())
+    LinkError::unsupported(
+        &format!("fm {}", super::shown_name(name)),
+        &value.to_string(),
+    )
 }
 
 fn bad(name: &str, value: &Value) -> LinkError {
