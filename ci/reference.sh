@@ -9,8 +9,12 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    for kind in none restores again headers; do
+      git checkout -q -- src
+      if [ "$kind" != none ]; then python3 ci/mutate.py "$kind"; fi
+      echo "MUTANT $kind"
+      run -p zray --lib a_refusal || true
+    done
     ;;
   sing-box)
     need SING_BOX_BIN

@@ -86,6 +86,8 @@ struct Active<S> {
     has_length: bool,
     /// It is with QUIC, or the server stopped taking it.
     is_sent: bool,
+    /// The server stopped taking it, and some of the body was not with QUIC yet.
+    is_cut: bool,
     reader: ResponseReader,
     /// Nothing more is to be read.
     is_read: bool,
@@ -345,6 +347,7 @@ impl<S: Copy + Ord> Connection<S> {
             is_last,
             has_length: fields.iter().any(|(name, _)| name == "content-length"),
             is_sent: false,
+            is_cut: false,
             reader: ResponseReader::default(),
             is_read: false,
             is_held: false,
@@ -422,6 +425,20 @@ impl<S: Copy + Ord> Connection<S> {
     #[must_use]
     pub fn is_sent(&self, id: RequestId) -> bool {
         self.active.get(&id).is_none_or(|active| active.is_sent)
+    }
+
+    /// The server stopped taking the body before QUIC had all that [`Connection::send_from`] took.
+    #[must_use]
+    pub fn is_cut(&self, id: RequestId) -> bool {
+        self.active.get(&id).is_some_and(|active| active.is_cut)
+    }
+
+    /// Something that [`Connection::send_from`] took is not with QUIC yet.
+    #[must_use]
+    pub fn has_unsent(&self, id: RequestId) -> bool {
+        self.active
+            .get(&id)
+            .is_some_and(|active| !active.unsent.is_empty())
     }
 
     /// What came. Taking from the body makes room: call [`Connection::advance`] afterwards.
@@ -767,6 +784,7 @@ impl<S: Copy> Active<S> {
                 }
                 // It may answer all the same.
                 Err(Stopped) => {
+                    self.is_cut = self.unsent.iter().any(|chunk| chunk[..] != *EMPTY_DATA);
                     self.unsent.clear();
                     self.is_sent = true;
                     return true;
