@@ -22,6 +22,11 @@ const HEAD_START: Duration = Duration::from_secs(1);
 /// How long the one in use stays the first to be asked after another answered in its place. When
 /// the network comes back, TCP repeats an old try later than a young one, up to 8 s later.
 const GRACE: Duration = Duration::from_secs(8);
+/// How long nobody may have asked before the silence of the one in use begins anew: it may have
+/// come back meanwhile, and what is silent now may be the network.
+const FORGET: Duration = Duration::from_secs(30);
+/// Who is silent every one of so many times, each forgotten before the next, is not coming back.
+const SPELLS: u32 = 3;
 /// How long another server is alone before the next one is asked beside it.
 const NEXT_AFTER: Duration = Duration::from_secs(1);
 /// Servers asked in one search. Without a network nobody answers, and a long list would mean a
@@ -39,13 +44,35 @@ pub(super) struct Server {
     pub answers_udp: bool,
 }
 
+/// A server that answers while the one in use is silent. It takes over unless that one answers
+/// within [`GRACE`].
+#[derive(Clone, Copy, Debug)]
+struct Spare {
+    place: usize,
+    /// The one in use is silent since then.
+    since: tokio::time::Instant,
+    /// The last answer in its place.
+    last: tokio::time::Instant,
+    /// How many times it was found silent, see [`SPELLS`].
+    spells: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Choice {
     /// The server in use.
     current: usize,
-    /// It is silent since then, and this one answers. This one takes over unless the one in use
-    /// answers within [`GRACE`].
-    spare: Option<(usize, tokio::time::Instant)>,
+    spare: Option<Spare>,
+}
+
+impl Choice {
+    /// The server to ask instead of the one at `place`.
+    fn instead_of(&self, place: usize) -> Option<usize> {
+        if self.current == place {
+            self.spare.map(|spare| spare.place)
+        } else {
+            Some(self.current)
+        }
+    }
 }
 
 /// Servers in the order to try.
@@ -131,12 +158,14 @@ impl Servers {
 
     async fn open(&self, wanted: Wanted<'_>, opening: &Opening) -> Answer {
         let mut choice = self.choice.subscribe();
-        let Choice {
-            current: place,
-            spare,
-        } = *choice.borrow_and_update();
-        let spare = spare.map(|(spare, _)| spare);
-        let spare = spare.filter(|&spare| self.tells(spare, wanted));
+        let begun = tokio::time::Instant::now();
+        let now = *choice.borrow_and_update();
+        let place = now.current;
+        let known = |choice: Choice| {
+            let other = choice.instead_of(place);
+            other.filter(|&other| self.tells(other, wanted))
+        };
+        let mut spare = known(now);
         let mut own = pin!(async {
             let answer = self.ask(place, wanted, opening).await;
             if answer.is_ok() && self.tells(place, wanted) {
@@ -150,13 +179,25 @@ impl Servers {
             return own.await;
         }
         let mut failure = None;
-        tokio::select! {
-            biased;
-            answer = &mut own => match answer {
-                Err(error) if is_the_servers(&error) => failure = Some(error),
-                answer => return answer,
-            },
-            () = tokio::time::sleep(if spare.is_some() { HEAD_START } else { PATIENCE }) => {}
+        loop {
+            let patience = if spare.is_some() {
+                HEAD_START
+            } else {
+                PATIENCE
+            };
+            tokio::select! {
+                biased;
+                answer = &mut own => match answer {
+                    Err(error) if is_the_servers(&error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                    answer => return answer,
+                },
+                // Somebody found another one: no need to wait as long as they did.
+                _ = choice.changed() => spare = known(*choice.borrow_and_update()),
+                () = tokio::time::sleep_until(begun + patience) => break,
+            }
         }
         let mut other = pin!(async {
             if let Some(spare) = spare {
@@ -182,7 +223,7 @@ impl Servers {
                 },
                 answer = &mut other => return match answer {
                     Ok(found) => {
-                        self.found(place, found.place, false);
+                        self.found(place, found.place, begun, false);
                         Ok(found.opened)
                     }
                     Err(_) => own.await,
@@ -197,7 +238,7 @@ impl Servers {
         match other.await {
             Ok(found) => {
                 let is_silent = failure.is_none_or(|error| error.reason == Reason::Timeout);
-                self.found(place, found.place, !is_silent);
+                self.found(place, found.place, begun, !is_silent);
                 Ok(found.opened)
             }
             // What was wrong with the server in use says more than what was wrong with the others.
@@ -205,15 +246,23 @@ impl Servers {
         }
     }
 
-    /// The server at `found` answered instead of the one in use at `place`.
-    fn found(&self, place: usize, found: usize, has_failed: bool) {
+    /// The server at `found` answered a request that came at `begun` instead of the one in use at
+    /// `place`.
+    fn found(&self, place: usize, found: usize, begun: tokio::time::Instant, has_failed: bool) {
         self.choice.send_if_modified(|choice| {
             if choice.current != place {
                 return false; // Somebody else has decided already.
             }
             let now = tokio::time::Instant::now();
-            let (spare, since) = choice.spare.unwrap_or((place, now));
-            if has_failed || now.duration_since(since) >= GRACE {
+            let before = choice.spare;
+            let (since, spells) = match before {
+                Some(spare) if begun.duration_since(spare.last) < FORGET => {
+                    (spare.since, spare.spells)
+                }
+                Some(spare) => (now, spare.spells + 1),
+                None => (now, 1),
+            };
+            if has_failed || spells >= SPELLS || now.duration_since(since) >= GRACE {
                 let (old, new) = (self.list[place].number, self.list[found].number);
                 eprintln!("zray: link {old} does not answer, link {new} is used now");
                 *choice = Choice {
@@ -223,8 +272,13 @@ impl Servers {
                 return true;
             }
             // It is the silence of the one in use that counts, whoever answers instead.
-            choice.spare = Some((found, since));
-            spare != found
+            choice.spare = Some(Spare {
+                place: found,
+                since,
+                last: now,
+                spells,
+            });
+            before.is_none_or(|before| before.place != found)
         });
     }
 
@@ -248,12 +302,7 @@ impl Servers {
                 biased;
                 // The sender lives as long as `self`.
                 _ = choice.changed() => {
-                    let Choice { current, spare } = *choice.borrow_and_update();
-                    let found = if current == place {
-                        spare.map(|(spare, _)| spare)
-                    } else {
-                        Some(current)
-                    };
+                    let found = choice.borrow_and_update().instead_of(place);
                     if let Some(found) = found.filter(|&found| self.tells(found, wanted)) {
                         let opened = self.ask_anew(found, wanted, deadline).await?;
                         return Ok(Found {
@@ -370,6 +419,9 @@ mod tests {
         AnswersAt(Duration),
         /// Answers only who asks this long after the start of the test.
         AnswersAskedAfter(Duration),
+        /// Away twice, from one second to another. Whoever asks meanwhile is answered this many
+        /// seconds after the end.
+        AwayTwice([(u64, u64); 2], u64),
         Silent,
         /// Silent, but UDP opens without it, as with Shadowsocks.
         OpensUdpAlways,
@@ -394,6 +446,11 @@ mod tests {
             let at = match self.mood {
                 Mood::Answers => Duration::ZERO,
                 Mood::AnswersAt(at) => at,
+                Mood::AwayTwice(pauses, later) => {
+                    let now = self.start.elapsed().as_secs();
+                    let pause = pauses.iter().find(|(from, to)| (*from..*to).contains(&now));
+                    pause.map_or(Duration::ZERO, |(_, to)| Duration::from_secs(to + later))
+                }
                 Mood::AnswersAskedAfter(at) if self.start.elapsed() >= at => Duration::ZERO,
                 Mood::AnswersAskedAfter(_) | Mood::OpensUdpAlways | Mood::Silent => Duration::MAX,
                 Mood::Refuses => {
@@ -628,14 +685,66 @@ mod tests {
         assert!(choice.current == 0 && choice.spare.is_none());
     }
 
+    /// The silence of an hour ago says nothing about the one in use.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_silence_is_forgotten() {
+        let pauses = [(0, 15), (3600, 3615)];
+        let lab = Lab::new(&[Mood::AwayTwice(pauses, 2), Mood::AwayTwice(pauses, 0)]);
+        assert_eq!(lab.open().await, (Ok(()), 15));
+        tokio::time::sleep(Duration::from_secs(3585)).await;
+        assert!(matches!(lab.open().await, (Ok(()), 14 | 15)));
+        assert_eq!(lab.servers.choice.borrow().current, 0);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(lab.open().await, (Ok(()), 0));
+        let choice = *lab.servers.choice.borrow();
+        assert!(choice.current == 0 && choice.spare.is_none());
+    }
+
+    /// A dead one is left even if somebody asks once a minute only.
+    #[tokio::test(start_paused = true)]
+    async fn rare_requests_find_another_server_too() {
+        let lab = Lab::new(&[Mood::Silent, Mood::Answers]);
+        for seconds in [8, 1, 1, 0] {
+            assert_eq!(lab.open().await, (Ok(()), seconds));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        assert_eq!(lab.servers.choice.borrow().current, 1);
+    }
+
+    /// Whoever waits goes to the server that was found, but gives the one in use its second.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_learns_of_another_server() {
+        let lab = Lab::new(&[Mood::Silent, Mood::Answers]);
+        let after = |tenths: u64| {
+            let lab = &lab;
+            async move {
+                tokio::time::sleep(Duration::from_millis(tenths * 100)).await;
+                lab.open().await
+            }
+        };
+        let answers = tokio::join!(after(0), after(30), after(60), after(75));
+        let answered = |seconds| (Ok(()), seconds);
+        assert_eq!(
+            answers,
+            (answered(8), answered(5), answered(2), answered(1))
+        );
+        assert_eq!(lab.asked(), [4, 4]);
+        assert_eq!(lab.servers.choice.borrow().current, 0);
+    }
+
     /// Both are dead: a third one is found.
     #[tokio::test(start_paused = true)]
     async fn a_spare_that_falls_silent_is_replaced() {
         let lab = Lab::new(&[Mood::Silent, Mood::Silent, Mood::Answers]);
         let since = tokio::time::Instant::now();
-        lab.servers
-            .choice
-            .send_modify(|choice| choice.spare = Some((1, since)));
+        lab.servers.choice.send_modify(|choice| {
+            choice.spare = Some(Spare {
+                place: 1,
+                since,
+                last: since,
+                spells: 1,
+            });
+        });
         assert_eq!(lab.open().await, (Ok(()), 3));
         assert_eq!(lab.servers.choice.borrow().current, 0);
         // The time of the one in use does not begin again.

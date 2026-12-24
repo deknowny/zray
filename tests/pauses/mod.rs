@@ -1,5 +1,6 @@
 //! A network that goes away in the middle of an upload and comes back, on the way to a real server.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,10 +17,22 @@ const ONE_WAY: Duration = Duration::from_millis(40);
 const QUEUE: Duration = Duration::from_millis(500);
 
 struct State {
-    client: Option<SocketAddr>,
     is_away: bool,
     /// When the narrow place is free again, to the server and back.
     free_at: [Instant; 2],
+}
+
+impl State {
+    /// When a datagram of `count` bytes arrives. `None`: it is lost.
+    fn arrival(&mut self, way: usize, count: usize, rate: f64) -> Option<Instant> {
+        let leaves = self.free_at[way].max(Instant::now());
+        if self.is_away || leaves > Instant::now() + QUEUE {
+            return None;
+        }
+        let leaves = leaves + Duration::from_secs_f64(count as f64 / rate);
+        self.free_at[way] = leaves;
+        Some(leaves + ONE_WAY)
+    }
 }
 
 /// The way to a server on this machine, `rate` bytes per second wide.
@@ -31,55 +44,42 @@ pub struct Road {
 impl Road {
     pub async fn new(server: u16, rate: f64) -> Self {
         let near = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        let far = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
         let port = near.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(State {
-            client: None,
             is_away: false,
             free_at: [Instant::now(); 2],
         }));
-        for way in [0, 1] {
-            let (near, far, state) = (near.clone(), far.clone(), state.clone());
-            tokio::spawn(async move {
-                let mut buffer = vec![0; 65_536];
-                loop {
-                    let received = if way == 0 {
-                        near.recv_from(&mut buffer).await
-                    } else {
-                        far.recv(&mut buffer)
-                            .await
-                            .map(|count| (count, SocketAddr::from(([0, 0, 0, 0], 0))))
-                    };
-                    let Ok((count, from)) = received else {
-                        continue;
-                    };
-                    let at = {
-                        let mut state = state.lock().unwrap();
-                        if way == 0 {
-                            state.client = Some(from);
-                        }
-                        let leaves = state.free_at[way].max(Instant::now());
-                        if state.is_away || leaves > Instant::now() + QUEUE {
-                            continue;
-                        }
-                        let leaves = leaves + Duration::from_secs_f64(count as f64 / rate);
-                        state.free_at[way] = leaves;
-                        leaves + ONE_WAY
-                    };
+        let shared = state.clone();
+        tokio::spawn(async move {
+            // Like a NAT: every connection of the client has an address of its own at the server, or the
+            // answers to one would reach another.
+            let mut flows: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut buffer = vec![0; 65_536];
+            loop {
+                let Ok((count, client)) = near.recv_from(&mut buffer).await else {
+                    continue;
+                };
+                let far = if let Some(far) = flows.get(&client) {
+                    far.clone()
+                } else {
+                    let far = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                    far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
+                    let far = Arc::new(far);
+                    flows.insert(client, far.clone());
+                    let back = answers(near.clone(), far.clone(), client, shared.clone(), rate);
+                    tokio::spawn(back);
+                    far
+                };
+                let at = shared.lock().unwrap().arrival(0, count, rate);
+                if let Some(at) = at {
                     let datagram = buffer[..count].to_vec();
-                    let (near, far, state) = (near.clone(), far.clone(), state.clone());
                     tokio::spawn(async move {
                         sleep_until(at).await;
-                        let client = state.lock().unwrap().client;
-                        let _ = match client {
-                            Some(client) if way == 1 => near.send_to(&datagram, client).await,
-                            _ => far.send(&datagram).await,
-                        };
+                        let _ = far.send(&datagram).await;
                     });
                 }
-            });
-        }
+            }
+        });
         Self { port, state }
     }
 
@@ -87,6 +87,31 @@ impl Road {
         self.state.lock().unwrap().is_away = true;
         sleep(time).await;
         self.state.lock().unwrap().is_away = false;
+    }
+}
+
+async fn answers(
+    near: Arc<UdpSocket>,
+    far: Arc<UdpSocket>,
+    client: SocketAddr,
+    state: Arc<Mutex<State>>,
+    rate: f64,
+) {
+    let mut buffer = vec![0; 65_536];
+    loop {
+        // An error only says that the server is not there now.
+        let Ok(count) = far.recv(&mut buffer).await else {
+            sleep(Duration::from_millis(5)).await;
+            continue;
+        };
+        let at = state.lock().unwrap().arrival(1, count, rate);
+        if let Some(at) = at {
+            let (near, datagram) = (near.clone(), buffer[..count].to_vec());
+            tokio::spawn(async move {
+                sleep_until(at).await;
+                let _ = near.send_to(&datagram, client).await;
+            });
+        }
     }
 }
 

@@ -105,6 +105,8 @@ mod flag {
     pub const PRIORITY: u8 = 0x20;
 }
 
+const PROTOCOL_ERROR: u32 = 1;
+const STREAM_CLOSED: u32 = 5;
 const CANCEL: u32 = 8;
 
 /// The final response headers.
@@ -1039,12 +1041,23 @@ impl Connection {
         if let Some(one) = self.exchanges.get_mut(&id)
             && one.broken.is_none()
         {
-            if one.answer.is_none() || one.body.is_ended() {
-                return Err(protocol("data outside a response"));
-            }
-            one.owed += length;
-            if one.owed > STREAM_WINDOW {
-                return Err(protocol("more data than the stream's window"));
+            // nginx may end a response with its headers and once more with an empty frame.
+            let is_second_end = one.body.is_ended() && data == 0;
+            if (one.answer.is_none() || one.body.is_ended()) && !is_second_end {
+                // Only this stream is wrong (RFC 9113, 5.1 and 8.1.1), the others go on.
+                one.broken = Some(protocol("data outside a response"));
+                let code = if one.body.is_ended() {
+                    STREAM_CLOSED
+                } else {
+                    PROTOCOL_ERROR
+                };
+                push_frame(wire, kind::RST_STREAM, 0, id, &code.to_be_bytes());
+                self.note(id);
+            } else {
+                one.owed += length;
+                if one.owed > STREAM_WINDOW {
+                    return Err(protocol("more data than the stream's window"));
+                }
             }
         }
         self.incoming = Some(Incoming {
@@ -1429,6 +1442,58 @@ mod tests {
         );
     }
 
+    /// As nginx does before Xray: the headers end the response, and then an empty frame does.
+    #[test]
+    fn a_response_may_end_twice() {
+        let (mut connection, mut wire, now) = start();
+        assert_eq!(connection.request(&fields(), true, &mut wire), 3);
+        wire.up.pop().unwrap();
+        come(&mut wire, kind::HEADERS, flag::END_HEADERS, 1, OK);
+        come(&mut wire, kind::DATA, 0, 1, b"hello");
+        let last = flag::END_HEADERS | flag::END_STREAM;
+        come(&mut wire, kind::HEADERS, last, 3, OK);
+        come(&mut wire, kind::DATA, flag::END_STREAM, 3, b"");
+        come(&mut wire, kind::DATA, flag::END_STREAM, 1, b" world");
+        connection.receive(now, &mut wire).unwrap();
+        assert!(wire.up.is_empty());
+        let twice = connection.exchange(3).unwrap();
+        assert!(twice.broken.is_none() && twice.body.is_finished());
+        assert_eq!(twice.answer.as_ref().unwrap().status, 200);
+        let other = connection.exchange(1).unwrap();
+        assert_eq!(other.body.take(11).as_deref(), Some(&b"hello world"[..]));
+        assert!(other.broken.is_none() && other.body.is_finished());
+    }
+
+    /// Data before a response or after its end is the fault of one stream.
+    #[test]
+    fn data_outside_a_response_breaks_only_its_stream() {
+        for is_ended in [false, true] {
+            let (mut connection, mut wire, now) = start();
+            assert_eq!(connection.request(&fields(), true, &mut wire), 3);
+            wire.up.pop().unwrap();
+            if is_ended {
+                let last = flag::END_HEADERS | flag::END_STREAM;
+                come(&mut wire, kind::HEADERS, last, 3, OK);
+            }
+            come(&mut wire, kind::DATA, 0, 3, b"before the headers");
+            come(&mut wire, kind::HEADERS, flag::END_HEADERS, 1, OK);
+            come(&mut wire, kind::DATA, flag::END_STREAM, 1, b"hello");
+            connection.receive(now, &mut wire).unwrap();
+            let broken = connection.exchange(3).unwrap().broken.as_ref();
+            assert_eq!(broken.unwrap().reason, Reason::Protocol);
+            let code = if is_ended { 5 } else { 1 };
+            assert_eq!(
+                wire.up.pop().as_deref(),
+                Some(&[0, 0, 4, 3, 0, 0, 0, 0, 3, 0, 0, 0, code][..])
+            );
+            // What came for nobody still counts in the connection's window.
+            assert_eq!(connection.owed, 18 + 5);
+            let other = connection.exchange(1).unwrap();
+            assert_eq!(other.body.take(5).as_deref(), Some(&b"hello"[..]));
+            assert!(other.broken.is_none() && other.body.is_finished());
+        }
+    }
+
     #[test]
     fn the_body_waits_for_window() {
         let (mut connection, mut wire, now) = start();
@@ -1807,8 +1872,7 @@ mod tests {
     #[test]
     fn nonsense_is_an_error_and_not_a_panic() {
         let whole = flag::END_HEADERS;
-        let bad: [(u8, u8, u32, &[u8]); 13] = [
-            (kind::DATA, 0, 1, b"before the headers"),
+        let bad: [(u8, u8, u32, &[u8]); 12] = [
             (kind::DATA, 0, 5, b"a stream not opened"),
             (kind::DATA, 0, 2, b"a stream of the server"),
             (kind::DATA, flag::PADDED, 1, b""),

@@ -50,6 +50,9 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   after, with 50 ms on the way 6.2 and 6.3 s. In the simulator with 5 % loss and 600 ms there and back uploads
   take 3 % longer.
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
+- When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
+  about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client
+  up after 10 s. With BBR it made no difference in the simulator. The same goes for Hysteria 1 and 2 and TUIC.
 - An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
   comes together with it, as when an application sends a few bytes and closes.
 - A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a
@@ -84,6 +87,18 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   With early data (`ed`) the first bytes are gone with the refused request, and nothing is sent again: the application
   gets the status as the error of that connection.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
+- A `POST` of `packet-up` carries about 512 KiB at most, also where the link allows more: a server hands one on only
+  when all of it is there, and with 1 MB in each, 5 of 12 uploads broke off when the line fell to 700 KB/s, with
+  512 KiB none. After a full one the usual pause of 30 ms is shorter in the same proportion. A link that sets
+  another pause keeps it as it is.
+- Over HTTP/2 a long upload in `packet-up` replaces a connection that has carried its share of requests at any time,
+  not only while the opening still has time and handshakes. Each replacement is one handshake of its own with 10 s of
+  time, and uploads on the same connection share it. Until it is open they go on over the old one: after 980 requests
+  one `POST` at a time, the uploads by turns, because nginx takes 1000 and drops those that are on their way then. If
+  it fails, all together try again after 2 s, then every 60 s, and the pause between two `POST`s is the usual one. When
+  the server takes no more over the old one, an upload waits up to 90 s for the new one, and then the application gets
+  the error. Over HTTP/3 the opening still pays for a replacement. An upload that needs one when the opening's time is
+  over stays on the old connection in the same way.
 
 ## Several uploads at once (HTTP/2)
 
@@ -285,12 +300,12 @@ rules for silent connections below are all there is.
 - With several links in its file `zray run` asks the next servers, at most four in one search, when the one in use
   refused or did not answer for 8 s. One request searches for all. The first server that answers serves them, and
   takes over if the old one refused or stays silent for 8 s more: after a pause of the network any server may be
-  the first to come back. Until then the old one is asked first and gets 1 s. Without a network nobody answers,
-  and the wait goes on. `-index` keeps it to one link.
-  Two things it does not see: most protocols do not tell that the server does not know the
-  user, so an opened connection counts as an answer; and a shared connection whose server died must first be
-  given up as silent before the 8 s begin. A UDP session of Shadowsocks opens without its server, so it is no
-  answer either: such servers are chosen by TCP only.
+  the first to come back. Until then the old one is asked first and gets 1 s. Requests that wait already go to the
+  one that was found as well. After 30 s without requests the 8 s begin anew, but the third such silence is the
+  last. Without a network nobody answers, and the wait goes on. `-index` keeps it to one link. Two things it does
+  not see: most protocols do not tell that the server does not know the user, so an opened connection counts as an
+  answer; and a shared connection whose server died must first be given up as silent before the 8 s begin. A UDP
+  session of Shadowsocks opens without its server, so it is no answer either: such servers are chosen by TCP only.
 - Without a route, or when the server's name does not resolve, `zray run` tells it at once, as before: only a
   silent TCP connection is waited out. A server given by name does not survive a pause in which names do not
   resolve.

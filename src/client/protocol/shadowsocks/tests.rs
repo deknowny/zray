@@ -334,6 +334,40 @@ fn every_end_has_its_reason() {
     }
 }
 
+/// Whatever byte is changed, the error is the same: the first unit has another key, a later one is
+/// damaged.
+#[test]
+fn a_damaged_chunk_is_named_whatever_its_size() {
+    for method in METHODS {
+        for size in [1, 15, 16, 17, 100, 255, 256, 257, 1350, 16_000] {
+            let failure = |change: &dyn Fn(&mut BytesMut)| {
+                let (mut client, mut answer) = answered(method, &[50, size]);
+                change(&mut answer);
+                match play(0, &mut *client, b"", &answer) {
+                    End::Failed(error) => (error.reason, error.detail),
+                    End::Finished(count) => panic!("{method:?}: finished after {count}"),
+                }
+            };
+            // From the end: the tag, the last byte of the payload and its first one.
+            for back in [1, TAG_LEN, TAG_LEN + 1, TAG_LEN + size] {
+                let changed = failure(&|answer| {
+                    let at = answer.len() - back;
+                    answer[at] ^= 1;
+                });
+                assert_eq!(
+                    changed,
+                    (Reason::Protocol, "a damaged chunk".into()),
+                    "{method:?}, byte {back} from the end of {size}"
+                );
+            }
+            // Behind the salt.
+            let salt = cipher(method).0.key_len();
+            let (reason, _) = failure(&|answer| answer[salt] ^= 1);
+            assert_eq!(reason, Reason::Auth, "{method:?}");
+        }
+    }
+}
+
 #[test]
 fn a_2022_answer_to_another_request_or_from_another_time_is_refused() {
     let method = ShadowsocksMethod::Blake3Aes128Gcm2022;
@@ -438,6 +472,14 @@ fn datagrams_open_with_the_same_password_only() {
                 );
             }
             if method != ShadowsocksMethod::None {
+                // A damaged one is refused like one with another key; the right one still opens.
+                for at in [0, datagram.len() / 2, datagram.len() - 1] {
+                    let mut damaged = datagram.to_vec();
+                    damaged[at] ^= 1;
+                    let error = ours.open(env, &damaged).unwrap_err();
+                    assert_eq!(error.reason, Reason::Auth, "{method:?}, byte {at}");
+                }
+                assert!(ours.open(env, &datagram).is_ok());
                 let mut other = codec(&ShadowsocksSettings {
                     method,
                     password: "another".to_owned(),

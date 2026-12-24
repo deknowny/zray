@@ -80,6 +80,14 @@ struct Echo {
     holds: usize,
     /// Ends a download after this much of it, and takes the rest of its upload in silence.
     ends_after: usize,
+    /// That is only for the first download on the connection.
+    ends_first: bool,
+    /// Lets this much come at once, and says nothing about an upload before its end.
+    window: usize,
+    /// Never answers a `POST`.
+    is_mute: bool,
+    /// After so many requests it takes no more, as web servers do.
+    share: usize,
     /// How much went into each download.
     echoed: BTreeMap<u32, usize>,
     /// Says nothing at all for so long.
@@ -103,6 +111,10 @@ impl Echo {
         Self {
             holds: 0,
             ends_after: usize::MAX,
+            ends_first: false,
+            window: 0,
+            is_mute: false,
+            share: usize::MAX,
             echoed: BTreeMap::new(),
             sleeps: Duration::ZERO,
             awake_at: None,
@@ -130,7 +142,8 @@ impl Echo {
 
     fn has_ended(&self, download: u32) -> bool {
         let echoed = self.echoed.get(&download);
-        echoed.is_some_and(|echoed| *echoed >= self.ends_after)
+        (download == 1 || !self.ends_first)
+            && echoed.is_some_and(|echoed| *echoed >= self.ends_after)
     }
 
     /// Sends upload data back and lets more come.
@@ -140,6 +153,9 @@ impl Echo {
         if let Some(number) = self.numbers.get(&id) {
             let mut posts = self.posts.borrow_mut();
             posts.entry(*number).or_default().extend(payload);
+        }
+        if self.window > 0 {
+            return;
         }
         if to != ELSEWHERE && !self.has_ended(to) {
             *self.echoed.entry(to).or_default() += payload.len();
@@ -197,7 +213,13 @@ impl Service for Echo {
             };
             assert!(preface.starts_with(b"PRI * HTTP/2.0"));
             self.greeted = true;
-            frame(&mut self.out, 4, 0, 0, &[]);
+            if self.window > 0 {
+                let window = (self.window as u32).to_be_bytes();
+                frame(&mut self.out, 4, 0, 0, &[&[0, 4], &window[..]].concat());
+                frame(&mut self.out, 8, 0, 0, &window);
+            } else {
+                frame(&mut self.out, 4, 0, 0, &[]);
+            }
         }
         while let Some(head) = wire.up.peek(9) {
             let length = usize::from(head[1]) << 8 | usize::from(head[2]);
@@ -208,6 +230,8 @@ impl Service for Echo {
             };
             let payload = &whole[9..];
             match kind {
+                // They were on their way when it said that it takes no more.
+                0 | 1 if self.share == 0 && !self.uploads.contains_key(&id) => {}
                 0 => {
                     let to = self.uploads[&id];
                     let is_last = flags & 1 != 0;
@@ -226,13 +250,18 @@ impl Service for Echo {
                         if !self.has_ended(to) {
                             frame(&mut self.out, 0, 1, to, &[]);
                         }
-                    } else if is_last {
+                    } else if is_last && !self.is_mute {
                         self.answer(id, true);
                     }
                 }
                 1 => {
                     assert!(flags & 4 != 0);
                     self.request(id, &payload[5..]);
+                    self.share = self.share.saturating_sub(1);
+                    if self.share == 0 {
+                        let last = [&id.to_be_bytes()[..], &[0; 4]].concat();
+                        frame(&mut self.out, 7, 0, 0, &last);
+                    }
                 }
                 4 if flags & 1 == 0 => frame(&mut self.out, 4, 1, 0, &[]),
                 6 if flags & 1 == 0 => frame(&mut self.out, 6, 1, 0, payload),
@@ -270,6 +299,9 @@ struct Phone {
     tasks: Vec<Task>,
     /// Connections somebody pays for.
     allowed: usize,
+    /// How many connections in place of worn-out ones fail before one opens.
+    failing_renewals: usize,
+    renewals: usize,
     /// At this time the connections there are fall silent; new ones work.
     silence_at: Duration,
     silent: Vec<ConnectionId>,
@@ -313,6 +345,8 @@ impl Phone {
                 })
                 .collect(),
             allowed: usize::MAX,
+            failing_renewals: 0,
+            renewals: 0,
             silence_at: Duration::MAX,
             silent: Vec::new(),
             is_told: false,
@@ -423,13 +457,20 @@ impl Client for Phone {
                         return false;
                     }
                     if !self.connections.contains_key(&id) {
-                        if self.allowed == 0 {
+                        let left = if entry.is_renewal {
+                            self.renewals += 1;
+                            usize::from(self.renewals > self.failing_renewals)
+                        } else {
+                            let left = self.allowed;
+                            self.allowed = left.saturating_sub(1);
+                            left
+                        };
+                        if left == 0 {
                             let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
                             entry.state = LinkState::Failed(error);
                             moved = true;
                             return true;
                         }
-                        self.allowed -= 1;
                     }
                     let connection = *self
                         .connections
@@ -904,6 +945,7 @@ fn an_upload_outlives_its_connections_share() {
     let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
     let mut world = world(1, &transport, Path::default(), &[(0, 100_000)]);
     world.client.allowed = 1;
+    world.client.failing_renewals = usize::MAX;
     world.run(Duration::from_secs(60));
     assert!(world.client.tasks[0].done.is_some());
     assert_eq!(world.usage().connections, 1);
@@ -917,6 +959,8 @@ fn an_upload_moves_on_without_losing_answers() {
     let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
     let mut world = World::new(1, Phone::new(&transport, &[(0, 100_000)]));
     let server = world.add_server(Path::default());
+    // The opening pays for the first connection only.
+    world.client.allowed = 1;
     let posts = Posts::default();
     let taken = posts.clone();
     world.listen(server, move || {
@@ -932,6 +976,213 @@ fn an_upload_moves_on_without_losing_answers() {
     assert!(arrived == sent, "{} bytes arrived", arrived.len());
     // The third one opens when the second has carried its share.
     assert!(world.usage().connections > 2);
+}
+
+/// Enough for all that an upload of [`wearing`] may wait for.
+const TO_END: Duration = Duration::from_secs(200);
+
+/// Uploads of 2400 `POST`s each, one every 10 ms, over connections that carry 600 requests by our
+/// count. Only the first one is paid by an opening; `failing` of the next ones do not open. `share`:
+/// what the server takes over one. How many `POST`s arrived, and the most over one connection.
+fn wearing(
+    uploads: usize,
+    failing: usize,
+    share: usize,
+    until: Duration,
+) -> (World<Phone>, usize, usize) {
+    wearing_until_one_ends(uploads, failing, share, until, usize::MAX)
+}
+
+/// The same, and the server ends the first download after `ends_after` bytes.
+fn wearing_until_one_ends(
+    uploads: usize,
+    failing: usize,
+    share: usize,
+    until: Duration,
+    ends_after: usize,
+) -> (World<Phone>, usize, usize) {
+    let extra = "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22hMaxRequestTimes%22:600%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let tasks = vec![(0, 2_400_000); uploads];
+    let mut world = World::new(1, Phone::new(&transport, &tasks));
+    let server = world.add_server(Path::default());
+    world.client.allowed = 1;
+    world.client.failing_renewals = failing;
+    world.client.endures = true;
+    let taken = Rc::new(RefCell::new(Vec::<Heard>::new()));
+    let connections = taken.clone();
+    world.listen(server, move || {
+        let mut echo = Echo::new();
+        echo.share = share;
+        (echo.ends_after, echo.ends_first) = (ends_after, true);
+        connections.borrow_mut().push(echo.heard.clone());
+        Box::new(echo)
+    });
+    for task in &mut world.client.tasks {
+        task.is_echoed = false;
+    }
+    world.run(until);
+    let each: Vec<usize> = taken
+        .borrow()
+        .iter()
+        .map(|one| one.borrow().len())
+        .collect();
+    let most = each.iter().copied().max().unwrap_or(0);
+    (world, each.iter().sum(), most)
+}
+
+/// Whether the first upload ended with an error. One whose data all came back is gone.
+fn has_failed(world: &World<Phone>) -> bool {
+    let id = world.client.tasks[0].stream.unwrap();
+    let entry = world.client.streams.get(id);
+    entry.is_some_and(|entry| matches!(entry.state, StreamState::Failed(_)))
+}
+
+/// A new connection may fail once, or twice in a row: the old one goes on below the server's limit,
+/// and then the upload waits for the try after a minute.
+#[test]
+fn an_upload_outlives_failed_renewals() {
+    for failing in 0..3 {
+        let (world, posts, most) = wearing(1, failing, 1000, TO_END);
+        assert!(!has_failed(&world), "{failing}");
+        assert!(posts >= 2400, "{failing}: {posts}");
+        assert!(most < 1000, "{failing}: {most}");
+        assert!(world.usage().connections > 2, "{failing}");
+    }
+}
+
+/// Without any other connection an upload ends with an error when the server takes no more. A server
+/// without a limit gets all of it, and the upload never stands still for long.
+#[test]
+fn an_upload_that_gets_no_connection_does_not_end_in_silence() {
+    for (share, is_whole) in [(1000, false), (usize::MAX, true)] {
+        let (world, posts, _) = wearing(1, usize::MAX, share, TO_END);
+        assert_eq!(
+            (has_failed(&world), posts >= 2400),
+            (!is_whole, is_whole),
+            "{posts}"
+        );
+        assert_eq!(world.usage().connections, 1);
+        // At once, after 2 s, then once a minute, and once more at the end.
+        let renewals = world.client.renewals;
+        assert!((3..=6).contains(&renewals), "{renewals}");
+    }
+}
+
+/// Uploads that send one after another over a worn-out connection take turns, however far the server
+/// is, and one that ends does not hold up the others.
+#[test]
+fn uploads_over_a_worn_out_connection_take_turns() {
+    let (mut world, ..) = wearing(3, usize::MAX, usize::MAX, Duration::from_secs(20));
+    let received = |world: &World<Phone>| {
+        let tasks = world.client.tasks.iter();
+        tasks.map(|task| task.received).collect::<Vec<_>>()
+    };
+    let before = received(&world);
+    world.run(Duration::from_secs(60));
+    let middle = received(&world);
+    for (one, other) in middle.iter().zip(&before) {
+        // One after another every 80 ms or a little more.
+        assert!(
+            (100_000..180_000).contains(&(one - other)),
+            "{before:?}, {middle:?}"
+        );
+    }
+    let id = world.client.tasks[0].stream.unwrap();
+    world.client.streams.get_mut(id).unwrap().abandoned = true;
+    world.client.tasks[0].done = Some(Duration::from_secs(60));
+    world.run(Duration::from_secs(100));
+    let after = received(&world);
+    for number in 1..3 {
+        let more = after[number] - middle[number];
+        assert!((150_000..270_000).contains(&more), "{middle:?}, {after:?}");
+    }
+}
+
+/// The server ends one of them, and the application leaves it open: it is not in the way.
+#[test]
+fn an_upload_the_server_has_ended_gives_up_its_turn() {
+    let until = Duration::from_secs(60);
+    let (mut world, ..) = wearing_until_one_ends(3, usize::MAX, usize::MAX, until, 450_000);
+    let received = |world: &World<Phone>| {
+        let tasks = world.client.tasks.iter();
+        tasks.map(|task| task.received).collect::<Vec<_>>()
+    };
+    let middle = received(&world);
+    assert_eq!(
+        middle.iter().filter(|bytes| **bytes == 450_000).count(),
+        1,
+        "{middle:?}"
+    );
+    world.run(Duration::from_secs(100));
+    let after = received(&world);
+    for (more, before) in after
+        .iter()
+        .zip(&middle)
+        .filter(|(_, before)| **before != 450_000)
+    {
+        assert!(
+            (150_000..270_000).contains(&(more - before)),
+            "{middle:?}, {after:?}"
+        );
+    }
+}
+
+/// An upload that waits for a connection takes no more from the application than usual, and is gone at
+/// once when the application closes it.
+#[test]
+fn an_upload_that_waits_holds_little_and_lets_go() {
+    let (mut world, ..) = wearing(1, usize::MAX, 1000, Duration::from_secs(40));
+    let sent = world.client.tasks[0].sent;
+    world.run(Duration::from_secs(50));
+    let client = &mut world.client;
+    assert_eq!(client.tasks[0].sent, sent, "it goes on");
+    // The server has taken 999 `POST`s.
+    assert!((999_000..2_100_000).contains(&sent), "{sent}");
+    let id = client.tasks[0].stream.unwrap();
+    client.streams.get_mut(id).unwrap().abandoned = true;
+    client.tasks[0].done = Some(Duration::from_secs(50));
+    // What wakes the client next is the end of its try.
+    world.run(Duration::from_secs(75));
+    assert!(world.client.streams.get(id).is_none());
+}
+
+/// Uploads that share a worn-out connection share the next one too, and the tries.
+#[test]
+fn many_uploads_renew_together() {
+    let (world, posts, most) = wearing(32, 0, 1000, TO_END);
+    assert!(posts >= 32 * 2400, "{posts}");
+    assert!(most < 1000, "{most}");
+    let (renewals, least) = (world.client.renewals, 32 * 2400 / 600);
+    assert!(renewals <= least + 2, "{renewals}");
+    let (failing, ..) = wearing(32, usize::MAX, usize::MAX, TO_END);
+    let renewals = failing.client.renewals;
+    assert!(renewals <= 6, "{renewals}");
+}
+
+/// While one `POST` waits for its answer, those over other connections do not run far ahead: a
+/// server keeps only so many that came out of order.
+#[test]
+fn posts_do_not_run_ahead_of_one_without_an_answer() {
+    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, &[(0, 300_000)]));
+    let server = world.add_server(Path::default());
+    let posts = Posts::default();
+    let taken = posts.clone();
+    let is_first = std::cell::Cell::new(true);
+    world.listen(server, move || {
+        let mut echo = Echo::new();
+        echo.posts = taken.clone();
+        echo.is_mute = is_first.replace(false);
+        Box::new(echo)
+    });
+    world.client.tasks[0].is_echoed = false;
+    world.client.endures = true;
+    world.run(Duration::from_secs(5));
+    let numbers: Vec<u32> = posts.borrow().keys().copied().collect();
+    assert!(world.usage().connections > 2, "{numbers:?}");
+    assert_eq!(numbers, (0..16).collect::<Vec<_>>());
 }
 
 /// Uploads that are over but still have their place do not send the next ones all to the other
@@ -971,6 +1222,39 @@ fn finished_uploads_do_not_count() {
         let later: Vec<usize> = shares.iter().map(|bytes| bytes / LATER).collect();
         assert_eq!(later, wanted, "{gives}: {shares:?}");
     }
+}
+
+/// The pause between two `POST`s does not limit a long upload to half of what the link allows,
+/// unless the link itself names a pause.
+#[test]
+fn the_pause_follows_the_size_of_the_post() {
+    const SIZE: usize = 20_000_000;
+    let run = |extra: &str| {
+        let transport = format!("type=xhttp&path=/p&mode=packet-up{extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+        let server = world.add_server(Path {
+            delay: Duration::from_millis(2),
+            ..Path::default()
+        });
+        let posts = Posts::default();
+        let taken = posts.clone();
+        world.listen(server, move || {
+            let mut echo = Echo::new();
+            echo.posts = taken.clone();
+            // It never gives more: enough for the whole upload.
+            echo.window = 32 * 1024 * 1024;
+            Box::new(echo)
+        });
+        world.client.tasks[0].is_echoed = false;
+        // 39 `POST`s with 30 ms between them would take longer.
+        world.run(Duration::from_millis(1_000));
+        let sizes: Vec<usize> = posts.borrow().values().map(Vec::len).collect();
+        assert!(sizes.iter().all(|size| *size < 600_000), "{sizes:?}");
+        sizes.iter().sum::<usize>()
+    };
+    assert_eq!(run(""), SIZE);
+    let named = "&extra=%7B%22scMinPostsIntervalMs%22%3A31%7D";
+    assert!(run(named) < SIZE);
 }
 
 /// One stream of a multiplexer on one connection, as a [`Layer`].
@@ -1103,7 +1387,7 @@ fn a_goodbye_before_the_first_request_is_the_answer() {
 /// The application goes on talking after the only connection fell silent, and nobody can pay for
 /// another. The upload stays with the one there is and in the end says what became of it.
 #[test]
-fn an_upload_asks_once_for_a_connection_nobody_pays_for() {
+fn an_upload_seldom_asks_for_a_connection_nobody_pays_for() {
     let mut machine = machine("type=xhttp&path=/p&mode=packet-up", Second::Limited);
     let (mut streams, mut links) = (Streams::default(), Links::default());
     let id = streams.add();
@@ -1150,7 +1434,8 @@ fn an_upload_asks_once_for_a_connection_nobody_pays_for() {
             }
         }
     }
-    assert_eq!(refused, 1);
+    // At once and after 2 s; the next try would come a minute later.
+    assert_eq!(refused, 2);
     let StreamState::Failed(error) = &streams.get_mut(id).unwrap().state else {
         panic!("nobody told the application");
     };

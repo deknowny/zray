@@ -47,7 +47,7 @@ pub(crate) struct Scene<'a, 'e, C: Carrier> {
     pub pool: &'a mut Pool<C>,
     pub links: &'a mut C::Lines,
     /// Whose turn it is.
-    stream: StreamId,
+    pub stream: StreamId,
     owners: &'a mut Owners,
 }
 
