@@ -1160,6 +1160,15 @@ impl Connection {
                 self.known(id)?;
                 if let Some(one) = self.exchanges.get_mut(&id) {
                     if one.body.is_ended() {
+                        static SEEN: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                            println!(
+                                "WIRE RST_STREAM {id} {} after the end of the response, our body had ended: {}",
+                                error_name(code),
+                                one.is_sent
+                            );
+                        }
                         // The response is whole; the server does not want the rest of the body.
                         one.is_sent = true;
                     } else if one.broken.is_none() {

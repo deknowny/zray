@@ -4,20 +4,28 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use zray_machine::{
     DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Reason, SeededRandom,
-    Stage, StreamId, StreamState, Streams,
+    Stage, StreamId, StreamState, Streams, Upload,
 };
+use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
 use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, TcpState, World};
 
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
 use super::tunnels::TURNS;
-use crate::client::{Limits, Second, ServerSettings};
+use crate::client::driver::{LayerStream, Shared};
+use crate::client::parting::Parting;
+use crate::client::security::{Alpn, Connector};
+use crate::client::settings::Security;
+use crate::client::{Limits, Platform, Second, ServerSettings};
 use crate::link::Link;
 
 const MODES: [&str; 5] = [
@@ -1738,36 +1746,411 @@ fn a_refusal_says_what_it_was() {
     }
 }
 
-/// The answer ends while an upload waits for its own: nobody must wait for that any more.
+/// The answer ends while the last `POST` waits for its own. That may still come and say whether the
+/// server took it. The reader waits for nothing.
 #[test]
-fn an_upload_is_not_on_its_way_after_the_end() {
-    let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
-    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
-    let start = Instant::now();
-    app.up.push_slice(&[7; 1_000]);
-    for (second, answer) in [(0, Vec::new()), (1, whole_answer(b"word"))] {
-        wire.down.push_slice(&answer);
+fn the_last_answer_tells_what_became_of_an_upload() {
+    let status = |status: &str| {
+        let mut out = BytesMut::new();
+        let field = (":status".to_owned(), status.to_owned());
+        frame(&mut out, 1, 5, 3, &Encoder::new().encode(&[field]));
+        out
+    };
+    let mut reset = BytesMut::new();
+    frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
+    for (what, answer, millis, more, expected) in [
+        ("nothing yet", BytesMut::new(), 1_900, 0, Upload::Asked),
+        ("taken", status("200"), 100, 0, Upload::Taken),
+        ("refused", status("500"), 100, 0, Upload::Cut),
+        ("reset", reset, 100, 0, Upload::Cut),
+        ("silence", BytesMut::new(), 2_000, 0, Upload::Cut),
+        ("more after the end", BytesMut::new(), 100, 1, Upload::Cut),
+        (
+            "more after all was taken",
+            status("200"),
+            100,
+            1,
+            Upload::Cut,
+        ),
+    ] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&[7; 1_000]);
+        let mut turn = |millis, says: &[u8], app: &mut Duplex| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, app, &mut wire).unwrap();
+            let entry = layer.streams.get(layer.stream).unwrap();
+            (entry.upload, entry.is_sending)
+        };
+        assert_eq!(turn(0, &[], &mut app), (Upload::Open, true), "{what}");
+        let ended = turn(1_000, &whole_answer(b"word"), &mut app);
+        assert_eq!(ended, (Upload::Asked, true), "{what}");
+        assert!(app.down.is_ended(), "{what}");
+        app.up.push_slice(&vec![7; more]);
+        let later = turn(1_000 + millis, &answer, &mut app);
+        assert_eq!(later, (expected, expected == Upload::Asked), "{what}");
+        assert!(app.up.is_empty(), "{what}");
+        // What is known stays so.
+        app.up.finish();
+        let last = turn(60_000, &[], &mut app).0;
+        let is_taken = expected == Upload::Taken;
+        assert_eq!(
+            last,
+            if is_taken { Upload::Taken } else { Upload::Cut },
+            "{what}"
+        );
+    }
+}
+
+/// A server refuses the rest of an upload once the target has left. That may come over another
+/// connection and overtake what the target has said: the reader still gets it, and the writer hears of
+/// the loss at once.
+#[test]
+fn a_refusal_does_not_overtake_the_answer() {
+    let whole = whole_answer(b"word");
+    // The headers are in the second frame, the first half of the data in the fourth.
+    let after = |frames: usize| {
+        (0..frames).fold(0, |at, _| {
+            let length = u32::from_be_bytes([0, whole[at], whole[at + 1], whole[at + 2]]);
+            at + 9 + length as usize
+        })
+    };
+    let mut refusal = BytesMut::new();
+    let status = [(":status".to_owned(), "500".to_owned())];
+    frame(&mut refusal, 1, 5, 3, &Encoder::new().encode(&status));
+    let mut reset = BytesMut::new();
+    frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
+    for (what, before, no, pause, rest, expected) in [
+        ("before the data", after(2), &refusal, 1_900, true, Ok(())),
+        ("amid the data", after(4), &refusal, 1_900, true, Ok(())),
+        ("a reset", after(2), &reset, 1_900, true, Ok(())),
+        ("and silence", after(2), &refusal, 2_000, false, Err(500)),
+        ("nothing at all", 0, &refusal, 0, false, Err(500)),
+    ] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&[7; 1_000]);
+        let forget = |layer: &mut Alone| {
+            layer.streams.get_mut(layer.stream).unwrap().upload = Upload::Open;
+        };
+        let mut turn = |layer: &mut Alone, millis, says: &[u8], app: &mut Duplex| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            let result = layer.advance(env, app, &mut wire);
+            let known = layer.streams.get(layer.stream).unwrap().known_upload();
+            (result, known, layer.wake_at())
+        };
+        turn(&mut layer, 0, &[], &mut app).0.unwrap();
+        turn(&mut layer, 100, &whole[..before], &mut app).0.unwrap();
+        while app.down.pop().is_some() {}
+        let mut last = turn(&mut layer, 200, no, &mut app);
+        assert_eq!(last.1, Some(Upload::Cut), "{what}");
+        if pause > 0 {
+            assert!(last.0.is_ok(), "{what}: {last:?}");
+            let wake = last.2.unwrap();
+            assert!(wake <= start + Duration::from_millis(2_200), "{what}");
+            // Nobody takes what is written now.
+            app.up.push_slice(b"more");
+            // While a second tunnel tries the same, the word of this one is put aside. It is said
+            // again with every turn, and at the end.
+            forget(&mut layer);
+            last = turn(&mut layer, 300, &[], &mut app);
+            assert_eq!(last.1, Some(Upload::Cut), "{what}");
+            forget(&mut layer);
+            let rest = if rest { &whole[before..] } else { &[] };
+            last = turn(&mut layer, 200 + pause, rest, &mut app);
+            assert!(app.up.is_empty(), "{what}");
+        }
+        let end = last.0.map_err(|error| error.reason);
+        assert_eq!(end, expected.map_err(Reason::HttpStatus), "{what}");
+        assert_eq!(app.down.is_ended(), expected.is_ok(), "{what}");
+        assert_eq!(last.1, Some(Upload::Cut), "{what}");
+    }
+}
+
+/// The application ends first. Its end waits until the server has taken all of it, but not for long:
+/// a server may answer late, and the stream fails if it refuses something after that.
+#[test]
+fn the_end_of_an_application_waits_for_the_last_answer() {
+    let mut taken = BytesMut::new();
+    let field = (":status".to_owned(), "200".to_owned());
+    frame(&mut taken, 1, 5, 3, &Encoder::new().encode(&[field]));
+    for (what, answer, millis, expected) in [
+        ("nothing yet", BytesMut::new(), 1_900, Upload::Asked),
+        ("taken", taken, 100, Upload::Taken),
+        ("silence", BytesMut::new(), 2_000, Upload::Untold),
+    ] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&[7; 1_000]);
+        app.up.finish();
+        let mut turn = |millis, says: &[u8]| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, &mut app, &mut wire).unwrap();
+            let entry = layer.streams.get(layer.stream).unwrap();
+            assert!(matches!(entry.state, StreamState::Open));
+            entry.upload
+        };
+        assert_eq!(turn(0, &[]), Upload::Asked, "{what}");
+        assert_eq!(turn(millis, &answer), expected, "{what}");
+    }
+}
+
+/// The server ends the answer and wants no more of the upload (RFC 9113, 8.1). The answer is whole with
+/// an ordinary end. What has not left by then is lost, and so is all that comes later; the other streams
+/// of the connection go on.
+#[test]
+fn an_upload_that_is_not_wanted_is_cut() {
+    // The transport, the streams of the upload and of the next answer.
+    for (transport, upload, next) in [
+        (MODES[0], 1, 3),
+        (MODES[1], 3, 5),
+        (MODES[3], 1, 3),
+        (MODES[4], 1, 3),
+    ] {
+        let is_grpc = transport.contains("grpc");
+        let framed = |data: &[u8]| {
+            if is_grpc {
+                super::super::grpc::message(data).to_vec()
+            } else {
+                data.to_vec()
+            }
+        };
+        let mut stop = whole_answer(&framed(b"the whole answer"));
+        let mut reset = BytesMut::new();
+        frame(&mut reset, 3, 0, upload, &[0; 4]);
+        stop.extend_from_slice(&reset);
+        // More than the server lets come before its first word.
+        for (size, is_early, before, after) in [
+            (1_000, false, Upload::Open, Upload::Taken),
+            (1_000, true, Upload::Untold, Upload::Taken),
+            (200_000, false, Upload::Open, Upload::Cut),
+            (200_000, true, Upload::Asked, Upload::Cut),
+        ] {
+            let what = format!("{transport}, {size} bytes, our end first: {is_early}");
+            let mut layer = Alone::new(transport);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let start = Instant::now();
+            let mut turn = |layer: &mut Alone, millis, says: &[u8], app: &mut Duplex| {
+                wire.down.push_slice(says);
+                let env = &mut Env {
+                    now: start + Duration::from_millis(millis),
+                    unix_time: Duration::ZERO,
+                    random: &mut SeededRandom(1),
+                };
+                layer.advance(env, app, &mut wire).unwrap();
+                wire.up.skip(usize::MAX);
+                layer.streams.get(layer.stream).unwrap().upload
+            };
+            app.up.push_slice(&vec![7; size]);
+            if is_early {
+                app.up.finish();
+            }
+            assert_eq!(turn(&mut layer, 0, &[], &mut app), before, "{what}");
+            if before == Upload::Asked {
+                let still = turn(&mut layer, 1_900, &[], &mut app);
+                assert_eq!(still, Upload::Asked, "{what}");
+                let later = turn(&mut layer, 2_000, &[], &mut app);
+                assert_eq!(later, Upload::Untold, "{what}");
+            }
+            assert_eq!(turn(&mut layer, 2_100, &stop, &mut app), after, "{what}");
+            let mut answer = Vec::new();
+            while let Some(part) = app.down.pop() {
+                answer.extend_from_slice(&part);
+            }
+            assert_eq!(answer, b"the whole answer", "{what}");
+            assert!(app.down.is_finished(), "{what}");
+            if !is_early {
+                // As with a last word of TLS inside.
+                app.up.push_slice(b"bye");
+                let late = turn(&mut layer, 2_200, &[], &mut app);
+                assert_eq!(late, Upload::Cut, "{what}");
+                assert!(app.up.is_empty(), "{what}");
+            }
+
+            let other = layer.streams.add();
+            let entry = layer.streams.get_mut(other).unwrap();
+            entry.pipes.up.push_slice(b"question");
+            turn(&mut layer, 2_300, &[], &mut app);
+            let mut says = BytesMut::new();
+            let status = [(":status".to_owned(), "200".to_owned())];
+            frame(&mut says, 1, 4, next, &Encoder::new().encode(&status));
+            frame(&mut says, 0, 0, next, &framed(b"fine"));
+            turn(&mut layer, 2_400, &says, &mut app);
+            let entry = layer.streams.get_mut(other).unwrap();
+            assert_eq!(entry.upload, Upload::Open, "{what}");
+            let answer = entry.pipes.down.pop().expect(&what);
+            assert_eq!(answer[..], *b"fine", "{what}");
+        }
+    }
+}
+
+/// The server's word that it wants no more of the upload comes a little later than the end of the
+/// answer. The application ended long ago and reads: its end waits for that word, but not for long.
+#[test]
+fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
+    for (transport, upload) in [(MODES[0], 1), (MODES[1], 3), (MODES[3], 1), (MODES[4], 1)] {
+        let answer = if transport.contains("grpc") {
+            super::super::grpc::message(b"answer").to_vec()
+        } else {
+            b"answer".to_vec()
+        };
+        let mut reset = BytesMut::new();
+        frame(&mut reset, 3, 0, upload, &[0; 4]);
+        for (what, says, millis, expected) in [
+            ("nothing yet", BytesMut::new(), 1_900, Upload::Awaited),
+            ("stopped", reset, 100, Upload::Cut),
+            ("silence", BytesMut::new(), 2_000, Upload::Untold),
+        ] {
+            let mut layer = Alone::new(transport);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let start = Instant::now();
+            app.up.push_slice(&vec![7; 200_000]);
+            app.up.finish();
+            let mut turn = |millis, says: &[u8]| {
+                wire.down.push_slice(says);
+                let env = &mut Env {
+                    now: start + Duration::from_millis(millis),
+                    unix_time: Duration::ZERO,
+                    random: &mut SeededRandom(1),
+                };
+                layer.advance(env, &mut app, &mut wire).unwrap();
+                wire.up.skip(usize::MAX);
+                layer.streams.get(layer.stream).unwrap().upload
+            };
+            assert_eq!(turn(0, &[]), Upload::Asked, "{transport}, {what}");
+            assert_eq!(turn(2_000, &[]), Upload::Untold, "{transport}, {what}");
+            let over = turn(5_000, &whole_answer(&answer));
+            assert_eq!(over, Upload::Awaited, "{transport}, {what}");
+            let later = turn(5_000 + millis, &says);
+            assert_eq!(later, expected, "{transport}, {what}");
+        }
+    }
+}
+
+/// Has a last word at the application's end, as some protocols do.
+#[derive(Default)]
+struct Polite {
+    is_over: bool,
+}
+
+impl Layer for Polite {
+    fn advance(
+        &mut self,
+        _env: &mut Env<'_>,
+        app: &mut Duplex,
+        wire: &mut Duplex,
+    ) -> Result<(), DialError> {
+        while wire.up.room() > 0
+            && let Some(part) = app.up.pop()
+        {
+            wire.up.push(part);
+        }
+        wire.down.forward(&mut app.down);
+        if app.up.is_finished() && !std::mem::replace(&mut self.is_over, true) {
+            wire.up.push_slice(b"bye");
+            wire.up.finish();
+        }
+        Ok(())
+    }
+}
+
+/// Serves one connection with `echo`.
+async fn serve(listener: TcpListener, mut echo: Echo) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut wire = Duplex::default();
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
         let env = &mut Env {
-            now: start + Duration::from_secs(second),
+            now: Instant::now(),
             unix_time: Duration::ZERO,
             random: &mut SeededRandom(1),
         };
-        layer.advance(env, &mut app, &mut wire).unwrap();
-        let id = layer.stream;
-        let is_sending = layer.streams.get_mut(id).unwrap().is_sending;
-        assert_eq!(is_sending, second == 0, "after {second} s");
+        echo.advance(env, &mut wire).unwrap();
+        while let Some(part) = wire.down.pop() {
+            stream.write_all(&part).await.unwrap();
+        }
+        if echo.out.is_empty() {
+            let count = stream.read(&mut buffer).await.unwrap_or(0);
+            if count == 0 {
+                return std::future::pending().await;
+            }
+            wire.up.push_slice(&buffer[..count]);
+        }
     }
-    assert!(app.down.is_ended() && app.up.is_empty());
-    // The application has sent all and got its answer. That a packet's own one never comes is no
-    // error, then or later.
-    app.up.finish();
-    let env = &mut Env {
-        now: start + Duration::from_secs(60),
-        unix_time: Duration::ZERO,
-        random: &mut SeededRandom(1),
-    };
-    layer.advance(env, &mut app, &mut wire).unwrap();
-    assert!(!layer.streams.get_mut(layer.stream).unwrap().is_sending);
+}
+
+/// The server ends the session in the middle of an upload, after an answer. The application gets the
+/// whole answer with an ordinary end, and an error where it asks about its own data. An upload that
+/// the server took to its end is no error.
+#[tokio::test]
+async fn an_upload_cut_by_the_end_of_the_session_is_an_error_for_the_writer() {
+    for (what, size, ends_after, is_mute, is_whole) in [
+        ("all taken", 1_000, 1_000, false, true),
+        ("cut", 3_000_000, 100_000, false, false),
+        ("the last piece is not answered", 1_000, 1_000, true, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap().into();
+        let platform = Platform::new(Arc::new(SystemDialer));
+        let connector = Arc::new(Connector::new(server, &Security::None, &platform).unwrap());
+        let mut echo = Echo::new();
+        (echo.ends_after, echo.is_mute) = (ends_after, is_mute);
+        let application = async {
+            let machine = machine("type=xhttp&path=/p&mode=packet-up", Second::Crowded);
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+            let shared = Shared::new(machine);
+            let stream = shared.open(&connector, Alpn::Default, &opening).await;
+            let stream = LayerStream::new(Box::<Polite>::default(), stream.unwrap())
+                .parting(Parting::new(false, true));
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let reading = async {
+                let mut got = Vec::new();
+                reader.read_to_end(&mut got).await.expect(what);
+                (got, Instant::now())
+            };
+            let writing = async {
+                writer.write_all(&vec![7; size]).await?;
+                writer.flush().await
+            };
+            let ((got, ended_at), written) = tokio::join!(reading, writing);
+            assert!(got.len() >= ends_after && got.iter().all(|byte| *byte == 7));
+            let flushed = writer.flush().await;
+            let shut = writer.shutdown().await;
+            assert_eq!(shut.is_ok(), is_whole, "{what}: {shut:?}");
+            assert_eq!(flushed.is_ok(), is_whole, "{what}: {flushed:?}");
+            assert!(written.is_ok() || !is_whole, "{what}: {written:?}");
+            if let Err(error) = shut {
+                let error = error.to_string();
+                assert!(error.contains("whole upload"), "{what}: {error}");
+            }
+            // The answer did not wait for the word about the upload.
+            assert!(!is_mute || ended_at.elapsed() > Duration::from_secs(1));
+        };
+        tokio::select! {
+            () = serve(listener, echo) => unreachable!("it serves until the end"),
+            result = tokio::time::timeout(Duration::from_secs(20), application) => {
+                result.expect(what);
+            }
+        }
+    }
 }
 
 /// Some servers drop the rest of the answer at the end of a gRPC request.

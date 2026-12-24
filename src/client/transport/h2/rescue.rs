@@ -160,6 +160,7 @@ impl<C: Carrier> Rescued<C> {
         // With more to send, the headers must do: the target may wait for the rest.
         let has_more = !entry.pipes.up.is_empty() || entry.pipes.up.is_ended();
         if self.failed.is_none() {
+            let upload = entry.upload;
             std::mem::swap(&mut entry.pipes.up, &mut second.unsent);
             let result = self.tunnel.advance(scene, entry);
             std::mem::swap(&mut entry.pipes.up, &mut second.unsent);
@@ -180,6 +181,8 @@ impl<C: Carrier> Rescued<C> {
                 put_back(second.unsent, &mut entry.pipes.up);
                 return Ok(true);
             }
+            // What the first has lost, the second may still deliver.
+            entry.upload = upload;
         }
         let Some(second) = &mut self.second else {
             return Ok(moved);

@@ -1,11 +1,12 @@
 //! Proxied connections as HTTP requests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use zray_machine::{
     DialError, Env, LinkId, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState, Streams,
+    Upload,
 };
 
 use super::super::carrier::{Carrier, Reply};
@@ -51,6 +52,78 @@ pub(crate) struct Scene<'a, 'e, C: Carrier> {
     owners: &'a mut Owners,
 }
 
+/// How long the application's own end waits until all of its data has left. Not longer: it may be an
+/// application that reads only after its end, and a target that takes no more until somebody reads.
+const LAST_DATA: Duration = Duration::from_secs(2);
+
+/// Follows an upload that is the body of one request, for [`StreamEntry::upload`]. If the server ends
+/// the response and wants no more, what has not left is lost. Of what has, nobody says how much the
+/// target read.
+#[derive(Default)]
+pub(crate) struct Following {
+    ended_at: Option<Instant>,
+    /// The same of the response. The server's word that it wants no more may come a little later.
+    over_at: Option<Instant>,
+    wake_at: Option<Instant>,
+}
+
+impl Following {
+    /// `is_lost`: something of the application's will not go out any more. `has_left`: all has. After
+    /// the response was looked at.
+    pub(crate) fn follow(
+        &mut self,
+        now: Instant,
+        entry: &mut StreamEntry,
+        is_lost: bool,
+        has_left: bool,
+    ) {
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OLD.get_or_init(|| std::env::var_os("OLD_END").is_some()) {
+            return;
+        }
+        self.wake_at = None;
+        let has_ended = entry.pipes.up.is_ended();
+        let was = entry.upload;
+        entry.upload = if is_lost || entry.upload == Upload::Cut {
+            Upload::Cut
+        } else if has_left && entry.pipes.down.is_ended() {
+            Upload::Taken
+        } else if !has_ended {
+            Upload::Open
+        } else {
+            let ours = *self.ended_at.get_or_insert(now) + LAST_DATA;
+            if entry.pipes.down.is_ended() {
+                self.over_at.get_or_insert(now);
+            }
+            let theirs = self.over_at.map(|over_at| over_at + LAST_DATA);
+            if has_left {
+                Upload::Untold
+            } else if now < ours {
+                self.wake_at = Some(ours);
+                Upload::Asked
+            } else if let Some(theirs) = theirs.filter(|theirs| now < *theirs) {
+                self.wake_at = Some(theirs);
+                Upload::Awaited
+            } else {
+                Upload::Untold
+            }
+        };
+        let now = entry.upload;
+        if was != now && matches!(now, Upload::Cut | Upload::Taken) {
+            eprintln!("FOLLOW {was:?} -> {now:?}, our end {has_ended}");
+        }
+    }
+
+    pub(crate) const fn wake_at(&self) -> Option<Instant> {
+        self.wake_at
+    }
+
+    /// Somebody waits for the end of the application's data to leave.
+    pub(crate) const fn is_waiting(&self) -> bool {
+        self.wake_at.is_some()
+    }
+}
+
 /// Whose requests they are.
 type Owners = BTreeMap<(LinkId, u64), StreamId>;
 
@@ -85,6 +158,22 @@ impl<C: Carrier> Scene<'_, '_, C> {
             return from.skip(from.len()) > 0;
         }
         connection.send_from(request.id, from, wire)
+    }
+
+    /// [`Scene::send_from`], and whether some of the body will not go out any more.
+    pub(crate) fn upload_from(&mut self, request: Request, from: &mut Pipe) -> (bool, bool) {
+        let is_lost = !from.is_empty() && self.is_sent(request);
+        let moved = self.send_from(request, from);
+        let link = self.pool.get(self.links, request.link);
+        let is_cut = link.is_some_and(|(connection, _)| connection.is_cut(request.id));
+        (moved, is_lost || is_cut)
+    }
+
+    /// Some of the body was taken from its pipe and waits.
+    pub(crate) fn has_unsent(&mut self, request: Request) -> bool {
+        self.pool
+            .get(self.links, request.link)
+            .is_some_and(|(connection, _)| connection.has_unsent(request.id))
     }
 
     /// The whole body went out, or the server stopped taking it.

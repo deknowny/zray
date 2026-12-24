@@ -135,7 +135,8 @@ All steps pass, with these remarks:
   slowly; when the server takes nothing of it for 300 s, the error is `proxy: timeout`.
 - Some servers pass on only a part of such an upload, or nothing, once the target has ended its side. Whatever is
   lost, the application gets an error for it; if it closes the connection at once then, the last of what it sent may
-  not arrive. A target that answers and ends in the middle of an upload is an ordinary end. Checked with Xray 26.11.9,
+  not arrive. A target that answers and ends in the middle of an upload is an ordinary end for the reader. The writer
+  gets an error for what was lost over XHTTP's `packet-up`, see [transports](transports.md). Checked with Xray 26.11.9,
   sing-box 1.14.10, shoes 0.3.8 and the official TUIC server.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and

@@ -33,6 +33,34 @@ longer for one, a loss included, such an upload is cut, and the application gets
 that was about 1 in 80 over HTTP/3, on slower lines it is more. `stream-up` and
 `stream-one` have no such pauses.
 
+When the server ends the download, the session is over and takes no more `POST`s. The application reads the whole
+answer and an ordinary end. If some of its own data had not left by then, or the server refuses the last `POST`s or
+does not answer them within 2 s, `flush`, `shutdown` and the next write return an error. So `shutdown` may take 2 s
+longer than the answer. An application that ends first waits in `shutdown` until all of its data has left, and up to
+2 s more until the server says that it took it. What turns out to be lost after that is an error for the reader, in
+place of the ordinary end and after the whole answer; that end may come up to 2 s later, only then. The local proxy
+hands on the whole answer and drops the rest of the upload without a word. An application that drops the stream
+without `flush` or `shutdown` hears of no loss, as with TCP.
+
+A server that refuses a `POST` in the middle of the download has often lost the target, and over several connections
+that word may come before the end of the answer. The writer gets an error at once, the reader what still comes. If
+nothing comes for 2 s, the reader gets the refusal as an error. Before the server has answered the first request, a
+refused `POST` ends the stream at once.
+
+That the server took a `POST` does not mean that the target got it: some servers answer as soon as they have it, and
+keep up to some twenty megabytes that wait for the target. If the target leaves then, everything has been answered,
+and nothing tells the client of the loss: of uploads of 20 MB that a target cut, about 1 in 12 looked whole, and of
+uploads of 2 MB all did. With plain TCP it is the same for what the system still holds.
+
+With `stream-up`, `stream-one`, `http` and gRPC the upload is the body of one request, and a server that wants no more
+of it says so after its answer (`RST_STREAM`, over HTTP/3 `STOP_SENDING`). If some of the data had not left by then,
+that is the same error in the same places, and the answer is whole. `shutdown` waits up to 2 s for the data to leave
+and then returns without an error, because on a slow line the rest may still arrive. If the server does not take it,
+the reader gets the error, after the whole answer and in place of the ordinary end; that end waits up to 2 s for the
+server's word if some of the data is still here, but `shutdown` does not wait longer for that. So an application that
+does not read to the end after `shutdown` does not hear of the loss. If all of it had left, nobody tells how much the
+target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have no such word from the server at all.
+
 ### Over HTTP/3
 
 XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `mode=auto` is `packet-up` then.
