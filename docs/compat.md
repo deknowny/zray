@@ -10,6 +10,12 @@ Steps: 3 MB both ways; our end closed first; UDP of 1 to 7000 bytes; 30 s of sil
 restarted under a running client; a wrong user; a wrong key. Other fingerprints go through the
 first step only.
 
+Apart from these, `compat.py --beside`: XHTTP and gRPC over TLS behind nginx, haproxy and Caddy, 15 new
+clients one after another, each with a download of 21 MB and short connections in bursts of 8 beside it.
+It needs a loopback with an MTU of 1500. nginx may end a response twice, with its headers and with an empty
+DATA frame; an earlier version of this client closed the whole connection over it and failed 43 times of
+75 with that MTU and 3 of 75 with the usual 65536. The other steps keep 65536: with 1500 some servers drop UDP of 7000 bytes.
+
 ## VLESS, raw, REALITY (23.12.2026)
 
 With and without Vision, fingerprints chrome, firefox, safari, android, edge, qq, random.
@@ -129,7 +135,8 @@ All steps pass, with these remarks:
   slowly; when the server takes nothing of it for 300 s, the error is `proxy: timeout`.
 - Some servers pass on only a part of such an upload, or nothing, once the target has ended its side. Whatever is
   lost, the application gets an error for it; if it closes the connection at once then, the last of what it sent may
-  not arrive. A target that answers and ends in the middle of an upload is an ordinary end. Checked with Xray 26.11.9,
+  not arrive. A target that answers and ends in the middle of an upload is an ordinary end for the reader. The writer
+  gets an error for what was lost over XHTTP's `packet-up`, see [transports](transports.md). Checked with Xray 26.11.9,
   sing-box 1.14.10, shoes 0.3.8 and the official TUIC server.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and

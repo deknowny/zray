@@ -53,7 +53,8 @@ As a client, from a share link:
 - Not a server.
 - Not supported, and refused by name: XHTTP over HTTP/1.1.
 - No JSON configuration files.
-- It does not repeat requests: one that was lost with its connection is the application's to send again.
+- It does not repeat requests: one that was lost with its connection is the application's to send again. Only a piece
+  of an XHTTP upload that the server itself says it did nothing with goes out once more.
 - No ordinary end without an answer where the server does not say if the target was reached: over VLESS,
   Shadowsocks, Trojan and TUIC an upload that nobody answers ends with an error, even if it arrived.
 
