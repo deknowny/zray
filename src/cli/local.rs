@@ -462,6 +462,7 @@ async fn relay(
         }
         Some(request) => remote.write_all(&request).await?,
     }
+    let up_buffer = remote.max_piece().min(UP_BUFFER);
     let mut remote = Answering {
         stream: remote,
         is_deaf: false,
@@ -471,7 +472,7 @@ async fn relay(
         failure: None,
     };
     let copied =
-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, UP_BUFFER, DOWN_BUFFER)
+        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
             .await;
     if let Some(failure) = remote.failure {
         // Dropped as it is, the client's socket would say that the answer was whole.
@@ -701,7 +702,7 @@ fn parse_authority(text: &str, default_port: Option<u16>) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use zray_opener::Lesson;
-    use zray_outbound::BoxFuture;
+    use zray_outbound::{BoxFuture, Stream};
 
     use super::*;
 
@@ -821,6 +822,59 @@ mod tests {
         }
     }
 
+    impl Stream for Refusing {}
+
+    /// Takes a frame at a time and notes the sizes.
+    struct Framed(Arc<Mutex<Vec<usize>>>);
+
+    impl AsyncRead for Framed {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Framed {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().push(bytes.len());
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Framed {
+        fn max_piece(&self) -> usize {
+            16_367
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_read_a_frame_at_a_time() {
+        let (mut application, client) = pair().await;
+        application.write_all(&vec![7; 100_000]).await.unwrap();
+        application.shutdown().await.unwrap();
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let framed = Box::new(Framed(sizes.clone()));
+        relay(client, framed, Some(Vec::new())).await.unwrap();
+        let sizes = sizes.lock().unwrap();
+        assert_eq!(sizes.iter().sum::<usize>(), 100_000);
+        assert_eq!(sizes.iter().max(), Some(&16_367), "{sizes:?}");
+    }
+
     #[tokio::test]
     async fn a_whole_answer_arrives_when_the_request_was_not_taken() {
         let (mut application, client) = pair().await;
@@ -882,6 +936,8 @@ mod tests {
             Poll::Ready(Err(io::Error::other("closed after an empty answer")))
         }
     }
+
+    impl Stream for Doubtful {}
 
     /// The application hears of the end at once, goes on sending, and its own end breaks.
     #[tokio::test]

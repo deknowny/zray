@@ -549,3 +549,21 @@ fn the_end_of_the_question_waits_for_the_answer() {
         }
     }
 }
+
+/// Over WebSocket and gRPC, whose frames are limited.
+#[test]
+fn a_sealed_piece_fills_the_frame_below() {
+    for method in METHODS {
+        let mut client = layer(method);
+        assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(b"first");
+        with_env(|env| {
+            client.advance(env, &mut app, &mut wire).unwrap();
+            wire.up.skip(wire.up.len());
+            app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+            client.advance(env, &mut app, &mut wire).unwrap();
+        });
+        assert_eq!(wire.up.len(), 16_376, "{method:?}");
+    }
+}

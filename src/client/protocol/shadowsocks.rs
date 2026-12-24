@@ -37,7 +37,7 @@ use zray_machine::{
 };
 
 use super::late_end::LateEnd;
-use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN};
+use super::sealed::{Aead, Collector, Counting, NONCE_LEN, TAG_LEN, within};
 use super::{ProxyProtocol, Udp, address};
 use crate::client::head::Head;
 use crate::client::settings::{ShadowsocksMethod, ShadowsocksSettings};
@@ -46,6 +46,9 @@ mod udp_2022;
 
 /// The largest payload of a chunk; the 2022 methods allow more, but only receiving it.
 const MAX_CHUNK: usize = 0x3fff;
+
+/// What sealing adds to a chunk: its length, and a tag for each of both.
+const CHUNK_ADDS: usize = 2 + 2 * TAG_LEN;
 
 const SUBKEY_INFO: &[u8] = b"ss-subkey";
 const SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
@@ -372,7 +375,7 @@ enum Next {
 
 /// Appends `data` as chunks.
 fn seal_chunks(key: &mut Counting, data: &[u8], out: &mut BytesMut) {
-    out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * (2 + 2 * TAG_LEN));
+    out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * CHUNK_ADDS);
     for chunk in data.chunks(MAX_CHUNK) {
         key.seal_onto(&(chunk.len() as u16).to_be_bytes(), out);
         key.seal_onto(chunk, out);
@@ -524,6 +527,10 @@ impl Down {
 }
 
 impl Layer for Sealed {
+    fn max_piece(&self, below: usize) -> usize {
+        within(below, CHUNK_ADDS)
+    }
+
     fn advance(
         &mut self,
         env: &mut Env<'_>,

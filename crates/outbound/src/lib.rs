@@ -34,9 +34,19 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// `shutdown` ends our direction only: the peer sees the end of data and may keep sending
 /// (half-close), as far as the protocol can express it.
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+///
+/// A type of your own that you hand out as a [`BoxStream`] needs a line: `impl Stream for X {}`.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
+    /// The most that one write takes, if the bytes travel in frames. Whoever copies an upload reads
+    /// that much at a time: each read is a full frame then, without a tiny one behind it.
+    fn max_piece(&self) -> usize {
+        usize::MAX
+    }
+}
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+impl Stream for tokio::net::TcpStream {}
+impl Stream for tokio::io::DuplexStream {}
+impl Stream for tokio::io::Empty {}
 
 /// An owned stream of any protocol.
 pub type BoxStream = Box<dyn Stream>;

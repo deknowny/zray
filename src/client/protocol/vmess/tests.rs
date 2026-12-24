@@ -324,3 +324,30 @@ fn the_chunk_counter_wraps() {
         }
     });
 }
+
+/// Over WebSocket and gRPC, whose frames are limited.
+#[test]
+fn a_sealed_piece_fits_the_frame_below() {
+    for body in BODIES {
+        let mut client = layer(body);
+        assert_eq!(client.max_piece(usize::MAX), usize::MAX);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(b"first");
+        with_env(5, |env| {
+            client.advance(env, &mut app, &mut wire).unwrap();
+            // The padding is random.
+            for _ in 0..200 {
+                wire.up.skip(wire.up.len());
+                app.up.push_slice(&vec![1; client.max_piece(16_376)]);
+                client.advance(env, &mut app, &mut wire).unwrap();
+                let size = wire.up.len();
+                let least = match body {
+                    Body::Raw => 16_376,
+                    Body::Plain => 2 + MAX_CHUNK,
+                    _ => 16_376 - (PADDING_LIMIT - 1),
+                };
+                assert!((least..=16_376).contains(&size), "{body:?}: {size}");
+            }
+        });
+    }
+}

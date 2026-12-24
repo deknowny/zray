@@ -198,6 +198,10 @@ impl Multiplexer for Tunnels<Connection> {
         self.wake_up();
     }
 
+    fn max_piece(&self) -> usize {
+        self.max_piece
+    }
+
     fn wake_at(&self) -> Option<Instant> {
         self.next_wake()
     }

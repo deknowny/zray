@@ -10,6 +10,7 @@ use bytes::{BufMut, BytesMut};
 use zray_machine::{DialError, Duplex, Pipe, Reason, Stage};
 
 use super::super::carrier::{Health, Pulse};
+use super::super::whole_piece;
 use super::hpack::{Decoder, Encoder, Field};
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -34,6 +35,8 @@ const FRAME_HEADER: usize = 9;
 const MAX_FRAME: usize = 16_384;
 /// The most data in one frame of ours: with its header it fills one TLS record.
 pub(crate) const MAX_DATA: usize = MAX_FRAME - FRAME_HEADER;
+/// Less of a window than this is not worth a frame of its own.
+const SMALL_WINDOW: usize = 1024;
 
 /// A header block in pieces may not grow beyond this.
 const MAX_BLOCK: usize = 256 * 1024;
@@ -680,6 +683,18 @@ impl Connection {
         }
     }
 
+    /// How much of a body of `size` bytes goes now, when `quota` may. A full frame that would leave a
+    /// few bytes of the window for the next one shares the window with it instead.
+    fn even(&self, id: u32, quota: usize, size: usize) -> usize {
+        let window = self.exchanges.get(&id).map_or(0, |one| one.window);
+        let window = window.min(self.window).max(0) as usize;
+        let left = window.saturating_sub(quota);
+        if quota == MAX_DATA && size > quota && (1..SMALL_WINDOW).contains(&left) {
+            return window.div_ceil(2);
+        }
+        quota
+    }
+
     /// Sends a piece of the request's body, not above [`Connection::quota`].
     pub(crate) fn send(&mut self, id: u32, data: &[u8], is_last: bool, wire: &mut Duplex) {
         let Some(one) = self.exchanges.get_mut(&id) else {
@@ -758,7 +773,15 @@ impl Connection {
 
     /// Moves a request's body from a pipe, one frame at most; the pipe's end ends the request.
     pub(crate) fn send_from(&mut self, id: u32, from: &mut Pipe, wire: &mut Duplex) -> bool {
-        let data = from.pop_up_to(self.quota(id, wire));
+        // A body that is all there goes in frames as large as the server lets in. One that still comes
+        // goes as it comes: joined chunks would leave a few bytes of a window that opens in the
+        // size of a chunk.
+        let quota = self.quota(id, wire);
+        let data = if from.is_ended() {
+            whole_piece(from, self.even(id, quota, from.len()))
+        } else {
+            from.pop_up_to(quota)
+        };
         let is_last = from.is_finished();
         if data.is_none() && (!is_last || self.is_sent(id)) {
             return false;
@@ -1427,6 +1450,102 @@ mod tests {
             wire.up.pop().as_deref(),
             Some(&[0, 0, 0, 4, 1, 0, 0, 0, 0][..])
         );
+    }
+
+    /// The sizes of the frames that go out now.
+    fn sent(connection: &mut Connection, body: &mut Pipe, wire: &mut Duplex) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        while connection.send_from(1, body, wire) {
+            sizes.push(wire.up.pop().unwrap().len() - FRAME_HEADER);
+        }
+        sizes
+    }
+
+    fn widen(connection: &mut Connection, wire: &mut Duplex, now: Instant, by: u32) {
+        for id in [0, 1] {
+            come(wire, kind::WINDOW_UPDATE, 0, id, &by.to_be_bytes());
+        }
+        connection.receive(now, wire).unwrap();
+    }
+
+    #[test]
+    fn a_body_that_is_all_there_goes_in_full_frames() {
+        let (mut connection, mut wire, _) = start();
+        let mut body = Pipe::default();
+        for _ in 0..2 {
+            body.push(BytesMut::zeroed(16_384));
+        }
+        body.push(BytesMut::zeroed(100));
+        body.finish();
+        let sizes = sent(&mut connection, &mut body, &mut wire);
+        assert_eq!(sizes, [MAX_DATA, MAX_DATA, 9 + 9, 100]);
+        assert!(connection.is_sent(1));
+    }
+
+    /// Whether the application still writes or has written all.
+    #[test]
+    fn a_window_that_opens_in_halves_makes_no_tiny_frames() {
+        for is_ended in [false, true] {
+            let (mut connection, mut wire, now) = start();
+            let mut body = Pipe::new(1 << 20);
+            body.push(BytesMut::zeroed(65_535));
+            sent(&mut connection, &mut body, &mut wire);
+            for _ in 0..8 {
+                body.push(BytesMut::zeroed(16_384));
+            }
+            if is_ended {
+                body.finish();
+            }
+            for _ in 0..16 {
+                widen(&mut connection, &mut wire, now, 8_192);
+                assert_eq!(sent(&mut connection, &mut body, &mut wire), [8_192]);
+            }
+            assert!(body.is_empty());
+            assert_eq!(connection.is_sent(1), is_ended);
+        }
+    }
+
+    /// Servers open it by 16,384 bytes, nine more than a full frame has.
+    #[test]
+    fn a_window_a_little_above_a_frame_is_shared_by_two() {
+        let (mut connection, mut wire, now) = start();
+        let mut body = Pipe::new(1 << 20);
+        for _ in 0..8 {
+            body.push(BytesMut::zeroed(16_384));
+        }
+        body.finish();
+        let first = sent(&mut connection, &mut body, &mut wire);
+        assert_eq!(first, [MAX_DATA, MAX_DATA, MAX_DATA, 8_205, 8_205]);
+        for _ in 0..4 {
+            widen(&mut connection, &mut wire, now, 16_384);
+            let sizes = sent(&mut connection, &mut body, &mut wire);
+            assert_eq!(sizes, [8_192, 8_192]);
+        }
+        // The end is as short as it is.
+        widen(&mut connection, &mut wire, now, 16_384);
+        assert_eq!(sent(&mut connection, &mut body, &mut wire), [1]);
+        assert!(connection.is_sent(1));
+    }
+
+    #[test]
+    fn no_window_holds_the_body_for_ever() {
+        for step in [1_000, 8_192, 16_375, 16_384, 20_000, 32_750, 40_000] {
+            let (mut connection, mut wire, now) = start();
+            let mut body = Pipe::new(1 << 20);
+            for _ in 0..20 {
+                body.push(BytesMut::zeroed(16_384));
+            }
+            body.finish();
+            let mut total: usize = sent(&mut connection, &mut body, &mut wire).iter().sum();
+            while total < 20 * 16_384 {
+                widen(&mut connection, &mut wire, now, step);
+                let now_sent: usize = sent(&mut connection, &mut body, &mut wire).iter().sum();
+                // All that the server lets in.
+                assert_eq!(now_sent, (step as usize).min(20 * 16_384 - total));
+                total += now_sent;
+            }
+            assert!(connection.is_sent(1));
+        }
     }
 
     #[test]

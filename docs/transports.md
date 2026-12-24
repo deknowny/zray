@@ -216,7 +216,9 @@ rules for silent connections below are all there is.
   whole first write that is a `ClientHello` without 0-RTT, and only while nothing came back. Requests are never repeated,
   a `GET` neither: some links work only once. Everything else is sent once, and is lost with its connection,
   unless the application said with `Opening::with_replayable_start` that its first write may come twice (off
-  by default). VLESS without encryption and Trojan can do it.
+  by default). VLESS without encryption and Trojan can do it. Over gRPC such a first write has to fit a frame,
+  16,367 bytes: a longer one is taken in parts, and then nothing is repeated. A `ClientHello` with a
+  post-quantum key has about 1,800. WebSocket shares no connection and repeats nothing.
   Nothing of this happens without `Limits::resend`. It costs connections on networks that lose packets: 60
   runs in the simulator with 2 % loss took 82 to 89 instead of 60 to 62, with 5 % 79 to 93 instead of 64 to 68.
   Without loss, also at 12 KB/s, it took none more.

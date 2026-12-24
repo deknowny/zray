@@ -15,12 +15,14 @@ use zray_machine::{DialError, Duplex, Env, Layer, Reason, Stage};
 
 use super::deflate::{Inflater, stored};
 use super::h1::{BAD_REQUEST, OtherWay};
-use super::{Plan, browser, h1};
+use super::{Plan, browser, h1, whole_piece};
 use crate::client::security::Alpn;
 use crate::client::settings::{StreamServer, WebSocketSettings};
 
-/// A frame of ours with its header fills one TLS record.
-const MAX_PAYLOAD: usize = 16_384 - 14;
+/// A frame of ours with its header (2, the length 2, the mask 4) fills one TLS record.
+const MAX_PAYLOAD: usize = 16_384 - 8;
+/// What stands around a message in a frame that may be compressed.
+const STORED: usize = 6;
 /// More does not fit into the headers servers accept.
 const MAX_EARLY_DATA: usize = 8192;
 
@@ -85,6 +87,11 @@ enum Incoming {
 }
 
 impl WebSocket {
+    /// The most of the application's bytes in one frame.
+    fn max_payload(&self) -> usize {
+        MAX_PAYLOAD - if self.inflater.is_some() { STORED } else { 0 }
+    }
+
     const fn new(scheme: &'static str, settings: WebSocketSettings, plainly: OtherWay) -> Self {
         Self {
             scheme,
@@ -289,7 +296,7 @@ impl WebSocket {
             return Ok(());
         }
         while wire.up.room() > 0 {
-            let Some(data) = app.up.pop_up_to(MAX_PAYLOAD) else {
+            let Some(data) = whole_piece(&mut app.up, self.max_payload()) else {
                 break;
             };
             wire.up.push(if self.inflater.is_some() {
@@ -305,6 +312,10 @@ impl WebSocket {
 }
 
 impl Layer for WebSocket {
+    fn max_piece(&self, _below: usize) -> usize {
+        self.max_payload()
+    }
+
     fn advance(
         &mut self,
         env: &mut Env<'_>,
@@ -416,9 +427,11 @@ fn protocol(detail: &str) -> DialError {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zray_machine::SeededRandom;
     use zray_simnet::hostile::{End, play};
 
+    use super::super::super::driver::LayerStream;
     use super::super::deflate::tests::Deflater;
     use super::*;
 
@@ -487,6 +500,51 @@ mod tests {
         .into_bytes();
         out.extend_from_slice(frames);
         out
+    }
+
+    /// From the application's write to the frame.
+    #[tokio::test]
+    async fn a_long_upload_is_full_records() {
+        for (more, payload) in [("", 16_376), (AGREED, 16_370)] {
+            let (near, mut far) = tokio::io::duplex(1 << 20);
+            let mut stream = LayerStream::new(Box::new(layer(0)), near);
+            let server = async {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(far.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let key = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                    .unwrap();
+                let answer = format!(
+                    "HTTP/1.1 101 Sure\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {}\r\n{more}\r\n",
+                    accept(key)
+                );
+                far.write_all(answer.as_bytes()).await.unwrap();
+            };
+            let (opened, ()) = tokio::join!(stream.opened(), server);
+            opened.unwrap();
+            stream.write_all(&vec![7; 128 * 1024]).await.unwrap();
+            stream.write_all(b"short").await.unwrap();
+            stream.flush().await.unwrap();
+            let around = 16_376 - payload;
+            let last = 128 * 1024 % payload + around;
+            let mut expected = vec![16_376; 128 * 1024 / payload];
+            expected.extend([last, 5 + around]);
+            for size in expected {
+                far.read_u8().await.unwrap();
+                let short = usize::from(far.read_u8().await.unwrap() & 0x7f);
+                let length = match short {
+                    126 => usize::from(far.read_u16().await.unwrap()),
+                    _ => short,
+                };
+                assert_eq!(length, size, "{more}");
+                far.read_exact(&mut vec![0; 4 + length]).await.unwrap();
+            }
+        }
     }
 
     #[test]
@@ -637,7 +695,7 @@ mod tests {
         let (mut app, mut wire) = (Duplex::default(), Duplex::default());
         layer.state = State::Open;
         layer.inflater = Some(Inflater::new());
-        app.up.push_slice(&[1; MAX_PAYLOAD + 1]);
+        app.up.push_slice(&[1; MAX_PAYLOAD - STORED + 1]);
         step(&mut layer, &mut app, &mut wire).unwrap();
         assert_eq!(wire.up.pop().unwrap().len(), 16_384);
         assert_eq!(wire.up.pop().unwrap().len(), 1 + 6 + 6);
