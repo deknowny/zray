@@ -13,7 +13,9 @@
 //! The probes themselves come ever more rarely, each after twice the time of the last. Some servers
 //! give a client up after ten seconds of silence, and that may be over before the first probe that
 //! would reach them. So one more packet leaves shortly before (RFC 9000, section 10.1.2). More of them,
-//! every two seconds, brought nothing sooner: the server waits for a probe of its own.
+//! every two seconds, brought nothing sooner: the server waits for a probe of its own. A
+//! connection lives for twice the server's idle timeout for the same reason, see `with_time_for_a_probe` in
+//! `tls.rs`.
 //!
 //! The limit: a silence counts from ten usual round trips on. Where a full queue has stretched them
 //! to a second, a pause of less than ten seconds is not noticed and all goes as without this. That
