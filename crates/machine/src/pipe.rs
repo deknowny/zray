@@ -7,6 +7,9 @@ use bytes::{Buf, BytesMut};
 /// How much a pipe holds before its writer must wait.
 const DEFAULT_CAPACITY: usize = 64 * 1024;
 
+/// See [`Pipe::push_joined`].
+const JOINED: usize = 2 * 1024;
+
 /// One direction between two neighbours: a queue of chunks.
 ///
 /// Chunk boundaries mean "written together": TLS seals a chunk into a record of its own, a
@@ -83,6 +86,30 @@ impl Pipe {
         self.len += chunk.len();
         self.chunks.push_back(chunk);
         self.version += 1;
+    }
+
+    /// Adds bytes whose boundaries mean nothing. Little ones join the chunk before: a chunk costs
+    /// memory of its own, and whoever sends byte by byte would make a full pipe many times larger.
+    pub fn push_joined(&mut self, chunk: BytesMut) {
+        match self.chunks.back_mut() {
+            Some(last)
+                if !self.ended
+                    && self.direct_after.is_none()
+                    && !chunk.is_empty()
+                    && last.len() + chunk.len() <= JOINED =>
+            {
+                if last.capacity() > JOINED || last.capacity() - last.len() < chunk.len() {
+                    // It is a large buffer, or would grow to the size of the one it was cut from.
+                    let mut own = BytesMut::with_capacity(JOINED);
+                    own.extend_from_slice(last);
+                    *last = own;
+                }
+                last.extend_from_slice(&chunk);
+                self.len += chunk.len();
+                self.version += 1;
+            }
+            _ => self.push(chunk),
+        }
     }
 
     /// Adds a copy of `data` as one chunk.
@@ -266,6 +293,40 @@ mod tests {
         assert_eq!(pipe.pop().as_deref(), Some(&b"g"[..]));
         assert_eq!(pipe.skip(1), 0);
         assert!(pipe.is_empty() && !pipe.is_finished());
+    }
+
+    #[test]
+    fn little_chunks_are_joined_and_large_ones_stay() {
+        let mut pipe = Pipe::new(1_000_000);
+        let data: Vec<u8> = (0..100_000u32).map(|place| place as u8).collect();
+        // Cut from large buffers, as they come from the network.
+        for part in data.chunks(16_384) {
+            let mut buffer = BytesMut::from(part);
+            while !buffer.is_empty() {
+                pipe.push_joined(buffer.split_to(1));
+            }
+        }
+        let kept: usize = pipe.chunks.iter().map(BytesMut::capacity).sum();
+        assert!(kept <= data.len() + JOINED, "{kept}");
+        assert!(
+            pipe.chunks() <= data.len() / JOINED + 1,
+            "{}",
+            pipe.chunks()
+        );
+        assert_eq!(pipe.take(data.len()).as_deref(), Some(&data[..]));
+        // Or each in a large buffer of its own.
+        for byte in data.chunks(1).take(10_000) {
+            let mut buffer = BytesMut::with_capacity(16_384);
+            buffer.extend_from_slice(byte);
+            pipe.push_joined(buffer);
+        }
+        let kept: usize = pipe.chunks.iter().map(BytesMut::capacity).sum();
+        assert!(kept <= 10_000 + JOINED + 16_384, "{kept}");
+        pipe.skip(10_000);
+        for size in [JOINED, 1, JOINED] {
+            pipe.push_joined(BytesMut::zeroed(size));
+        }
+        assert_eq!((pipe.chunks(), pipe.len()), (3, 2 * JOINED + 1));
     }
 
     #[test]

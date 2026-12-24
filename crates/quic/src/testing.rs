@@ -78,7 +78,10 @@ struct ServerSession {
 
 const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
 /// SHA-256 of "HelloRetryRequest" (RFC 8446 §4.1.3).
-const RETRY_RANDOM: &str = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
+const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 
 fn server_hello(random: &[u8], all: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut body = vec![3, 3];
@@ -106,7 +109,7 @@ impl ServerSession {
         if self.retry {
             self.retry = false;
             let answer = server_hello(
-                &hex::decode(RETRY_RANDOM).unwrap(),
+                &RETRY_RANDOM,
                 &[
                     (ext::SUPPORTED_VERSIONS, vec![3, 4]),
                     (ext::KEY_SHARE, group::SECP256R1.to_be_bytes().to_vec()),
@@ -334,6 +337,52 @@ struct EchoServer {
     mute: bool,
     /// Answers every stream with [`REFUSAL`] at its first bytes, and wants no more of it.
     refuses: bool,
+    /// Streams whose echo the client has confirmed to the last byte.
+    delivered: usize,
+}
+
+/// The echoing server for other crates; the caller carries the datagrams.
+pub struct Server(EchoServer);
+
+impl Default for Server {
+    fn default() -> Self {
+        Self(EchoServer::new(false, SEED, Duration::from_secs(30)))
+    }
+}
+
+impl Server {
+    /// A client that trusts it.
+    pub fn client(env: &mut Env<'_>) -> Quic {
+        Quic::new(config(&Setup::default(), env.now), env).unwrap()
+    }
+
+    pub fn receive(&mut self, now: Instant, datagram: BytesMut) {
+        let from = SocketAddr::from((Ipv4Addr::LOCALHOST, 1000));
+        self.0.receive(now, from, datagram);
+    }
+
+    /// The datagrams to send now.
+    pub fn run(&mut self, now: Instant) -> Vec<BytesMut> {
+        let sent = self.0.run(now);
+        sent.into_iter().map(|(_, datagram)| datagram).collect()
+    }
+
+    /// How many streams the client has whole, their ends included.
+    pub const fn delivered(&self) -> usize {
+        self.0.delivered
+    }
+
+    /// How many bytes it has sent, in whole datagrams.
+    pub fn sent(&self) -> u64 {
+        let connection = self.0.connection.as_ref();
+        connection.map_or(0, |(_, connection)| connection.stats().udp_tx.bytes)
+    }
+
+    /// Ends the connection; [`Server::run`] gives the last words.
+    pub fn close(&mut self, now: Instant) {
+        let (_, connection) = self.0.connection.as_mut().unwrap();
+        connection.close(now, VarInt::from_u32(0), Bytes::new());
+    }
 }
 
 fn transport() -> TransportConfig {
@@ -360,6 +409,7 @@ impl EchoServer {
             peers: Vec::new(),
             mute: false,
             refuses: false,
+            delivered: 0,
         }
     }
 
@@ -399,6 +449,9 @@ impl EchoServer {
                 }
             }
             while let Some(event) = connection.poll() {
+                if let ProtoEvent::Stream(StreamEvent::Finished { .. }) = event {
+                    self.delivered += 1;
+                }
                 if let ProtoEvent::Stream(StreamEvent::Opened { dir: Dir::Bi }) = event {
                     while let Some(id) = connection.streams().accept(Dir::Bi) {
                         self.streams.insert(id, (Vec::new(), false));
@@ -584,17 +637,51 @@ impl Default for Setup {
     }
 }
 
+fn config(setup: &Setup, now: Instant) -> Config {
+    let mut transport = transport();
+    if setup.keep_alive {
+        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    }
+    if let Some(congestion) = &setup.congestion {
+        transport.congestion_controller_factory(congestion.clone());
+    }
+    Config {
+        verify_name: "server".into(),
+        verifier: Arc::new(TestVerifier {
+            accept: setup.trusted,
+        }),
+        hello: Box::new(PlainHello {
+            alpn: vec![setup.alpn.into()],
+            suites: vec![suite::AES_128_GCM_SHA256],
+            groups: if setup.held {
+                vec![group::X25519_MLKEM768, group::X25519]
+            } else {
+                vec![group::X25519, group::SECP256R1]
+            },
+            share: if setup.held {
+                vec![group::X25519_MLKEM768, group::X25519]
+            } else {
+                vec![group::X25519]
+            },
+            schemes: vec![scheme::ED25519],
+        }),
+        transport: Arc::new(transport),
+        first_id_len: 8,
+        mask: setup
+            .held
+            .then(|| Box::<Holding>::default() as Box<dyn PacketMask>),
+        ports: vec![setup.ports],
+        hop_interval: Duration::from_secs(30),
+        deadline: setup.deadline.map(|time| now + time),
+        pace: Arc::new(AtomicU64::new(setup.pace)),
+    }
+}
+
+#[cfg(test)]
 impl World {
     pub(crate) fn new(setup: Setup) -> Self {
         let now = Instant::now();
         let mut random = SeededRandom(setup.seed);
-        let mut transport = transport();
-        if setup.keep_alive {
-            transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        }
-        if let Some(congestion) = setup.congestion {
-            transport.congestion_controller_factory(congestion);
-        }
         let mut seed = [0; 32];
         random.fill(&mut seed);
         let mut env = Env {
@@ -602,37 +689,7 @@ impl World {
             unix_time: Duration::ZERO,
             random: &mut random,
         };
-        let config = Config {
-            verify_name: "server".into(),
-            verifier: Arc::new(TestVerifier {
-                accept: setup.trusted,
-            }),
-            hello: Box::new(PlainHello {
-                alpn: vec![setup.alpn.into()],
-                suites: vec![suite::AES_128_GCM_SHA256],
-                groups: if setup.held {
-                    vec![group::X25519_MLKEM768, group::X25519]
-                } else {
-                    vec![group::X25519, group::SECP256R1]
-                },
-                share: if setup.held {
-                    vec![group::X25519_MLKEM768, group::X25519]
-                } else {
-                    vec![group::X25519]
-                },
-                schemes: vec![scheme::ED25519],
-            }),
-            transport: Arc::new(transport),
-            first_id_len: 8,
-            mask: setup
-                .held
-                .then(|| Box::<Holding>::default() as Box<dyn PacketMask>),
-            ports: vec![setup.ports],
-            hop_interval: Duration::from_secs(30),
-            deadline: setup.deadline.map(|time| now + time),
-            pace: Arc::new(AtomicU64::new(setup.pace)),
-        };
-        let client = Quic::new(config, &mut env).unwrap();
+        let client = Quic::new(config(&setup, now), &mut env).unwrap();
         Self {
             client,
             now,

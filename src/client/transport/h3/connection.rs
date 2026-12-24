@@ -114,6 +114,13 @@ impl<Q: QuicStreams + Liveness> Connection<Q> {
         self.question.as_ref().is_some_and(|one| one.must_wait)
     }
 
+    fn after_sending(&mut self, has_moved: bool, quic: &mut Q) -> bool {
+        if has_moved && self.is_quiet() {
+            self.ask_along(quic);
+        }
+        has_moved
+    }
+
     fn is_quiet(&self) -> bool {
         self.now.saturating_duration_since(self.last_heard) >= QUIET_AFTER
     }
@@ -241,6 +248,10 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
         self.http.fail(error.clone());
     }
 
+    fn drain(&mut self, id: u64, quic: &mut Q) -> bool {
+        self.http.drain(RequestId(id), quic)
+    }
+
     fn credit(&mut self, _: &mut Q) {
         // QUIC gives the server new room itself, once we have read what waits there.
         self.has_more = self.http.has_room_again();
@@ -263,14 +274,24 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
 
     fn send_from(&mut self, id: u64, from: &mut Pipe, quic: &mut Q) -> bool {
         let has_moved = self.http.send_from(RequestId(id), from, quic);
-        if has_moved && self.is_quiet() {
-            self.ask_along(quic);
-        }
-        has_moved
+        self.after_sending(has_moved, quic)
+    }
+
+    fn send_data(&mut self, id: u64, from: &mut Pipe, quic: &mut Q) -> bool {
+        let has_moved = self.http.send_data(RequestId(id), from, quic);
+        self.after_sending(has_moved, quic)
     }
 
     fn is_sent(&self, id: u64) -> bool {
         self.http.is_sent(RequestId(id))
+    }
+
+    fn is_cut(&self, id: u64) -> bool {
+        self.http.is_cut(RequestId(id))
+    }
+
+    fn has_unsent(&self, id: u64) -> bool {
+        self.http.has_unsent(RequestId(id))
     }
 
     fn reply(&mut self, id: u64) -> Option<Reply<'_>> {
@@ -441,14 +462,19 @@ impl<Q: QuicStreams + Liveness + Send + 'static> QuicMultiplexer<Q> for Tunnels<
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+    use std::task::Context;
 
     use bytes::Bytes;
     use zray_http3::message;
     use zray_http3::qpack::NeverIndex;
     use zray_machine::quic::{Read, Stopped};
-    use zray_machine::{SeededRandom, StreamState};
+    use zray_machine::{SeededRandom, StreamState, Upload};
 
+    use super::super::super::direct::{Application, Muxed};
+    use super::super::super::h2::tunnels::Body;
     use super::super::super::http2::OneRequest;
+    use super::super::super::xhttp;
     use super::*;
 
     const TRIP: Duration = Duration::from_millis(200);
@@ -458,10 +484,18 @@ mod tests {
     struct Server {
         sent: BTreeMap<u64, Vec<u8>>,
         incoming: BTreeMap<u64, VecDeque<Bytes>>,
+        /// Every stream ends after what has come.
+        is_ended: bool,
+        /// Nothing more goes out.
+        is_closed: bool,
         opened: u64,
         opened_uni: u64,
         questions: usize,
         heard_at: Option<Instant>,
+        /// Takes no more than this for now.
+        room: Option<usize>,
+        /// Streams with an end from us.
+        finished: Vec<u64>,
     }
 
     impl QuicStreams for Server {
@@ -483,15 +517,28 @@ mod tests {
 
         fn read(&mut self, stream: u64, _: usize) -> Read {
             let next = self.incoming.entry(stream).or_default().pop_front();
-            next.map_or(Read::Blocked, Read::Data)
+            match next {
+                Some(end) if end.is_empty() => Read::End,
+                Some(data) => Read::Data(data),
+                None if self.is_ended => Read::End,
+                None => Read::Blocked,
+            }
         }
 
         fn write(&mut self, stream: u64, data: &[u8]) -> Result<usize, Stopped> {
-            self.sent.entry(stream).or_default().extend_from_slice(data);
-            Ok(data.len())
+            if self.is_closed {
+                return Ok(0);
+            }
+            let count = self.room.map_or(data.len(), |room| room.min(data.len()));
+            self.room = self.room.map(|room| room - count);
+            let sent = self.sent.entry(stream).or_default();
+            sent.extend_from_slice(&data[..count]);
+            Ok(count)
         }
 
-        fn finish(&mut self, _: u64) {}
+        fn finish(&mut self, stream: u64) {
+            self.finished.push(stream);
+        }
         fn reset(&mut self, _: u64, _: u32) {}
         fn stop(&mut self, _: u64, _: u32) {}
     }
@@ -750,6 +797,86 @@ mod tests {
         assert_eq!(reply.broken.unwrap().reason, Reason::Closed);
     }
 
+    /// An answer of 300 000 bytes has come when the connection ends, and the application begins to read
+    /// only then, after it has written 200 KiB more. What it gets, and whether it hears of a failure.
+    fn read_after_the_end(is_whole: bool) -> (usize, bool, Option<DialError>) {
+        let fields = || vec![(":method".to_owned(), "POST".to_owned())];
+        let mut machine: Tunnels<Connection<Server>> = Tunnels::new(
+            Sharing::default(),
+            Box::new(move |_| Box::new(OneRequest::new(fields(), Body::ends_at_once()))),
+        );
+        let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let id = streams.add();
+        let (mut length, mut unwritten) = (0, 200 * 1024);
+        for step in 0..100_u32 {
+            let mut env = Env {
+                now: start + Duration::from_millis(10) * step,
+                unix_time: Duration::ZERO,
+                random: &mut random,
+            };
+            machine.advance(&mut env, &mut streams, &mut links);
+            for (_, link) in links.iter_mut() {
+                if step == 0 {
+                    let mut server = Server::default();
+                    let mut answer = message::request(&[(":status", b"200", NeverIndex(false))]);
+                    for _ in 0..30 {
+                        // A DATA frame of 10 000 bytes.
+                        answer.extend(b"\x00\x67\x10");
+                        answer.extend([7; 10_000]);
+                    }
+                    let pieces = answer.chunks(1_200).map(Bytes::copy_from_slice);
+                    server.incoming.insert(0, pieces.collect());
+                    server.is_ended = is_whole;
+                    link.quic = Some(server);
+                    link.state = LinkState::Open {
+                        alpn: Some("h3".to_owned()),
+                    };
+                }
+                if step == 10 {
+                    let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+                    link.state = LinkState::Failed(error);
+                    link.quic.as_mut().unwrap().is_closed = true;
+                }
+            }
+            if step > 10
+                && let Some(entry) = streams.get_mut(id)
+            {
+                let count = entry.pipes.up.room().min(unwritten);
+                entry.pipes.up.push_slice(&vec![0; count]);
+                unwritten -= count;
+            }
+            if step == 20 {
+                assert_eq!(unwritten, 0, "the writer waits for the reader");
+            }
+            if step > 20
+                && let Some(entry) = streams.get_mut(id)
+            {
+                while let Some(data) = entry.pipes.down.pop() {
+                    length += data.len();
+                }
+            }
+        }
+        let entry = streams.get_mut(id).unwrap();
+        if is_whole {
+            assert_eq!(entry.upload, Upload::Cut, "200 KiB are lost without a word");
+        }
+        let error = match &entry.state {
+            StreamState::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        (length, entry.pipes.down.is_finished(), error)
+    }
+
+    #[test]
+    fn a_slow_reader_gets_what_came_before_the_end() {
+        assert_eq!(read_after_the_end(true), (300_000, true, None));
+        let (length, is_finished, error) = read_after_the_end(false);
+        assert_eq!((length, is_finished), (300_000, false));
+        assert_eq!(error.unwrap().reason, Reason::Closed);
+    }
+
     /// Three minutes of requests to a server that is not there: every attempt ends with `error`
     /// after `patience`, every request waits for 30 s. How many connections began in each minute,
     /// and how long the first request waited for its error.
@@ -766,7 +893,7 @@ mod tests {
         let fields = || vec![(":method".to_owned(), "POST".to_owned())];
         let mut machine: Tunnels<Connection<Server>> = Tunnels::new(
             sharing,
-            Box::new(move |_| Box::new(OneRequest::new(fields()))),
+            Box::new(move |_| Box::new(OneRequest::new(fields(), Body::ends_at_once()))),
         );
         let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
         let mut random = SeededRandom(seed);
@@ -852,7 +979,7 @@ mod tests {
         let fields = || vec![(":method".to_owned(), "POST".to_owned())];
         let mut machine: Tunnels<Connection<Server>> = Tunnels::new(
             Sharing::default(),
-            Box::new(move |_| Box::new(OneRequest::new(fields()))),
+            Box::new(move |_| Box::new(OneRequest::new(fields(), Body::ends_at_once()))),
         );
         let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
         let mut random = SeededRandom(1);
@@ -916,6 +1043,107 @@ mod tests {
             }
         }
         (ends[1].unwrap(), ends[0].unwrap())
+    }
+
+    /// What a server does next, and how much of an upload it has.
+    #[derive(Clone, Copy, Default)]
+    struct Script {
+        takes_all: bool,
+        ends: bool,
+        received: usize,
+    }
+
+    /// XHTTP's `packet-up` over a connection to a server that takes little until its script goes on.
+    struct Scripted {
+        machine: Tunnels<Connection<Server>>,
+        links: QuicLinks<Server>,
+        script: Arc<Mutex<Script>>,
+        has_ended: bool,
+    }
+
+    impl Muxed for Scripted {
+        fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, _: &mut Context<'_>) -> bool {
+            self.machine.advance(env, streams, &mut self.links);
+            // Another connection never opens.
+            let Some(link) = self.links.get_mut(LinkId(0)) else {
+                return false;
+            };
+            let head = || Bytes::from(message::request(&[(":status", b"200", NeverIndex(false))]));
+            let mut moved = false;
+            if link.state == LinkState::Connecting {
+                let alpn = Some("h3".to_owned());
+                link.state = LinkState::Open { alpn };
+                link.quic = Some(Server {
+                    room: Some(30_000),
+                    incoming: [(0, [head()].into())].into(),
+                    ..Server::default()
+                });
+                moved = true;
+            }
+            let server = link.quic.as_mut().unwrap();
+            server.heard_at = Some(env.now);
+            let mut script = self.script.lock().unwrap();
+            if script.takes_all && server.room.take().is_some() {
+                moved = true;
+            }
+            for post in std::mem::take(&mut server.finished) {
+                if post % 4 == 0 && post > 0 {
+                    let answer = server.incoming.entry(post).or_default();
+                    answer.extend([head(), Bytes::new()]);
+                    moved = true;
+                }
+            }
+            if script.ends && !std::mem::replace(&mut self.has_ended, true) {
+                let answer = server.incoming.entry(0).or_default();
+                answer.extend([Bytes::from_static(b"\x00\x05hello"), Bytes::new()]);
+                moved = true;
+            }
+            let posts = server.sent.iter().filter(|(id, _)| **id % 4 == 0);
+            script.received = posts.map(|(_, sent)| sent.len()).sum();
+            moved
+        }
+    }
+
+    /// The same as over HTTP/2: the application's end does not wait for a server that takes nothing,
+    /// nothing is thrown away, and a loss is an error after the whole answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
+        let mut wrong = Vec::new();
+        for limit in [150_000, usize::MAX] {
+            for is_cut in [false, true] {
+                let what = format!("{limit} bytes at most, cut: {is_cut}");
+                let script = Arc::<Mutex<Script>>::default();
+                let mut application = Application::new(Scripted {
+                    machine: xhttp::packet_up(),
+                    links: QuicLinks::default(),
+                    script: script.clone(),
+                    has_ended: false,
+                });
+                let sent = application.fill(limit).await;
+                assert!(sent == limit || limit == usize::MAX, "{what}: {sent}");
+                let ended = application.end().await;
+                if !matches!(ended, Ok(took) if took.as_millis().abs_diff(2_000) < 100) {
+                    wrong.push(format!("{what}, {sent} bytes: {ended:?}"));
+                    continue;
+                }
+                assert_eq!(application.end().await, Ok(Duration::ZERO), "{what}");
+                assert!(script.lock().unwrap().received < 40_000, "{what}");
+                script.lock().unwrap().takes_all = !is_cut;
+                let later = async {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    script.lock().unwrap().ends = true;
+                };
+                let ((got, end), ()) = tokio::join!(application.read(), later);
+                assert_eq!(got, b"hello", "{what}");
+                if is_cut {
+                    assert!(end.unwrap_err().contains("whole upload"), "{what}");
+                } else {
+                    assert_eq!(end, Ok(()), "{what}");
+                    assert!(script.lock().unwrap().received > sent, "{what}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// The long patience is only for who already waits on the silent connection.

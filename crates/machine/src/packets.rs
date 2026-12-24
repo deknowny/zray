@@ -77,6 +77,12 @@ impl PacketPipe {
         }
     }
 
+    /// The writer is done; packets may still wait.
+    #[must_use]
+    pub const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.ended && self.packets.is_empty()

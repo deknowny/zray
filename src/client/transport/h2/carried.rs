@@ -52,6 +52,10 @@ impl Carrier for Connection {
         connection
     }
 
+    fn is_held(wire: &Duplex) -> bool {
+        !wire.up.is_empty()
+    }
+
     fn has_news(&self) -> bool {
         Self::has_news(self)
     }
@@ -96,7 +100,11 @@ impl Carrier for Connection {
     }
 
     fn send_from(&mut self, id: u64, from: &mut Pipe, wire: &mut Duplex) -> bool {
-        Self::send_from(self, number(id), from, wire)
+        self.send_body(number(id), from, true, wire)
+    }
+
+    fn send_data(&mut self, id: u64, from: &mut Pipe, wire: &mut Duplex) -> bool {
+        self.send_body(number(id), from, false, wire)
     }
 
     fn is_sent(&self, id: u64) -> bool {
@@ -138,6 +146,14 @@ impl Carrier for Connection {
 
     fn has_place(&self) -> bool {
         Self::has_place(self)
+    }
+
+    fn is_clogged(&self) -> bool {
+        Self::is_clogged(self)
+    }
+
+    fn wants_relief(&self) -> bool {
+        Self::wants_relief(self)
     }
 
     fn is_leaving(&self) -> bool {

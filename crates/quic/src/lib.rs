@@ -19,8 +19,9 @@ pub mod spare;
 mod streams;
 mod tls;
 
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "testing"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))] // Other crates get only the server.
+pub mod testing;
 #[cfg(test)]
 mod tests;
 

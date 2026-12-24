@@ -22,6 +22,7 @@ use zray_outbound::{
 
 use super::network::WatchingDialer;
 use super::servers::{Server, Servers};
+use crate::client::driver::is_cut;
 use crate::client::{HANDSHAKES, Platform, Protocol, ServerSettings, outbound};
 use crate::error::{Result, ZrayError};
 use crate::link::parse_subscription;
@@ -565,6 +566,16 @@ struct Answering {
 }
 
 impl Answering {
+    /// The answer is read to its end here whatever the writer hears, so an error need not wait for that.
+    fn at_once<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if result.is_pending()
+            && let Some(error) = self.stream.upload_error()
+        {
+            return Poll::Ready(Err(error));
+        }
+        result
+    }
+
     fn sent<T>(&mut self, result: Poll<io::Result<T>>, dropped: T) -> Poll<io::Result<T>> {
         if let Poll::Ready(Err(error)) = &result {
             self.is_deaf = true;
@@ -589,6 +600,10 @@ impl AsyncRead for Answering {
         let result = Pin::new(&mut self.stream).poll_read(cx, buffer);
         match &result {
             Poll::Pending => {}
+            Poll::Ready(Err(error)) if self.has_answer && is_cut(error) => {
+                self.is_over = true;
+                return Poll::Ready(Ok(()));
+            }
             Poll::Ready(Err(error)) => self.failure = Some(error.to_string()),
             Poll::Ready(Ok(())) if buffer.filled().len() > before => self.has_answer = true,
             Poll::Ready(Ok(())) => {
@@ -617,6 +632,7 @@ impl AsyncWrite for Answering {
             return Poll::Ready(Ok(bytes.len()));
         }
         let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        let result = self.at_once(result);
         let taken = match &result {
             Poll::Ready(Ok(count)) => *count,
             _ => 0,
@@ -645,6 +661,7 @@ impl AsyncWrite for Answering {
             return Poll::Ready(Ok(()));
         }
         let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        let result = self.at_once(result);
         self.sent(result, ())
     }
 }
@@ -786,6 +803,7 @@ mod tests {
     use zray_outbound::{BoxFuture, Stream};
 
     use super::*;
+    use crate::client::driver::cut;
 
     /// Says what the notes were when it was told.
     #[derive(Debug, Default)]
@@ -1206,17 +1224,19 @@ mod tests {
         assert!(relay.await.unwrap().is_err());
     }
 
-    /// Ends at once without a word, takes everything, and has something to say about our end.
+    /// Says its answer and ends, takes everything, and has something to say about our end.
     struct Doubtful {
+        answer: &'static [u8],
         taken: Arc<Mutex<usize>>,
     }
 
     impl AsyncRead for Doubtful {
         fn poll_read(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
+            buffer: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            buffer.put_slice(std::mem::take(&mut self.answer));
             Poll::Ready(Ok(()))
         }
     }
@@ -1236,7 +1256,7 @@ mod tests {
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::Error::other("closed after an empty answer")))
+            Poll::Ready(Err(io::Error::other("not all of it was taken")))
         }
     }
 
@@ -1248,6 +1268,7 @@ mod tests {
         let (mut application, client) = pair().await;
         let taken = Arc::new(Mutex::new(0));
         let remote = Doubtful {
+            answer: b"",
             taken: taken.clone(),
         };
         let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
@@ -1260,6 +1281,80 @@ mod tests {
         application.shutdown().await.unwrap();
         assert!(relay.await.unwrap().is_err());
         assert_eq!(*taken.lock().unwrap(), 15_000);
+    }
+
+    /// Takes everything, says its answer, and then that the upload did not arrive.
+    struct Losing(&'static [u8]);
+
+    impl AsyncRead for Losing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.0.is_empty() {
+                return Poll::Ready(Err(cut().into_io()));
+            }
+            buffer.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Losing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Losing {}
+
+    /// The word about a lost upload comes after the whole answer, and a reset would destroy that.
+    /// Without an answer the loss is a failure.
+    #[tokio::test]
+    async fn a_whole_answer_arrives_when_the_upload_was_lost() {
+        for (answer, is_whole) in [(&b"the answer"[..], true), (b"", false)] {
+            let (mut application, client) = pair().await;
+            application.write_all(&[7; 5_000]).await.unwrap();
+            application.shutdown().await.unwrap();
+            let relay = tokio::spawn(relay(client, Box::new(Losing(answer)), Some(Vec::new())));
+            let mut got = Vec::new();
+            let end = application.read_to_end(&mut got).await;
+            assert_eq!(end.is_ok(), is_whole, "{end:?}");
+            assert!(!is_whole || got.ends_with(b"\r\n\r\nthe answer"));
+            assert_eq!(relay.await.unwrap().is_ok(), is_whole);
+        }
+    }
+
+    /// A browser says goodbye (`close_notify`) after the whole answer. The target has left by then, and
+    /// that nobody takes it is no failure of the connection.
+    #[tokio::test]
+    async fn a_goodbye_after_the_answer_is_no_failure() {
+        let (mut application, client) = pair().await;
+        let remote = Doubtful {
+            answer: b"the answer",
+            taken: Arc::default(),
+        };
+        let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
+        let mut answer = Vec::new();
+        application.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.ends_with(b"\r\n\r\nthe answer"));
+        application.write_all(&[7; 24]).await.unwrap();
+        application.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+        // An ordinary end, no reset.
+        assert_eq!(application.read(&mut [0; 16]).await.unwrap(), 0);
     }
 
     #[test]

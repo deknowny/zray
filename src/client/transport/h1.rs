@@ -167,7 +167,7 @@ pub(super) fn check(name: &str, text: &str) -> Result<(), DialError> {
         return Err(DialError::new(
             Stage::Transport,
             Reason::Unsupported,
-            format!("spaces or control characters in the {name}: {text:?}"),
+            format!("spaces or control characters in the {name}"),
         ));
     }
     Ok(())

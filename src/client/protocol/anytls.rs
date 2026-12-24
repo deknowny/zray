@@ -30,7 +30,7 @@ use crate::client::security::Alpn;
 use crate::client::settings::{AnyTlsSettings, Security, StreamServer, Transport};
 use crate::client::transport::Plan;
 use padding::Scheme;
-use session::Session;
+use session::{Session, refuse};
 
 /// Command, stream, length.
 const HEADER: usize = 1 + 4 + 2;
@@ -287,6 +287,11 @@ impl Multiplexer for Sessions {
                 if session.and_then(Session::tenant) != Some(*id) {
                     *place = Place::Over;
                 }
+            }
+            if *place == Place::Over
+                && let Some(entry) = streams.get_mut(*id)
+            {
+                refuse(entry);
             }
         }
         self.settle_in(env.now, streams, links);
