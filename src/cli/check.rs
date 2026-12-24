@@ -23,22 +23,25 @@ zray check FILE [options]
 Makes real requests through every link of the file (one per line, or a base64 subscription)
 and prints one JSON object per link:
   index      place in the file, from 0
-  ok, tries  successful requests and all of them
+  ok, tries  answered requests, with any HTTP status, and all of them
   ms         median time to the first byte
+  status     HTTP status of the last answer
   bytes      size of the last answer
   stage, reason, detail   why the last failed request failed
   unverified  the link turns the certificate check off
   certificate  for such links: valid, invalid (the reason is unverified: it works only with
               -allow-unverified), unchecked (with that option), null when it was not seen
-Every link gets its line: one whose check does not end in time has the reason hung.
+Lines come as the checks end, not in the order of the file. Every link gets its line: one
+whose check does not end in time has the reason hung.
 
 options:
   -url <url>          what to ask for (default https://www.gstatic.com/generate_204)
-  -tries <n>          requests per link (default 3; 0: only parse the links)
-  -parallel <n>       links at a time (default 16)
+  -tries <n>          requests per link, 100 at most (default 3; 0: only parse the links)
+  -parallel <n>       links at a time, 512 at most (default 16)
   -timeout <seconds>  limit of one request (default 12)
-  -socks <ip:port>    reach the servers through this SOCKS5 proxy
-  -user, -password    its credentials
+  -socks <ip:port>    reach the servers through this SOCKS5 proxy, TCP only: links over QUIC
+                      (Hysteria, TUIC, XHTTP over HTTP/3) fail with it
+  -user, -password    its credentials, both or none
   -allow-unverified   do not check the certificate where the link says so (insecure=1);
                       without this it is checked like any other
 
@@ -114,6 +117,12 @@ impl CheckOptions {
         }
         if options.file.is_empty() {
             return Err(usage("no file given"));
+        }
+        if options.user.is_some() != options.password.is_some() {
+            return Err(usage("-user and -password go together"));
+        }
+        if options.user.is_some() && options.socks.is_none() {
+            return Err(usage("-user and -password belong to -socks"));
         }
         Ok(options)
     }
@@ -341,6 +350,19 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_without_a_use_are_an_error() {
+        let is_good = |options: &str| {
+            let args = options.split_whitespace().map(str::to_owned).collect();
+            CheckOptions::parse(args).is_ok()
+        };
+        assert!(is_good("links.txt") && is_good("links.txt -socks 127.0.0.1:1"));
+        assert!(is_good("links.txt -socks 127.0.0.1:1 -user a -password b"));
+        assert!(!is_good("links.txt -socks 127.0.0.1:1 -user a"));
+        assert!(!is_good("links.txt -socks 127.0.0.1:1 -password b"));
+        assert!(!is_good("links.txt -user a -password b"));
+    }
 
     #[test]
     fn a_check_that_never_ends_is_reported_once() {

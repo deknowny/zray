@@ -6,6 +6,8 @@
 mod browser;
 mod carrier;
 mod deflate;
+#[cfg(test)]
+mod direct;
 pub mod grpc;
 mod h1;
 mod h2;

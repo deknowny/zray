@@ -19,14 +19,17 @@ of other programs run as black boxes in tests. [NOTICE](NOTICE) has the history.
 Rust 1.88 or newer.
 
 ```sh
+git clone https://github.com/deknowny/zray
+cd zray
 cargo build --release
 target/release/zray check links.txt        # which links work, one JSON line per link
 target/release/zray run -links links.txt   # SOCKS5 and HTTP on 127.0.0.1:1080 through the first that answers
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
-`links.txt` holds share links, one per line, or a base64 subscription. A setting that would change where
-traffic goes and is not supported is an error, not silently ignored.
+`links.txt` holds share links, one per line, or a base64 subscription. `run` starts with the first of them, and
+`zray` has to understand that one. Later links it cannot use are left out; `-index N` uses that one only. A setting
+that would change where traffic goes and is not supported is an error, not silently ignored.
 
 On Linux with glibc `MALLOC_ARENA_MAX=1` is a choice with a price: after thousands of WebSocket connections the
 process keeps 12 MB instead of 16, but eight busy streams are 15 to 20 % slower and cost 27 to 30 % more processor time.
@@ -51,7 +54,10 @@ As a client, from a share link:
 - No VPN: no TUN device, no system proxy, no graphical client.
 - No routing by site or country, no GeoIP, no FakeDNS.
 - Not a server.
-- Not supported, and refused by name: XHTTP over HTTP/1.1.
+- Not supported, and refused by name, among others: XHTTP over HTTP/1.1 and its `downloadSettings`, ECH from a link,
+  plugins of Shadowsocks, any name but `Host` in the parameter `headers` (the `extra` of XHTTP takes others), every
+  `fm` mask but `fragment`, and Vision over anything but raw TLS or REALITY, unless the encryption of VLESS is on.
+- With the flow `xtls-rprx-vision` no UDP to port 443, so browsers use TCP there; `xtls-rprx-vision-udp443` allows it.
 - No JSON configuration files.
 - It does not repeat requests: one that was lost with its connection is the application's to send again. Only a piece
   of an XHTTP upload that the server itself says it did nothing with goes out once more.
@@ -68,13 +74,17 @@ CI runs official builds with pinned checksums on the same machine:
   servers, old releases among them, that a daily run tries.
 - `ci/netlab.py`: white lists of addresses and names, closed UDP, silence after 16 KB, delay, loss, a
   narrow link, an outage and a change of address, made by the Linux kernel between network namespaces.
-- Parsers are fuzzed; TLS is checked against RFC 8448 and local servers.
+- Parsers are fuzzed; TLS is checked against recorded hellos of browsers and local servers, the first keys of
+  QUIC against the examples of RFC 9001.
 
 ```sh
 BROWSER_TLS_OFFLINE=1 cargo test --workspace                              # no network
-XRAY_BIN=/path/to/xray cargo test --test client -- --ignored              # with Xray
+XRAY_BIN=/path/to/xray cargo test --test client -- --ignored              # with Xray; needs openssl
 sudo python3 ci/netlab.py --zray target/release/zray --xray /path/to/xray  # Linux
 ```
+
+`ci/netlab.py` wants a release build, `openssl`, `nft`, `iptables` and `tc`. With `--hysteria /path/to/hysteria` it
+tries Hysteria too.
 
 ## Other projects
 

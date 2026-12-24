@@ -1,11 +1,12 @@
 //! Proxied connections as HTTP requests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use zray_machine::{
-    DialError, Env, LinkId, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState, Streams,
+    DialError, Duplex, Env, LinkId, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState,
+    Streams, Upload,
 };
 
 use super::super::carrier::{Carrier, Reply};
@@ -13,6 +14,7 @@ use super::Field;
 use super::connection::value;
 use super::pool::{Pool, Sharing};
 use super::rescue::Rescued;
+use crate::client::protocol::late_end::LateEnd;
 
 /// One proxied connection of a transport.
 pub(crate) trait Tunnel<C: Carrier>: Send {
@@ -39,6 +41,57 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
 
     /// The request whose response carries the download, once it is sent.
     fn request(&self) -> Option<Request>;
+
+    /// The application has ended and gone. `true`: this tunnel tells the end now and wants more turns,
+    /// see [`Leaving`].
+    fn leave(&mut self) -> bool {
+        false
+    }
+
+    /// The request whose body carries the upload, for a tunnel that [leaves](Tunnel::leave). An upload
+    /// in many requests: the one of the download, once all the others are answered.
+    fn upload(&self) -> Option<Request> {
+        None
+    }
+
+    /// How many bytes of the upload it keeps itself.
+    fn kept(&self) -> usize {
+        0
+    }
+}
+
+/// How long a stream that nobody reads any more is kept while nothing of its upload moves. Its requests
+/// are given up after that, and a server may then drop what it has not passed on.
+const LINGER: Duration = Duration::from_secs(10);
+/// And at most, whatever moves.
+const LONGEST_LINGER: Duration = Duration::from_secs(30);
+/// How long a server gets to pass on what it has when the answer to it begins.
+const PASSING_ON: Duration = Duration::from_secs(2);
+/// More streams than that do not stay, and not with more bytes that have not left: this is memory for
+/// nobody. A browser that closes a page full of requests is far from both.
+const MOST_LEAVING: usize = 256;
+const MOST_UNSENT: usize = 8 * 1024 * 1024;
+
+/// A stream whose application has ended and gone. Giving up a request at once would take along what is
+/// still on its way.
+struct Leaving {
+    /// When the application went.
+    left_at: Instant,
+    /// When something of the upload moved last.
+    since: Instant,
+    /// The end went to the connection.
+    told_at: Option<Instant>,
+    /// The target has said something since then. What else it says would only be thrown away.
+    is_answered: bool,
+    /// [`moves`] and the pipe down as they were left the last time.
+    versions: (u64, u64),
+    /// Enough if nothing happens until then.
+    gone_at: Instant,
+}
+
+/// Another number whenever some of the upload has moved.
+const fn moves(entry: &StreamEntry) -> u64 {
+    entry.pipes.up.version() + entry.moves
 }
 
 /// What a tunnel works with.
@@ -49,6 +102,135 @@ pub(crate) struct Scene<'a, 'e, C: Carrier> {
     /// Whose turn it is.
     pub stream: StreamId,
     owners: &'a mut Owners,
+}
+
+/// How long the application's own end waits until all of its data has left. Not longer: it may be an
+/// application that reads only after its end, and a target that takes no more until somebody reads.
+const LAST_DATA: Duration = Duration::from_secs(2);
+
+/// Follows an upload that is the body of one request, for [`StreamEntry::upload`]. If the server ends
+/// the response and wants no more, what has not left is lost. Of what has, nobody says how much the
+/// target read.
+#[derive(Default)]
+pub(crate) struct Following {
+    ended_at: Option<Instant>,
+    /// The same of the response. The server's word that it wants no more may come a little later.
+    over_at: Option<Instant>,
+    wake_at: Option<Instant>,
+}
+
+impl Following {
+    /// `is_lost`: something of the application's will not go out any more. `has_left`: all has. After
+    /// the response was looked at.
+    pub(crate) fn follow(
+        &mut self,
+        now: Instant,
+        entry: &mut StreamEntry,
+        is_lost: bool,
+        has_left: bool,
+    ) {
+        self.wake_at = None;
+        let has_ended = entry.pipes.up.is_ended();
+        entry.upload = if is_lost || entry.upload == Upload::Cut {
+            Upload::Cut
+        } else if has_left && entry.pipes.down.is_ended() {
+            Upload::Taken
+        } else if !has_ended {
+            Upload::Open
+        } else {
+            let ours = *self.ended_at.get_or_insert(now) + LAST_DATA;
+            if entry.pipes.down.is_ended() {
+                self.over_at.get_or_insert(now);
+            }
+            let theirs = self.over_at.map(|over_at| over_at + LAST_DATA);
+            if has_left {
+                Upload::Untold
+            } else if now < ours {
+                self.wake_at = Some(ours);
+                Upload::Asked
+            } else if let Some(theirs) = theirs.filter(|theirs| now < *theirs) {
+                self.wake_at = Some(theirs);
+                Upload::Awaited
+            } else {
+                Upload::Untold
+            }
+        };
+    }
+
+    pub(crate) const fn wake_at(&self) -> Option<Instant> {
+        self.wake_at
+    }
+
+    /// Somebody waits for the end of the application's data to leave.
+    pub(crate) const fn is_waiting(&self) -> bool {
+        self.wake_at.is_some()
+    }
+}
+
+/// How the body of a request that carries a tunnel both ways ends.
+pub(crate) struct Body {
+    /// `None`: together with the last of the data.
+    late: Option<LateEnd>,
+    is_told: bool,
+}
+
+impl Body {
+    pub(crate) const fn ends_at_once() -> Self {
+        Self {
+            late: None,
+            is_told: true,
+        }
+    }
+
+    /// Xray closes the connection a second after it hears the end, whether the target has answered or
+    /// not. So the end waits for a quiet answer.
+    pub(crate) fn ends_late() -> Self {
+        Self {
+            late: Some(LateEnd::default()),
+            is_told: false,
+        }
+    }
+
+    /// Sends a frame of it. Whether anything moved, and whether some of it will not go out any more.
+    pub(crate) fn send<C: Carrier>(
+        &self,
+        scene: &mut Scene<'_, '_, C>,
+        request: Request,
+        up: &mut Pipe,
+    ) -> (bool, bool) {
+        scene.upload_body(request, up, self.is_told)
+    }
+
+    /// Tells the end if it is time. After the answer had its turn.
+    pub(crate) fn end<C: Carrier>(
+        &mut self,
+        scene: &mut Scene<'_, '_, C>,
+        request: Request,
+        pipes: &mut Duplex,
+    ) -> bool {
+        let (up, down) = (&mut pipes.up, &pipes.down);
+        let Some(late) = self.late.as_mut().filter(|_| !self.is_told) else {
+            return false;
+        };
+        if !up.is_finished() {
+            return false;
+        }
+        self.is_told =
+            down.is_ended() || late.is_quiet(scene.env.now, down.version(), !down.is_empty());
+        self.is_told && scene.send_from(request, up)
+    }
+
+    /// Nobody waits for the answer: the end goes with the last of the data.
+    pub(crate) const fn leave(&mut self) {
+        self.is_told = true;
+    }
+
+    pub(crate) fn wake_at(&self) -> Option<Instant> {
+        self.late
+            .as_ref()
+            .filter(|_| !self.is_told)
+            .and_then(LateEnd::wake_at)
+    }
 }
 
 /// Whose requests they are.
@@ -78,13 +260,41 @@ impl<C: Carrier> Scene<'_, '_, C> {
     /// Sends a frame of the request's body. What the server no longer takes is thrown away,
     /// as after the other side of a TCP connection closed.
     pub(crate) fn send_from(&mut self, request: Request, from: &mut Pipe) -> bool {
+        self.send_body(request, from, true)
+    }
+
+    fn send_body(&mut self, request: Request, from: &mut Pipe, tells_end: bool) -> bool {
         let Some((connection, wire)) = self.pool.get(self.links, request.link) else {
             return false;
         };
         if connection.is_sent(request.id) {
             return from.skip(from.len()) > 0;
         }
-        connection.send_from(request.id, from, wire)
+        if tells_end {
+            connection.send_from(request.id, from, wire)
+        } else {
+            connection.send_data(request.id, from, wire)
+        }
+    }
+
+    /// [`Scene::send_from`], and whether some of the body will not go out any more.
+    pub(crate) fn upload_from(&mut self, request: Request, from: &mut Pipe) -> (bool, bool) {
+        self.upload_body(request, from, true)
+    }
+
+    fn upload_body(&mut self, request: Request, from: &mut Pipe, tells_end: bool) -> (bool, bool) {
+        let is_lost = !from.is_empty() && self.is_sent(request);
+        let moved = self.send_body(request, from, tells_end);
+        let link = self.pool.get(self.links, request.link);
+        let is_cut = link.is_some_and(|(connection, _)| connection.is_cut(request.id));
+        (moved, is_lost || is_cut)
+    }
+
+    /// Some of the body was taken from its pipe and waits.
+    pub(crate) fn has_unsent(&mut self, request: Request) -> bool {
+        self.pool
+            .get(self.links, request.link)
+            .is_some_and(|(connection, _)| connection.has_unsent(request.id))
     }
 
     /// The whole body went out, or the server stopped taking it.
@@ -131,21 +341,25 @@ impl<C: Carrier> Scene<'_, '_, C> {
     /// ([`Scene::is_received`]).
     pub(crate) fn receive(&mut self, request: Request) -> Result<Option<BytesMut>, DialError> {
         self.is_answered(request)?;
-        let broken = match self.reply(request) {
-            Some(reply) => {
+        loop {
+            if let Some(reply) = self.reply(request) {
                 if let Some(data) = reply.body.pop() {
                     return Ok(Some(data));
                 }
                 if reply.body.is_ended() {
                     return Ok(None);
                 }
-                reply.broken.cloned()
+                if let Some(error) = reply.broken {
+                    return Err(error.clone());
+                }
             }
-            None => None,
-        };
-        match broken.or_else(|| self.pool.failure(request.link)) {
-            Some(error) => Err(error),
-            None => Ok(None),
+            let Some(error) = self.pool.failure(request.link) else {
+                return Ok(None);
+            };
+            let carrier = self.pool.get(self.links, request.link);
+            if !carrier.is_some_and(|(connection, wire)| connection.drain(request.id, wire)) {
+                return Err(error);
+            }
         }
     }
 
@@ -197,6 +411,7 @@ struct Slot<C: Carrier> {
     tunnel: Option<Rescued<C>>,
     /// As it stands in [`Tunnels::wakes`].
     wake_at: Option<Instant>,
+    leaving: Option<Leaving>,
 }
 
 #[cfg(test)]
@@ -220,6 +435,8 @@ pub(crate) struct Tunnels<C: Carrier> {
     restless: BTreeSet<StreamId>,
     /// When tunnels want their turn even if nothing happens.
     wakes: BTreeSet<(Instant, StreamId)>,
+    /// Those of [`Leaving`].
+    leaving: BTreeSet<StreamId>,
     /// Something happened to the whole device.
     is_stirred: bool,
     /// See [`Layer::max_piece`](zray_machine::Layer::max_piece).
@@ -241,6 +458,7 @@ impl<C: Carrier> Tunnels<C> {
             owners: BTreeMap::new(),
             restless: BTreeSet::new(),
             wakes: BTreeSet::new(),
+            leaving: BTreeSet::new(),
             is_stirred: false,
             max_piece: usize::MAX,
         }
@@ -248,6 +466,12 @@ impl<C: Carrier> Tunnels<C> {
 
     /// One round over everything that has something to do.
     pub(crate) fn run(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
+        // Before anything new goes into the wires.
+        let held = if self.leaving.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.pool.held(links)
+        };
         self.pool.receive(env, links);
         let mut ready = streams.take_touched();
         for id in &ready {
@@ -257,8 +481,9 @@ impl<C: Carrier> Tunnels<C> {
             self.tunnels.entry(*id).or_insert_with(|| Slot {
                 tunnel: Some(Rescued::new((self.new)(env))),
                 wake_at: None,
+                leaving: None,
             });
-            if is_abandoned {
+            if is_abandoned && !self.leave(*id, env.now, streams) {
                 self.remove(*id, env, links);
                 streams.remove(*id);
             }
@@ -285,7 +510,15 @@ impl<C: Carrier> Tunnels<C> {
             }
         }
         for id in &order {
+            if self.has_left(*id, &held, env, streams, links) {
+                self.remove(*id, env, links);
+                streams.remove(*id);
+            }
             self.plan(*id, streams);
+        }
+        while let Some(id) = self.first_to_go(streams) {
+            self.remove(id, env, links);
+            streams.remove(id);
         }
         self.pool.relieve(env, links);
         self.pool.settle(env.now, links);
@@ -330,7 +563,13 @@ impl<C: Carrier> Tunnels<C> {
             owners: &mut self.owners,
         };
         match tunnel.advance(scene, entry, &self.new) {
-            Ok(progress) => progress,
+            Ok(progress) => {
+                // Nobody reads it, and a target may take no more until somebody does.
+                if slot.leaving.is_some() {
+                    entry.pipes.down.skip(entry.pipes.down.len());
+                }
+                progress
+            }
             Err(error) => {
                 tunnel.close(scene);
                 entry.state = StreamState::Failed(error);
@@ -338,6 +577,114 @@ impl<C: Carrier> Tunnels<C> {
                 false
             }
         }
+    }
+
+    /// The application is gone. `true`: its tunnel stays for a while, see [`Leaving`]. Without an end
+    /// before, the stream was given up, and so are its requests.
+    fn leave(&mut self, id: StreamId, now: Instant, streams: &mut Streams) -> bool {
+        let (Some(slot), Some(entry)) = (self.tunnels.get_mut(&id), streams.serve(id)) else {
+            return false;
+        };
+        if slot.leaving.is_some() {
+            return true;
+        }
+        let is_ended = entry.pipes.up.is_ended() && matches!(entry.state, StreamState::Open);
+        let Some(tunnel) = slot.tunnel.as_mut().filter(|_| is_ended) else {
+            return false;
+        };
+        if entry.pipes.down.is_ended() || !tunnel.leave() {
+            return false;
+        }
+        entry.replay = None;
+        entry.pipes.down.skip(entry.pipes.down.len());
+        slot.leaving = Some(Leaving {
+            left_at: now,
+            since: now,
+            told_at: None,
+            is_answered: false,
+            versions: (moves(entry), entry.pipes.down.version()),
+            gone_at: now + LINGER,
+        });
+        self.leaving.insert(id);
+        true
+    }
+
+    /// Who of [`Leaving`] has to go because there are too many. If they are too many streams, one that has
+    /// told its end loses least: the one that did it first. If they hold too many bytes, only one that
+    /// has some helps, and they are lost: the target sees a reset, not an end.
+    fn first_to_go(&self, streams: &Streams) -> Option<StreamId> {
+        let left = |id: &StreamId| self.tunnels.get(id)?.leaving.as_ref();
+        if self.leaving.len() > MOST_LEAVING {
+            let rank = |id: &&StreamId| {
+                left(id).map(|one| (one.told_at.is_none(), one.told_at.unwrap_or(one.left_at)))
+            };
+            return self.leaving.iter().min_by_key(rank).copied();
+        }
+        let unsent = |id: &StreamId| {
+            let tunnel = self.tunnels.get(id).and_then(|slot| slot.tunnel.as_ref());
+            let piped = streams.get(*id).map_or(0, |entry| entry.pipes.up.len());
+            piped + tunnel.map_or(0, Rescued::kept)
+        };
+        if self.leaving.iter().map(unsent).sum::<usize>() <= MOST_UNSENT {
+            return None;
+        }
+        let holders = self.leaving.iter().filter(|id| unsent(id) > 0);
+        holders
+            .min_by_key(|id| left(id).map(|one| one.left_at))
+            .copied()
+    }
+
+    /// Whether a stream that [leaves](Tunnels::leave) needs nothing more. `held`: the connections
+    /// whose line had not taken everything before this turn.
+    fn has_left(
+        &mut self,
+        id: StreamId,
+        held: &BTreeSet<LinkId>,
+        env: &mut Env<'_>,
+        streams: &mut Streams,
+        links: &mut C::Lines,
+    ) -> bool {
+        let Some(slot) = self.tunnels.get_mut(&id) else {
+            return false;
+        };
+        let (Some(leaving), Some(entry)) = (&mut slot.leaving, streams.serve(id)) else {
+            return false;
+        };
+        let Some(tunnel) = &slot.tunnel else {
+            return true;
+        };
+        let now = env.now;
+        let upload = tunnel.upload();
+        let scene = &mut Scene {
+            env,
+            pool: &mut self.pool,
+            links,
+            stream: id,
+            owners: &mut self.owners,
+        };
+        let versions = (moves(entry), entry.pipes.down.version());
+        let is_heard = versions.1 != leaving.versions.1;
+        let is_moving = versions.0 != leaving.versions.0
+            || upload.is_some_and(|one| held.contains(&one.link) || scene.has_unsent(one));
+        leaving.versions = versions;
+        if leaving.told_at.is_some() {
+            leaving.is_answered |= is_heard;
+        } else if upload.is_some_and(|one| scene.is_sent(one)) {
+            leaving.told_at = Some(now);
+            leaving.since = now;
+        }
+        if is_moving {
+            leaving.since = now;
+        }
+        let last = (leaving.since + LINGER).min(leaving.left_at + LONGEST_LINGER);
+        let passed_on = leaving.told_at.filter(|_| leaving.is_answered);
+        let passed_on = passed_on.map(|told_at| told_at + PASSING_ON);
+        leaving.gone_at = match passed_on {
+            Some(at) if is_moving => last.min(at.max(now + PASSING_ON)),
+            Some(at) => last.min(at),
+            None => last,
+        };
+        entry.pipes.down.is_ended() || now >= leaving.gone_at
     }
 
     /// Notes when the tunnel wants its next turn.
@@ -351,7 +698,9 @@ impl<C: Carrier> Tunnels<C> {
         } else {
             self.restless.remove(&id);
         }
+        let gone_at = slot.leaving.as_ref().map(|one| one.gone_at);
         let wake_at = tunnel.and_then(Rescued::wake_at);
+        let wake_at = wake_at.into_iter().chain(gone_at).min();
         if wake_at != slot.wake_at {
             if let Some(at) = slot.wake_at {
                 self.wakes.remove(&(at, id));
@@ -367,6 +716,7 @@ impl<C: Carrier> Tunnels<C> {
             return;
         };
         self.restless.remove(&id);
+        self.leaving.remove(&id);
         if let Some(at) = slot.wake_at {
             self.wakes.remove(&(at, id));
         }

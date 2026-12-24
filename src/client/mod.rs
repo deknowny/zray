@@ -3,7 +3,7 @@
 //! ```text
 //! link text -> crate::link -> ServerSettings -> outbound() -> Arc<dyn Outbound>
 //!
-//! protocol  (VLESS, Trojan, VMess, Shadowsocks)   client::protocol::*    sans-IO
+//! protocol  (VLESS, Trojan, VMess, SS, AnyTLS)    client::protocol::*    sans-IO
 //! transport (raw, ws, grpc, httpupgrade, xhttp)   client::transport::*   sans-IO
 //! security  (none, TLS, REALITY)                  client::security       tokio, for now
 //! cutting   (only if the link asks for it)        client::fragment       sans-IO
@@ -11,8 +11,8 @@
 //! ```
 //!
 //! Protocols and transports are machines without IO (`zray_machine`); [`driver`] runs them on
-//! tokio and [`stream`] puts the layers of one server together. Hysteria2 and TUIC bring their
-//! own QUIC stack and skip the layers.
+//! tokio and [`stream`] puts the layers of one server together. Hysteria 1 and 2 and TUIC
+//! bring their own QUIC stack and skip the layers.
 
 mod checked;
 pub mod driver;

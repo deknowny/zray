@@ -1,6 +1,6 @@
 //! Connections shared by proxied connections, renewed from time to time.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage, StreamId};
@@ -186,6 +186,10 @@ impl<C: Carrier> Member<C> {
 
     fn is_doubtful(&self) -> bool {
         self.connection.as_ref().is_some_and(C::is_doubtful)
+    }
+
+    fn is_clogged(&self) -> bool {
+        self.connection.as_ref().is_some_and(C::is_clogged)
     }
 
     /// Users that new ones would share the connection with.
@@ -738,12 +742,19 @@ impl<C: Carrier> Pool<C> {
             .iter_mut()
             .filter(|(_, member)| member.accepts(now))
             // Nobody waits for one that opens while another is open.
-            .min_by_key(|(_, member)| (member.connection.is_none(), member.busy()));
+            .min_by_key(|(_, member)| {
+                (
+                    member.connection.is_none(),
+                    member.is_clogged(),
+                    member.busy(),
+                )
+            });
         if alive >= connections as usize
             && let Some((id, member)) = shared
         {
             let (mut id, users) = (*id, member.users);
             let is_opening = member.connection.is_none();
+            let wants_relief = member.connection.as_ref().is_some_and(C::wants_relief);
             let is_worth = self.sharing.second >= Second::Crowded
                 && users >= CROWD
                 && (is_opening || self.is_limited);
@@ -752,6 +763,10 @@ impl<C: Carrier> Pool<C> {
                 if is_opening {
                     id = second;
                 }
+            } else if wants_relief && self.is_alone(now) && self.has_reserve(now) {
+                // For the next requests. This one gets through beside two unread answers; where three
+                // have taken the whole window, it waits until one of them is read.
+                self.open_second(env, links);
             }
             let member = self.members.get_mut(&id)?;
             member.users += 1;
@@ -802,12 +817,21 @@ impl<C: Carrier> Pool<C> {
 
     /// Whether there is one connection, a good or an opening one, and room for another.
     fn may_have_second(&self, now: Instant) -> bool {
-        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
         let is_well = |one: &Member<C>| one.connection.as_ref().is_none_or(C::is_good);
+        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
+        self.is_alone(now) && alive.next().is_some_and(is_well)
+    }
+
+    /// Whether there is one connection, whatever its state, and room for another.
+    fn is_alone(&self, now: Instant) -> bool {
         self.sharing.second > Second::Never
             && self.alone_until.is_none_or(|until| now >= until)
-            && alive.next().is_some_and(is_well)
-            && alive.next().is_none()
+            && self
+                .members
+                .values()
+                .filter(|one| !one.is_retired(now))
+                .count()
+                == 1
     }
 
     /// Whether a handshake now leaves one for a network that falls silent.
@@ -892,7 +916,9 @@ impl<C: Carrier> Pool<C> {
         let good = self.members.iter_mut().filter(|(_, member)| {
             member.accepts(now) && member.connection.as_ref().is_some_and(C::is_good)
         });
-        if let Some((id, member)) = good.min_by_key(|(_, member)| member.busy()) {
+        if let Some((id, member)) =
+            good.min_by_key(|(_, member)| (member.is_clogged(), member.busy()))
+        {
             member.users += 1;
             member.reuses -= 1;
             *place = Some(*id);
@@ -1041,6 +1067,12 @@ impl<C: Carrier> Pool<C> {
         let member = self.members.get_mut(&id)?;
         member.is_stirred = true;
         Some((member.connection.as_mut()?, links.wire(id)?))
+    }
+
+    /// The connections whose line has not taken everything yet.
+    pub(super) fn held(&self, links: &mut C::Lines) -> BTreeSet<LinkId> {
+        let is_held = |id: &&LinkId| links.wire(**id).is_some_and(|wire| C::is_held(wire));
+        self.members.keys().filter(is_held).copied().collect()
     }
 
     /// Counts a request.

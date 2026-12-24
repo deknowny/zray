@@ -376,6 +376,103 @@ fn opens_after(seed: u64, change: impl FnOnce(&mut Vec<u8>)) -> bool {
     tls.is_open()
 }
 
+/// Puts `count` copies of `message` into a server's flight, before the first record of `kind` or
+/// the first handshake message of `kind`. Every message gets a record of its own.
+fn insert(
+    flight: &[u8],
+    message: &[u8],
+    count: usize,
+    is_before: impl Fn(u8, u8) -> bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |content_type: u8, body: &[u8]| {
+        out.extend_from_slice(&[content_type, 3, 3]);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+    };
+    let (mut rest, mut is_done, mut is_sealed) = (flight, false, false);
+    while !rest.is_empty() {
+        let (header, after) = rest.split_at(5);
+        let (body, after) = after.split_at(usize::from(u16::from_be_bytes([header[3], header[4]])));
+        rest = after;
+        let mut body = body;
+        while !body.is_empty() {
+            let size = if header[0] == 22 && !is_sealed {
+                4 + u32::from_be_bytes([0, body[1], body[2], body[3]]) as usize
+            } else {
+                body.len()
+            };
+            let (one, after) = body.split_at(size);
+            body = after;
+            if !is_done && is_before(header[0], one[0]) {
+                is_done = true;
+                for _ in 0..count {
+                    put(22, message);
+                }
+            }
+            put(header[0], one);
+        }
+        is_sealed |= header[0] == 20;
+    }
+    assert!(is_done);
+    out
+}
+
+/// What the client says to the server's flight `number` after `change`.
+fn answer_to(number: usize, change: impl Fn(&[u8]) -> Vec<u8>) -> Result<(), DialError> {
+    let (config, server) = tls12(Profile::Chrome);
+    let mut world = World::new(1);
+    let mut tls = Tls::new("localhost", config);
+    let mut server = ServerConnection::new(server).unwrap();
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    world.advance(&mut tls, &mut app, &mut wire).unwrap();
+    for turn in 0..=number {
+        while let Some(chunk) = wire.up.pop() {
+            server.read_tls(&mut &chunk[..]).unwrap();
+            server.process_new_packets().unwrap();
+        }
+        let mut flight = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut flight).unwrap();
+        }
+        if turn == number {
+            flight = change(&flight);
+        }
+        wire.down.push_slice(&flight);
+        let result = world.advance(&mut tls, &mut app, &mut wire);
+        if turn == number {
+            return result;
+        }
+        result.unwrap();
+    }
+    Ok(())
+}
+
+/// What comes before the server has proven anything is kept, so none of it may come without end.
+#[test]
+fn a_tls12_message_that_comes_once_does_not_come_twice() {
+    const STATUS: &[u8] = &[22, 0, 0, 5, 1, 0, 0, 1, 0];
+    const TICKET: &[u8] = &[4, 0, 0, 7, 0, 0, 0, 0, 0, 1, 0];
+    let is_out_of_order = |result: Result<(), DialError>| {
+        result.is_err_and(|error| error.detail.contains("out of order"))
+    };
+    for (count, is_refused) in [(0, false), (1, false), (2, true)] {
+        // Before the ServerKeyExchange.
+        let status = answer_to(0, |flight| {
+            insert(flight, STATUS, count, |kind, message| {
+                (kind, message) == (22, 12)
+            })
+        });
+        assert_eq!(status.is_err(), is_refused, "{count}: {status:?}");
+        assert_eq!(is_out_of_order(status), is_refused, "{count}");
+        // Before the ChangeCipherSpec.
+        let ticket = answer_to(1, |flight| {
+            insert(flight, TICKET, count, |kind, _| kind == 20)
+        });
+        assert_eq!(is_out_of_order(ticket), is_refused, "{count}");
+    }
+}
+
 #[test]
 fn a_damaged_tls12_flight_never_opens() {
     assert!(opens_after(0, |_| {}));
