@@ -402,6 +402,10 @@ impl<Q> Lines for QuicLinks<Q> {
         Self::open(self)
     }
 
+    fn renew(&mut self) -> LinkId {
+        Self::renew(self)
+    }
+
     fn close(&mut self, id: LinkId, code: u32) {
         Self::close(self, id, code);
     }

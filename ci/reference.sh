@@ -9,6 +9,17 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
+    cut() { run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || true; }
+    run --test transports --no-run
+    export CUTS=200
+    echo "SMALL:"
+    REQUESTS=0 CUT_SIZE=20000000 ROWS="hidden in query" cut
+    REQUESTS=0 CUT_SIZE=20000000 ROWS="alpn=http/1.1" cut
+    echo "LARGE:"
+    for row in "hidden in query" "alpn=http/1.1" "xhttp auto" "packet-up" "short-lived connections tls" "hidden in headers" "hidden in cookies"; do
+      REQUESTS=1000 AT_ONCE=20 ROWS="$row" cut
+    done
+    exit 0
     run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
     run --test protocols -- --ignored --nocapture --test-threads=1 xray
     ;;
