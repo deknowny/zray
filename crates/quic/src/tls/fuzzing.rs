@@ -182,6 +182,7 @@ pub fn handshake(data: &[u8]) -> bool {
         unix_time: Duration::ZERO,
         hello: Mutex::new(Some(Box::new(hello))),
         failure: Arc::new(OnceLock::new()),
+        patience: Arc::new(OnceLock::new()),
     };
     let mut session = Session::new(Arc::new(config), b"parameters".to_vec()).expect("a session");
     let mut proofs = (false, false);

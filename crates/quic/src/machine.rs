@@ -20,7 +20,7 @@ use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 use crate::keys::ResetKey;
 use crate::pace::Pace;
 use crate::recovery::Recovery;
-use crate::spare::Health;
+use crate::spare::{Health, PATIENCE};
 use crate::tls::{ClientConfig, Hello};
 
 /// Silence after the first packet that means UDP does not get through.
@@ -185,6 +185,8 @@ pub struct Quic {
     events: VecDeque<Event>,
     /// Why TLS failed; quinn carries only text.
     tls_failure: Arc<OnceLock<TlsError>>,
+    /// After so much silence the server has given us up, if it said so.
+    patience: Arc<OnceLock<Duration>>,
     started: Instant,
     handshake_until: Option<Instant>,
     connected: bool,
@@ -271,12 +273,14 @@ impl Quic {
         let mut endpoint = Endpoint::new(Arc::new(endpoint_config), None, true, None);
 
         let tls_failure = Arc::new(OnceLock::new());
+        let patience = Arc::new(OnceLock::new());
         let mut client = quinn_proto::ClientConfig::new(Arc::new(ClientConfig {
             verify_name: config.verify_name,
             verifier: config.verifier,
             unix_time: env.unix_time,
             hello: Mutex::new(Some(config.hello)),
             failure: tls_failure.clone(),
+            patience: patience.clone(),
         }));
         client.transport_config(config.transport);
         let first_id: [u8; 20] = env.bytes();
@@ -311,6 +315,7 @@ impl Quic {
             packet: Vec::new(),
             events: VecDeque::new(),
             tls_failure,
+            patience,
             started: env.now,
             handshake_until: config.deadline,
             connected: false,
@@ -429,6 +434,9 @@ impl Quic {
             self.check_until = None;
             self.in_doubt = true;
         }
+        if self.given_up_at().is_some_and(|at| at <= env.now) {
+            self.in_doubt = true;
+        }
         if self.connected && self.hop_at.is_some_and(|at| at <= env.now) {
             self.move_to_new_socket(env);
         }
@@ -467,6 +475,17 @@ impl Quic {
         }
     }
 
+    /// When the server's idle timeout is over by what we have heard. It may live on there: the server may
+    /// have heard us later.
+    ///
+    /// The limit: no server gives up before three probe timeouts (RFC 9000, section 10.1), and quinn does
+    /// not tell its own. They exceed a timeout of 10 s on ways with round trips of more than a second. A
+    /// server that lives and is silent as long costs a handshake there, and nothing breaks.
+    fn given_up_at(&self) -> Option<Instant> {
+        let at = self.heard_at? + *self.patience.get()?;
+        (self.connected && !self.closed).then_some(at)
+    }
+
     fn remind_at(&self) -> Option<Instant> {
         let at = self.recovery.remind_at(self.heard_at);
         at.filter(|_| self.connected && !self.closed)
@@ -496,7 +515,8 @@ impl Quic {
         if !self.closed {
             let deadline = self.deadline().map(|deadline| deadline.0);
             let hop = self.hop_at.filter(|_| self.connected);
-            let doubt = self.check_until;
+            let given_up = self.given_up_at().filter(|_| !self.in_doubt);
+            let doubt = self.check_until.into_iter().chain(given_up).min();
             let reminder = self.remind_at();
             let more = deadline
                 .into_iter()
@@ -695,19 +715,27 @@ impl Quic {
         self.silent || self.in_doubt
     }
 
-    /// The sign of life did not come in time. New streams are better off on another connection;
-    /// those there are wait on, until the server is heard or the idle timeout.
+    /// The sign of life did not come in time, or the server's idle timeout is over. New streams are
+    /// better off on another connection; those there are wait on, until the server is heard or the
+    /// idle timeout.
     pub const fn is_in_doubt(&self) -> bool {
         self.in_doubt
     }
 
     /// For the choice between connections.
     pub fn health(&self, now: Instant) -> Health {
+        let is_given_up = self.given_up_at().is_some_and(|at| at <= now);
+        let silent = self
+            .checked_at
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
         Health {
-            in_doubt: self.in_doubt,
-            silent: self
-                .checked_at
-                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+            in_doubt: self.in_doubt || is_given_up,
+            // Not worth waiting for.
+            silent: if is_given_up {
+                silent.max(PATIENCE)
+            } else {
+                silent
+            },
         }
     }
 
