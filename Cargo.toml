@@ -86,3 +86,7 @@ tokio = { version = "1.52.3", default-features = false, features = ["test-util"]
 zray-simnet = { path = "crates/simnet" }
 # Fixtures.
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+# An independent TLS server. Test-only: zray itself links no ring.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring", "crypto"] }

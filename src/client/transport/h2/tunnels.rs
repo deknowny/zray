@@ -222,9 +222,16 @@ pub(crate) struct Tunnels<C: Carrier> {
     wakes: BTreeSet<(Instant, StreamId)>,
     /// Something happened to the whole device.
     is_stirred: bool,
+    /// See [`Layer::max_piece`](zray_machine::Layer::max_piece).
+    pub(super) max_piece: usize,
 }
 
 impl<C: Carrier> Tunnels<C> {
+    pub(crate) const fn with_max_piece(mut self, max_piece: usize) -> Self {
+        self.max_piece = max_piece;
+        self
+    }
+
     pub(crate) fn new(sharing: Sharing, new: NewTunnel<C>) -> Self {
         Self {
             pool: Pool::new(sharing),
@@ -235,6 +242,7 @@ impl<C: Carrier> Tunnels<C> {
             restless: BTreeSet::new(),
             wakes: BTreeSet::new(),
             is_stirred: false,
+            max_piece: usize::MAX,
         }
     }
 

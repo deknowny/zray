@@ -2,6 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,11 +92,16 @@ impl Default for Limits {
     }
 }
 
+/// The alert `no_application_protocol` (RFC 7301).
+const NO_ALPN: u8 = 120;
+
 /// Which ALPN a transport needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alpn {
     /// The link's, else the browser's own (`h2`, `http/1.1`).
     Default,
+    /// The same; and none at all if the server refuses the browser's.
+    DefaultOrNone,
     /// Exactly these, whatever the link says (WebSocket cannot run over `h2`).
     Only(&'static [&'static str]),
 }
@@ -190,6 +196,8 @@ pub struct Connector {
     link_notes: Mutex<LinkNotes>,
     network_notes: Arc<Mutex<NetworkNotes>>,
     probing: Probing,
+    /// The server refused the browser's own ALPN, and a handshake without any succeeded.
+    without_alpn: AtomicBool,
 }
 
 /// One connection at a time finds out whether another hello helps where the first is silent.
@@ -353,6 +361,7 @@ impl Connector {
             fragments: Vec::new(),
             hellos,
             link_notes: Mutex::default(),
+            without_alpn: AtomicBool::new(false),
             network_notes: platform.network.clone(),
             probing: Probing {
                 turn: Semaphore::new(1),
@@ -545,8 +554,30 @@ impl Connector {
                     let step = Box::pin(async move {
                         let socket = Socket::new(tcp, &self.fragments, told)
                             .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
-                        let connection = self.secure(socket, alpn, self.is_short(hello)).await?;
-                        Ok(Step::Secured(connection))
+                        let short = self.is_short(hello);
+                        let is_known = alpn == Alpn::DefaultOrNone
+                            && self.without_alpn.load(Ordering::Relaxed);
+                        let offered = if is_known { Alpn::Only(&[]) } else { alpn };
+                        let first = self.secure(socket, offered, short).await;
+                        if is_known && first.is_err() {
+                            self.without_alpn.store(false, Ordering::Relaxed);
+                        }
+                        if let Some(connection) = first? {
+                            return Ok(Step::Secured(connection));
+                        }
+                        // Nothing protects the refusal: anyone on the way can say it. So it is
+                        // believed for this once, and later only if it led to the server.
+                        opening.begin(Instant::now())?;
+                        let limit = opening.remaining(Instant::now(), self.limits.connect);
+                        let tcp = connect_tcp(&*self.dialer, &self.server, limit).await?;
+                        let socket = Socket::new(tcp, &self.fragments, None)
+                            .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
+                        let connection = self.secure(socket, Alpn::Only(&[]), short).await?;
+                        self.without_alpn
+                            .store(connection.is_some(), Ordering::Relaxed);
+                        connection.map(Step::Secured).ok_or_else(|| {
+                            DialError::new(Stage::Security, Reason::Tls, "no common ALPN")
+                        })
                     });
                     attempts.push(Attempt {
                         id,
@@ -618,18 +649,19 @@ impl Connector {
         self.hellos.get(hello).is_some_and(|hello| !hello.big)
     }
 
+    /// `None`: the server knows none of the browser's protocols and may be offered none.
     async fn secure(
         &self,
         socket: Socket,
         alpn: Alpn,
         short: bool,
-    ) -> Result<Connection, DialError> {
+    ) -> Result<Option<Connection>, DialError> {
         let mut stream = match &self.layer {
             Layer::None => {
-                return Ok(Connection {
+                return Ok(Some(Connection {
                     stream: SecureStream::Plain(socket),
                     alpn: None,
-                });
+                }));
             }
             Layer::Tls {
                 server_name,
@@ -641,6 +673,12 @@ impl Connector {
                     config.alpn = Some(protocols.iter().map(|&p| p.to_owned()).collect());
                 }
                 let result = zray_browser_tls::connect(socket, server_name, &config).await;
+                if alpn == Alpn::DefaultOrNone
+                    && config.alpn.is_none()
+                    && matches!(result, Err(zray_browser_tls::Error::PeerAlert(NO_ALPN)))
+                {
+                    return Ok(None);
+                }
                 result.map_err(|error| tls_error(&error, Reason::Certificate))?
             }
             Layer::Reality(client) => client
@@ -649,10 +687,10 @@ impl Connector {
                 .map_err(|error| tls_error(&error, Reason::RealityRejected))?,
         };
         stream.set_close_notify(true);
-        Ok(Connection {
+        Ok(Some(Connection {
             alpn: stream.alpn().map(str::to_owned),
             stream: SecureStream::Tls(Box::new(stream)),
-        })
+        }))
     }
 }
 
@@ -695,7 +733,7 @@ pub(super) fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -882,6 +920,87 @@ mod tests {
         let (begun, opened, took) = knocked(0, true, true).await;
         assert_eq!((begun, opened), (1, false));
         assert!(took < Duration::from_millis(150), "{took:?}");
+    }
+
+    /// Whether the hellos of some openings, one after another, offered the browser's protocols. The
+    /// server refuses those that do; to the others it is a TLS server, or closes them.
+    async fn offers(link: &str, alpn: Alpn, is_real: bool) -> Vec<bool> {
+        let made = rcgen::generate_simple_self_signed(vec!["a.example".to_owned()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
+        #[allow(deprecated)] // the test needs no post-quantum groups
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        config.alpn_protocols = vec![b"own".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hellos = Arc::new(Mutex::new(Vec::new()));
+        let seen = hellos.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut start = vec![0; 4096];
+                let has_alpn = loop {
+                    let count = stream.peek(&mut start).await.unwrap();
+                    let length = usize::from(u16::from_be_bytes([start[3], start[4]]));
+                    if count >= 5 + length {
+                        break start[..count].windows(3).any(|part| part == b"\x02h2");
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                locked(&seen).push(has_alpn);
+                if is_real || has_alpn {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut stream) = acceptor.accept(stream).await {
+                            let _ = stream.read_to_end(&mut Vec::new()).await;
+                        }
+                    });
+                }
+            }
+        });
+        let link = ShareLink::parse(&link.replace("PORT", &port.to_string())).unwrap();
+        let ServerSettings::Stream(server) = link.settings else {
+            panic!("a stream server");
+        };
+        let platform = Platform::new(Arc::new(SystemDialer));
+        let connector = Connector::new(server.server, &server.security, &platform).unwrap();
+        for _ in 0..2 {
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(5), 2);
+            let result = connector.connect(alpn, &opening).await;
+            let is_open =
+                is_real && alpn == Alpn::DefaultOrNone && !locked(&hellos).ends_with(&[true]);
+            assert_eq!(result.is_ok(), is_open, "{:?}", result.err());
+        }
+        locked(&hellos).clone()
+    }
+
+    #[tokio::test]
+    async fn a_refused_alpn_is_left_out_only_where_that_helped() {
+        let link = "anytls://pw@127.0.0.1:PORT?sni=a.example&insecure=1";
+        let server = offers(link, Alpn::DefaultOrNone, true).await;
+        assert_eq!(server, [true, false, false], "a server that needs it");
+        // Said by somebody on the way, or in vain: the next opening is a browser's again.
+        let forged = offers(link, Alpn::DefaultOrNone, false).await;
+        assert_eq!(
+            forged,
+            [true, false, true, false],
+            "a refusal that led nowhere"
+        );
+        for (link, alpn) in [
+            (link.to_owned(), Alpn::Default),
+            (format!("{link}&alpn=h2"), Alpn::DefaultOrNone),
+        ] {
+            let hellos = offers(&link, alpn, true).await;
+            assert!(
+                hellos.iter().all(|&has_alpn| has_alpn),
+                "{alpn:?}: {hellos:?}"
+            );
+        }
     }
 
     #[tokio::test]
