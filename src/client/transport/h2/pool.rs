@@ -1,9 +1,9 @@
 //! Connections shared by proxied connections, renewed from time to time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage};
+use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage, StreamId};
 
 use super::super::carrier::{Carrier, Health, Lines, Pulse, Wire};
 use crate::client::security::Second;
@@ -27,6 +27,12 @@ const AFTER_BUDGET: Duration = Duration::from_secs(10);
 /// The same after any handshake. A network may punish the third one within a minute, and one may
 /// still be needed when it falls silent and takes both connections with it.
 const AFTER_HANDSHAKE: Duration = Duration::from_secs(60);
+/// How many requests a worn-out connection carries while there is no other, before they go one by one.
+/// nginx takes 1000 and drops those that are on their way when it says so.
+const SERVERS_SHARE: u32 = 980;
+/// After a connection in place of a worn-out one failed: the first time and later. The old one still
+/// takes some requests, but a server may allow few more than our share.
+const RENEWAL_PAUSES: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(60));
 /// A request waits for an opening connection no longer than this after another one, begun at the
 /// same time or later, is open.
 const HEAD_START: Duration = Duration::from_millis(50);
@@ -132,6 +138,14 @@ struct Member<C> {
     /// How many wait for it beyond `reuses`, see [`Pool::enter`].
     excess: u32,
     requests: u32,
+    /// What `requests` was at first.
+    share: u32,
+    /// Requests beyond that share.
+    beyond: u32,
+    /// The last `POST` of an upload.
+    last_post: Option<u64>,
+    /// Uploads that send one after another, see [`Pool::may_follow`].
+    line: VecDeque<StreamId>,
     /// No new requests from then on.
     until: Option<Instant>,
     idle_since: Instant,
@@ -185,6 +199,12 @@ impl<C: Carrier> Member<C> {
         self.failed.is_none() && connection.is_some_and(C::has_place)
     }
 
+    /// Whether it takes one more though its share is used up.
+    fn has_spare(&self) -> bool {
+        let carried = (self.share - self.requests).saturating_add(self.beyond);
+        self.has_place() && carried < SERVERS_SHARE
+    }
+
     /// When an unused connection is closed.
     fn ends_at(&self) -> Instant {
         let limit = if self.is_second {
@@ -223,6 +243,11 @@ pub(crate) struct Pool<C> {
     /// How many further tries have begun since the server was last heard. An open TCP connection
     /// alone is no word from it.
     tries: u32,
+    /// See [`Pool::renewed`].
+    is_renewing: bool,
+    /// In a row.
+    failed_renewals: u32,
+    renew_at: Option<Instant>,
     /// The first of the members' wakes as [`Pool::settle`] left them; `None`: changed since.
     first_wake: Option<Option<Instant>>,
 }
@@ -247,6 +272,9 @@ impl<C: Carrier> Pool<C> {
             is_away: false,
             try_at: None,
             tries: 0,
+            is_renewing: false,
+            failed_renewals: 0,
+            renew_at: None,
             first_wake: None,
         }
     }
@@ -379,6 +407,56 @@ impl<C: Carrier> Pool<C> {
     /// Finds a connection ready for a request; `place` remembers which one between the calls,
     /// and holds a place on it. `None`: wait.
     pub(crate) fn ready(
+        &mut self,
+        env: &mut Env<'_>,
+        links: &mut C::Lines,
+        place: &mut Option<LinkId>,
+    ) -> Result<Option<LinkId>, DialError> {
+        self.find(env, links, place)
+    }
+
+    /// The same for an open upload that needs another connection than `first`. If `first` works but
+    /// has carried its share and a new one is begun, no opening pays for it.
+    pub(crate) fn renewed(
+        &mut self,
+        env: &mut Env<'_>,
+        links: &mut C::Lines,
+        first: LinkId,
+        place: &mut Option<LinkId>,
+    ) -> Result<Option<LinkId>, DialError> {
+        self.is_renewing = self.is_retired(env.now, first)
+            && self.failure(first).is_none()
+            && !self.is_doubtful(first);
+        let found = self.find(env, links, place);
+        self.is_renewing = false;
+        match found {
+            Ok(Some(_)) => self.failed_renewals = 0,
+            Err(_) if self.renews_at(env.now).is_none() => {
+                let pause = if self.failed_renewals == 0 {
+                    RENEWAL_PAUSES.0
+                } else {
+                    RENEWAL_PAUSES.1
+                };
+                self.failed_renewals += 1;
+                self.renew_at = Some(env.now + pause);
+            }
+            _ => {}
+        }
+        found
+    }
+
+    /// When an upload that needs a new connection may ask for one; `None`: now. All uploads
+    /// together ask no more often.
+    pub(crate) fn renews_at(&self, now: Instant) -> Option<Instant> {
+        self.renew_at.filter(|at| now < *at)
+    }
+
+    /// The last connection in place of a worn-out one failed: the room on the old one is dear.
+    pub(crate) const fn is_short(&self) -> bool {
+        self.failed_renewals > 0
+    }
+
+    fn find(
         &mut self,
         env: &mut Env<'_>,
         links: &mut C::Lines,
@@ -825,9 +903,17 @@ impl<C: Carrier> Pool<C> {
     fn open(&mut self, env: &mut Env<'_>, links: &mut C::Lines) -> LinkId {
         let now = env.now;
         let is_replacement = self.late().next().is_some();
-        let id = links.open();
+        // Tries after silence are at the expense of the openings, whose budgets end them.
+        let id = if self.is_renewing && self.tries == 0 {
+            links.renew()
+        } else {
+            links.open()
+        };
         self.last_handshake = Some(now);
         let seconds = self.sharing.seconds.roll(env);
+        let max_users = self.sharing.concurrency.limit(env);
+        let reuses = self.sharing.reuses.limit(env);
+        let requests = self.sharing.requests.limit(env);
         self.members.insert(
             id,
             Member {
@@ -841,10 +927,14 @@ impl<C: Carrier> Pool<C> {
                 opened: None,
                 users: 0,
                 resting: 0,
-                max_users: self.sharing.concurrency.limit(env),
-                reuses: self.sharing.reuses.limit(env),
+                max_users,
+                reuses,
                 excess: 0,
-                requests: self.sharing.requests.limit(env),
+                requests,
+                share: requests,
+                beyond: 0,
+                last_post: None,
+                line: VecDeque::new(),
                 until: (seconds > 0).then(|| now + Duration::from_secs(u64::from(seconds))),
                 idle_since: now,
             },
@@ -882,6 +972,49 @@ impl<C: Carrier> Pool<C> {
         self.members.get(&id).is_some_and(Member::has_place)
     }
 
+    /// The same for one that has carried its share, as long as a usual server still takes more.
+    pub(crate) fn has_spare(&self, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(Member::has_spare)
+    }
+
+    /// Whether the last `POST` there has its answer and it is the turn of `stream`, so that its next
+    /// one goes alone: a server that takes no more has said so by then. Who asks stands in line until
+    /// its `POST` is sent.
+    pub(crate) fn may_follow(&mut self, id: LinkId, stream: StreamId) -> bool {
+        let Some(member) = self.members.get_mut(&id).filter(|one| one.has_place()) else {
+            return false;
+        };
+        if !member.line.contains(&stream) {
+            member.line.push_back(stream);
+        }
+        let last = member.last_post;
+        let is_free = member
+            .connection
+            .as_mut()
+            .is_some_and(|connection| last.is_none_or(|post| connection.reply(post).is_none()));
+        is_free && member.line.front() == Some(&stream)
+    }
+
+    pub(crate) fn note_post(&mut self, id: LinkId, post: u64, stream: StreamId) {
+        self.leave_line(stream);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.last_post = Some(post);
+        }
+    }
+
+    /// Whether it is the first in a line, though the `POST` before may still have no answer.
+    pub(crate) fn is_next(&self, stream: StreamId) -> bool {
+        let mut lines = self.members.values().map(|member| &member.line);
+        lines.any(|line| line.front() == Some(&stream))
+    }
+
+    /// The upload does not wait for its turn any more, see [`Pool::may_follow`].
+    pub(crate) fn leave_line(&mut self, stream: StreamId) {
+        for member in self.members.values_mut() {
+            member.line.retain(|one| *one != stream);
+        }
+    }
+
     /// The connection was asked and is silent.
     pub(crate) fn is_doubtful(&self, id: LinkId) -> bool {
         self.members.get(&id).is_some_and(Member::is_doubtful)
@@ -913,6 +1046,9 @@ impl<C: Carrier> Pool<C> {
     /// Counts a request.
     pub(crate) fn count(&mut self, id: LinkId) {
         if let Some(member) = self.members.get_mut(&id) {
+            if member.requests == 0 {
+                member.beyond = member.beyond.saturating_add(1);
+            }
             member.requests = member.requests.saturating_sub(1);
         }
     }

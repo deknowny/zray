@@ -700,6 +700,8 @@ fn parse_authority(text: &str, default_port: Option<u16>) -> Option<Target> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Waker;
+
     use zray_opener::Lesson;
     use zray_outbound::BoxFuture;
 
@@ -786,38 +788,65 @@ mod tests {
         }
     }
 
-    /// Answers and ends, but takes nothing.
-    struct Refusing(&'static [u8]);
+    /// Answers, takes nothing, and ends once something was refused: an end before that is another
+    /// case, of which the application hears at once.
+    #[derive(Default)]
+    struct Refusing {
+        answer: &'static [u8],
+        has_refused: bool,
+        reader: Option<Waker>,
+    }
+
+    impl Refusing {
+        fn new(answer: &'static [u8]) -> Box<Self> {
+            Box::new(Self {
+                answer,
+                ..Self::default()
+            })
+        }
+
+        fn refuse<T>(&mut self) -> Poll<io::Result<T>> {
+            self.has_refused = true;
+            if let Some(reader) = self.reader.take() {
+                reader.wake();
+            }
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
 
     impl AsyncRead for Refusing {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buffer: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let count = self.0.len().min(3);
-            let (now, later) = self.0.split_at(count);
+            if self.answer.is_empty() && !self.has_refused {
+                self.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let count = self.answer.len().min(3);
+            let (now, later) = self.answer.split_at(count);
             buffer.put_slice(now);
-            self.0 = later;
+            self.answer = later;
             Poll::Ready(Ok(()))
         }
     }
 
     impl AsyncWrite for Refusing {
         fn poll_write(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            self.refuse()
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.refuse()
         }
     }
 
@@ -825,7 +854,7 @@ mod tests {
     async fn a_whole_answer_arrives_when_the_request_was_not_taken() {
         let (mut application, client) = pair().await;
         application.write_all(&[7; 5_000]).await.unwrap();
-        let refusing = Box::new(Refusing(b"too large, go away"));
+        let refusing = Refusing::new(b"too large, go away");
         let relay = tokio::spawn(relay(client, refusing, Some(Vec::new())));
         let mut answer = Vec::new();
         application.read_to_end(&mut answer).await.unwrap();
@@ -842,7 +871,7 @@ mod tests {
         let (mut application, client) = pair().await;
         application.write_all(&[7; 5_000]).await.unwrap();
         application.shutdown().await.unwrap();
-        let relay = tokio::spawn(relay(client, Box::new(Refusing(b"")), Some(Vec::new())));
+        let relay = tokio::spawn(relay(client, Refusing::new(b""), Some(Vec::new())));
         let mut answer = Vec::new();
         let end = application.read_to_end(&mut answer).await;
         assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);

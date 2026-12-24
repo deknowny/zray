@@ -341,9 +341,11 @@ fn transport() -> TransportConfig {
 }
 
 impl EchoServer {
-    fn new(retry: bool, seed: [u8; 32]) -> Self {
+    fn new(retry: bool, seed: [u8; 32], patience: Duration) -> Self {
         let mut config = ServerConfig::new(Arc::new(ServerTls { retry }), Arc::new(NoTokens));
-        config.transport_config(Arc::new(transport()));
+        let mut transport = transport();
+        transport.max_idle_timeout(Some(patience.try_into().unwrap()));
+        config.transport_config(Arc::new(transport));
         let mut endpoint = EndpointConfig::new(Arc::new(ResetKey([1; 32])));
         endpoint.rng_seed(Some(seed));
         Self {
@@ -444,6 +446,8 @@ impl EchoServer {
 pub(crate) struct Conditions {
     /// Of 1000 datagrams, in each direction.
     pub loss: u32,
+    /// Of 1000 datagrams, in each direction: one bit of the last packet's tag arrives changed.
+    pub damage: u32,
     pub delay: Duration,
     /// Extra random delay, which also reorders.
     pub jitter: Duration,
@@ -459,6 +463,7 @@ impl Default for Conditions {
     fn default() -> Self {
         Self {
             loss: 0,
+            damage: 0,
             delay: Duration::from_millis(30),
             jitter: Duration::ZERO,
             blocked: false,
@@ -509,6 +514,8 @@ pub(crate) struct Setup {
     pub alpn: &'static str,
     pub pace: u64,
     pub keep_alive: bool,
+    /// The silence after which the server gives the client up.
+    pub patience: Duration,
     /// From the start.
     pub deadline: Option<Duration>,
     /// A hello of two packets and a mask that lets the first go only with the second.
@@ -556,6 +563,7 @@ impl Default for Setup {
             alpn: ALPN,
             pace: 0,
             keep_alive: true,
+            patience: Duration::from_secs(30),
             deadline: None,
             held: false,
             congestion: None,
@@ -620,7 +628,7 @@ impl World {
             events: Vec::new(),
             sent: (0, 0),
             random,
-            server: EchoServer::new(setup.retry, seed),
+            server: EchoServer::new(setup.retry, seed, setup.patience),
             flights: BTreeMap::new(),
             count: 0,
             reversed: false,
@@ -648,7 +656,7 @@ impl World {
         act(&mut self.client, &mut env)
     }
 
-    fn launch(&mut self, flight: Flight) {
+    fn launch(&mut self, mut flight: Flight) {
         let mut env = Env {
             now: self.now,
             unix_time: Duration::ZERO,
@@ -656,6 +664,12 @@ impl World {
         };
         if self.conditions.blocked || env.range(0, 999) < self.conditions.loss {
             return;
+        }
+        // Without damage no randomness is taken: the other tests see the networks they had.
+        if self.conditions.damage > 0 && env.range(0, 999) < self.conditions.damage {
+            let (Flight::ToServer(_, datagram) | Flight::ToClient(_, datagram)) = &mut flight;
+            let at = datagram.len() - 1 - env.range(0, 15) as usize;
+            datagram[at] ^= 1;
         }
         let jitter = self.conditions.jitter.as_micros() as u32;
         let extra = Duration::from_micros(u64::from(env.range(0, jitter)));

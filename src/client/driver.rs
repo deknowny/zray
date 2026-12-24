@@ -1179,9 +1179,20 @@ impl MuxTask {
             .map(|(_, id)| id)
     }
 
-    fn connect(&self, streams: &Streams, waiting: &BTreeMap<StreamId, Waiting>) -> LinkProgress {
-        let payer = self.payer(streams, waiting);
-        let opening = payer.and_then(|id| Some(waiting.get(&id)?.opening.clone()));
+    fn connect(
+        &self,
+        streams: &Streams,
+        waiting: &BTreeMap<StreamId, Waiting>,
+        is_renewal: bool,
+    ) -> LinkProgress {
+        let (payer, opening) = if is_renewal {
+            let deadline = Instant::now() + Links::RENEWAL_LIMIT;
+            (None, Some(Opening::silent(deadline, 1)))
+        } else {
+            let payer = self.payer(streams, waiting);
+            let opening = payer.and_then(|id| Some(waiting.get(&id)?.opening.clone()));
+            (payer, opening)
+        };
         let (connector, alpn) = (self.connector.clone(), self.alpn);
         let step = Box::pin(async move {
             match &opening {
@@ -1211,7 +1222,7 @@ impl MuxTask {
         for id in ready {
             let turn = links.drive(id, |entry| {
                 let io = self.links.remove(&id).unwrap_or_else(|| LinkIo {
-                    progress: self.connect(streams, waiting),
+                    progress: self.connect(streams, waiting, entry.is_renewal),
                     waker: Arc::new(LinkWaker {
                         id,
                         woken: self.woken.clone(),
@@ -1535,6 +1546,30 @@ mod tests {
         // The budgets are gone, and nobody else pays.
         let third = shared.open(&connector, Alpn::Default, &nothing).await;
         assert_eq!(third.err().unwrap().reason, Reason::BudgetSpent);
+    }
+
+    /// Its first connection is one in place of a worn-out one.
+    #[derive(Default)]
+    struct Renews(OneEach);
+
+    impl Multiplexer for Renews {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            for (id, _) in streams.iter_mut() {
+                self.0.0.entry(id).or_insert_with(|| links.renew());
+            }
+            self.0.advance(env, streams, links);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_opening_pays_for_a_renewal() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let connector = connector(&listener);
+        let shared = Shared::new(Box::new(Renews::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 0);
+        let stream = shared.open(&connector, Alpn::Default, &opening).await;
+        assert!(stream.is_ok());
+        assert_eq!(opening.spent(), 0);
     }
 
     /// What is kept to be sent again after an application wrote `parts`.

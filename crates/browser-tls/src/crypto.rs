@@ -537,4 +537,44 @@ mod tests {
              87347b66"
         );
     }
+
+    /// Whatever byte is changed, the error is the same, and it does not spend the record's number.
+    #[test]
+    fn a_damaged_record_is_named_and_the_right_one_still_opens() {
+        let suites = [
+            CipherSuite::Aes128GcmSha256,
+            CipherSuite::Aes256GcmSha384,
+            CipherSuite::Chacha20Poly1305Sha256,
+        ];
+        for suite in suites {
+            let iv = if suite == CipherSuite::Chacha20Poly1305Sha256 {
+                12
+            } else {
+                4
+            };
+            let tls13 = || DirectionKeys::new(suite, &[3; 48][..suite.hash().len()]);
+            let tls12 = || DirectionKeys::tls12(suite, &[4; 32][..suite.key_len()], &[5; 12][..iv]);
+            let pairs = [(tls13(), tls13()), (tls12(), tls12())];
+            for (mut sealer, mut opener) in pairs {
+                for len in [1, 15, 16, 17, 100, 255, 256, 257, 1350, 16_384] {
+                    let mut inner = vec![7; len];
+                    inner.push(crate::record::APPLICATION_DATA);
+                    let record = sealer.seal_record(inner.clone());
+                    let header = *record.first_chunk::<5>().unwrap();
+                    let body = record[5..].to_vec();
+                    for at in [0, body.len() / 2, body.len() - 17, body.len() - 1] {
+                        let mut damaged = body.clone();
+                        damaged[at] ^= 1;
+                        let error = opener.open_record(&header, damaged).unwrap_err();
+                        assert_eq!(
+                            error.to_string(),
+                            "tls: record authentication failed (BadRecordMac)",
+                            "{suite:?}, byte {at} of {len}"
+                        );
+                    }
+                    assert_eq!(opener.open_record(&header, body).unwrap(), inner);
+                }
+            }
+        }
+    }
 }

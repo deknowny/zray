@@ -368,4 +368,43 @@ mod tests {
             .unwrap();
         assert_eq!(payload[..], [1]);
     }
+
+    /// Two packets in one datagram: a damaged one is refused and leaves the other as it was.
+    #[test]
+    fn a_damaged_packet_does_not_touch_its_neighbour() {
+        let header = [0x40, 1, 2, 3];
+        let suites = [
+            CipherSuite::Aes128GcmSha256,
+            CipherSuite::Aes256GcmSha384,
+            CipherSuite::Chacha20Poly1305Sha256,
+        ];
+        for suite in suites {
+            let key = Packet::new(suite, &[3; 48][..suite.hash().len()]);
+            for len in [1, 15, 16, 17, 100, 255, 256, 257, 1350] {
+                let sealed = |number, byte| {
+                    let mut packet = header.to_vec();
+                    packet.extend(vec![byte; len]);
+                    packet.extend([0; TAG_LEN]);
+                    key.encrypt(number, &mut packet, header.len());
+                    packet.split_off(header.len())
+                };
+                let one = [sealed(1, 7), sealed(2, 8)].concat();
+                for at in [0, len / 2, len - 1, len, len + TAG_LEN - 1] {
+                    for damaged in [0, 1] {
+                        let mut first = BytesMut::from(&one[..]);
+                        first[damaged * (len + TAG_LEN) + at] ^= 1;
+                        let second = first.split_off(len + TAG_LEN);
+                        for (place, mut packet) in [first, second].into_iter().enumerate() {
+                            let opened = key.decrypt(place as u64 + 1, &header, &mut packet);
+                            let what = format!("{suite:?}, byte {at} of {len}");
+                            assert_eq!(opened.is_ok(), place != damaged, "{what}");
+                            if place != damaged {
+                                assert!(packet[..] == vec![7 + place as u8; len], "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
