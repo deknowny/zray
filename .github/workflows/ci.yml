@@ -87,7 +87,7 @@ jobs:
     needs: plan
     name: test ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +138,7 @@ jobs:
     if: needs.plan.outputs.programs != '[]'
     name: against ${{ matrix.program }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

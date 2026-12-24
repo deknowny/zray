@@ -69,6 +69,12 @@ jobs:
         run: |
           export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
           python3 -I lab/compat.py --part "$PART/4" --report "table-$PART.md"
+      - name: Short connections beside a long download
+        if: ${{ !cancelled() && matrix.part == 1 }}
+        run: |
+          export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
+          sudo ip link set lo mtu 1500  # as on a real line: with 65536 the fault this looks for hardly shows
+          python3 -I lab/compat.py --beside --report table-beside.md
       - if: ${{ !cancelled() }}
         env:
           STATUS: ${{ job.status }}
@@ -77,7 +83,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: table-${{ matrix.part }}
-          path: table-${{ matrix.part }}.md
+          path: table-*.md
           retention-days: 30
 
   closing:

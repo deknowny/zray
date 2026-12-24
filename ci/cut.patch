@@ -1,0 +1,922 @@
+diff --git a/crates/machine/src/lib.rs b/crates/machine/src/lib.rs
+index 3a246ad..ba25de3 100644
+--- a/crates/machine/src/lib.rs
++++ b/crates/machine/src/lib.rs
+@@ -38,7 +38,7 @@ pub use fragments::{
+ pub use layer::{DatagramCodec, Layer, PacketLayer, Stack, Transparent};
+ pub use multiplexer::{
+     LinkEntry, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, StreamEntry, StreamId,
+-    StreamState, Streams,
++    StreamState, Streams, Upload,
+ };
+ pub use opening::{Observer, Opening, Progress};
+ pub use packets::{Packet, PacketDuplex, PacketPipe, SessionId};
+diff --git a/crates/machine/src/multiplexer.rs b/crates/machine/src/multiplexer.rs
+index 39fdbae..02db628 100644
+--- a/crates/machine/src/multiplexer.rs
++++ b/crates/machine/src/multiplexer.rs
+@@ -53,6 +53,22 @@ pub enum StreamState {
+     Failed(DialError),
+ }
+ 
++/// What a protocol knows of an upload once the server or the application has ended its side.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Upload {
++    /// The protocol cannot tell, or not yet, and the reader will hear of a loss.
++    #[default]
++    Untold,
++    /// Nobody has ended anything. Once the application does, this is soon one of the others.
++    Open,
++    /// The server took everything.
++    Taken,
++    /// The server may still say whether it took the last of it. Soon this is one of the others.
++    Asked,
++    /// Some of it did not arrive, or nobody knows. The reader still gets the whole answer.
++    Cut,
++}
++
+ /// The most that [`StreamEntry::replay`] keeps.
+ pub const MAX_REPLAY: usize = 16 * 1024;
+ 
+@@ -70,6 +86,8 @@ pub struct StreamEntry {
+     pub is_sending: bool,
+     /// Grows whenever something moves of what `is_sending` is about.
+     pub moves: u64,
++    /// Only a protocol that loses an upload in silence sets this.
++    pub upload: Upload,
+ }
+ 
+ impl fmt::Debug for StreamEntry {
+@@ -81,6 +99,7 @@ impl fmt::Debug for StreamEntry {
+             .field("abandoned", &self.abandoned)
+             .field("replay", &self.replay.as_ref().map(BytesMut::len))
+             .field("is_sending", &self.is_sending)
++            .field("upload", &self.upload)
+             .finish()
+     }
+ }
+@@ -94,6 +113,24 @@ impl Default for StreamEntry {
+             replay: None,
+             is_sending: false,
+             moves: 0,
++            upload: Upload::Untold,
++        }
++    }
++}
++
++impl StreamEntry {
++    /// [`StreamEntry::upload`], for the driver. `None`: ask again after the machine's next turn.
++    #[must_use]
++    pub fn known_upload(&self) -> Option<Upload> {
++        match self.upload {
++            Upload::Open | Upload::Asked if matches!(self.state, StreamState::Failed(_)) => {
++                Some(Upload::Cut)
++            }
++            Upload::Open if self.pipes.up.is_ended() => None,
++            Upload::Asked => None,
++            // Written after the end, and the machine has not seen it yet.
++            Upload::Taken if !self.pipes.up.is_empty() => None,
++            known => Some(known),
+         }
+     }
+ }
+diff --git a/crates/quic-tokio/src/shared.rs b/crates/quic-tokio/src/shared.rs
+index 029e26f..0897a6b 100644
+--- a/crates/quic-tokio/src/shared.rs
++++ b/crates/quic-tokio/src/shared.rs
+@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tokio::sync::Notify;
+ use zray_machine::quic::{QuicLinks, QuicMultiplexer};
+ use zray_machine::{
+-    Env, LinkId, LinkState, Links, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams,
++    Env, LinkId, LinkState, Links, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams, Upload,
+ };
+ use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
+ use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
+@@ -61,7 +61,7 @@ struct State {
+ struct Caller {
+     reader: Option<Waker>,
+     writer: Option<Waker>,
+-    seen: Option<(u64, Discriminant<StreamState>)>,
++    seen: Option<(u64, Discriminant<StreamState>, Upload)>,
+     /// New connections are at the expense of one of these.
+     opening: Opening,
+ }
+@@ -210,6 +210,17 @@ impl SharedStream {
+         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+     }
+ 
++    /// What became of the upload if the server has ended the stream. Waits while the server may still
++    /// say so, see [`Upload`].
++    pub fn poll_upload(&self, cx: &Context<'_>) -> Poll<Upload> {
++        let mut state = self.core.lock();
++        state.wait(self.id, |caller| &mut caller.writer, cx);
++        let entry = state.streams.get(self.id);
++        entry
++            .map_or(Some(Upload::Untold), StreamEntry::known_upload)
++            .map_or(Poll::Pending, Poll::Ready)
++    }
++
+     fn poll_open(&self, cx: &Context<'_>) -> Poll<Result<(), DialError>> {
+         let mut state = self.core.lock();
+         state.wait(self.id, |caller| &mut caller.reader, cx);
+@@ -367,7 +378,10 @@ impl State {
+     fn wake_callers(&mut self) {
+         for (id, caller) in &mut self.callers {
+             let entry = self.streams.get_mut(*id);
+-            let now = entry.map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
++            let now = entry.map(|entry| {
++                let state = discriminant(&entry.state);
++                (entry.pipes.version(), state, entry.upload)
++            });
+             if now != caller.seen {
+                 caller.seen = now;
+                 let wakers = [caller.reader.take(), caller.writer.take()];
+diff --git a/crates/quic-tokio/tests/shared.rs b/crates/quic-tokio/tests/shared.rs
+index b1f85d4..65f9580 100644
+--- a/crates/quic-tokio/tests/shared.rs
++++ b/crates/quic-tokio/tests/shared.rs
+@@ -15,7 +15,7 @@ use zray_http3::connection::{Connection, RequestId};
+ use zray_hysteria2::chrome::{self, ChromeHello};
+ use zray_machine::quic::{QuicLinks, QuicMultiplexer};
+ use zray_machine::{
+-    Env, LinkId, LinkState, Links, MAX_REPLAY, PortRange, StreamId, StreamState, Streams,
++    Env, LinkId, LinkState, Links, MAX_REPLAY, PortRange, StreamId, StreamState, Streams, Upload,
+ };
+ use zray_outbound::{DialError, Host, Opening, Reason, Stage, SystemDialer};
+ use zray_quic::{Config, Quic, Sockets};
+@@ -319,6 +319,7 @@ struct Idle {
+     takes: Arc<Mutex<bool>>,
+     is_sending: Arc<Mutex<bool>>,
+     moves: Arc<Mutex<u64>>,
++    upload: Arc<Mutex<Upload>>,
+ }
+ 
+ impl QuicMultiplexer<Quic> for Idle {
+@@ -328,6 +329,7 @@ impl QuicMultiplexer<Quic> for Idle {
+             entry.state = StreamState::Open;
+             entry.is_sending = *self.is_sending.lock().unwrap();
+             entry.moves = *self.moves.lock().unwrap();
++            entry.upload = *self.upload.lock().unwrap();
+             if *self.takes.lock().unwrap() {
+                 entry.pipes.up.skip(entry.pipes.up.len());
+             }
+@@ -350,11 +352,13 @@ impl QuicMultiplexer<Quic> for Idle {
+ async fn a_stream_keeps_its_start_and_tells_what_has_arrived() {
+     let (kept, takes, is_sending) = (Kept::default(), Arc::default(), Arc::default());
+     let moves = Arc::<Mutex<u64>>::default();
++    let upload = Arc::<Mutex<Upload>>::default();
+     let machine = Idle {
+         kept: kept.clone(),
+         takes: Arc::clone(&takes),
+         is_sending: Arc::clone(&is_sending),
+         moves: Arc::clone(&moves),
++        upload: Arc::clone(&upload),
+     };
+     let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+     let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+@@ -395,6 +399,20 @@ async fn a_stream_keeps_its_start_and_tells_what_has_arrived() {
+     *is_sending.lock().unwrap() = false;
+     shared.revive();
+     eventually("the server's word", || stream.has_arrived()).await;
++    // Who asks what became of the upload is woken when the machine knows.
++    let known = || std::future::poll_fn(|cx| stream.poll_upload(cx));
++    assert_eq!(known().await, Upload::Untold);
++    *upload.lock().unwrap() = Upload::Asked;
++    shared.revive();
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    let later = async {
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        *upload.lock().unwrap() = Upload::Cut;
++        shared.revive();
++    };
++    let (told, ()) = tokio::join!(tokio::time::timeout(LIMIT, known()), later);
++    assert_eq!(told, Ok(Upload::Cut));
++    *upload.lock().unwrap() = Upload::Untold;
+     // Allowing changes nothing, forbidding is final.
+     stream.set_replayable(true);
+     assert!(is_kept(Some(b"first words".to_vec()))());
+diff --git a/src/client/driver.rs b/src/client/driver.rs
+index cad5a26..df862ea 100644
+--- a/src/client/driver.rs
++++ b/src/client/driver.rs
+@@ -20,7 +20,7 @@ use tokio::time::Sleep;
+ use zray_machine::{
+     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
+     Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
+-    StreamId, StreamState, Streams, Target,
++    StreamId, StreamState, Streams, Target, Upload,
+ };
+ use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
+ 
+@@ -82,6 +82,11 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+     fn max_piece(&self) -> usize {
+         usize::MAX
+     }
++    /// What became of the upload if the server has ended the stream. Waits while the server may
++    /// still say so, see [`Upload`].
++    fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
++        Poll::Ready(Upload::Untold)
++    }
+ }
+ 
+ impl Below for zray_quic_tokio::SharedStream {
+@@ -96,6 +101,10 @@ impl Below for zray_quic_tokio::SharedStream {
+     fn moves(&self) -> u64 {
+         Self::moves(self)
+     }
++
++    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
++        Self::poll_upload(self, cx)
++    }
+ }
+ 
+ impl Below for SecureStream {
+@@ -128,6 +137,10 @@ impl<S: Below> Below for LayerStream<S> {
+     fn moves(&self) -> u64 {
+         self.app.up.version() + self.wire.moves()
+     }
++
++    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
++        self.wire.io.poll_upload(cx)
++    }
+ }
+ 
+ /// What one read asks the socket for.
+@@ -354,6 +367,10 @@ pub struct LayerStream<S> {
+     waiting: Option<Opening>,
+     /// Makes the end where the server would not.
+     parting: Option<Parting>,
++    /// The server took all the application wrote and ended the stream before the application did.
++    is_taken: bool,
++    /// The application's own end went through, and the server had not said whether it took all.
++    is_in_doubt: bool,
+ }
+ 
+ impl<S> std::fmt::Debug for LayerStream<S> {
+@@ -380,6 +397,8 @@ impl<S: Below> LayerStream<S> {
+             has_replayable_start: false,
+             waiting: None,
+             parting: None,
++            is_taken: false,
++            is_in_doubt: false,
+         }
+     }
+ 
+@@ -505,6 +524,22 @@ impl<S: Below> LayerStream<S> {
+         refusal.cloned().map(DialError::into_io)
+     }
+ 
++    /// Waits until it is known whether the server took everything before either side ended. This is
++    /// for the writer: the reader's answer is whole. The reader hears of it only if the writer is
++    /// already gone, and only after the whole answer.
++    fn poll_taken(&self) -> Poll<io::Result<()>> {
++        self.poll_told().map(|upload| match upload {
++            Upload::Cut => Err(cut().into_io()),
++            Upload::Untold | Upload::Open | Upload::Taken | Upload::Asked => Ok(()),
++        })
++    }
++
++    /// See [`Below::poll_upload`].
++    fn poll_told(&self) -> Poll<Upload> {
++        let waker = Waker::from(self.wakers.clone());
++        self.wire.io.poll_upload(&mut Context::from_waker(&waker))
++    }
++
+     /// Waits until the layer's own handshake is over.
+     pub async fn opened(&mut self) -> Result<(), DialError> {
+         std::future::poll_fn(|cx| {
+@@ -540,6 +575,9 @@ impl<S: Below> AsyncRead for LayerStream<S> {
+             return Poll::Ready(Ok(()));
+         }
+         if this.app.down.is_finished() && !(this.is_withheld() && this.app.up.is_ended()) {
++            if this.is_in_doubt {
++                return this.poll_taken();
++            }
+             return Poll::Ready(Ok(()));
+         }
+         this.failure()
+@@ -564,6 +602,9 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
+         if let Some(error) = this.refusal() {
+             return Poll::Ready(Err(error));
+         }
++        if let Poll::Ready(Err(error)) = this.poll_taken() {
++            return Poll::Ready(Err(error));
++        }
+         let count = accepted(&this.app.up, data.len(), this.piece());
+         if count == 0 && !data.is_empty() {
+             return Poll::Pending;
+@@ -587,7 +628,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
+             return Poll::Ready(Err(error));
+         }
+         if this.app.up.is_empty() && this.wire.is_flushed() {
+-            Poll::Ready(Ok(()))
++            this.poll_taken()
+         } else {
+             Poll::Pending
+         }
+@@ -595,16 +636,38 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
+ 
+     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+         let this = self.get_mut();
+-        this.app.up.finish();
+         BothWakers::store(&this.wakers.writer, cx.waker());
+         this.drive();
++        // What the layer says at our end comes too late for the server. That is no loss, so it is asked
++        // about the application's data first.
++        if this.app.down.is_ended() && !this.app.up.is_ended() && !this.is_withheld() {
++            match this.poll_told() {
++                Poll::Pending => return Poll::Pending,
++                Poll::Ready(upload) => {
++                    this.is_taken = upload == Upload::Taken && this.wire.is_flushed();
++                }
++            }
++        }
++        this.app.up.finish();
++        this.drive();
+         if let Some(error) = this.refusal() {
+             return Poll::Ready(Err(error));
+         }
+         // The server has ended without a word: an error follows when all of ours has left.
+         let is_doubtful = this.is_withheld() && this.app.down.is_ended();
+         if this.app.up.is_finished() && this.wire.is_flushed() && !is_doubtful {
+-            Poll::Ready(Ok(()))
++            if this.is_taken {
++                return Poll::Ready(Ok(()));
++            }
++            let Poll::Ready(upload) = this.poll_told() else {
++                return Poll::Pending;
++            };
++            this.is_in_doubt = upload == Upload::Untold;
++            Poll::Ready(if upload == Upload::Cut {
++                Err(cut().into_io())
++            } else {
++                Ok(())
++            })
+         } else {
+             Poll::Pending
+         }
+@@ -828,7 +891,7 @@ struct MuxState {
+ /// A stream's caller and what it was last woken for.
+ struct Waiting {
+     wakers: Arc<BothWakers>,
+-    seen: Option<(u64, Discriminant<StreamState>)>,
++    seen: Option<(u64, Discriminant<StreamState>, Upload)>,
+     /// New connections are at the expense of one of these.
+     opening: Opening,
+ }
+@@ -840,10 +903,13 @@ impl MuxState {
+             let Some(waiting) = self.waiting.get_mut(&id) else {
+                 continue;
+             };
+-            let now = self
+-                .streams
+-                .get(id)
+-                .map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
++            let now = self.streams.get(id).map(|entry| {
++                (
++                    entry.pipes.version(),
++                    discriminant(&entry.state),
++                    entry.upload,
++                )
++            });
+             if now != waiting.seen {
+                 waiting.seen = now;
+                 waiting.wakers.wake_by_ref();
+@@ -955,6 +1021,14 @@ impl Drop for Shared {
+     }
+ }
+ 
++fn cut() -> DialError {
++    DialError::new(
++        Stage::Transport,
++        Reason::Closed,
++        "the server ended the session before it took the whole upload",
++    )
++}
++
+ fn stream_gone() -> DialError {
+     DialError::new(Stage::Transport, Reason::Closed, "the stream is gone")
+ }
+@@ -988,6 +1062,15 @@ impl Below for SharedStream {
+         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+     }
+ 
++    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
++        BothWakers::store(&self.wakers.writer, cx.waker());
++        let state = locked(&self.state);
++        let entry = state.streams.get(self.id);
++        entry
++            .map_or(Some(Upload::Untold), StreamEntry::known_upload)
++            .map_or(Poll::Pending, Poll::Ready)
++    }
++
+     fn max_piece(&self) -> usize {
+         self.max_piece
+     }
+@@ -1415,6 +1498,82 @@ mod tests {
+         }
+     }
+ 
++    /// Has the whole answer at once, and says of the upload one word after another, the last for ever.
++    struct Doubted {
++        answer: &'static [u8],
++        says: Arc<std::sync::Mutex<VecDeque<Upload>>>,
++    }
++
++    impl AsyncRead for Doubted {
++        fn poll_read(
++            mut self: Pin<&mut Self>,
++            _cx: &mut Context<'_>,
++            buf: &mut ReadBuf<'_>,
++        ) -> Poll<io::Result<()>> {
++            buf.put_slice(std::mem::take(&mut self.answer));
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    impl AsyncWrite for Doubted {
++        fn poll_write(
++            self: Pin<&mut Self>,
++            _cx: &mut Context<'_>,
++            data: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            Poll::Ready(Ok(data.len()))
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    impl Below for Doubted {
++        fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
++            let mut says = self.says.lock().unwrap();
++            let now = if says.len() > 1 {
++                says.pop_front().unwrap()
++            } else {
++                says[0]
++            };
++            if now == Upload::Asked {
++                cx.waker().wake_by_ref();
++                return Poll::Pending;
++            }
++            Poll::Ready(now)
++        }
++    }
++
++    /// The application's end was let through without the server's word. If that turns out to be a
++    /// loss, the reader hears of it, after the whole answer.
++    #[tokio::test]
++    async fn a_loss_after_the_end_of_an_application_is_an_error_after_the_answer() {
++        use Upload::{Asked, Cut, Taken, Untold};
++        for (last, is_whole) in [(Taken, true), (Untold, true), (Cut, false)] {
++            let says = Arc::new(std::sync::Mutex::new(VecDeque::from([Untold])));
++            let doubted = Doubted {
++                answer: b"answer",
++                says: says.clone(),
++            };
++            let mut stream = LayerStream::new(Box::new(zray_machine::Transparent), doubted);
++            stream.write_all(b"upload").await.unwrap();
++            stream.shutdown().await.unwrap();
++            *says.lock().unwrap() = [Asked, last].into();
++            let mut got = Vec::new();
++            let end = stream.read_to_end(&mut got).await;
++            assert_eq!(
++                (&got[..], end.is_ok()),
++                (&b"answer"[..], is_whole),
++                "{end:?}"
++            );
++        }
++    }
++
+     /// Refuses every write, and says its parts one by one, 100 ms apart. An empty part is the end.
+     struct Late {
+         parts: VecDeque<&'static [u8]>,
+diff --git a/src/client/parting.rs b/src/client/parting.rs
+index ef30187..ea811d3 100644
+--- a/src/client/parting.rs
++++ b/src/client/parting.rs
+@@ -17,6 +17,9 @@
+ //! would look delivered. But a target may also have ended its side at once and read on. So the
+ //! application first sees an ordinary end and may go on sending; the error is for its own end,
+ //! once all of ours has left or the server has long taken nothing of it. If it had ended before, the error is for the reader.
++//!
++//! After an answer the server's end is an ordinary one. Whether all of ours had arrived by then is not
++//! decided here: a transport that knows tells the writer, see [`Upload`](zray_machine::Upload).
+ 
+ use std::time::{Duration, Instant};
+ 
+diff --git a/src/client/transport/h2/simulated.rs b/src/client/transport/h2/simulated.rs
+index 697bdd2..538bf3a 100644
+--- a/src/client/transport/h2/simulated.rs
++++ b/src/client/transport/h2/simulated.rs
+@@ -4,20 +4,28 @@
+ use std::cell::{Cell, RefCell};
+ use std::collections::BTreeMap;
+ use std::rc::Rc;
++use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+ use bytes::{BufMut, BytesMut};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::TcpListener;
+ use zray_machine::{
+     DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Reason, SeededRandom,
+-    Stage, StreamId, StreamState, Streams,
++    Stage, StreamId, StreamState, Streams, Upload,
+ };
++use zray_outbound::{Opening, SystemDialer};
+ use zray_simnet::hostile::{End, play};
+ use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, TcpState, World};
+ 
+ use super::super::{Plan, plan};
+ use super::hpack::{Decoder, Encoder};
+ use super::tunnels::TURNS;
+-use crate::client::{Limits, Second, ServerSettings};
++use crate::client::driver::{LayerStream, Shared};
++use crate::client::parting::Parting;
++use crate::client::security::{Alpn, Connector};
++use crate::client::settings::Security;
++use crate::client::{Limits, Platform, Second, ServerSettings};
+ use crate::link::Link;
+ 
+ const MODES: [&str; 5] = [
+@@ -1738,36 +1746,208 @@ fn a_refusal_says_what_it_was() {
+     }
+ }
+ 
+-/// The answer ends while an upload waits for its own: nobody must wait for that any more.
++/// The answer ends while the last `POST` waits for its own. That may still come and say whether the
++/// server took it. The reader waits for nothing.
+ #[test]
+-fn an_upload_is_not_on_its_way_after_the_end() {
+-    let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+-    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+-    let start = Instant::now();
+-    app.up.push_slice(&[7; 1_000]);
+-    for (second, answer) in [(0, Vec::new()), (1, whole_answer(b"word"))] {
+-        wire.down.push_slice(&answer);
++fn the_last_answer_tells_what_became_of_an_upload() {
++    let status = |status: &str| {
++        let mut out = BytesMut::new();
++        let field = (":status".to_owned(), status.to_owned());
++        frame(&mut out, 1, 5, 3, &Encoder::new().encode(&[field]));
++        out
++    };
++    let mut reset = BytesMut::new();
++    frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
++    for (what, answer, millis, more, expected) in [
++        ("nothing yet", BytesMut::new(), 1_900, 0, Upload::Asked),
++        ("taken", status("200"), 100, 0, Upload::Taken),
++        ("refused", status("500"), 100, 0, Upload::Cut),
++        ("reset", reset, 100, 0, Upload::Cut),
++        ("silence", BytesMut::new(), 2_000, 0, Upload::Cut),
++        ("more after the end", BytesMut::new(), 100, 1, Upload::Cut),
++        (
++            "more after all was taken",
++            status("200"),
++            100,
++            1,
++            Upload::Cut,
++        ),
++    ] {
++        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
++        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
++        let start = Instant::now();
++        app.up.push_slice(&[7; 1_000]);
++        let mut turn = |millis, says: &[u8], app: &mut Duplex| {
++            wire.down.push_slice(says);
++            let env = &mut Env {
++                now: start + Duration::from_millis(millis),
++                unix_time: Duration::ZERO,
++                random: &mut SeededRandom(1),
++            };
++            layer.advance(env, app, &mut wire).unwrap();
++            let entry = layer.streams.get(layer.stream).unwrap();
++            (entry.upload, entry.is_sending)
++        };
++        assert_eq!(turn(0, &[], &mut app), (Upload::Open, true), "{what}");
++        let ended = turn(1_000, &whole_answer(b"word"), &mut app);
++        assert_eq!(ended, (Upload::Asked, true), "{what}");
++        assert!(app.down.is_ended(), "{what}");
++        app.up.push_slice(&vec![7; more]);
++        let later = turn(1_000 + millis, &answer, &mut app);
++        assert_eq!(later, (expected, expected == Upload::Asked), "{what}");
++        assert!(app.up.is_empty(), "{what}");
++        // What is known stays so.
++        app.up.finish();
++        let last = turn(60_000, &[], &mut app).0;
++        let is_taken = expected == Upload::Taken;
++        assert_eq!(
++            last,
++            if is_taken { Upload::Taken } else { Upload::Cut },
++            "{what}"
++        );
++    }
++}
++
++/// The application ends first. Its end waits until the server has taken all of it, but not for long:
++/// a server may answer late, and the stream fails if it refuses something after that.
++#[test]
++fn the_end_of_an_application_waits_for_the_last_answer() {
++    let mut taken = BytesMut::new();
++    let field = (":status".to_owned(), "200".to_owned());
++    frame(&mut taken, 1, 5, 3, &Encoder::new().encode(&[field]));
++    for (what, answer, millis, expected) in [
++        ("nothing yet", BytesMut::new(), 1_900, Upload::Asked),
++        ("taken", taken, 100, Upload::Taken),
++        ("silence", BytesMut::new(), 2_000, Upload::Untold),
++    ] {
++        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
++        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
++        let start = Instant::now();
++        app.up.push_slice(&[7; 1_000]);
++        app.up.finish();
++        let mut turn = |millis, says: &[u8]| {
++            wire.down.push_slice(says);
++            let env = &mut Env {
++                now: start + Duration::from_millis(millis),
++                unix_time: Duration::ZERO,
++                random: &mut SeededRandom(1),
++            };
++            layer.advance(env, &mut app, &mut wire).unwrap();
++            let entry = layer.streams.get(layer.stream).unwrap();
++            assert!(matches!(entry.state, StreamState::Open));
++            entry.upload
++        };
++        assert_eq!(turn(0, &[]), Upload::Asked, "{what}");
++        assert_eq!(turn(millis, &answer), expected, "{what}");
++    }
++}
++
++/// Has a last word at the application's end, as some protocols do.
++#[derive(Default)]
++struct Polite {
++    is_over: bool,
++}
++
++impl Layer for Polite {
++    fn advance(
++        &mut self,
++        _env: &mut Env<'_>,
++        app: &mut Duplex,
++        wire: &mut Duplex,
++    ) -> Result<(), DialError> {
++        while wire.up.room() > 0
++            && let Some(part) = app.up.pop()
++        {
++            wire.up.push(part);
++        }
++        wire.down.forward(&mut app.down);
++        if app.up.is_finished() && !std::mem::replace(&mut self.is_over, true) {
++            wire.up.push_slice(b"bye");
++            wire.up.finish();
++        }
++        Ok(())
++    }
++}
++
++/// Serves one connection with `echo`.
++async fn serve(listener: TcpListener, mut echo: Echo) {
++    let (mut stream, _) = listener.accept().await.unwrap();
++    let mut wire = Duplex::default();
++    let mut buffer = vec![0; 16 * 1024];
++    loop {
+         let env = &mut Env {
+-            now: start + Duration::from_secs(second),
++            now: Instant::now(),
+             unix_time: Duration::ZERO,
+             random: &mut SeededRandom(1),
+         };
+-        layer.advance(env, &mut app, &mut wire).unwrap();
+-        let id = layer.stream;
+-        let is_sending = layer.streams.get_mut(id).unwrap().is_sending;
+-        assert_eq!(is_sending, second == 0, "after {second} s");
+-    }
+-    assert!(app.down.is_ended() && app.up.is_empty());
+-    // The application has sent all and got its answer. That a packet's own one never comes is no
+-    // error, then or later.
+-    app.up.finish();
+-    let env = &mut Env {
+-        now: start + Duration::from_secs(60),
+-        unix_time: Duration::ZERO,
+-        random: &mut SeededRandom(1),
+-    };
+-    layer.advance(env, &mut app, &mut wire).unwrap();
+-    assert!(!layer.streams.get_mut(layer.stream).unwrap().is_sending);
++        echo.advance(env, &mut wire).unwrap();
++        while let Some(part) = wire.down.pop() {
++            stream.write_all(&part).await.unwrap();
++        }
++        if echo.out.is_empty() {
++            let count = stream.read(&mut buffer).await.unwrap_or(0);
++            if count == 0 {
++                return std::future::pending().await;
++            }
++            wire.up.push_slice(&buffer[..count]);
++        }
++    }
++}
++
++/// The server ends the session in the middle of an upload, after an answer. The application gets the
++/// whole answer with an ordinary end, and an error where it asks about its own data. An upload that
++/// the server took to its end is no error.
++#[tokio::test]
++async fn an_upload_cut_by_the_end_of_the_session_is_an_error_for_the_writer() {
++    for (what, size, ends_after, is_mute, is_whole) in [
++        ("all taken", 1_000, 1_000, false, true),
++        ("cut", 3_000_000, 100_000, false, false),
++        ("the last piece is not answered", 1_000, 1_000, true, false),
++    ] {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let server = listener.local_addr().unwrap().into();
++        let platform = Platform::new(Arc::new(SystemDialer));
++        let connector = Arc::new(Connector::new(server, &Security::None, &platform).unwrap());
++        let mut echo = Echo::new();
++        (echo.ends_after, echo.is_mute) = (ends_after, is_mute);
++        let application = async {
++            let machine = machine("type=xhttp&path=/p&mode=packet-up", Second::Crowded);
++            let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
++            let shared = Shared::new(machine);
++            let stream = shared.open(&connector, Alpn::Default, &opening).await;
++            let stream = LayerStream::new(Box::<Polite>::default(), stream.unwrap())
++                .parting(Parting::new(false, true));
++            let (mut reader, mut writer) = tokio::io::split(stream);
++            let reading = async {
++                let mut got = Vec::new();
++                reader.read_to_end(&mut got).await.expect(what);
++                (got, Instant::now())
++            };
++            let writing = async {
++                writer.write_all(&vec![7; size]).await?;
++                writer.flush().await
++            };
++            let ((got, ended_at), written) = tokio::join!(reading, writing);
++            assert!(got.len() >= ends_after && got.iter().all(|byte| *byte == 7));
++            let flushed = writer.flush().await;
++            let shut = writer.shutdown().await;
++            assert_eq!(shut.is_ok(), is_whole, "{what}: {shut:?}");
++            assert_eq!(flushed.is_ok(), is_whole, "{what}: {flushed:?}");
++            assert!(written.is_ok() || !is_whole, "{what}: {written:?}");
++            if let Err(error) = shut {
++                let error = error.to_string();
++                assert!(error.contains("whole upload"), "{what}: {error}");
++            }
++            // The answer did not wait for the word about the upload.
++            assert!(!is_mute || ended_at.elapsed() > Duration::from_secs(1));
++        };
++        tokio::select! {
++            () = serve(listener, echo) => unreachable!("it serves until the end"),
++            result = tokio::time::timeout(Duration::from_secs(20), application) => {
++                result.expect(what);
++            }
++        }
++    }
+ }
+ 
+ /// Some servers drop the rest of the answer at the end of a gRPC request.
+diff --git a/src/client/transport/xhttp.rs b/src/client/transport/xhttp.rs
+index 49f3d2a..8f548f6 100644
+--- a/src/client/transport/xhttp.rs
++++ b/src/client/transport/xhttp.rs
+@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
+ 
+ use bytes::{Bytes, BytesMut};
+ use serde_json::{Map, Value};
+-use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState};
++use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState, Upload};
+ 
+ use self::request::{BASE62, Body, DataPlace, Disguise, PaddingPlace, Place, Shape};
+ use super::carrier::Carrier;
+@@ -47,6 +47,10 @@ const MAX_KEPT: usize = 200 * 1024;
+ /// How long an upload waits for a new connection after the server has said that the old one takes no
+ /// more. Long enough for the try that comes a minute after two that failed.
+ const MAX_STUCK: Duration = Duration::from_secs(90);
++/// How long the answers to the last `POST`s may come after the end of the download, where the target
++/// may have got everything, answered and ended, and its end was faster. As long the application's own
++/// end waits for them.
++const LAST_ANSWERS: Duration = Duration::from_secs(2);
+ /// How soon uploads that send one after another look again.
+ const NEXT_IN_LINE: Duration = Duration::from_millis(5);
+ /// Upload data in one request's headers. In base64 and with everything else it stays under the
+@@ -144,6 +148,8 @@ fn tunnels<C: Carrier>(
+                 sending: None,
+                 unanswered: BTreeMap::new(),
+                 refused: BTreeMap::new(),
++                over_since: None,
++                left_at: None,
+                 number: 0,
+                 next_at: None,
+                 wake_at: None,
+@@ -617,6 +623,10 @@ struct PacketUp {
+     unanswered: BTreeMap<u64, Post>,
+     /// Those the server did nothing with, by their numbers. They go out before anything new.
+     refused: BTreeMap<u64, Bytes>,
++    /// Since when the download is over.
++    over_since: Option<Instant>,
++    /// Since when all of the application's data has left, its end included.
++    left_at: Option<Instant>,
+     number: u64,
+     next_at: Option<Instant>,
+     wake_at: Option<Instant>,
+@@ -643,14 +653,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
+         let received = scene.receive_into(download, &mut entry.pipes.down)?;
+         self.wake_at = None;
+         if entry.pipes.down.is_ended() {
+-            // The session is over: servers refuse further requests of it. Nothing is on its way.
+-            entry.is_sending = false;
+-            self.waiting.skip(self.waiting.len());
+-            // Others may wait for its turn or for the answer to its last `POST`.
+-            scene.pool.leave_line(scene.stream);
+-            self.forget_posts(scene);
+-            let up = &mut entry.pipes.up;
+-            return Ok(up.skip(up.len()) > 0 || received);
++            return Ok(self.end_upload(scene, entry) || received);
+         }
+         entry.pipes.up.forward(&mut self.waiting);
+         let owed = self.unanswered.len();
+@@ -660,6 +663,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
+             || self.sending.is_some()
+             || !self.unanswered.is_empty()
+             || !self.refused.is_empty();
++        entry.upload = self.upload_so_far(scene.env.now, entry);
+         // The server does not learn of the application's end, so this may last for seconds.
+         if let Some(place) = self.place {
+             let now = scene.env.now;
+@@ -671,7 +675,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
+             let is_over =
+                 !entry.is_sending && entry.pipes.up.is_finished() && entry.pipes.down.is_empty();
+             if is_over && now < quiet_at {
+-                self.wake_at = Some(quiet_at);
++                self.wake_at = Some(self.wake_at.map_or(quiet_at, |at| at.min(quiet_at)));
+             }
+             let is_resting = is_over && now >= quiet_at;
+             if is_resting != self.is_resting {
+@@ -727,6 +731,62 @@ impl PacketUp {
+         self.refused.clear();
+     }
+ 
++    /// While the server has not ended the download. The application's end waits until all has left,
++    /// and then a while for the answers. Later the stream fails if the server refuses something.
++    fn upload_so_far(&mut self, now: Instant, entry: &StreamEntry) -> Upload {
++        if !entry.pipes.up.is_finished() {
++            return Upload::Open;
++        }
++        if !entry.is_sending {
++            return Upload::Taken;
++        }
++        if !self.waiting.is_empty() || self.sending.is_some() || !self.refused.is_empty() {
++            self.left_at = None;
++            return Upload::Asked;
++        }
++        let until = *self.left_at.get_or_insert(now) + LAST_ANSWERS;
++        if now >= until {
++            return Upload::Untold;
++        }
++        self.wake_at = Some(self.wake_at.map_or(until, |at| at.min(until)));
++        Upload::Asked
++    }
++
++    /// The session is over: servers refuse further requests of it. What has not left is lost, and
++    /// the `POST`s that have still get their answers. Whether anything moved.
++    fn end_upload<C: Carrier>(
++        &mut self,
++        scene: &mut Scene<'_, '_, C>,
++        entry: &mut StreamEntry,
++    ) -> bool {
++        let now = scene.env.now;
++        let until = *self.over_since.get_or_insert(now) + LAST_ANSWERS;
++        // Others may wait for its turn or for the answer to its last `POST`.
++        scene.pool.leave_line(scene.stream);
++        let skipped = entry.pipes.up.skip(entry.pipes.up.len()) > 0;
++        let is_left = self.waiting.skip(self.waiting.len()) > 0;
++        if entry.upload == Upload::Cut {
++            return skipped;
++        }
++        let is_lost = skipped
++            || is_left
++            || self.sending.is_some()
++            || self.take_answers(scene).is_err()
++            || !self.refused.is_empty()
++            || !self.unanswered.is_empty() && now >= until;
++        entry.upload = if is_lost {
++            self.forget_posts(scene);
++            Upload::Cut
++        } else if self.unanswered.is_empty() {
++            Upload::Taken
++        } else {
++            self.wake_at = Some(until);
++            Upload::Asked
++        };
++        entry.is_sending = entry.upload == Upload::Asked;
++        skipped
++    }
++
+     /// Takes the answers. What the server refused goes out once more, but not twice more, and only if
+     /// it was kept; otherwise the upload ends with an error.
+     fn take_answers<C: Carrier>(&mut self, scene: &mut Scene<'_, '_, C>) -> Result<(), DialError> {
