@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use quinn_proto::StreamId;
 use quinn_proto::congestion::{self, ControllerFactory, CubicConfig, NewRenoConfig};
 use zray_machine::{PortRange, Reason, Stage};
 
 use crate::bbr::BbrConfig;
 use crate::recovery::Recovering;
 use crate::spare::{Choice, choose};
-use crate::testing::{Conditions, Setup, World, numbered, pattern};
+use crate::testing::{Conditions, REFUSAL, Setup, World, numbered, pattern};
 use crate::{Event, Read, Write};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -272,6 +273,29 @@ fn an_idle_connection_is_kept_and_a_dead_one_noticed() {
     // Thirty seconds after the first unanswered keep-alive, which leaves within ten
     // (RFC 9000 §10.1).
     assert!(world.now - before <= 41 * SECOND);
+}
+
+/// It may have heard us later than we heard it, so what is there waits on. New streams do not.
+#[test]
+fn a_connection_the_server_may_have_given_up_takes_no_new_streams() {
+    let mut world = World::new(Setup {
+        patience: 10 * SECOND,
+        ..Setup::default()
+    });
+    world.connect();
+    assert_eq!(world.echo(b"here", SECOND, |_, _| {}), b"here");
+    world.conditions.blocked = true;
+    world.run_for(9 * SECOND);
+    assert!(!world.client.health(world.now).in_doubt);
+    world.run_for(2 * SECOND);
+    let health = world.client.health(world.now);
+    assert!(health.in_doubt && health.silent >= crate::spare::PATIENCE);
+    assert!(world.client.is_in_doubt());
+    assert!(world.failure().is_none());
+    // The server's own probe would have come by now.
+    let begun = world.now;
+    assert!(world.run_until(60 * SECOND, |world| world.failure().is_some()));
+    assert!(world.now - begun < 20 * SECOND);
 }
 
 #[test]
@@ -1576,4 +1600,68 @@ fn a_short_queue_does_not_delay_small_requests() {
         }
     }
     assert!(!wrong, "see the times above");
+}
+
+fn can_write(world: &World, stream: StreamId) -> bool {
+    let mut events = world.events.iter();
+    events.any(|event| matches!(event, Event::Writable(id) if *id == stream))
+}
+
+#[test]
+fn a_stopped_stream_is_reset() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    world.refuse();
+    let stopped = world.client.open_bi().unwrap();
+    let data = [1; 5000];
+    assert_eq!(world.client.write(stopped, &data), Write::Accepted(5000));
+    assert!(
+        world.run_until(5 * SECOND, |world| world.resets_seen() == 1),
+        "the server waits for the end of the stream; {:?}",
+        world.events
+    );
+    assert!(can_write(&world, stopped));
+}
+
+#[test]
+fn a_writer_hears_of_a_stop_when_there_is_no_room() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    world.refuse();
+    let stopped = world.client.open_bi().unwrap();
+    let data = [1; 5000];
+    assert_eq!(world.client.write(stopped, &data), Write::Accepted(5000));
+    let is_told = |world: &World| can_write(world, stopped);
+    assert!(world.run_until(5 * SECOND, is_told), "{:?}", world.events);
+    world.client.keep_queue_short(1);
+    let other = world.client.open_bi().unwrap();
+    // Without a reset the stopped stream itself may take all the room.
+    let _ = world.client.write(other, b"12");
+    assert_eq!(world.client.write(other, b"2"), Write::Blocked);
+    assert_eq!(world.client.write(stopped, b"more"), Write::Stopped);
+}
+
+/// Servers do that once they have answered in full.
+#[test]
+fn a_stop_after_our_end_leaves_the_answer_whole() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    world.refuse();
+    let stream = world.client.open_bi().unwrap();
+    let data = pattern(100_000);
+    assert_eq!(world.client.write(stream, &data), Write::Accepted(100_000));
+    world.client.finish(stream);
+    let limit = world.now + 5 * SECOND;
+    let mut answer = Vec::new();
+    loop {
+        match world.client.read(stream, 1024) {
+            Read::Data(data) => answer.extend_from_slice(&data),
+            Read::Blocked => assert!(world.step(limit), "{:?}", world.events),
+            Read::End => break,
+            Read::Reset => panic!("the answer is lost; {:?}", world.events),
+        }
+    }
+    assert_eq!(answer, REFUSAL);
+    assert!(world.run_until(5 * SECOND, |world| world.resets_seen() == 1));
+    assert!(world.failure().is_none());
 }

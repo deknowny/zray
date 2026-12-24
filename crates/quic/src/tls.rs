@@ -81,6 +81,8 @@ pub(crate) struct ClientConfig {
     pub hello: Mutex<Option<Box<dyn Hello>>>,
     /// Why the handshake failed, for a typed error: quinn only carries text.
     pub failure: Arc<OnceLock<Error>>,
+    /// How long the server waits in silence before it gives the connection up, if it said so.
+    pub patience: Arc<OnceLock<Duration>>,
 }
 
 impl fmt::Debug for ClientConfig {
@@ -354,10 +356,17 @@ impl Session {
                 }
                 ext::APPLICATION_SETTINGS => self.alps = true,
                 TRANSPORT_PARAMETERS => {
-                    let parameters = TransportParameters::read(Side::Client, &mut &data[..])
-                        .map_err(|_| {
+                    let read = |data: &[u8]| {
+                        TransportParameters::read(Side::Client, &mut &data[..]).map_err(|_| {
                             protocol(Alert::IllegalParameter, "bad transport parameters")
-                        })?;
+                        })
+                    };
+                    read(data)?;
+                    let (changed, patience) = with_time_for_a_probe(data);
+                    if let Some(patience) = patience {
+                        let _ = self.config.patience.set(patience);
+                    }
+                    let parameters = read(&changed)?;
                     self.peer_parameters = Some(parameters);
                 }
                 _ => {}
@@ -566,5 +575,103 @@ impl crypto::Session for Session {
             output.len(),
         ));
         Ok(())
+    }
+}
+
+/// The server's transport parameters with twice its idle timeout, and the timeout itself. quinn ends a
+/// connection after the shorter of ours and the server's (RFC 9000, section 10.1). But a server that
+/// waits 10 s may have heard us after a pause of the network and still be silent: with a full window it
+/// says nothing before its own next probe. That one comes within its idle timeout, which began anew when
+/// it heard us, or never. New streams go elsewhere once the server's time is over.
+fn with_time_for_a_probe(data: &[u8]) -> (Vec<u8>, Option<Duration>) {
+    const MAX_IDLE_TIMEOUT: u64 = 1;
+    let (mut changed, mut patience) = (Vec::with_capacity(data.len() + 8), None);
+    let mut rest = data;
+    while let Some((id, after)) = variable(rest)
+        && let Some((len, after)) = variable(after)
+        && let Ok(len) = usize::try_from(len)
+        && len <= after.len()
+    {
+        let next = &after[len..];
+        let time = variable(&after[..len]).filter(|(time, left)| *time > 0 && left.is_empty());
+        if id == MAX_IDLE_TIMEOUT
+            && let Some((time, _)) = time
+        {
+            patience = Some(Duration::from_millis(time));
+            // The shortest form: quinn takes no other.
+            let twice = (time * 2).min(u64::MAX >> 2);
+            let shift = [6, 14, 30]
+                .iter()
+                .take_while(|bits| twice >> **bits > 0)
+                .count();
+            let bytes = 1_u8 << shift;
+            let form = twice | (shift as u64) << (8 * u32::from(bytes) - 2);
+            changed.extend_from_slice(&[1, bytes]);
+            changed.extend_from_slice(&form.to_be_bytes()[8 - usize::from(bytes)..]);
+        } else {
+            changed.extend_from_slice(&rest[..rest.len() - next.len()]);
+        }
+        rest = next;
+    }
+    (changed, patience)
+}
+
+/// An integer of variable length (RFC 9000, section 16) and what follows it.
+fn variable(data: &[u8]) -> Option<(u64, &[u8])> {
+    let first = *data.first()?;
+    let (bytes, rest) = data.split_at_checked(1 << (first >> 6))?;
+    let value = bytes[1..]
+        .iter()
+        .fold(u64::from(first & 0x3f), |value, byte| {
+            value << 8 | u64::from(*byte)
+        });
+    Some((value, rest))
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use std::time::Duration;
+
+    use quinn_proto::Side;
+    use quinn_proto::transport_parameters::TransportParameters;
+
+    use super::with_time_for_a_probe;
+
+    #[test]
+    fn only_the_idle_timeout_is_changed() {
+        // Stream data 1 MB with a length of 4 bytes, the timeout of 10 s, an unknown one, an empty one.
+        let before = [0x04, 0x04, 0x80, 0x10, 0x00, 0x00];
+        let timeout = [0x01, 0x02, 0x67, 0x10];
+        let after = [0x40, 0x99, 0x01, 0x07, 0x0c, 0x00];
+        let all = [&before[..], &timeout, &after].concat();
+        let twice = [0x01, 0x04, 0x80, 0, 0x4e, 0x20];
+        let changed = [&before[..], &twice, &after].concat();
+        let patience = Some(Duration::from_secs(10));
+        assert_eq!(with_time_for_a_probe(&all), (changed, patience));
+        // Zero is none.
+        assert_eq!(with_time_for_a_probe(&[1, 1, 0]), (vec![1, 1, 0], None));
+        assert_eq!(with_time_for_a_probe(&[]), (Vec::new(), None));
+        // quinn reads what comes out, in every length.
+        for (timeout, twice) in [
+            (&[1, 1, 31][..], &[1, 1, 62][..]),
+            (&[1, 1, 32], &[1, 2, 0x40, 64]),
+            (&[1, 2, 0x5f, 0xff], &[1, 2, 0x7f, 0xfe]),
+            (&[1, 2, 0x60, 0], &[1, 4, 0x80, 0, 0x40, 0]),
+            (
+                &[1, 4, 0xa0, 0, 0, 0],
+                &[1, 8, 0xc0, 0, 0, 0, 0x40, 0, 0, 0],
+            ),
+            (
+                &[1, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                &[1, 8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ] {
+            let (changed, _) = with_time_for_a_probe(timeout);
+            assert_eq!(changed, twice);
+            assert!(
+                TransportParameters::read(Side::Client, &mut &changed[..]).is_ok(),
+                "{twice:?}"
+            );
+        }
     }
 }
