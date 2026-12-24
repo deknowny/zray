@@ -1,7 +1,7 @@
 //! The HTTP/2 transports without sockets: over bad networks that repeat from a seed, and
 //! against a server that sends nonsense.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -88,6 +88,14 @@ struct Echo {
     is_mute: bool,
     /// After so many requests it takes no more, as web servers do.
     share: usize,
+    /// It says so only when so many more have come.
+    late: usize,
+    /// The last request it took.
+    last: u32,
+    /// What happens to the request after so many, in place of an answer.
+    fault: Option<(usize, Fault)>,
+    /// Requests that came after it had said that it takes no more.
+    refused: Rc<Cell<usize>>,
     /// How much went into each download.
     echoed: BTreeMap<u32, usize>,
     /// Says nothing at all for so long.
@@ -95,6 +103,14 @@ struct Echo {
     awake_at: Option<Instant>,
     held: Vec<(u32, Vec<u8>)>,
     heard: Heard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// The stream is reset with this code.
+    Reset(u32),
+    /// The connection ends without a word.
+    End,
 }
 
 /// Bodies of `packet-up` by their numbers, for one session over any connections.
@@ -115,6 +131,10 @@ impl Echo {
             window: 0,
             is_mute: false,
             share: usize::MAX,
+            late: 0,
+            last: 0,
+            fault: None,
+            refused: Rc::default(),
             echoed: BTreeMap::new(),
             sleeps: Duration::ZERO,
             awake_at: None,
@@ -138,6 +158,12 @@ impl Echo {
             ("x-padding".to_owned(), "X".repeat(300)),
         ]);
         frame(&mut self.out, 1, 4 | u8::from(is_last), id, &block);
+    }
+
+    /// Says that it takes no more.
+    fn leave(&mut self) {
+        let last = [&self.last.to_be_bytes()[..], &[0; 4]].concat();
+        frame(&mut self.out, 7, 0, 0, &last);
     }
 
     fn has_ended(&self, download: u32) -> bool {
@@ -231,7 +257,16 @@ impl Service for Echo {
             let payload = &whole[9..];
             match kind {
                 // They were on their way when it said that it takes no more.
-                0 | 1 if self.share == 0 && !self.uploads.contains_key(&id) => {}
+                0 | 1 if self.share == 0 && !self.uploads.contains_key(&id) => {
+                    self.refused.set(self.refused.get() + usize::from(kind));
+                    if kind == 1 && self.late > 0 {
+                        self.late -= 1;
+                        if self.late == 0 {
+                            self.leave();
+                        }
+                    }
+                }
+                0 if !self.uploads.contains_key(&id) => {}
                 0 => {
                     let to = self.uploads[&id];
                     let is_last = flags & 1 != 0;
@@ -256,11 +291,25 @@ impl Service for Echo {
                 }
                 1 => {
                     assert!(flags & 4 != 0);
+                    if let Some((left, fault)) = &mut self.fault {
+                        if *left == 0 {
+                            let fault = *fault;
+                            self.fault = None;
+                            // The table of headers must see it all the same.
+                            self.decoder.decode(&payload[5..]).unwrap();
+                            let Fault::Reset(code) = fault else {
+                                return Err(DialError::new(Stage::Transport, Reason::Closed, ""));
+                            };
+                            frame(&mut self.out, 3, 0, id, &code.to_be_bytes());
+                            continue;
+                        }
+                        *left -= 1;
+                    }
                     self.request(id, &payload[5..]);
                     self.share = self.share.saturating_sub(1);
-                    if self.share == 0 {
-                        let last = [&id.to_be_bytes()[..], &[0; 4]].concat();
-                        frame(&mut self.out, 7, 0, 0, &last);
+                    self.last = id;
+                    if self.share == 0 && self.late == 0 {
+                        self.leave();
                     }
                 }
                 4 if flags & 1 == 0 => frame(&mut self.out, 4, 1, 0, &[]),
@@ -1031,9 +1080,242 @@ fn wearing_until_one_ends(
     (world, each.iter().sum(), most)
 }
 
-/// Whether the first upload ended with an error. One whose data all came back is gone.
+/// Uploads in pieces of 1000 bytes, one every 10 ms and each a `POST` of its own, to a server whose
+/// connections are made by `echo`, which gets their number. What arrived, by numbers, and how many
+/// requests each connection refused.
+fn pieces(
+    tasks: &[(u64, usize)],
+    requests: u32,
+    until: Duration,
+    echo: impl Fn(usize) -> Echo + 'static,
+) -> (World<Phone>, Posts, Vec<usize>) {
+    let extra = format!(
+        "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22hMaxRequestTimes%22:{requests}%7D%7D"
+    );
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, tasks));
+    let server = world.add_server(Path::default());
+    world.client.endures = true;
+    for task in &mut world.client.tasks {
+        task.is_echoed = false;
+    }
+    let posts = Posts::default();
+    let taken = posts.clone();
+    let refused = Rc::new(RefCell::new(Vec::<Rc<Cell<usize>>>::new()));
+    let connections = refused.clone();
+    world.listen(server, move || {
+        let mut echo = echo(connections.borrow().len());
+        echo.posts = taken.clone();
+        connections.borrow_mut().push(echo.refused.clone());
+        Box::new(echo)
+    });
+    world.run(until);
+    let refused = refused.borrow().iter().map(|one| one.get()).collect();
+    (world, posts, refused)
+}
+
+/// One upload of 300 pieces.
+fn in_pieces(echo: impl Fn(usize) -> Echo + 'static) -> (World<Phone>, Posts) {
+    let (world, posts, _) = pieces(&[(0, 300_000)], 600, Duration::from_secs(120), echo);
+    (world, posts)
+}
+
+/// Every piece is there, once and in its place.
+fn is_whole(posts: &Posts, pieces: u32) -> bool {
+    let posts = posts.borrow();
+    let all: Vec<u8> = posts.values().flatten().copied().collect();
+    posts.keys().copied().eq(0..pieces)
+        && posts.values().all(|body| body.len() == 1000)
+        && all
+            .iter()
+            .enumerate()
+            .all(|(place, got)| *got == (place * 7) as u8)
+}
+
+/// Nothing arrived twice, whatever became of the rest.
+fn is_nothing_doubled(posts: &Posts) -> bool {
+    posts.borrow().values().all(|body| body.len() <= 1000)
+}
+
+/// Several `POST`s are on their way when the server says that it takes no more.
+#[test]
+fn what_a_leaving_server_refused_goes_out_again() {
+    let (world, posts) = in_pieces(|_| Echo {
+        share: 100,
+        ..Echo::new()
+    });
+    assert!(!has_failed(&world));
+    assert!(is_whole(&posts, 300), "{:?}", posts.borrow().keys());
+    assert!((4..=6).contains(&world.usage().connections));
+}
+
+/// A second refusal of the same piece is the end.
+#[test]
+fn a_piece_goes_out_again_only_once() {
+    let (world, posts) = in_pieces(|number| Echo {
+        share: if number == 0 { 100 } else { 1 },
+        ..Echo::new()
+    });
+    assert!(has_failed(&world));
+    assert!(is_nothing_doubled(&posts));
+    assert!(posts.borrow().len() < 110, "{:?}", posts.borrow().keys());
+}
+
+/// Only `REFUSED_STREAM` says that nothing was done with it. In doubt the application sees an error.
+#[test]
+fn a_piece_that_may_have_arrived_does_not_go_out_again() {
+    let resets = (0..14).map(Fault::Reset);
+    for fault in resets.chain([Fault::End]) {
+        let (world, posts) = in_pieces(move |number| Echo {
+            fault: (number == 0).then_some((50, fault)),
+            ..Echo::new()
+        });
+        let is_refused = fault == Fault::Reset(7);
+        assert_eq!(has_failed(&world), !is_refused, "{fault:?}");
+        assert_eq!(is_whole(&posts, 300), is_refused, "{fault:?}");
+        assert!(is_nothing_doubled(&posts), "{fault:?}");
+    }
+}
+
+/// The newest 200 KiB are kept, and nothing waits for room: what the server refuses may be less than what
+/// has no answer yet, but not more than what is kept.
+#[test]
+fn what_is_kept_has_a_limit() {
+    const SIZE: usize = 2_000_000;
+    // A `POST` of 40 KB every so many milliseconds, 80 ms there and back.
+    // `late`: so many the server has refused before it says so.
+    for (pause, late, is_kept) in [(40, 0, true), (5, 8, false)] {
+        let extra =
+            format!("%7B%22scMaxEachPostBytes%22:40000,%22scMinPostsIntervalMs%22:{pause}%7D");
+        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+        let server = world.add_server(Path::default());
+        let posts = Posts::default();
+        let refused = Rc::new(Cell::new(0));
+        let (taken, count) = (posts.clone(), refused.clone());
+        world.listen(server, move || {
+            Box::new(Echo {
+                posts: taken.clone(),
+                refused: count.clone(),
+                window: 10_000_000,
+                share: 20,
+                late,
+                ..Echo::new()
+            })
+        });
+        world.client.endures = true;
+        world.client.tasks[0].is_echoed = false;
+        world.run(Duration::from_secs(60));
+        let arrived: usize = posts.borrow().values().map(Vec::len).sum();
+        let refused = refused.get();
+        assert_eq!(arrived == SIZE, is_kept, "{pause}: {arrived}, {refused}");
+        assert_eq!(has_failed(&world), !is_kept, "{pause}");
+        if !is_kept {
+            // Nothing of what was refused goes out when a part of it is lost: only the first
+            // connection took anything, and one of its requests was the download.
+            assert!(posts.borrow().len() <= 19, "{:?}", posts.borrow().keys());
+        }
+    }
+}
+
+/// The application may have written everything and ended its side before the server says what it has
+/// refused. It hears of it all the same: an error, not an ordinary end.
+#[test]
+fn what_is_lost_after_our_end_is_told() {
+    const SIZE: usize = 480_000;
+    let extra = "%7B%22scMaxEachPostBytes%22:40000,%22scMinPostsIntervalMs%22:5%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+    let server = world.add_server(Path::default());
+    let refused = Rc::new(Cell::new(0));
+    let (posts, count) = (Posts::default(), refused.clone());
+    let taken = posts.clone();
+    world.listen(server, move || {
+        Box::new(Echo {
+            posts: taken.clone(),
+            refused: count.clone(),
+            window: 10_000_000,
+            share: 2,
+            late: 8,
+            ..Echo::new()
+        })
+    });
+    world.client.endures = true;
+    world.client.lingers = true;
+    world.client.tasks[0].is_echoed = false;
+    world.run(Duration::from_secs(10));
+    assert!(refused.get() >= 8, "{}", refused.get());
+    assert!(posts.borrow().len() <= 1, "{:?}", posts.borrow().keys());
+    let task = &world.client.tasks[0];
+    let entry = world.client.streams.get(task.stream.unwrap()).unwrap();
+    // A failed stream takes nothing more, so this was before.
+    assert!(task.sent == SIZE && entry.pipes.up.is_ended());
+    assert!(has_failed(&world) && !entry.pipes.down.is_ended());
+}
+
+/// A `POST` with a copy and a large one without are refused together: then none goes out again.
+#[test]
+fn a_part_of_what_was_refused_does_not_go_out() {
+    let extra = "%7B%22scMaxEachPostBytes%22:250000,%22scMinPostsIntervalMs%22:40%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    // The other one only wakes the client, before the server's first word is there.
+    let mut world = World::new(1, Phone::new(&transport, &[(0, 1_000_000), (100, 1000)]));
+    let server = world.add_server(Path::default());
+    let refused = Rc::new(Cell::new(0));
+    let (arrived, count) = (Posts::default(), refused.clone());
+    let taken = arrived.clone();
+    world.listen(server, move || {
+        Box::new(Echo {
+            posts: taken.clone(),
+            refused: count.clone(),
+            window: 10_000_000,
+            share: 1,
+            ..Echo::new()
+        })
+    });
+    world.client.endures = true;
+    world.client.tasks[0].is_echoed = false;
+    world.client.tasks[0].pause_after = 50_000;
+    world.run(Duration::from_millis(90));
+    world.client.tasks[0].pause_after = usize::MAX;
+    world.run(Duration::from_secs(10));
+    assert!(refused.get() >= 3, "{}", refused.get());
+    assert!(has_failed(&world));
+    assert!(arrived.borrow().is_empty(), "{:?}", arrived.borrow().keys());
+}
+
+/// An upload does not slow down for the copies, however small the link wants its `POST`s.
+#[test]
+fn copies_do_not_hold_an_upload_back() {
+    for post in [50_000, 150_000, 210_000] {
+        let extra = format!("%7B%22scMaxEachPostBytes%22:{post}%7D");
+        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, 3_000_000)]));
+        let server = world.add_server(Path::default());
+        let posts = Posts::default();
+        let taken = posts.clone();
+        world.listen(server, move || {
+            Box::new(Echo {
+                posts: taken.clone(),
+                is_mute: true,
+                ..Echo::new()
+            })
+        });
+        world.client.endures = true;
+        world.client.tasks[0].is_echoed = false;
+        world.run(Duration::from_secs(5));
+        let arrived: usize = posts.borrow().values().map(Vec::len).sum();
+        assert!(arrived > 12 * post, "{post}: {arrived}");
+    }
+}
+
 fn has_failed(world: &World<Phone>) -> bool {
-    let id = world.client.tasks[0].stream.unwrap();
+    has_ended_badly(world, 0)
+}
+
+/// Whether the upload ended with an error. One whose data all came back is gone.
+fn has_ended_badly(world: &World<Phone>, task: usize) -> bool {
+    let id = world.client.tasks[task].stream.unwrap();
     let entry = world.client.streams.get(id);
     entry.is_some_and(|entry| matches!(entry.state, StreamState::Failed(_)))
 }
@@ -1890,9 +2172,9 @@ fn failed(world: &mut World<Phone>) -> usize {
 /// The application says how long requests wait on a connection that fell silent under them.
 #[test]
 fn a_silent_connection_is_given_up_when_the_application_says() {
-    assert_eq!(Limits::default().silence, Duration::from_secs(20));
+    assert_eq!(Limits::default().silence, Duration::from_secs(30));
     for transport in MODES {
-        for silence in [20, 60] {
+        for silence in [30, 60] {
             let tasks = [(0, 1_000), (600, 1_000)];
             let mut world = world(1, transport, Path::default(), &tasks);
             let limits = Limits {
@@ -1930,9 +2212,9 @@ fn an_upload_learns_soon_that_its_connection_is_dead() {
             world.client.tasks[1].pause_after = pause_after;
             world.run(Duration::from_millis(9_990));
             world.client.tasks[1].pause_after = usize::MAX;
-            world.run(Duration::from_secs(25));
+            world.run(Duration::from_secs(39));
             assert_eq!(failed(&mut world), 0, "{transport}, {size}");
-            world.run(Duration::from_secs(41));
+            world.run(Duration::from_secs(46));
             assert_eq!(failed(&mut world), 1, "{transport}, {size}");
         }
     }

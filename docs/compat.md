@@ -10,6 +10,12 @@ Steps: 3 MB both ways; our end closed first; UDP of 1 to 7000 bytes; 30 s of sil
 restarted under a running client; a wrong user; a wrong key. Other fingerprints go through the
 first step only.
 
+Apart from these, `compat.py --beside`: XHTTP and gRPC over TLS behind nginx, haproxy and Caddy, 15 new
+clients one after another, each with a download of 21 MB and short connections in bursts of 8 beside it.
+It needs a loopback with an MTU of 1500. nginx may end a response twice, with its headers and with an empty
+DATA frame; an earlier version of this client closed the whole connection over it and failed 43 times of
+75 with that MTU and 3 of 75 with the usual 65536. The other steps keep 65536: with 1500 some servers drop UDP of 7000 bytes.
+
 ## VLESS, raw, REALITY (23.12.2026)
 
 With and without Vision, fingerprints chrome, firefox, safari, android, edge, qq, random.
