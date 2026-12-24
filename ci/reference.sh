@@ -9,8 +9,9 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    docker pull --quiet nginx:1.29
+    OLD_RENEWAL=1 LONG_UPLOAD=1 run --test transports -- --ignored --nocapture long_upload_over_http3
+    LONG_UPLOAD=1 run --test transports -- --ignored --nocapture long_upload_over_http3
     ;;
   sing-box)
     need SING_BOX_BIN

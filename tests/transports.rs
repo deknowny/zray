@@ -1506,3 +1506,151 @@ async fn transport_sni_host_and_certificate_have_their_own_names() {
     let error = error.unwrap_err();
     assert_eq!(error.stage, Stage::Transport, "{error}");
 }
+
+/// A measurement: uploads of many `POST`s through a web server that takes 1000 requests over one
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires openssl, docker, XRAY_BIN and LONG_UPLOAD"]
+async fn long_upload_over_http3() {
+    if std::env::var_os("LONG_UPLOAD").is_none() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("zray-long-{}", std::process::id()));
+    std::fs::create_dir_all(&path).unwrap();
+    let folder = Folder(path);
+    let dir = &folder.0;
+    let pin = certificate(dir);
+    let (inside, front, free) = (free_port(), free_port(), free_port());
+    let config = json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": inside, "protocol": "vless",
+            "settings": { "decryption": "none", "clients": [{ "id": USER }] },
+            "streamSettings": { "network": "xhttp", "xhttpSettings": { "path": "/x" } },
+        }],
+        "outbounds": [{
+            "protocol": "freedom",
+            "settings": { "finalRules": [{ "action": "allow" }] },
+        }],
+    });
+    std::fs::write(dir.join("xray.json"), config.to_string()).unwrap();
+    let mut command = Command::new(std::env::var_os("XRAY_BIN").unwrap());
+    let _xray = start("xray", command.args(["run", "-c", "xray.json"]), dir);
+    assert!(listens(inside).await);
+    let server = |port: u16, requests: u32| {
+        format!(
+            "server {{ keepalive_requests {requests};\n\
+             listen 127.0.0.1:{port} quic; listen 127.0.0.1:{port} ssl; http2 on; http3 on;\n\
+             ssl_certificate /stand/cert.pem; ssl_certificate_key /stand/key.pem;\n\
+             client_max_body_size 0; client_body_timeout 300s;\n\
+             location / {{ grpc_pass grpc://127.0.0.1:{inside}; grpc_read_timeout 300s; grpc_send_timeout 300s; }}\n\
+             }}\n"
+        )
+    };
+    let text = format!(
+        "user root;\nerror_log stderr warn;\nevents {{}}\nhttp {{ access_log off;\n{}{}}}\n",
+        server(front, 1000),
+        server(free, 1_000_000)
+    );
+    std::fs::write(dir.join("nginx.conf"), text).unwrap();
+    let mount = format!("{}:/stand:ro", dir.display());
+    let name = format!("front{}", std::process::id());
+    let mut command = Command::new("docker");
+    let nginx = start(
+        "nginx",
+        command
+            .args(["run", "--rm", "--name", &name, "--network", "host"])
+            .args(["-v", &mount, "nginx:1.29", "nginx", "-c"])
+            .args(["/stand/nginx.conf", "-g", "daemon off;"]),
+        dir,
+    );
+    let is_there = listens(front).await;
+    let said = std::fs::read(dir.join("nginx.log")).unwrap_or_default();
+    assert!(is_there, "{}", String::from_utf8_lossy(&said));
+
+    let mut cases = tokio::task::JoinSet::new();
+    let total = |blocks: usize| blocks * 65_536;
+    for alpn in ["h3", "h2"] {
+        for ending in ["nothing", "read", "flush", "shutdown"] {
+            cases.spawn(upload(front, pin.clone(), alpn, ending, total(320)));
+        }
+    }
+    for ending in ["nothing", "read", "flush", "shutdown"] {
+        cases.spawn(upload(front, pin.clone(), "h3", ending, total(1600)));
+    }
+    cases.spawn(upload(free, pin.clone(), "h3", "shutdown", total(1600)));
+    while let Some(line) = cases.join_next().await {
+        println!("{}", line.unwrap());
+    }
+    let _ = Command::new("docker")
+        .args(["stop", "-t", "1", &name])
+        .output();
+    drop(nginx);
+    println!("{}", logs(dir));
+    let said = std::fs::read(dir.join("nginx.log")).unwrap_or_default();
+    let tail = &said[said.len().saturating_sub(3000)..];
+    println!("---- nginx\n{}", String::from_utf8_lossy(tail));
+}
+
+/// One upload: how it ended for the application and for the target.
+async fn upload(front: u16, pin: String, alpn: &str, ending: &str, size: usize) -> String {
+    let small = escape(&json!({ "scMaxEachPostBytes": 50_000 }).to_string());
+    let (port, count) = over_udp(front, u32::MAX).await;
+    let port = if alpn == "h3" { port } else { front };
+    let guard = format!("security=tls&sni=front.test&pcs={pin}&alpn={alpn}");
+    let transport = format!("type=xhttp&path=/x&mode=packet-up&extra={small}");
+    let outbound = client(&link(port, &guard, &transport));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let begun = Instant::now();
+    let mut stream = outbound
+        .connect_tcp(&target.into(), &opening())
+        .await
+        .unwrap();
+    let taking = tokio::spawn(async move {
+        let (mut far, _) = listener.accept().await.unwrap();
+        let (mut buffer, mut got) = (vec![0; 1 << 18], 0_usize);
+        let mut last = begun.elapsed();
+        let end = loop {
+            match tokio::time::timeout(Duration::from_secs(40), far.read(&mut buffer)).await {
+                Ok(Ok(0)) => break "end".to_owned(),
+                Ok(Ok(count)) => got += count,
+                Ok(Err(error)) => break error.to_string(),
+                Err(_) => break "silence".to_owned(),
+            }
+            last = begun.elapsed();
+        };
+        (got, last, end)
+    });
+    let mut told = "written".to_owned();
+    let data = vec![7; 65_536];
+    for _ in 0..size / data.len() {
+        match tokio::time::timeout(Duration::from_secs(60), stream.write_all(&data)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => told = format!("write: {error}"),
+            Err(_) => told = "write: stuck".to_owned(),
+        }
+        if told != "written" {
+            break;
+        }
+    }
+    let written = begun.elapsed();
+    let limit = Duration::from_secs(45);
+    let after = match ending {
+        "read" => {
+            let read = tokio::time::timeout(limit, stream.read(&mut [0; 16])).await;
+            format!("{read:?}")
+        }
+        "flush" => format!("{:?}", tokio::time::timeout(limit, stream.flush()).await),
+        "shutdown" => format!("{:?}", tokio::time::timeout(limit, stream.shutdown()).await),
+        _ => String::new(),
+    };
+    let (got, last, end) = taking.await.unwrap();
+    let connections = *count.lock().unwrap();
+    format!(
+        "LONG {alpn} {} MB {ending}: {told} at {written:.1?}, then {after}; the target lacks {} \
+         bytes, last at {last:.1?}, {end}; connections {connections}",
+        size / 1_000_000,
+        size - got.min(size),
+    )
+}
