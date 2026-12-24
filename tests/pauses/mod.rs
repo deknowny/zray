@@ -38,6 +38,7 @@ impl State {
 /// The way to a server on this machine, `rate` bytes per second wide.
 pub struct Road {
     pub port: u16,
+    flows: Arc<std::sync::atomic::AtomicUsize>,
     state: Arc<Mutex<State>>,
 }
 
@@ -50,6 +51,8 @@ impl Road {
             free_at: [Instant::now(); 2],
         }));
         let shared = state.clone();
+        let flows: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let count_flows = flows.clone();
         tokio::spawn(async move {
             // Like a NAT: every connection of the client has an address of its own at the server, or the
             // answers to one would reach another.
@@ -66,6 +69,7 @@ impl Road {
                     far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
                     let far = Arc::new(far);
                     flows.insert(client, far.clone());
+                    count_flows.fetch_add(1, Ordering::Relaxed);
                     let back = answers(near.clone(), far.clone(), client, shared.clone(), rate);
                     tokio::spawn(back);
                     far
@@ -80,7 +84,7 @@ impl Road {
                 }
             }
         });
-        Self { port, state }
+        Self { port, flows, state }
     }
 
     async fn pause(&self, time: Duration) {
@@ -183,12 +187,20 @@ pub async fn many(
     (count, pause): (u32, Duration),
 ) -> Vec<String> {
     let mut all = JoinSet::new();
+    let mut flows = Vec::new();
     for number in 0..count {
         let road = Road::new(server, rate).await;
+        flows.push(road.flows.clone());
         let client = client(road.port);
         let before = Duration::from_millis(5) * number;
         all.spawn(one(client, road, target, before, pause));
     }
+    let flows = move || {
+        flows
+            .iter()
+            .map(|flows| flows.load(Ordering::Relaxed))
+            .max()
+    };
     let (mut times, mut errors) = (Vec::new(), Vec::new());
     while let Some(result) = all.join_next().await {
         match result.unwrap() {
@@ -196,6 +208,7 @@ pub async fn many(
             Err(error) => errors.push(error),
         }
     }
+    tell(&format!("FLOWS {name} many: {:?} at most", flows()));
     times.sort_by(f64::total_cmp);
     let middle = times.get(times.len() / 2);
     tell(&format!(
@@ -250,8 +263,10 @@ pub async fn long(
     (count, pauses): (u32, [u64; 3]),
 ) -> Vec<String> {
     let mut all = JoinSet::new();
+    let mut flows = Vec::new();
     for number in 0..count {
         let road = Road::new(server, rate).await;
+        flows.push(road.flows.clone());
         let client = client(road.port);
         all.spawn(async move {
             let stream = client.connect_tcp(&target.into(), &opening()).await;
@@ -271,8 +286,137 @@ pub async fn long(
         });
     }
     let results: Vec<_> = all.join_all().await;
+    let most = flows
+        .iter()
+        .map(|flows| flows.load(Ordering::Relaxed))
+        .max();
+    tell(&format!("FLOWS {name} long: {most:?} at most"));
     tell(&format!(
         "{name}, long uploads with {pauses:?} s away: {results:?}"
     ));
     results.into_iter().filter_map(Result::err).collect()
+}
+
+/// A measurement: an upload is under way, the network goes away for `pause`, `stop` runs 2 s into that,
+/// and at the return a new request begins on the same client. Another begins every second of the pause.
+/// When the new request was answered after the return, and what became of the upload.
+pub async fn fresh(
+    name: &str,
+    client: impl Fn(u16) -> Arc<dyn Outbound>,
+    server: u16,
+    target: SocketAddr,
+    pause: u64,
+    stop: impl FnOnce(),
+) {
+    let mut all = JoinSet::new();
+    let mut roads = Vec::new();
+    for number in 0..20_u64 {
+        let road = Arc::new(Road::new(server, 1e6).await);
+        roads.push(road.clone());
+        let client = client(road.port);
+        all.spawn(async move {
+            let stream = client.connect_tcp(&target.into(), &opening()).await;
+            let stream = stream.map_err(|error| error.to_string()).unwrap();
+            let is_over = Arc::new(AtomicBool::new(false));
+            let old = tokio::spawn({
+                let is_over = is_over.clone();
+                async move { (endless(stream, is_over).await, Instant::now()) }
+            });
+            sleep(Duration::from_millis(3000 + 50 * number)).await;
+            // Half of the applications ask during the pause, too.
+            let away = Duration::from_secs(pause);
+            let meanwhile = client.clone();
+            let asking = tokio::spawn(async move {
+                for _ in 0..if number % 2 == 0 { 0 } else { pause - 1 } {
+                    sleep(Duration::from_secs(1)).await;
+                    let client = meanwhile.clone();
+                    tokio::spawn(async move {
+                        if let Ok(stream) = client.connect_tcp(&target.into(), &opening()).await {
+                            let _ = echo(stream, 1000).await;
+                        }
+                    });
+                }
+            });
+            road.pause(away).await;
+            let back = Instant::now();
+            // As an application does: again at once after an error.
+            let (mut tries, mut answered) = (0, None);
+            let mut story = Vec::new();
+            while back.elapsed() < Duration::from_secs(40) {
+                tries += 1;
+                let request = async {
+                    let stream = client.connect_tcp(&target.into(), &opening()).await;
+                    let opened = back.elapsed().as_secs_f64();
+                    (
+                        opened,
+                        match stream {
+                            Ok(stream) => echo(stream, 1000).await,
+                            Err(error) => Err(format!("no stream: {error}")),
+                        },
+                    )
+                };
+                let begun = back.elapsed().as_secs_f64();
+                let result = timeout(Duration::from_secs(15), request).await;
+                let ended = back.elapsed().as_secs_f64();
+                story.push(format!(
+                    "from {begun:.2}: opened at {:.2?}, {ended:.2} {:?}",
+                    result.as_ref().ok().map(|result| result.0),
+                    result.as_ref().map(|result| &result.1)
+                ));
+                if let Ok((_, Ok(()))) = result {
+                    answered = Some(back.elapsed().as_secs_f64());
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            if answered.is_none_or(|time| time > 3.0) {
+                tell(&format!(
+                    "SLOW {number}, flows {}: {story:?}",
+                    road.flows.load(Ordering::Relaxed)
+                ));
+            }
+            asking.abort();
+            is_over.store(true, Ordering::Relaxed);
+            let old = match timeout(Duration::from_secs(45), old).await {
+                Ok(result) => {
+                    let (result, at) = result.unwrap();
+                    let after = at.duration_since(back).as_secs_f64();
+                    let after = if at < back {
+                        -back.duration_since(at).as_secs_f64()
+                    } else {
+                        after
+                    };
+                    (result.is_ok(), after)
+                }
+                Err(_) => (false, 99.0),
+            };
+            (number % 2, tries, answered, old)
+        });
+    }
+    // The pauses begin 3 to 4 s after the start.
+    sleep(Duration::from_millis(6500)).await;
+    stop();
+    let results = all.join_all().await;
+    for busy in [0, 1] {
+        let part: Vec<_> = results.iter().filter(|result| result.0 == busy).collect();
+        let mut times: Vec<f64> = part.iter().filter_map(|result| result.2).collect();
+        times.sort_by(f64::total_cmp);
+        let tries = part.iter().map(|result| result.1).max();
+        let lived = part.iter().filter(|result| result.3.0).count();
+        let mut ends: Vec<f64> = part
+            .iter()
+            .filter(|result| !result.3.0)
+            .map(|result| result.3.1)
+            .collect();
+        ends.sort_by(f64::total_cmp);
+        tell(&format!(
+            "FRESH {name}, {pause} s, asked meanwhile {}: answered {} of {}, later than 3 s {}, middle {:.2?}, last {:.2?}, tries {tries:?}; old uploads: {lived} finished, the others failed at {ends:.1?}",
+            busy == 1,
+            times.len(),
+            part.len(),
+            times.iter().filter(|time| **time > 3.0).count(),
+            times.get(times.len() / 2),
+            times.last(),
+        ));
+    }
 }

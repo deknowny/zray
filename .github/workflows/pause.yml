@@ -1,0 +1,147 @@
+name: Pause
+
+on:
+  push:
+    branches: ["run/pause*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pause-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  starts:
+    name: starts ${{ matrix.side }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [main, two]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: The older code with the tests of this tree
+        run: |
+          if [ "$SIDE" = main ]; then
+            git fetch --depth 1 origin 2f670c0cb6f9282f41634f5bd906625bf1187f0b
+            git checkout FETCH_HEAD -- crates src
+          elif [ "$SIDE" = one ]; then
+            git apply -R ci/part2.patch
+          fi
+          cat ci/starts.rs >> crates/quic/src/tests.rs
+      - run: CARGO_PROFILE_TEST_OPT_LEVEL=2 cargo test --locked -p zray-quic --lib -- --ignored --nocapture false_starts
+  model:
+    name: model ${{ matrix.side }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [two]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: The older code with the tests of this tree
+        run: |
+          if [ "$SIDE" = main ]; then
+            git fetch --depth 1 origin 2f670c0cb6f9282f41634f5bd906625bf1187f0b
+            git checkout FETCH_HEAD -- crates src
+          elif [ "$SIDE" = one ]; then
+            git apply -R ci/part2.patch
+          fi
+          cat ci/starts.rs >> crates/quic/src/tests.rs
+      - run: cargo test --locked -p zray-quic --lib --no-fail-fast -- --nocapture pause impatient reminders given_up
+  tuic-fresh:
+    name: tuic-fresh ${{ matrix.round }}
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py tuic-server
+      - name: Both programs, one after the other
+        run: |
+          build() { cargo test --locked --test tuic --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1; }
+          cp "$(build)" "$RUNNER_TEMP/two"
+          git fetch --depth 1 origin 2f670c0cb6f9282f41634f5bd906625bf1187f0b
+          git checkout FETCH_HEAD -- crates src
+          cp "$(build)" "$RUNNER_TEMP/main"
+          for turn in 1 2; do
+            for side in main two; do
+              echo "SIDE $side"
+              "$RUNNER_TEMP/$side" --ignored --nocapture --test-threads=1 fresh_requests
+            done
+          done
+  hysteria-fresh:
+    name: hysteria-fresh ${{ matrix.round }}
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py hysteria
+      - name: Both programs, one after the other
+        run: |
+          build() { cargo test --locked --test hysteria2 --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1; }
+          cp "$(build)" "$RUNNER_TEMP/two"
+          git fetch --depth 1 origin 2f670c0cb6f9282f41634f5bd906625bf1187f0b
+          git checkout FETCH_HEAD -- crates src
+          cp "$(build)" "$RUNNER_TEMP/main"
+          for turn in 1 2; do
+            for side in main two; do
+              echo "SIDE $side"
+              "$RUNNER_TEMP/$side" --ignored --nocapture --test-threads=1 fresh_requests
+            done
+          done
+  hysteria-again:
+    name: hysteria-again ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 1
+            tool: hysteria1
+          - version: 2
+            tool: hysteria
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py ${{ matrix.tool }}
+      - name: The released code on the corrected network
+        run: |
+          git fetch --depth 1 origin 2f670c0cb6f9282f41634f5bd906625bf1187f0b
+          git checkout FETCH_HEAD -- crates src
+          for turn in 1 2 3; do
+            cargo test --locked --test hysteria${{ matrix.version }} -- --ignored --nocapture --test-threads=1 pause || echo "ROUND $turn failed"
+          done

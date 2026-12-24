@@ -1229,3 +1229,30 @@ async fn uploads_get_over_a_pause_of_the_network() {
     let (long, errors) = tokio::join!(long, many);
     assert!(long.is_empty() && errors.is_empty(), "{long:?} {errors:?}");
 }
+
+/// A measurement.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn fresh_requests() {
+    // The second one: a server with a short idle timeout.
+    for (name, extra) in [("hysteria10", "quic:\n  maxIdleTimeout: 10s\n")] {
+        for (pause, restarts) in [(8, false), (12, false), (20, false), (8, true), (15, true)] {
+            let mut server = Server::start(name, extra).await;
+            let (link, port) = (server.link(""), server.port);
+            let client = |new: u16| dial(&link.replace(&format!(":{port}/"), &format!(":{new}/")));
+            let restart = || {
+                if restarts {
+                    server.process.kill().unwrap();
+                    server.process.wait().unwrap();
+                    let mut command = Command::new(std::env::var_os("HYSTERIA_BIN").unwrap());
+                    command.current_dir(&server.directory);
+                    command.args(["server", "-c", "server.yaml", "--disable-update-check"]);
+                    command.stdout(Stdio::null()).stderr(Stdio::null());
+                    server.process = command.spawn().unwrap();
+                }
+            };
+            let name = format!("{name}{}", if restarts { " restarted" } else { "" });
+            pauses::fresh(&name, client, port, tcp_echo().await, pause, restart).await;
+        }
+    }
+}
