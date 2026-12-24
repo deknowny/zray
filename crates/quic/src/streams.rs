@@ -45,6 +45,10 @@ impl QuicStreams for Quic {
         self.finish(stream);
     }
 
+    fn is_confirmed(&self, stream: Self::Stream) -> bool {
+        self.is_confirmed(stream)
+    }
+
     fn reset(&mut self, stream: Self::Stream, code: u32) {
         self.reset(stream, code.into());
     }

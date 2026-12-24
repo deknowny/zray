@@ -106,7 +106,9 @@ struct Echo {
     last: u32,
     /// What happens to the request after so many, in place of an answer.
     fault: Option<(usize, Fault)>,
-    /// Requests that came after it had said that it takes no more.
+    /// It has said goodbye and hears nothing more.
+    is_gone: bool,
+    /// Requests that met the fault or came after it had said that it takes no more.
     refused: Rc<Cell<usize>>,
     /// How much went into each download.
     echoed: BTreeMap<u32, usize>,
@@ -125,6 +127,8 @@ enum Fault {
     Reset(u32),
     /// The connection ends without a word.
     End,
+    /// It says that it does not take the request, and ends.
+    Leave,
 }
 
 /// Bodies of `packet-up` by their numbers, for one session over any connections.
@@ -148,6 +152,7 @@ impl Echo {
             late: 0,
             last: 0,
             fault: None,
+            is_gone: false,
             refused: Rc::default(),
             echoed: BTreeMap::new(),
             sleeps: Duration::ZERO,
@@ -263,7 +268,9 @@ impl Service for Echo {
                 frame(&mut self.out, 4, 0, 0, &[]);
             }
         }
-        while let Some(head) = wire.up.peek(9) {
+        while !self.is_gone
+            && let Some(head) = wire.up.peek(9)
+        {
             let length = usize::from(head[1]) << 8 | usize::from(head[2]);
             let (kind, flags) = (head[3], head[4]);
             let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
@@ -282,7 +289,13 @@ impl Service for Echo {
                         }
                     }
                 }
-                0 if !self.uploads.contains_key(&id) => {}
+                // The rest of a request that met the fault. It took room on the connection.
+                0 if !self.uploads.contains_key(&id) => {
+                    if self.window == 0 && !payload.is_empty() {
+                        let more = (payload.len() as u32).to_be_bytes();
+                        frame(&mut self.out, 8, 0, 0, &more);
+                    }
+                }
                 0 => {
                     let to = self.uploads[&id];
                     let is_last = flags & 1 != 0;
@@ -311,12 +324,23 @@ impl Service for Echo {
                         if *left == 0 {
                             let fault = *fault;
                             self.fault = None;
+                            self.refused.set(self.refused.get() + 1);
                             // The table of headers must see it all the same.
                             self.decoder.decode(&payload[5..]).unwrap();
-                            let Fault::Reset(code) = fault else {
-                                return Err(DialError::new(Stage::Transport, Reason::Closed, ""));
-                            };
-                            frame(&mut self.out, 3, 0, id, &code.to_be_bytes());
+                            match fault {
+                                Fault::Reset(code) => {
+                                    frame(&mut self.out, 3, 0, id, &code.to_be_bytes());
+                                }
+                                Fault::End => {
+                                    let error =
+                                        DialError::new(Stage::Transport, Reason::Closed, "");
+                                    return Err(error);
+                                }
+                                Fault::Leave => {
+                                    self.leave();
+                                    self.is_gone = true;
+                                }
+                            }
                             continue;
                         }
                         *left -= 1;
@@ -336,6 +360,9 @@ impl Service for Echo {
         while !self.out.is_empty() && wire.down.room() > 0 {
             let size = self.out.len().min(wire.down.room());
             wire.down.push(self.out.split_to(size));
+        }
+        if self.is_gone && self.out.is_empty() {
+            wire.down.finish();
         }
         Ok(())
     }
@@ -720,6 +747,35 @@ fn an_upload_without_a_second_connection_does_not_spin() {
         world.run(Duration::from_secs(10));
         assert_eq!(world.client.tasks[0].sent, 2_000, "{transport}");
         assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
+/// The requests of the first connection ask both, and then the network forgets the second. A request
+/// that may not be sent twice does not go there without a question.
+#[test]
+fn a_forgotten_connection_beside_a_used_one_takes_no_request() {
+    let extra = "%7B%22xmux%22:%7B%22maxConnections%22:2%7D%7D";
+    for mode in ["stream-one", "stream-up", "packet-up"] {
+        let transport = format!("type=xhttp&path=/p&mode={mode}&extra={extra}");
+        let mut tasks = vec![(0, 1_000), (100, 1_000)];
+        tasks.extend((1..5).map(|number| (number * 4_000, 1_000)));
+        tasks.extend([(20_000, 1_000), (20_500, 1_000)]);
+        let mut world = world(1, &transport, Path::default(), &tasks);
+        // It keeps the first connection busy, so the last request prefers the other.
+        world.client.tasks[6].pause_after = 500;
+        world.run(Duration::from_secs(18));
+        assert!(
+            world.client.tasks[..6]
+                .iter()
+                .all(|task| task.done.is_some())
+        );
+        assert_eq!(world.client.connections.len(), 2, "{mode}");
+        let second = world.client.connections.values().nth(1).copied();
+        world.client.silent.extend(second);
+        world.run(Duration::from_secs(30));
+        let last = &world.client.tasks[7];
+        let took = last.done.expect(mode) - last.at;
+        assert!(took < Duration::from_millis(1_500), "{mode}: {took:?}");
     }
 }
 
@@ -1209,6 +1265,60 @@ fn a_piece_that_may_have_arrived_does_not_go_out_again() {
     }
 }
 
+/// `POST`s larger than the server's window, over connections that carry three requests each. The second
+/// one on the second connection, which does not have the download, fails while it is still going out.
+/// `pause`: the least time between two. After a long one the first there has its answer, and only the piece
+/// that fails can tell of the loss.
+#[test]
+fn a_large_piece_fails_on_another_connection_than_the_download() {
+    const SIZE: usize = 2_000_000;
+    for (post, pause, fault, is_whole) in [
+        (100_000, 30, Fault::Reset(7), true),
+        (100_000, 30, Fault::Leave, true),
+        (100_000, 30, Fault::End, false),
+        (100_000, 1_000, Fault::End, false),
+        // Too large for a copy.
+        (250_000, 30, Fault::Reset(7), false),
+    ] {
+        let what = format!("{post} bytes, {pause} ms, {fault:?}");
+        let extra = format!(
+            "%7B%22scMaxEachPostBytes%22:{post},%22scMinPostsIntervalMs%22:{pause},%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D"
+        );
+        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+        let server = world.add_server(Path::default());
+        world.client.endures = true;
+        world.client.tasks[0].is_echoed = false;
+        let posts = Posts::default();
+        let hits = Rc::new(Cell::new(0));
+        let (taken, count) = (posts.clone(), hits.clone());
+        let mut number = 0;
+        world.listen(server, move || {
+            number += 1;
+            Box::new(Echo {
+                posts: taken.clone(),
+                refused: count.clone(),
+                fault: (number == 2).then_some((1, fault)),
+                ..Echo::new()
+            })
+        });
+        world.run(Duration::from_secs(30));
+        assert_eq!(hits.get(), 1, "{what}");
+        assert_eq!(has_failed(&world), !is_whole, "{what}");
+        let posts = posts.borrow();
+        assert!(posts.values().all(|body| body.len() <= post), "{what}");
+        let all: Vec<u8> = posts.values().flatten().copied().collect();
+        assert_eq!(all.len() == SIZE, is_whole, "{what}: {}", all.len());
+        if is_whole {
+            let mut bytes = all.iter().enumerate();
+            assert!(
+                bytes.all(|(place, got)| *got == (place * 7) as u8),
+                "{what}"
+            );
+        }
+    }
+}
+
 /// The newest 200 KiB are kept, and nothing waits for room: what the server refuses may be less than what
 /// has no answer yet, but not more than what is kept.
 #[test]
@@ -1627,17 +1737,45 @@ fn the_next_requests_leave_unread_answers_alone() {
     }
 }
 
+/// Requests that come less than once a minute find the second connection still there, and it goes
+/// away when they stop.
+#[test]
+fn rare_requests_beside_unread_answers_share_one_more_connection() {
+    let tasks = [70_000, 140_000, 210_000].map(|at| (at, 300));
+    let mut world = beside_unread(STREAM_ONE, &tasks);
+    let taken = Rc::new(RefCell::new(Vec::<Heard>::new()));
+    let connections = taken.clone();
+    world.listen(ServerId(0), move || {
+        let echo = Echo::new();
+        connections.borrow_mut().push(echo.heard.clone());
+        Box::new(echo)
+    });
+    // How many pieces of requests came over the first connection.
+    let on_the_first = || taken.borrow()[0].borrow().len();
+    world.run(Duration::from_secs(100));
+    let before = on_the_first();
+    world.run(Duration::from_secs(500));
+    assert_eq!(world.usage().connections, 2);
+    assert_eq!(on_the_first(), before);
+    let took = slowest(&world.client.tasks[2..]);
+    assert!(took < Duration::from_millis(200), "{took:?}");
+    assert_eq!(world.client.connections.len(), 2);
+    world.run(Duration::from_secs(560));
+    assert_eq!(world.client.connections.len(), 1);
+}
+
 /// When the second one is full of them as well, there is no third.
 #[test]
 fn unread_answers_bring_one_more_connection_and_not_two() {
     let mut later = vec![(70_000, 300)];
     later.extend([(80_000, 5_500_000); 2]);
-    later.extend([(110_000, FILE); 4]);
+    // Later than the pause after a handshake, which would keep a third one away by itself.
+    later.extend([(135_000, FILE); 4]);
     let mut world = beside_unread(STREAM_ONE, &later);
     for task in &mut world.client.tasks[3..5] {
         task.is_deaf = true;
     }
-    world.run(Duration::from_secs(140));
+    world.run(Duration::from_secs(165));
     let late = &world.client.tasks[5..];
     assert!(late.iter().all(|task| task.done.is_some()));
     assert_eq!(world.usage().connections, 2);
@@ -1772,6 +1910,145 @@ fn whatever_the_server_sends_ends() {
         for seed in 1..3_000 {
             play(seed, &mut Alone::new(transport), b"question", &answer);
         }
+    }
+}
+
+/// A request that may go out twice, and did: the first connection fell silent after its settings, and
+/// the second has no answer yet either.
+struct Race {
+    machine: Box<dyn Multiplexer>,
+    streams: Streams,
+    links: Links,
+    stream: StreamId,
+    random: SeededRandom,
+    now: Instant,
+}
+
+impl Race {
+    const QUESTION: &'static [u8] = b"question";
+
+    fn new(transport: &str) -> Self {
+        let mut streams = Streams::default();
+        let stream = streams.add();
+        let entry = streams.get_mut(stream).unwrap();
+        entry.pipes.up.push_slice(Self::QUESTION);
+        entry.replay = Some(BytesMut::from(Self::QUESTION));
+        let mut race = Self {
+            machine: machine(transport, Second::Never),
+            streams,
+            links: Links::default(),
+            stream,
+            random: SeededRandom(1),
+            now: Instant::now(),
+        };
+        for _ in 0..100 {
+            race.turn();
+            for (_, link) in race.links.iter_mut() {
+                if link.state == LinkState::Connecting {
+                    link.state = LinkState::Open { alpn: None };
+                    let mut settings = BytesMut::new();
+                    frame(&mut settings, 4, 0, 0, &[]);
+                    link.pipes.down.push(settings);
+                }
+            }
+            if race.links.get_mut(LinkId(1)).is_some() {
+                break;
+            }
+            race.now += Duration::from_millis(100);
+        }
+        race.turn();
+        race.turn();
+        let sent = race.sent(LinkId(1));
+        assert!(Self::has(&sent, Self::QUESTION), "{transport}");
+        race
+    }
+
+    fn turn(&mut self) {
+        let env = &mut Env {
+            now: self.now,
+            unix_time: Duration::ZERO,
+            random: &mut self.random,
+        };
+        self.machine
+            .advance(env, &mut self.streams, &mut self.links);
+    }
+
+    fn fail(&mut self, link: LinkId, reason: Reason) {
+        let error = DialError::new(Stage::Transport, reason, "a test");
+        self.links.get_mut(link).unwrap().state = LinkState::Failed(error);
+    }
+
+    /// What has gone into a connection since the last time.
+    fn sent(&mut self, link: LinkId) -> Vec<u8> {
+        let up = &mut self.links.get_mut(link).unwrap().pipes.up;
+        let mut sent = Vec::new();
+        while let Some(part) = up.pop() {
+            sent.extend_from_slice(&part);
+        }
+        sent
+    }
+
+    fn has(sent: &[u8], data: &[u8]) -> bool {
+        sent.windows(data.len()).any(|part| part == data)
+    }
+
+    fn failure(&self) -> Option<Reason> {
+        match &self.streams.get(self.stream).unwrap().state {
+            StreamState::Failed(error) => Some(error.reason),
+            _ => None,
+        }
+    }
+}
+
+/// Of two tunnels for one stream the first fails, then the second. The first failure is nobody's
+/// business, the second is the stream's, and what was written meanwhile waits in its place.
+#[test]
+fn a_stream_fails_with_the_last_of_its_tunnels() {
+    for transport in [MODES[0], MODES[3]] {
+        let mut race = Race::new(transport);
+        let entry = race.streams.get_mut(race.stream).unwrap();
+        entry.pipes.up.push_slice(b"more");
+        race.turn();
+        race.fail(LinkId(0), Reason::Closed);
+        race.turn();
+        assert_eq!(race.failure(), None, "{transport}");
+        let entry = race.streams.get(race.stream).unwrap();
+        assert_eq!(entry.state, StreamState::Open, "{transport}");
+        assert_eq!(entry.pipes.up.len(), 4, "{transport}");
+        let sent = race.sent(LinkId(1));
+        assert!(!Race::has(&sent, b"more"), "{transport}");
+        race.fail(LinkId(1), Reason::Timeout);
+        race.turn();
+        assert_eq!(race.failure(), Some(Reason::Timeout), "{transport}");
+    }
+}
+
+/// The first tunnel gets a part of its answer and fails in the same turn. The second one's answer is
+/// another one: the application gets the part and the error, not both answers in a row.
+#[test]
+fn a_broken_answer_does_not_go_on_with_another_one() {
+    let status = [(":status".to_owned(), "200".to_owned())];
+    for transport in [MODES[0], MODES[3]] {
+        let mut race = Race::new(transport);
+        let mut part = BytesMut::new();
+        frame(&mut part, 1, 4, 1, &Encoder::new().encode(&status));
+        frame(&mut part, 0, 0, 1, b"half");
+        let first = race.links.get_mut(LinkId(0)).unwrap();
+        first.pipes.down.push(part);
+        race.fail(LinkId(0), Reason::Closed);
+        race.turn();
+        if let Some(second) = race.links.get_mut(LinkId(1)) {
+            second.pipes.down.push_slice(&whole_answer(b"another"));
+        }
+        race.turn();
+        let mut got = Vec::new();
+        let entry = race.streams.get_mut(race.stream).unwrap();
+        while let Some(data) = entry.pipes.down.pop() {
+            got.extend_from_slice(&data);
+        }
+        assert_eq!(got, b"half", "{transport}");
+        assert!(!entry.pipes.down.is_ended(), "{transport}");
+        assert_eq!(race.failure(), Some(Reason::Closed), "{transport}");
     }
 }
 
@@ -1937,6 +2214,40 @@ fn the_last_answer_tells_what_became_of_an_upload() {
     }
 }
 
+/// A server may answer a `POST` before it has all of it, and take no more. Then a part of the upload is
+/// lost, whatever the answer says.
+#[test]
+fn an_answer_to_a_part_of_a_post_does_not_make_it_whole() {
+    let status = [(":status".to_owned(), "200".to_owned())];
+    // The second does not fit into the server's window.
+    for (size, expected) in [(1_000, Upload::Open), (200_000, Upload::Cut)] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&vec![7; size]);
+        let mut encoder = Encoder::new();
+        let mut says = BytesMut::new();
+        frame(&mut says, 1, 4, 1, &encoder.encode(&status));
+        frame(&mut says, 1, 5, 3, &encoder.encode(&status));
+        if expected == Upload::Cut {
+            frame(&mut says, 3, 0, 3, &[0; 4]);
+        }
+        let mut turn = |millis, says: &[u8]| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, &mut app, &mut wire).unwrap();
+            wire.up.skip(usize::MAX);
+            layer.streams.get(layer.stream).unwrap().upload
+        };
+        assert_eq!(turn(0, &[]), Upload::Open, "{size}");
+        assert_eq!(turn(100, &says), expected, "{size}");
+    }
+}
+
 /// A server refuses the rest of an upload once the target has left. That may come over another
 /// connection and overtake what the target has said: the reader still gets it, and the writer hears of
 /// the loss at once.
@@ -2039,6 +2350,62 @@ fn the_end_of_an_application_waits_for_the_last_answer() {
         };
         assert_eq!(turn(0, &[]), Upload::Asked, "{what}");
         assert_eq!(turn(millis, &answer), expected, "{what}");
+    }
+}
+
+/// The answer is whole when the connection breaks. What still waits in the connection's queue is lost, and
+/// only that.
+#[test]
+fn what_waits_in_the_wire_is_lost_with_the_connection() {
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for (has_left, is_closed, upload) in [
+            (true, false, Upload::Taken),
+            (false, false, Upload::Cut),
+            (true, true, Upload::Taken),
+            (false, true, Upload::Cut),
+        ] {
+            let what = format!("{transport}, it has left: {has_left}, closed: {is_closed}");
+            let answer = if transport.contains("grpc") {
+                super::super::grpc::message(b"the whole answer").to_vec()
+            } else {
+                b"the whole answer".to_vec()
+            };
+            let mut layer = Alone::new(transport);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let start = Instant::now();
+            let turn = |layer: &mut Alone, millis, app: &mut Duplex, wire: &mut Duplex| {
+                let env = &mut Env {
+                    now: start + Duration::from_millis(millis),
+                    unix_time: Duration::ZERO,
+                    random: &mut SeededRandom(1),
+                };
+                layer.advance(env, app, wire).unwrap();
+                layer.streams.get(layer.stream).unwrap().upload
+            };
+            app.up.push_slice(b"first");
+            turn(&mut layer, 0, &mut app, &mut wire);
+            wire.up.skip(usize::MAX);
+            app.up.push_slice(b"more");
+            turn(&mut layer, 10, &mut app, &mut wire);
+            assert!(app.up.is_empty() && !wire.up.is_empty(), "{what}");
+            // All but the last byte is as good as nothing.
+            let left = usize::from(!has_left);
+            wire.up.skip(wire.up.len() - left);
+            wire.down.push_slice(&whole_answer(&answer));
+            let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+            let link = layer.links.get_mut(LinkId(0)).unwrap();
+            if is_closed {
+                // The server ends the connection in good order.
+                wire.down.finish();
+            } else {
+                link.state = LinkState::Failed(error);
+            }
+            assert_eq!(turn(&mut layer, 20, &mut app, &mut wire), upload, "{what}");
+            assert_eq!(turn(&mut layer, 30, &mut app, &mut wire), upload, "{what}");
+            let got = app.down.take(app.down.len()).unwrap();
+            assert_eq!(&got[..], b"the whole answer", "{what}");
+            assert!(app.down.is_finished(), "{what}");
+        }
     }
 }
 
@@ -2550,7 +2917,133 @@ fn a_stream_without_an_application_does_not_turn_in_circles() {
                 env.now = next;
             }
         }
-        assert!(env.now <= start + Duration::from_secs(31), "{transport}");
+        let stayed = env.now - start;
+        assert!(
+            (10..=31).contains(&stayed.as_secs()),
+            "{transport}: {stayed:?}"
+        );
+    }
+}
+
+/// Which of two tunnels for one stream loses the upload, and which one's answer comes first.
+/// `is_early`: the first loses it before there is a second. `fails`: the second one's connection breaks
+/// before any answer. What is known of the upload then.
+fn told_beside(loses: [bool; 2], is_early: bool, fails: bool, winner: usize) -> Upload {
+    let mut layer = Alone::new(MODES[1]);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut random = SeededRandom(1);
+    let mut env = Env {
+        now: start,
+        unix_time: Duration::ZERO,
+        random: &mut random,
+    };
+    // A server that lets nothing in, and one that does.
+    let settings = |is_closed: bool| {
+        let mut news = BytesMut::new();
+        let no_window: &[u8] = &[0, 4, 0, 0, 0, 0];
+        frame(&mut news, 4, 0, 0, if is_closed { no_window } else { &[] });
+        news
+    };
+    let status = || Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
+    // The upload's request is answered and wants no more.
+    let refusal = || {
+        let mut news = BytesMut::new();
+        frame(&mut news, 1, 5, 3, &status());
+        frame(&mut news, 3, 0, 3, &[0; 4]);
+        news
+    };
+    let answer = || {
+        let mut news = BytesMut::new();
+        frame(&mut news, 1, 4, 1, &status());
+        frame(&mut news, 0, 1, 1, b"answer");
+        news
+    };
+    wire.down.push(settings(loses[0]));
+    layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    app.up.push_slice(b"question");
+    let entry = layer.streams.get_mut(layer.stream).unwrap();
+    entry.replay = Some(BytesMut::from(&b"question"[..]));
+    if is_early {
+        wire.down.push(refusal());
+    }
+    while layer.links.get_mut(LinkId(1)).is_none() {
+        env.now += Duration::from_millis(100);
+        assert!(env.now < start + Duration::from_secs(10), "no second one");
+        while wire.up.pop().is_some() {}
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    }
+    let link = layer.links.get_mut(LinkId(1)).unwrap();
+    link.pipes.down.push(settings(loses[1]));
+    link.state = LinkState::Open { alpn: None };
+    layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    // Both requests of the second one are out, and its data if the server lets it in.
+    let mut sent = BytesMut::new();
+    while let Some(part) = layer.links.get_mut(LinkId(1)).unwrap().pipes.up.pop() {
+        sent.extend_from_slice(&part);
+    }
+    let sent = frames(
+        sent.strip_prefix(&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..])
+            .unwrap(),
+    );
+    assert_eq!(sent.iter().filter(|(kind, ..)| *kind == 1).count(), 2);
+    let has_data = sent
+        .iter()
+        .any(|(kind, _, _, data)| *kind == 0 && *data == b"question");
+    assert_eq!(has_data, !loses[1]);
+
+    // The loss comes turns before the answer.
+    if loses[0] && !is_early {
+        wire.down.push(refusal());
+    }
+    if loses[1] {
+        let link = layer.links.get_mut(LinkId(1)).unwrap();
+        link.pipes.down.push(refusal());
+    }
+    layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    assert!(app.down.is_empty());
+    if fails {
+        let error = DialError::new(Stage::Transport, Reason::Closed, "broken");
+        layer.links.get_mut(LinkId(1)).unwrap().state = LinkState::Failed(error);
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+        assert!(app.down.is_empty());
+    }
+    if winner == 0 {
+        wire.down.push(answer());
+    } else {
+        let link = layer.links.get_mut(LinkId(1)).unwrap();
+        link.pipes.down.push(answer());
+    }
+    // The one that is left has another turn.
+    app.up.finish();
+    for _ in 0..2 {
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    }
+    assert_eq!(app.down.pop().unwrap(), b"answer"[..]);
+    assert!(app.down.is_finished());
+    layer.streams.get(layer.stream).unwrap().upload
+}
+
+/// Two tunnels try, and what counts is what the winner lost.
+#[test]
+fn a_loss_beside_another_tunnel_counts_if_its_tunnel_wins() {
+    for (loses, is_early, fails, winner, expected) in [
+        ([true, false], false, false, 0, Upload::Cut),
+        ([false, true], false, false, 1, Upload::Cut),
+        ([true, true], false, false, 1, Upload::Cut),
+        ([true, false], false, false, 1, Upload::Taken),
+        ([false, true], false, false, 0, Upload::Taken),
+        ([false, false], false, false, 1, Upload::Taken),
+        // Before there was another.
+        ([true, false], true, false, 0, Upload::Cut),
+        ([true, false], true, false, 1, Upload::Taken),
+        // The first is alone again.
+        ([true, false], false, true, 0, Upload::Cut),
+        ([false, false], false, true, 0, Upload::Taken),
+    ] {
+        let upload = told_beside(loses, is_early, fails, winner);
+        let what = format!("{loses:?}, early: {is_early}, fails: {fails}, {winner}");
+        assert_eq!(upload, expected, "{what}");
     }
 }
 
@@ -2634,10 +3127,17 @@ fn what_an_application_sent_last_outlives_it() {
                         .push_slice(if is_begun { &more } else { &unfinished });
                 }
                 env.now = start + Duration::from_millis(millis);
-                machine.advance(&mut env, streams, links);
                 let mut sent = BytesMut::new();
-                while let Some(part) = links.get_mut(LinkId(0)).unwrap().pipes.up.pop() {
-                    sent.extend_from_slice(&part);
+                loop {
+                    machine.advance(&mut env, streams, links);
+                    let up = &mut links.get_mut(LinkId(0)).unwrap().pipes.up;
+                    if up.is_empty() {
+                        break;
+                    }
+                    // The line takes it, and the driver comes again.
+                    while let Some(part) = up.pop() {
+                        sent.extend_from_slice(&part);
+                    }
                 }
                 // The first ones stand behind the greeting of the client.
                 let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -2676,20 +3176,23 @@ struct Crowd {
     start: Instant,
     /// Answers to our `PING`s.
     news: BytesMut,
+    /// Requests whose body has ended.
+    ended: Vec<u32>,
 }
 
 impl Crowd {
     fn new(count: usize, size: usize) -> Self {
-        Self::over(STREAM_ONE, count, size)
+        Self::over(STREAM_ONE, 1024, count, size)
     }
 
-    fn over(transport: &str, count: usize, size: usize) -> Self {
-        // As many at a time as the server lets in.
+    /// The server takes `limit` requests at a time.
+    fn over(transport: &str, limit: u16, count: usize, size: usize) -> Self {
         let transport =
             format!("{transport}&extra=%7B%22xmux%22:%7B%22hMaxRequestTimes%22:9000%7D%7D");
         let mut layer = Alone::new(&transport);
         let mut news = BytesMut::new();
-        frame(&mut news, 4, 0, 0, &[0, 3, 0, 0, 4, 0]);
+        let [high, low] = limit.to_be_bytes();
+        frame(&mut news, 4, 0, 0, &[0, 3, 0, 0, high, low]);
         let (mut app, mut wire) = (Duplex::default(), Duplex::default());
         wire.down.push(news.split());
         let start = Instant::now();
@@ -2710,6 +3213,7 @@ impl Crowd {
             ids,
             start,
             news,
+            ended: Vec::new(),
         };
         crowd.turn(0);
         crowd
@@ -2740,14 +3244,25 @@ impl Crowd {
             if sent.is_empty() {
                 return (ended, given_up);
             }
-            for (kind, flags, _, payload) in frames(&sent) {
+            for (kind, flags, id, payload) in frames(&sent) {
                 match kind {
-                    0 => ended += usize::from(flags & 1),
+                    0 if flags & 1 == 1 => {
+                        ended += 1;
+                        self.ended.push(id);
+                    }
                     3 => given_up += 1,
                     6 if flags == 0 => frame(&mut self.news, 6, 1, 0, payload),
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// The server answers the requests whose body has ended.
+    fn answer(&mut self) {
+        let status = Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
+        for id in self.ended.drain(..) {
+            frame(&mut self.news, 1, 5, id, &status);
         }
     }
 
@@ -2766,6 +3281,138 @@ impl Crowd {
     }
 }
 
+/// The line takes nothing for longer than a silent upload is kept. That is no reason to give it up.
+#[test]
+fn packets_wait_for_the_line_without_their_application() {
+    let mut layer = Alone::new(MODES[2]);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut random = SeededRandom(1);
+    let mut env = Env {
+        now: start,
+        unix_time: Duration::ZERO,
+        random: &mut random,
+    };
+    layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    while wire.up.pop().is_some() {}
+    app.up.push_slice(b"question");
+    app.up.finish();
+    let Alone {
+        machine,
+        streams,
+        links,
+        stream,
+    } = &mut layer;
+    let entry = streams.get_mut(*stream).unwrap();
+    std::mem::swap(&mut entry.pipes, &mut app);
+    std::mem::swap(&mut links.get_mut(LinkId(0)).unwrap().pipes, &mut wire);
+    machine.advance(&mut env, streams, links);
+    streams.get_mut(*stream).unwrap().abandoned = true;
+    for millis in (100..12_000).step_by(500) {
+        env.now = start + Duration::from_millis(millis);
+        // The server says something, so the connection is well.
+        let mut news = BytesMut::new();
+        frame(&mut news, 4, 0, 0, &[]);
+        let pipes = &mut links.get_mut(LinkId(0)).unwrap().pipes;
+        pipes.down.push(news);
+        machine.advance(&mut env, streams, links);
+        assert!(streams.get(*stream).is_some(), "{millis}");
+    }
+    let mut sent = BytesMut::new();
+    while let Some(part) = links.get_mut(LinkId(0)).unwrap().pipes.up.pop() {
+        sent.extend_from_slice(&part);
+    }
+    let sent = frames(&sent);
+    let mut arrived = Vec::new();
+    for (_, _, _, payload) in sent
+        .iter()
+        .filter(|(kind, _, id, _)| (*kind, *id) == (0, 3))
+    {
+        arrived.extend_from_slice(payload);
+    }
+    assert_eq!(arrived, b"question");
+    assert!(sent.iter().all(|(kind, ..)| *kind != 3), "given up");
+}
+
+/// An application has said all it had and left. The machine gets a turn every `pause` ms, and the line takes
+/// nothing before `free` ms. When the request is given up.
+fn given_up_after_the_line(is_answered: bool, pause: u64, free: u64) -> u64 {
+    let mut layer = Alone::new(STREAM_ONE);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut random = SeededRandom(1);
+    let mut env = Env {
+        now: start,
+        unix_time: Duration::ZERO,
+        random: &mut random,
+    };
+    layer.advance(&mut env, &mut app, &mut wire).unwrap();
+    while wire.up.pop().is_some() {}
+    app.up.push_slice(b"question");
+    app.up.finish();
+    let Alone {
+        machine,
+        streams,
+        links,
+        stream,
+    } = &mut layer;
+    let entry = streams.get_mut(*stream).unwrap();
+    std::mem::swap(&mut entry.pipes, &mut app);
+    entry.abandoned = true;
+    std::mem::swap(&mut links.get_mut(LinkId(0)).unwrap().pipes, &mut wire);
+    let mut news = BytesMut::new();
+    for millis in (0..60_000).step_by(50) {
+        if millis % pause == 0 {
+            // The connection itself is well.
+            frame(&mut news, 4, 0, 0, &[]);
+            if is_answered && millis == 2 * pause {
+                // Without the frame that ends the response.
+                for (kind, flags, id, payload) in &frames(&whole_answer(b"word"))[..6] {
+                    frame(&mut news, *kind, *flags, *id, payload);
+                }
+            }
+            env.now = start + Duration::from_millis(millis);
+            let pipes = &mut links.get_mut(LinkId(0)).unwrap().pipes;
+            pipes.down.push(news.split());
+            machine.advance(&mut env, streams, links);
+            if streams.get(*stream).is_none() {
+                return millis;
+            }
+        }
+        if millis < free {
+            continue;
+        }
+        let mut sent = BytesMut::new();
+        while let Some(part) = links.get_mut(LinkId(0)).unwrap().pipes.up.pop() {
+            sent.extend_from_slice(&part);
+        }
+        for (kind, flags, _, payload) in frames(&sent) {
+            if kind == 6 && flags == 0 {
+                frame(&mut news, 6, 1, 0, payload);
+            }
+        }
+    }
+    panic!("never given up");
+}
+
+/// The server gets its time from the first turn that finds the line free, not from the one before.
+#[test]
+fn the_time_to_pass_on_begins_when_the_line_is_free() {
+    for (is_answered, pause, free, expected) in [
+        // The line takes the last of it just before the time is up.
+        (true, 2_000, 5_900, 8_000),
+        (true, 100, 5_950, 8_000),
+        (false, 2_000, 5_900, 16_000),
+        (false, 10_000, 9_900, 20_000),
+        // Nothing but the line has moved.
+        (false, 100, 950, 11_000),
+    ] {
+        let end = given_up_after_the_line(is_answered, pause, free);
+        let what = format!("answered: {is_answered}, {pause} ms, free at {free} ms");
+        assert_eq!(end, expected, "{what}");
+    }
+}
+
 /// A page is closed, and all its requests at once.
 #[test]
 fn a_hundred_applications_leave_at_once_and_lose_nothing() {
@@ -2778,6 +3425,251 @@ fn a_hundred_applications_leave_at_once_and_lose_nothing() {
     // The server never says a word.
     assert_eq!(crowd.turn(11_000), (0, 100));
     assert_eq!(crowd.left(), 0);
+}
+
+/// Those who have left keep all the places the server has. Who comes then does not wait for them.
+#[test]
+fn a_new_application_does_not_wait_for_those_who_left() {
+    // One more has a request there from the beginning.
+    let mut crowd = Crowd::over(STREAM_ONE, 101, 100, 8);
+    crowd.leave(0..100);
+    crowd.turn(100);
+    assert_eq!(
+        (crowd.left(), crowd.layer.links.iter_mut().count()),
+        (100, 1)
+    );
+    let new = crowd.layer.streams.add();
+    crowd.turn(200);
+    let link = crowd.layer.links.get_mut(LinkId(1)).unwrap();
+    link.state = LinkState::Open { alpn: None };
+    crowd.turn(300);
+    assert_eq!(
+        crowd.layer.streams.get(new).unwrap().state,
+        StreamState::Open
+    );
+    assert_eq!(crowd.left(), 100);
+}
+
+/// But where no other connection opens, one of them makes room, and only one.
+#[test]
+fn those_who_left_make_room_if_no_other_connection_opens() {
+    let mut crowd = Crowd::over(STREAM_ONE, 101, 100, 8);
+    crowd.leave(0..100);
+    crowd.turn(100);
+    let new = crowd.layer.streams.add();
+    crowd.turn(200);
+    assert_eq!(crowd.left(), 100);
+    let link = crowd.layer.links.get_mut(LinkId(1)).unwrap();
+    let error = DialError::new(Stage::Connect, Reason::Closed, "refused");
+    link.state = LinkState::Failed(error);
+    assert_eq!(crowd.turn(300).1, 1);
+    let state = &crowd.layer.streams.get(new).unwrap().state;
+    assert_eq!(*state, StreamState::Open);
+    assert_eq!(crowd.left(), 99);
+}
+
+/// Nobody is given up if that makes no room: the server now takes fewer than there are.
+#[test]
+fn those_who_left_stay_if_that_makes_no_room() {
+    let mut crowd = Crowd::over(STREAM_ONE, 101, 100, 8);
+    crowd.leave(0..100);
+    frame(&mut crowd.news, 4, 0, 0, &[0, 3, 0, 0, 0, 50]);
+    crowd.turn(100);
+    crowd.layer.streams.add();
+    crowd.turn(200);
+    let link = crowd.layer.links.get_mut(LinkId(1)).unwrap();
+    let error = DialError::new(Stage::Connect, Reason::Closed, "refused");
+    link.state = LinkState::Failed(error);
+    assert_eq!(crowd.turn(300).1, 0);
+    assert_eq!(crowd.left(), 100);
+}
+
+/// Only who needs a place gets one. An upload that has nothing to send now may hold on to the connection
+/// that never opened.
+#[test]
+fn nobody_makes_room_for_an_idle_upload() {
+    let mut crowd = Crowd::over(MODES[2], 1024, 5, 8);
+    crowd.answer();
+    crowd.turn(100);
+    // Now the downloads take all the places there are.
+    frame(&mut crowd.news, 4, 0, 0, &[0, 3, 0, 0, 0, 6]);
+    crowd.leave(0..5);
+    crowd.turn(200);
+    assert_eq!(crowd.left(), 5);
+    let upload = crowd.layer.stream;
+    let up = &mut crowd.layer.streams.get_mut(upload).unwrap().pipes.up;
+    up.push_slice(b"a word");
+    crowd.turn(300);
+    let link = crowd.layer.links.get_mut(LinkId(1)).unwrap();
+    let error = DialError::new(Stage::Connect, Reason::Closed, "refused");
+    link.state = LinkState::Failed(error);
+    crowd.turn(400);
+    assert_eq!((crowd.left(), crowd.ended.len()), (4, 1));
+    crowd.answer();
+    crowd.turn(500);
+    // The free place is taken, and nobody waits.
+    let new = crowd.layer.streams.add();
+    for millis in (600..1_000).step_by(100) {
+        crowd.turn(millis);
+        let state = &crowd.layer.streams.get(new).unwrap().state;
+        assert_eq!(*state, StreamState::Open);
+        assert_eq!(crowd.left(), 4, "{millis}");
+    }
+}
+
+/// The rest of an upload waits for the server's window, not for a connection.
+#[test]
+fn nobody_makes_room_for_an_upload_that_is_held_up() {
+    let mut crowd = Crowd::over(MODES[2], 1024, 5, 8);
+    crowd.answer();
+    crowd.turn(100);
+    frame(&mut crowd.news, 4, 0, 0, &[0, 3, 0, 0, 0, 6]);
+    crowd.leave(0..5);
+    crowd.turn(200);
+    let upload = crowd.layer.stream;
+    let up = &mut crowd.layer.streams.get_mut(upload).unwrap().pipes.up;
+    // More than one `POST` takes, 1 MB.
+    up.push_slice(&vec![7; 1_500_000]);
+    crowd.turn(300);
+    assert!(crowd.layer.links.get_mut(LinkId(1)).is_some());
+    // The first connection has a place again before the second one is there.
+    frame(&mut crowd.news, 4, 0, 0, &[0, 3, 0, 0, 0, 7]);
+    crowd.turn(400);
+    let link = crowd.layer.links.get_mut(LinkId(1)).unwrap();
+    let error = DialError::new(Stage::Connect, Reason::Closed, "refused");
+    link.state = LinkState::Failed(error);
+    for millis in (500..1_000).step_by(100) {
+        crowd.turn(millis);
+        // The request holds a part of it, and the next part waits behind.
+        let entry = crowd.layer.streams.get(upload).unwrap();
+        assert!(entry.pipes.up.is_empty() && crowd.ended.is_empty());
+        assert_eq!(crowd.left(), 5, "{millis}");
+    }
+}
+
+/// Somebody cancels a large download. How much of it still comes before the request is given up, and when:
+/// `after` ms after the upload. With `packet-up` the server answers its request after `answered` ms.
+/// `is_busy`: somebody else's data always waits for the line. `opens`: the server's window is closed until
+/// then, and nothing happens before the application goes.
+fn wasted(
+    transport: &str,
+    answered: u64,
+    after: u64,
+    is_busy: bool,
+    opens: Option<u64>,
+) -> (usize, u64) {
+    let mut layer = Alone::new(transport);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut head = BytesMut::new();
+    let no_window: [u8; 6] = [0, 4, 0, 0, 0, 0];
+    // The first turn is before the server's settings.
+    let begins = if opens.is_some() { 40 } else { 0 };
+    frame(
+        &mut head,
+        4,
+        0,
+        0,
+        if opens.is_some() { &no_window } else { &[] },
+    );
+    let status = (":status".to_owned(), "200".to_owned());
+    frame(&mut head, 1, 4, 1, &Encoder::new().encode(&[status]));
+    wire.down.push(head);
+    let mut piece = vec![1; 16_384];
+    if transport == MODES[4] {
+        // The message, and the bytes in it.
+        piece[..8].copy_from_slice(&[0, 0, 0, 0x3f, 0xfb, 0x0a, 0xf8, 0x7f]);
+    }
+    let mut came = 0;
+    for millis in (0..60_000).step_by(20) {
+        if opens.is_some() && (100..after).contains(&millis) {
+            continue;
+        }
+        if millis == begins {
+            app.up.push_slice(b"question");
+        }
+        if opens == Some(millis) {
+            let mut window = BytesMut::new();
+            frame(&mut window, 8, 0, 1, &[0, 0, 0xff, 0xff]);
+            wire.down.push(window);
+        }
+        let env = &mut Env {
+            now: start + Duration::from_millis(millis),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        let has_left = millis >= after;
+        if transport == MODES[2] && millis == answered {
+            let status = (":status".to_owned(), "200".to_owned());
+            let mut answer = BytesMut::new();
+            frame(&mut answer, 1, 5, 3, &Encoder::new().encode(&[status]));
+            wire.down.push(answer);
+        }
+        if has_left {
+            for _ in 0..4 {
+                let mut part = BytesMut::new();
+                frame(&mut part, 0, 0, 1, &piece);
+                wire.down.push(part);
+                came += 16_384;
+            }
+        }
+        if millis == after {
+            app.up.finish();
+            let entry = layer.streams.get_mut(layer.stream).unwrap();
+            entry.abandoned = true;
+            std::mem::swap(&mut entry.pipes, &mut app);
+        }
+        if has_left {
+            let pipes = &mut layer.links.get_mut(LinkId(0)).unwrap().pipes;
+            std::mem::swap(pipes, &mut wire);
+            layer
+                .machine
+                .advance(env, &mut layer.streams, &mut layer.links);
+            let pipes = &mut layer.links.get_mut(LinkId(0)).unwrap().pipes;
+            std::mem::swap(pipes, &mut wire);
+        } else {
+            layer.advance(env, &mut app, &mut wire).unwrap();
+        }
+        let mut sent = BytesMut::new();
+        while let Some(part) = wire.up.pop() {
+            sent.extend_from_slice(&part);
+        }
+        if is_busy {
+            // Of a kind that nobody knows.
+            let mut other = BytesMut::new();
+            frame(&mut other, 99, 0, 0, &[0; 1_000]);
+            wire.up.push(other);
+        }
+        let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let sent = frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent));
+        if sent.iter().any(|(kind, _, id, _)| (*kind, *id) == (3, 1)) {
+            return (came, millis - after);
+        }
+    }
+    panic!("never given up");
+}
+
+/// What the application sent long ago has most likely arrived, so only its end is at stake.
+#[test]
+fn a_cancelled_download_does_not_go_on() {
+    for (transport, answered, is_busy) in [
+        (STREAM_ONE, 0, false),
+        (STREAM_ONE, 0, true),
+        (MODES[2], 1_000, false),
+    ] {
+        let (came, time) = wasted(transport, answered, 5_000, is_busy, None);
+        assert!(came <= 6 * 65_536 && time <= 100, "{came} bytes, {time} ms");
+    }
+    // It has just sent something, or the server has just got it: there are 2 s to pass that on.
+    for (transport, answered, after) in [(STREAM_ONE, 0, 500), (MODES[2], 4_500, 5_000)] {
+        let (_, time) = wasted(transport, answered, after, false, None);
+        assert!((2_000..=2_100).contains(&time), "{transport}: {time} ms");
+    }
+    // It still waited for the server's window when the application went.
+    for transport in [STREAM_ONE, MODES[4]] {
+        let (_, time) = wasted(transport, 0, 5_000, false, Some(5_500));
+        assert!((2_500..=2_600).contains(&time), "{transport}: {time} ms");
+    }
 }
 
 /// Then those go that have told their end, the first of them first, whenever they began.
@@ -2797,7 +3689,7 @@ fn few_streams_stay_after_their_application() {
 #[test]
 fn packets_without_an_application_hold_little_memory() {
     const SIZE: usize = 400_000;
-    let mut crowd = Crowd::over(MODES[2], 60, SIZE);
+    let mut crowd = Crowd::over(MODES[2], 1024, 60, SIZE);
     crowd.leave(0..60);
     assert_eq!(crowd.turn(100).0, 0);
     // Some of it has left, and of some there is a copy to send again.
