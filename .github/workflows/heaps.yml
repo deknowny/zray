@@ -1,0 +1,107 @@
+# What a connection holds in memory, silent and busy, before a change and after it, on the same machine.
+name: Heaps
+
+on:
+  push:
+    branches: ["run/heaps*"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: heaps-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  programs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: With the whole change
+        run: mkdir programs && cargo build --locked --release --bin zray && cp target/release/zray programs/after
+      - name: Without it
+        run: |
+          git apply lab/before.patch
+          cargo build --locked --release --bin zray && cp target/release/zray programs/before
+      - run: sha256sum programs/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: programs
+          if-no-files-found: error
+          retention-days: 3
+  speed:
+    name: speed ${{ matrix.kind }} ${{ matrix.shard }}
+    needs: programs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        kind: [vision, ws-tls, vmess-ws, ss-aes256, ss-chacha]
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -n programs -D . && chmod +x before after
+      - name: One stream down and up, in turns
+        env:
+          KIND: ${{ matrix.kind }}
+          CASES: speed
+          TURNS: 36
+        run: |
+          export ZRAY="$PWD/after" BEFORE="$PWD/before" XRAY="$PWD/.tools/xray"
+          python3 -I lab/heaps.py --held "$KIND" | tee "rows-$KIND.jsonl"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rows-64-${{ matrix.kind }}-${{ matrix.shard }}
+          path: rows-${{ matrix.kind }}.jsonl
+          retention-days: 30
+  small:
+    name: small writes, ${{ matrix.rate }} Mbit/s
+    needs: programs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        rate: [5, 10]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -n programs -D . && chmod +x before after
+      - name: Short uploads on a slow line, in turns
+        env:
+          RATE: ${{ matrix.rate }}
+          TURNS: 30
+          BUDGET: 900
+        run: |
+          export ZRAY="$PWD/after" BEFORE="$PWD/before" XRAY="$PWD/.tools/xray"
+          sudo -E "$(command -v python3)" -I lab/small_writes.py vmess-ws ws-tls ss-aes256 | tee small.jsonl
+          python3 -I lab/small_writes.py --table small.jsonl
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: small-${{ matrix.rate }}
+          path: small.jsonl
+          retention-days: 30
