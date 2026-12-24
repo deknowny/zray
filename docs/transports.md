@@ -12,7 +12,8 @@ public settings pages, and what this client does about it.
   Without `uplinkChunkSize` a piece has 3000 to 4000 characters in a header and 2000 to 3000 in a
   cookie, and never fewer than 64.
 - Names of tables in `sessionIDTable`: `Base62`, `Alphabet`, `ALPHABET`, `alphabet`, `BASE36`,
-  `base36`, `HEX`, `hex`, `number`. Any other text is a table itself.
+  `base36`, `HEX`, `hex`, `number`. Any other text is a table itself: two or more of `A-Z a-z 0-9 - _ . ~`.
+  With a table goes `sessionIDLength`, from 8 to 1024.
 - Links also have `sessionPlacement` and `sessionKey`. Here they mean `sessionIDPlacement` and
   `sessionIDKey`.
 
@@ -25,13 +26,83 @@ Refused by name: XHTTP over HTTP/1.1 (without TLS, or when the server chooses it
 any word or value of `extra` this client does not know.
 
 - XHTTP over TLS: Xray offers `h2` and `http/1.1` and then speaks HTTP/1.1 only if the link says exactly
-  `alpn=http/1.1`. This client speaks what the server chose.
+  `alpn=http/1.1`. This client offers both, whatever the link says except exactly
+  `alpn=h3`, which means HTTP/3, and works only if the server chooses `h2`.
 
 With `packet-up` the target gets a `POST` only when all of it is there. If the target has ended its side without
 a word and reads on, some servers end the tunnel after a second without a whole one. So on a line that needs
 longer for one, a loss included, such an upload is cut, and the application gets an error. At 1 MB/s
 that was about 1 in 80 over HTTP/3, on slower lines it is more. `stream-up` and
 `stream-one` have no such pauses.
+
+When the server ends the download, the session is over and takes no more `POST`s. The application reads the whole
+answer. If some of its own data had not left by then, or the server refuses the last `POST`s or does not answer them
+within 2 s, that is an error: see [a cut upload](#a-cut-upload). So `shutdown` may take 2 s longer than the answer.
+An application that ends first waits in `shutdown` until all of its data has left and the server says that it took
+it, but no longer than 2 s without any of the data moving: the target may take no more until somebody reads its
+answer. As long as the data goes out, the wait goes on. After that time nothing is thrown away: the rest is sent
+while the application reads. What turns out to be lost is an error for the reader, in place of the ordinary end and
+after the whole answer; that end may come up to 2 s later, only then. The local proxy hands on the whole answer and
+drops the rest of the upload without a word. An application that drops the stream without `flush` or `shutdown` hears
+of no loss, as with TCP. What it sent before `shutdown` still leaves after it has dropped the stream: the request is
+given up when the target answers, but not sooner than 2 s after the end, or after 10 s in which none of it moves, and
+after 30 s whatever moves. A line that takes nothing while something waits for it counts as moving. At most 256 such
+streams of a transport stay, and with at most 8 MiB that have not left. With more streams, those that have told their
+end go first; with more bytes, the oldest that still has some, and what it has is lost: the server gets a reset, not
+an end, and QUIC drops the rest of that stream, too. One that has told its end is not reset over HTTP/3: what QUIC
+has taken still goes out. That is up to 4 MiB for a connection and is not counted here. Over Trojan and Shadowsocks
+all this holds only for an application that stays for 2 s of silence after its `shutdown` and goes on reading: until
+then these protocols have not told the end themselves, and a stream dropped earlier is given up at once. There the
+end may be told after 4 s of silence.
+
+Twice a whole answer over XHTTP with REALITY came without its end, and the stream hung. In 10 000 cut uploads on
+24.12.2026 that did not come back, and what the reason was is not known.
+
+A server that refuses a `POST` in the middle of the download has often lost the target, and over several connections
+that word may come before the end of the answer. The reader gets what still comes, and the writer its error after
+that. If nothing comes for 2 s, the reader gets the refusal as an error. Before the server has answered the first
+request, a refused `POST` ends the stream at once.
+
+That the server took a `POST` does not mean that the target got it: some servers answer as soon as they have it, and
+keep up to some twenty megabytes that wait for the target. If the target leaves then, everything has been answered,
+and nothing tells the client of the loss: of uploads of 20 MB that a target cut, about 1 in 12 looked whole, and of
+uploads of 2 MB all did. With plain TCP it is the same for what the system still holds.
+
+With `stream-up`, `stream-one`, `http` and gRPC the upload is the body of one request, and a server that wants no more
+of it says so after its answer (`RST_STREAM`, over HTTP/3 `STOP_SENDING`). If some of the data had not left by then,
+that is the same error in the same places, and the answer is whole. `shutdown` waits for the data to leave, no
+longer than 2 s for the last of it, or 2 s without any of it moving, as with `packet-up`. Then it returns without an
+error, because the rest may still arrive. If the server does not take it,
+the reader gets the error, after the whole answer and in place of the ordinary end; that end waits up to 2 s for the
+server's word if some of the data is still here, but `shutdown` does not wait longer for that. So an application that
+does not read to the end after `shutdown` does not hear of the loss. If all of it had left, nobody tells how much the
+target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have no such word from the server at all.
+
+### A cut upload
+
+Many applications stop reading at the first error of either half, so the writer's error does not come before the answer.
+This holds for every protocol, whether the server took only a part of the upload or the connection broke. Hysteria and
+TUIC tell only of a connection that broke and of a stream that failed: what a server throws away after an answer while
+the connection lives, nobody hears of (see `docs/compat.md`). While some of the answer waits to be read, or more of it
+may come, a write and `shutdown` wait, and nothing is taken; they return the error once the reader has the end, or 30 s
+after its last read or after the loss, whichever came later. If there is nothing to read, the error comes at once, or
+within 1 s if only writes fail and reading does not: an answer may still be on its way. If the reader took data and has
+not come back, it may still be passing it on, and the error waits up to 2 s for it, the reader's own error too.
+`read_to_end` and `read_exact` look like that even while they wait. So an application that writes everything and reads
+only then may wait 30 s if the answer is there early; it can still read the answer after the error.
+
+`flush` does not wait until the answer is read. While there is something to read it succeeds, and the loss is an error
+for the next write, for `shutdown`, or for the reader in place of the ordinary end. Otherwise the reader gets an
+ordinary end after the whole answer, unless `shutdown` had succeeded before the loss was known or the connection broke.
+Once the end has been read, `flush` returns the error, up to 2 s later as above. Over Hysteria and TUIC it always
+succeeds, and only a write or `shutdown` tells of the loss.
+
+Where the protocol tells that the server had taken everything when it ended (AnyTLS, HTTP/2, gRPC and XHTTP), up to 16
+KiB written after that, before the end was read, is no loss: TLS says goodbye that way. The same holds over Hysteria and
+TUIC after the whole answer when the connection has ended. Nobody gets it, and all calls succeed. Right over TCP or TLS
+and over WebSocket nobody tells, and a goodbye to a connection that is gone is an error like any other. Once the end has
+been read, a write fails, though the first one may still succeed where the server's end does not say whether it reads
+on.
 
 ### Over HTTP/3
 
@@ -123,6 +194,11 @@ window was used up, and the server took 95 % of it in at most 1.15 of the connec
 in the background, and nobody waits for it. What runs stays where it is, so the next requests gain. From then on,
 until the network changes, it also opens when a fifth request joins four on the only connection.
 
+- Answers an application does not read stay in memory and hold their part of the connection's window, 6 MiB each at
+  most of 15. The others live on the rest. With more than 9 MiB unread the next request
+  opens a second connection in the background, on the terms below, and does not wait for it: beside two such answers
+  a small one still gets through. Later ones go to the new connection. A third such answer stops all others on its
+  connection, the request that opened the second one too, until something is read.
 - New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
   not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
   still downloads counts.
@@ -174,7 +250,8 @@ Tried for small requests beside eight uploads, in the simulator only, one run of
 
 Links made for Xray may carry `fm`, its `finalmask` in JSON. This client does masks of the type `fragment` in
 `tcp` and refuses everything else in `fm` by name: other types, `udp`, unknown fields, negative numbers, ranges
-that run backwards, and all of it for Hysteria2 and XHTTP over HTTP/3.
+that run backwards, and all of it for Hysteria2. With XHTTP over HTTP/3 `fragment` is accepted and does nothing: it
+is about TCP.
 
 What the settings mean was measured on Xray 26.11.9 (23.12.2026) with a server that writes down sizes and times:
 
@@ -216,8 +293,9 @@ Besides the names of their formats, links of these protocols are understood with
   the certificate, which is checked.
 - AnyTLS: `security=none` still means TLS, without which the password's hash would be there to read.
 
-Two names with different values are an error. `sub_tag` and names that begin with `x_` are notes of converters and
-change nothing.
+Two names with different values are an error, with two exceptions. The names that switch the certificate check off
+(`insecure`, `allowInsecure`, over TCP also `verify_cert_off`): any one of them is enough. And for Hysteria `mport`
+replaces the port of the address. `sub_tag` and names that begin with `x_` are notes of converters and change nothing.
 
 ## What the application must tell
 
@@ -349,7 +427,11 @@ rules for silent connections below are all there is.
   at the same time. Over HTTP/3 the silence is that of UDP, also where a port is closed: QUIC does not believe
   the network's word for that. An attempt takes 5 s there, so there are up to nine a minute, and where UDP is
   closed altogether `zray run` with a single link says so after 30 s. A server with several addresses does not wait for a silent one: the next address joins after
-  300 ms, whatever the limits are.
+  300 ms, whatever the limits are, and both versions of IP take turns. Over QUIC every address costs a handshake of
+  the opening's budget: with a budget of one only the first is tried, and as many are spent as were begun
+  before one answered, three at most: also by addresses that work, when the handshake and the login take longer than
+  300 ms. An address that answers and refuses ends the search, but those under way are waited for, up to 5 s if they
+  are silent.
 - With several links in its file `zray run` asks the next servers, at most four in one search, when the one in use
   refused or did not answer for 8 s. One request searches for all. The first server that answers serves them, and
   takes over if the old one refused or stays silent for 8 s more: after a pause of the network any server may be

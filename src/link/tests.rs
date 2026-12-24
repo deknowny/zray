@@ -147,7 +147,7 @@ fn decoration_is_listed_not_refused() {
     .unwrap();
     let mut ignored = link.ignored;
     ignored.sort();
-    assert_eq!(ignored, ["Telegram", "_t", "foo", "https://t.me/x"]);
+    assert_eq!(ignored, ["(hidden)", "Telegram", "_t", "foo"]);
 }
 
 #[test]
@@ -318,6 +318,34 @@ fn anytls_links() {
     ] {
         assert_eq!(Link::parse(text), Err(error), "{text}");
     }
+}
+
+/// Errors are printed and logged.
+#[test]
+fn errors_do_not_repeat_secrets() {
+    for link in [
+        "hysteria://example.com:1?upmbps=1&downmbps=1&auth=SECRET1&auth=SECRET2".to_owned(),
+        "hysteria2://example.com:1?obfs=salamander&obfs-password=SECRET1&obfs-password=SECRET2"
+            .to_owned(),
+        format!("tuic://{USER}:SECRET"),
+        "trojan://a?SECRET=!b@example.com:443".to_owned(),
+        "trojan://a@example.com:443?SECRET!=b".to_owned(),
+        "trojan://a@example.com:443?type=tcp&fm=SECRET".to_owned(),
+        "trojan://a@example.com:443?type=tcp&fm={\"udp\":[{\"password\":\"SECRET\"}]}".to_owned(),
+        "trojan://a@example.com:443?type=ws&headers={\"SECRET".to_owned(),
+        "trojan:SECRET@example.com:443?path=https://example.com/".to_owned(),
+        "trojan://a@example.com:443?SECRET%20tail=1&SECRET%20tail=2".to_owned(),
+        "trojan://a@example.com:443?type=xhttp&extra={\"SECRET".to_owned(),
+        "ss://YWVzLTEyOC1nY206YQ@example.com:1?plugin=shadow-tls%3Bhost%3Dh%3Bpassword%3DSECRET"
+            .to_owned(),
+    ] {
+        let error = Link::parse(&link).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(!text.to_lowercase().contains("secret"), "{text}");
+    }
+    let error =
+        Link::parse("ss://YWVzLTEyOC1nY206YQ@example.com:1?plugin=shadow-tls%3Bpassword%3DSECRET");
+    assert!(error.unwrap_err().to_string().contains("\"shadow-tls\""));
 }
 
 /// `pqv` is a key of 1952 bytes. Another length must not turn into a link without the check.

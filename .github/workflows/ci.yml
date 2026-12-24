@@ -110,7 +110,7 @@ jobs:
       - uses: ./.github/actions/prepare
         with:
           components: clippy
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
 
   mobile:
     needs: plan

@@ -1,12 +1,14 @@
 //! Plain HTTP/2 (`http`, `h2`): one `PUT` with streams both ways per proxied connection.
 
+use std::time::Instant;
+
 use zray_machine::{DialError, Env, LinkId, StreamEntry, StreamState};
 
 use super::carrier::Carrier;
 use super::h2::Field;
 use super::h2::connection::Connection;
 use super::h2::pool::Sharing;
-use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
+use super::h2::tunnels::{Body, Following, Request, Scene, Tunnel, Tunnels};
 use super::{Plan, browser};
 use crate::client::security::{Alpn, Limits};
 use crate::client::settings::StreamServer;
@@ -34,7 +36,7 @@ pub(super) fn plan(
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .into();
         fields.extend(browser::fetch(None, None));
-        Box::new(OneRequest::new(fields))
+        Box::new(OneRequest::new(fields, Body::ends_at_once()))
     };
     Ok(Plan::Multiplexer {
         alpn: Alpn::Default,
@@ -53,16 +55,20 @@ pub(super) fn plan(
 /// A proxied connection as one request: its body is one direction, the response's the other.
 pub(super) struct OneRequest {
     fields: Vec<Field>,
+    body: Body,
     place: Option<LinkId>,
     request: Option<Request>,
+    following: Following,
 }
 
 impl OneRequest {
-    pub(super) const fn new(fields: Vec<Field>) -> Self {
+    pub(super) fn new(fields: Vec<Field>, body: Body) -> Self {
         Self {
             fields,
+            body,
             place: None,
             request: None,
+            following: Following::default(),
         }
     }
 }
@@ -86,9 +92,13 @@ impl<C: Carrier> Tunnel<C> for OneRequest {
                     .insert(scene.request(link, &self.fields, false))
             }
         };
-        let sent = scene.send_from(request, &mut entry.pipes.up);
+        let (sent, is_lost) = self.body.send(scene, request, &mut entry.pipes.up);
         let received = scene.receive_into(request, &mut entry.pipes.down)?;
-        Ok(sent || received)
+        let has_left = entry.pipes.up.is_empty() && !scene.has_unsent(request);
+        let ended = self.body.end(scene, request, &mut entry.pipes);
+        self.following
+            .follow(scene.env.now, entry, is_lost, has_left);
+        Ok(sent || received || ended)
     }
 
     fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
@@ -98,7 +108,25 @@ impl<C: Carrier> Tunnel<C> for OneRequest {
         scene.pool.leave(scene.env.now, &mut self.place);
     }
 
+    fn wake_at(&self) -> Option<Instant> {
+        let end = self.body.wake_at();
+        end.into_iter().chain(self.following.wake_at()).min()
+    }
+
+    fn is_restless(&self) -> bool {
+        self.following.is_waiting()
+    }
+
     fn request(&self) -> Option<Request> {
+        self.request
+    }
+
+    fn leave(&mut self) -> bool {
+        self.body.leave();
+        true
+    }
+
+    fn upload(&self) -> Option<Request> {
         self.request
     }
 }

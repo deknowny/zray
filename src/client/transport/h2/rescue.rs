@@ -96,6 +96,10 @@ impl<C: Carrier> Rescued<C> {
         let moved = self.tunnel.advance(scene, entry)?;
         if entry.replay.is_some() {
             self.watch(scene, entry, new);
+        } else {
+            // Nothing to send twice, so nothing to look after. A time in the past would wake the driver
+            // again and again.
+            self.wake_at = None;
         }
         Ok(moved || self.second.is_some())
     }
@@ -160,6 +164,7 @@ impl<C: Carrier> Rescued<C> {
         // With more to send, the headers must do: the target may wait for the rest.
         let has_more = !entry.pipes.up.is_empty() || entry.pipes.up.is_ended();
         if self.failed.is_none() {
+            let upload = entry.upload;
             std::mem::swap(&mut entry.pipes.up, &mut second.unsent);
             let result = self.tunnel.advance(scene, entry);
             std::mem::swap(&mut entry.pipes.up, &mut second.unsent);
@@ -180,6 +185,8 @@ impl<C: Carrier> Rescued<C> {
                 put_back(second.unsent, &mut entry.pipes.up);
                 return Ok(true);
             }
+            // What the first has lost, the second may still deliver.
+            entry.upload = upload;
         }
         let Some(second) = &mut self.second else {
             return Ok(moved);
@@ -224,6 +231,23 @@ impl<C: Carrier> Rescued<C> {
             || self.tunnel.is_restless()
     }
 
+    /// See [`Tunnel::leave`].
+    pub(super) fn leave(&mut self) -> bool {
+        let second = self.second.as_mut().map(|second| second.tunnel.leave());
+        self.tunnel.leave() || second == Some(true)
+    }
+
+    /// See [`Tunnel::upload`]. `None` as long as there are two.
+    pub(super) fn upload(&self) -> Option<Request> {
+        self.tunnel.upload().filter(|_| self.second.is_none())
+    }
+
+    /// See [`Tunnel::kept`].
+    pub(super) fn kept(&self) -> usize {
+        let second = self.second.as_ref();
+        self.tunnel.kept() + second.map_or(0, |second| second.tunnel.kept())
+    }
+
     pub(super) fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         if let Some(mut second) = self.second.take() {
             second.tunnel.close(scene);
@@ -236,7 +260,8 @@ impl<C: Carrier> Rescued<C> {
         let second = self.second.as_ref();
         [
             self.wake_at,
-            self.tunnel.wake_at(),
+            // After its failure it gets no more turns.
+            self.tunnel.wake_at().filter(|_| self.failed.is_none()),
             second.and_then(|second| second.tunnel.wake_at()),
         ]
         .into_iter()

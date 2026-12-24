@@ -2,7 +2,7 @@
 //! FakeTLS and TLS transports.
 //!
 //! - [`profile`]: browser fingerprints taken from captures of real browsers (Chrome 159,
-//!   Safari 27; fixtures in `tests/fixtures`): cipher suites, extension order and
+//!   Edge 159, Firefox 162, Safari 27; fixtures in `tests/fixtures`): cipher suites, extension order and
 //!   permutation, GREASE, groups (X25519MLKEM768, X25519, P-256), ALPN, ALPS, certificate
 //!   compression, ECH GREASE, padding.
 //! - [`hello`]: the ClientHello generator for a profile, with real key shares.

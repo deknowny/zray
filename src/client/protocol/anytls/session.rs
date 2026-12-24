@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use zray_machine::{
-    DialError, Duplex, Env, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState,
+    DialError, Duplex, Env, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState, Upload,
 };
 
 use super::super::late_end::LateEnd;
@@ -39,7 +39,7 @@ const SILENCE: Duration = Duration::from_secs(45);
 const FIRST_SILENCE: Duration = Duration::from_secs(10);
 
 /// How long the answer may take: it waits behind everything sent before it.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The end of our side closes the stream for the server, the answer included. A target that has
 /// not said a word is given this long to begin.
@@ -69,7 +69,8 @@ struct Tenant {
 /// The rest of a data or padding frame.
 #[derive(Debug)]
 struct Body {
-    is_ours: bool,
+    /// Whose data it is; nobody's when it is padding or its stream was over already.
+    number: Option<u32>,
     left: usize,
 }
 
@@ -245,10 +246,13 @@ impl Session {
         let before = wire.down.version();
         loop {
             if let Some(body) = &mut self.body {
+                // The stream may have left in the middle of the frame: the rest is not the next one's.
+                let is_ours = self
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|tenant| body.number == Some(tenant.number));
                 while body.left > 0 {
-                    let to = entry
-                        .as_mut()
-                        .filter(|_| body.is_ours && self.tenant.is_some());
+                    let to = entry.as_mut().filter(|_| is_ours);
                     if to.as_ref().is_some_and(|to| to.pipes.down.room() == 0) {
                         received.is_blocked = true;
                         break;
@@ -286,7 +290,7 @@ impl Session {
                     tenant.is_accepted = true;
                 }
                 self.body = Some(Body {
-                    is_ours,
+                    number: is_ours.then_some(number),
                     left: length,
                 });
                 continue;
@@ -340,7 +344,10 @@ impl Session {
         let is_moving = self.sent != wire.up.version();
         if wire.down.version() != before || received.is_blocked {
             self.heard_at = env.now;
-            if !self.is_draining {
+            if self.tenant.as_ref().is_some_and(|tenant| tenant.is_told) {
+                // Late data is not the answer to our end, only a sign that the answer is coming.
+                self.asked_at = self.asked_at.map(|_| env.now);
+            } else if !self.is_draining {
                 self.asked_at = None;
             }
         }
@@ -350,7 +357,7 @@ impl Session {
         Ok(received)
     }
 
-    /// The stream is over on both sides.
+    /// The stream is over on both sides. Nobody tells how much of the upload the target read.
     fn release(&mut self, now: Instant, entry: Option<&mut StreamEntry>) {
         let is_silent = |tenant: &Tenant| tenant.is_told && !tenant.has_answer;
         if self.tenant.as_ref().is_some_and(is_silent) {
@@ -358,7 +365,8 @@ impl Session {
             fail(entry, DialError::new(Stage::Proxy, Reason::Timeout, detail));
         } else if let Some(entry) = entry {
             entry.pipes.down.finish();
-            entry.pipes.up.skip(usize::MAX);
+            entry.upload = Upload::Taken;
+            refuse(entry);
         }
         self.tenant = None;
         self.idle_since = now;
@@ -481,5 +489,12 @@ impl Session {
         if !is_begun || self.version < 2 {
             self.release(env.now, Some(entry));
         }
+    }
+}
+
+/// The stream is over, but its answer may still be read: what the application sends now is lost.
+pub fn refuse(entry: &mut StreamEntry) {
+    if entry.pipes.up.skip(usize::MAX) > 0 {
+        entry.upload = Upload::Cut;
     }
 }

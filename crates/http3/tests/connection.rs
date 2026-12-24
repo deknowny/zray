@@ -9,7 +9,7 @@ use zray_http3::message;
 use zray_http3::qpack::{self, NeverIndex};
 use zray_machine::quic::{QuicStreams, Read, Stopped};
 use zray_machine::varint;
-use zray_machine::{Pipe, Reason};
+use zray_machine::{DialError, Pipe, Reason, Stage};
 
 /// The client's unidirectional streams, as Chrome numbers them, and the first of the server's.
 const OURS: u64 = 2;
@@ -317,6 +317,51 @@ fn a_server_that_stops_reading_may_still_answer() {
     assert!(up.is_empty() && connection.is_sent(id));
     connection.advance(&mut server).unwrap();
     assert_eq!(body(&mut connection, id), b"enough");
+    assert!(connection.is_cut(id));
+}
+
+#[test]
+fn only_what_did_not_go_out_is_cut() {
+    for (window, is_cut) in [(usize::MAX, false), (10, true)] {
+        let mut server = Server::new();
+        let mut connection = started(&mut server);
+        let id = connection.request(&fields("/"), false, &mut server);
+        server.window = window;
+        let mut up = Pipe::default();
+        up.push_slice(&[7; 100]);
+        connection.send_from(id, &mut up, &mut server);
+        assert!(up.is_empty());
+        assert_eq!(connection.has_unsent(id), is_cut);
+        server.stream(0).refuses = true;
+        server.answer(0, b"200", b"enough");
+        connection.advance(&mut server).unwrap();
+        assert_eq!(connection.is_cut(id), is_cut);
+        assert_eq!(body(&mut connection, id), b"enough");
+    }
+}
+
+/// The connection ends with the answer here, read or not: what of the body had not left is lost.
+#[test]
+fn the_end_of_the_connection_cuts_a_body() {
+    for size in [6, 1_000_000] {
+        for (window, is_cut) in [(usize::MAX, false), (10, true)] {
+            let mut server = Server::new();
+            let mut connection = started(&mut server);
+            let id = connection.request(&fields("/"), false, &mut server);
+            server.window = window;
+            let mut up = Pipe::default();
+            up.push_slice(&[7; 100]);
+            connection.send_from(id, &mut up, &mut server);
+            server.window = 0;
+            server.answer(0, b"200", &vec![7; size]);
+            server.stream(0).end = Some(Read::End);
+            connection.advance(&mut server).unwrap();
+            connection.fail(DialError::new(Stage::Transport, Reason::Closed, "gone"));
+            assert!(connection.is_sent(id));
+            assert_eq!(connection.is_cut(id), is_cut, "{size}");
+            assert_eq!(reason(&mut connection, id), None);
+        }
+    }
 }
 
 #[test]

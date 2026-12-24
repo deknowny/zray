@@ -10,7 +10,7 @@ use std::io;
 use std::mem::{Discriminant, discriminant};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -20,7 +20,7 @@ use tokio::time::Sleep;
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
     Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
-    StreamId, StreamState, Streams, Target,
+    StreamId, StreamState, Streams, Target, Upload,
 };
 use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
 
@@ -82,6 +82,11 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn max_piece(&self) -> usize {
         usize::MAX
     }
+    /// What became of the upload if the server has ended the stream. Waits while the server may
+    /// still say so, see [`Upload`].
+    fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+        Poll::Ready(Upload::Untold)
+    }
 }
 
 impl Below for zray_quic_tokio::SharedStream {
@@ -95,6 +100,10 @@ impl Below for zray_quic_tokio::SharedStream {
 
     fn moves(&self) -> u64 {
         Self::moves(self)
+    }
+
+    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
+        Self::poll_upload(self, cx)
     }
 }
 
@@ -114,6 +123,10 @@ impl<S: Below> Stream for LayerStream<S> {
     fn max_piece(&self) -> usize {
         self.piece()
     }
+
+    fn upload_error(&self) -> Option<io::Error> {
+        self.loss().filter(|_| !self.is_goodbye())
+    }
 }
 
 impl<S: Below> Below for LayerStream<S> {
@@ -128,6 +141,10 @@ impl<S: Below> Below for LayerStream<S> {
     fn moves(&self) -> u64 {
         self.app.up.version() + self.wire.moves()
     }
+
+    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
+        self.wire.io.poll_upload(cx)
+    }
 }
 
 /// What one read asks the socket for.
@@ -135,6 +152,34 @@ const READ_SIZE: usize = 16 * 1024;
 
 /// How long the end of a connection that refuses our writes may take to show itself to the reader.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
+
+/// How long the application's end waits while nothing of its data moves. Not longer: the target may take
+/// no more until somebody reads its answer, and the application may read only after its end.
+const STILL_LIMIT: Duration = Duration::from_secs(2);
+
+/// What an application may say after the server's end without expecting that anybody hears it, such as
+/// TLS's goodbye. If more than that is lost, it was an upload.
+const GOODBYE: usize = 16 * 1024;
+
+/// How long the writer's error waits for somebody to read the answer. Every read begins it anew.
+const UNREAD_LIMIT: Duration = Duration::from_secs(30);
+
+/// Waits until nothing has moved for [`STILL_LIMIT`].
+#[derive(Debug, Default)]
+struct Stillness(Option<(u64, Pin<Box<Sleep>>)>);
+
+impl Stillness {
+    /// `moves`: another number whenever something has moved.
+    fn poll(&mut self, moves: u64, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0.as_ref().is_none_or(|(before, _)| *before != moves) {
+            self.0 = Some((moves, Box::pin(tokio::time::sleep(STILL_LIMIT))));
+        }
+        match &mut self.0 {
+            Some((_, sleep)) if !sleep.is_elapsed() => sleep.as_mut().poll(cx),
+            _ => Poll::Ready(()),
+        }
+    }
+}
 
 /// A socket and the bytes in between.
 #[derive(Debug)]
@@ -381,6 +426,33 @@ pub struct LayerStream<S> {
     waiting: Option<Opening>,
     /// Makes the end where the server would not.
     parting: Option<Parting>,
+    /// The server took all the application wrote and ended the stream before the application did.
+    is_taken: bool,
+    /// The application's own end went through, and the server had not said whether it took all, or some
+    /// of it was still here.
+    is_in_doubt: bool,
+    /// All the application had written was taken when the server ended the stream.
+    is_whole: bool,
+    /// How many bytes it has written after that; `usize::MAX` if they are no last words any more.
+    late: usize,
+    /// The reader has got the end of the answer, or an error.
+    has_told_end: bool,
+    /// The writer has got its error.
+    has_told_writer: bool,
+    /// The writer's error waits for the reader.
+    is_error_waiting: bool,
+    /// The reader has taken data and has not come back for more: it may not have passed it on yet.
+    is_held: bool,
+    /// How many reads took data.
+    reads: u64,
+    /// Ends [`UNREAD_LIMIT`] after the last read, or after the writer's error began to wait.
+    patience: Option<Pin<Box<Sleep>>>,
+    /// The application's end waits for this.
+    ending: Stillness,
+    /// The end of the answer does, if some of the application's data is still here.
+    leaving: Stillness,
+    /// An error does, while the reader may still hold a part of the answer.
+    holding: Stillness,
 }
 
 impl<S> std::fmt::Debug for LayerStream<S> {
@@ -407,6 +479,19 @@ impl<S: Below> LayerStream<S> {
             has_replayable_start: false,
             waiting: None,
             parting: None,
+            is_taken: false,
+            is_in_doubt: false,
+            is_whole: false,
+            late: 0,
+            has_told_end: false,
+            has_told_writer: false,
+            is_error_waiting: false,
+            is_held: false,
+            reads: 0,
+            patience: None,
+            ending: Stillness::default(),
+            leaving: Stillness::default(),
+            holding: Stillness::default(),
         }
     }
 
@@ -542,6 +627,116 @@ impl<S: Below> LayerStream<S> {
         refusal.cloned().map(DialError::into_io)
     }
 
+    /// Before something is written, or the application ends: see `is_whole`.
+    fn note_whole(&mut self) {
+        let is_empty = self.app.up.is_empty() && self.wire.is_flushed();
+        self.is_whole |= is_empty
+            && !self.app.up.is_ended()
+            && matches!(self.poll_told(), Poll::Ready(Upload::Taken));
+    }
+
+    /// If anything is lost, it is only the application's last words to a server that has left.
+    fn is_goodbye(&self) -> bool {
+        self.is_whole
+            && self.late <= GOODBYE
+            && (self.app.down.is_ended() || self.refusal().is_none())
+    }
+
+    /// Why nothing more of the upload arrives.
+    fn loss(&self) -> Option<io::Error> {
+        self.refusal().or_else(|| {
+            matches!(self.poll_told(), Poll::Ready(Upload::Cut)).then(|| cut().into_io())
+        })
+    }
+
+    /// The writer's error waits here until the reader has the whole answer: many applications stop
+    /// reading at the first error of either half. If nobody reads, it does not wait for ever.
+    fn poll_heard(&mut self) -> Poll<()> {
+        if self.has_told_writer {
+            return Poll::Ready(());
+        }
+        self.is_error_waiting = true;
+        let may_come = self.failed.is_none() && !self.app.down.is_ended();
+        if !self.has_told_end && (may_come || !self.app.down.is_empty()) {
+            let patience = self
+                .patience
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(UNREAD_LIMIT)));
+            let waker = Waker::from(self.wakers.clone());
+            ready!(patience.as_mut().poll(&mut Context::from_waker(&waker)));
+        } else {
+            ready!(self.poll_passed_on());
+        }
+        self.is_error_waiting = false;
+        Poll::Ready(())
+    }
+
+    /// Waits until the reader has passed on what it took. Who copies drops that at an error, tokio's
+    /// `copy` for one.
+    fn poll_passed_on(&mut self) -> Poll<()> {
+        if self.is_held {
+            let waker = Waker::from(self.wakers.clone());
+            let cx = &mut Context::from_waker(&waker);
+            ready!(self.holding.poll(self.reads, cx));
+            self.is_held = false;
+        }
+        Poll::Ready(())
+    }
+
+    fn wake_writer(&mut self) {
+        if std::mem::take(&mut self.is_error_waiting) {
+            let waker = locked(&self.wakers.writer).take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    /// What the reader gets after the whole answer. Of a loss the writer hears, unless it has been told
+    /// that all is well.
+    fn poll_end(&mut self) -> Poll<io::Result<()>> {
+        if self.is_in_doubt && !self.is_goodbye() {
+            self.poll_loss()
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Waits until it is known whether the server took everything before either side ended.
+    fn poll_taken(&self) -> Poll<io::Result<()>> {
+        self.poll_told().map(|upload| match upload {
+            Upload::Cut => Err(cut().into_io()),
+            Upload::Untold | Upload::Open | Upload::Taken | Upload::Asked | Upload::Awaited => {
+                Ok(())
+            }
+        })
+    }
+
+    /// Everything the application wrote before its end is with the stream below.
+    fn has_passed(&self) -> bool {
+        self.app.up.is_finished() && self.wire.is_flushed()
+    }
+
+    /// What the reader hears at the end of the answer if the application's own end came before.
+    fn poll_loss(&mut self) -> Poll<io::Result<()>> {
+        match self.poll_told() {
+            Poll::Ready(Upload::Awaited) => Poll::Pending,
+            Poll::Ready(Upload::Cut) | Poll::Pending => self.poll_taken(),
+            Poll::Ready(_) if self.has_passed() => Poll::Ready(Ok(())),
+            Poll::Ready(_) => {
+                let waker = Waker::from(self.wakers.clone());
+                let moves = Below::moves(self);
+                let still = self.leaving.poll(moves, &mut Context::from_waker(&waker));
+                still.map(|()| Err(cut().into_io()))
+            }
+        }
+    }
+
+    /// See [`Below::poll_upload`].
+    fn poll_told(&self) -> Poll<Upload> {
+        let waker = Waker::from(self.wakers.clone());
+        self.wire.io.poll_upload(&mut Context::from_waker(&waker))
+    }
+
     /// Waits until the layer's own handshake is over.
     pub async fn opened(&mut self) -> Result<(), DialError> {
         std::future::poll_fn(|cx| {
@@ -574,13 +769,32 @@ impl<S: Below> AsyncRead for LayerStream<S> {
             buf.put_slice(&chunk);
         }
         if buf.filled().len() > before {
+            this.is_held = true;
+            this.reads += 1;
+            this.patience = None;
+            this.wake_writer();
             return Poll::Ready(Ok(()));
         }
-        if this.app.down.is_finished() && !(this.is_withheld() && this.app.up.is_ended()) {
-            return Poll::Ready(Ok(()));
+        // With an empty buffer it has passed on all it had.
+        let was_held = this.is_held;
+        this.is_held &= before > 0;
+        let end = if this.app.down.is_finished() && !(this.is_withheld() && this.app.up.is_ended())
+        {
+            ready!(this.poll_end())
+        } else if let Some(error) = this.failure() {
+            Err(error)
+        } else {
+            if was_held && !this.is_held {
+                this.wake_writer();
+            }
+            return Poll::Pending;
+        };
+        if end.is_err() {
+            ready!(this.poll_passed_on());
         }
-        this.failure()
-            .map_or(Poll::Pending, |error| Poll::Ready(Err(error)))
+        this.has_told_end = true;
+        this.wake_writer();
+        Poll::Ready(end)
     }
 }
 
@@ -598,8 +812,21 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if accepted(&this.app.up, data.len(), this.piece()) == 0 {
             this.drive();
         }
-        if let Some(error) = this.refusal() {
-            return Poll::Ready(Err(error));
+        this.note_whole();
+        if this.loss().is_some() {
+            // The stream may have failed for a reason that is worth more, and there may be more to read.
+            this.drive();
+            let late = this.late.saturating_add(data.len());
+            if this.is_goodbye() && late <= GOODBYE && !this.has_told_end {
+                this.late = late;
+                return Poll::Ready(Ok(data.len()));
+            }
+            if let Some(error) = this.loss() {
+                this.late = usize::MAX;
+                ready!(this.poll_heard());
+                this.has_told_writer = true;
+                return Poll::Ready(Err(error));
+            }
         }
         let count = accepted(&this.app.up, data.len(), this.piece());
         if count == 0 && !data.is_empty() {
@@ -612,6 +839,11 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
             this.wire.io.set_replayable(is_replayable);
         }
         this.app.up.push_slice(&data[..count]);
+        if this.has_told_end {
+            this.late = usize::MAX;
+        } else if this.is_whole {
+            this.late = this.late.saturating_add(count);
+        }
         this.drive();
         Poll::Ready(Ok(count))
     }
@@ -620,11 +852,27 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         let this = self.get_mut();
         BothWakers::store(&this.wakers.writer, cx.waker());
         this.drive();
-        if let Some(error) = this.refusal() {
+        // Asked once: it may change at any time.
+        let told = this.poll_told();
+        let is_cut = told == Poll::Ready(Upload::Cut);
+        let refusal = this.refusal();
+        if let Some(error) = refusal.or_else(|| is_cut.then(|| cut().into_io())) {
+            if this.is_goodbye() {
+                return Poll::Ready(Ok(()));
+            }
+            if this.poll_heard().is_pending() {
+                if this.has_told_end {
+                    return Poll::Pending;
+                }
+                // Whoever flushes and then reads must not wait. The next call that asks hears of it.
+                this.is_in_doubt = true;
+                return Poll::Ready(Ok(()));
+            }
+            this.has_told_writer = true;
             return Poll::Ready(Err(error));
         }
         if this.app.up.is_empty() && this.wire.is_flushed() {
-            Poll::Ready(Ok(()))
+            told.map(|_| Ok(()))
         } else {
             Poll::Pending
         }
@@ -632,18 +880,60 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.app.up.finish();
         BothWakers::store(&this.wakers.writer, cx.waker());
         this.drive();
+        this.note_whole();
+        // What the layer says at our end comes too late for the server. That is no loss, so it is asked
+        // about the application's data first.
+        if this.app.down.is_ended() && !this.app.up.is_ended() && !this.is_withheld() {
+            match this.poll_told() {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(upload) => {
+                    this.is_taken = upload == Upload::Taken && this.wire.is_flushed();
+                }
+            }
+        }
+        this.app.up.finish();
+        this.drive();
         if let Some(error) = this.refusal() {
+            if this.is_goodbye() && !this.is_withheld() {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(this.poll_heard());
+            this.has_told_writer = true;
             return Poll::Ready(Err(error));
         }
         // The server has ended without a word: an error follows when all of ours has left.
-        let is_doubtful = this.is_withheld() && this.app.down.is_ended();
-        if this.app.up.is_finished() && this.wire.is_flushed() && !is_doubtful {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
+        if this.is_withheld() && this.app.down.is_ended() {
+            return Poll::Pending;
+        }
+        let has_passed = this.has_passed();
+        if has_passed && this.is_taken {
+            return Poll::Ready(Ok(()));
+        }
+        // Asked once: it may change at any time.
+        match this.poll_told() {
+            Poll::Ready(Upload::Cut) => {
+                if this.is_goodbye() {
+                    return Poll::Ready(Ok(()));
+                }
+                ready!(this.poll_heard());
+                this.has_told_writer = true;
+                Poll::Ready(Err(cut().into_io()))
+            }
+            Poll::Ready(upload) if has_passed => {
+                this.is_in_doubt |= matches!(upload, Upload::Untold | Upload::Awaited);
+                Poll::Ready(Ok(()))
+            }
+            // Nobody could tell the reader of a loss.
+            Poll::Ready(Upload::Untold) => Poll::Pending,
+            _ => {
+                let waker = Waker::from(this.wakers.clone());
+                let moves = Below::moves(this);
+                let still = this.ending.poll(moves, &mut Context::from_waker(&waker));
+                this.is_in_doubt |= still.is_ready();
+                still.map(Ok)
+            }
         }
     }
 }
@@ -666,6 +956,7 @@ impl<S: Below> PacketStream<S> {
         let cx = &mut Context::from_waker(&waker);
         while self.failed.is_none() {
             let before = self.app.version() + self.wire.pipes.version();
+            let was_ended = self.app.down.is_ended();
             let mut random = SystemRandom;
             let env = &mut env_now(&mut random);
             let result = self
@@ -676,6 +967,10 @@ impl<S: Below> PacketStream<S> {
                 self.failed = Some(error);
                 self.wakers.wake_by_ref();
                 return;
+            }
+            if self.app.down.is_ended() && !was_ended {
+                // One half has found it, and the other may wait for room.
+                self.wakers.wake_by_ref();
             }
             if !self.app.down.is_empty()
                 && let Some(opening) = self.waiting.take()
@@ -738,6 +1033,11 @@ impl<S: Below + 'static> UdpSender for PacketHalf<S> {
             // The reader may have a queue to go through before it hears of the same.
             if let Some(error) = stream.failed.as_ref().or(stream.wire.broken.as_ref()) {
                 return Poll::Ready(Err(error.clone()));
+            }
+            if stream.app.down.is_ended() {
+                let detail = "the server ended the UDP session";
+                let error = DialError::new(Stage::Proxy, Reason::Closed, detail);
+                return Poll::Ready(Err(error));
             }
             if size > stream.layer.max_payload() {
                 return Poll::Ready(Err(DialError::new(
@@ -874,7 +1174,7 @@ struct MuxState {
 /// A stream's caller and what it was last woken for.
 struct Waiting {
     wakers: Arc<BothWakers>,
-    seen: Option<(u64, Discriminant<StreamState>)>,
+    seen: Option<(u64, Discriminant<StreamState>, Upload)>,
     /// New connections are at the expense of one of these.
     opening: Opening,
 }
@@ -889,7 +1189,7 @@ impl MuxState {
             let now = self
                 .streams
                 .get(id)
-                .map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
+                .map(|entry| (entry.version(), discriminant(&entry.state), entry.upload));
             if now != waiting.seen {
                 waiting.seen = now;
                 waiting.wakers.wake_by_ref();
@@ -1001,6 +1301,16 @@ impl Drop for Shared {
     }
 }
 
+pub(crate) fn cut() -> DialError {
+    DialError::upload_cut()
+}
+
+/// Whether a reader's error is only about the upload: then the whole answer came before it.
+pub(crate) fn is_cut(error: &io::Error) -> bool {
+    let inner = error.get_ref().and_then(|inner| inner.downcast_ref());
+    inner == Some(&cut())
+}
+
 fn stream_gone() -> DialError {
     DialError::new(Stage::Transport, Reason::Closed, "the stream is gone")
 }
@@ -1032,6 +1342,15 @@ impl Below for SharedStream {
         let state = &mut *locked(&self.state);
         let entry = state.streams.get_mut(self.id);
         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
+
+    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
+        BothWakers::store(&self.wakers.writer, cx.waker());
+        let state = locked(&self.state);
+        let entry = state.streams.get(self.id);
+        entry
+            .map_or(Some(Upload::Untold), StreamEntry::known_upload)
+            .map_or(Poll::Pending, Poll::Ready)
     }
 
     fn max_piece(&self) -> usize {
@@ -1454,10 +1773,323 @@ mod tests {
             let mut stream = LayerStream::new(Box::new(zray_machine::Transparent), refusing)
                 .parting(Parting::new(true, false));
             let _ = stream.write(b"upload").await;
-            assert!(stream.shutdown().await.is_err());
+            // It may wait for somebody to read the answer.
+            let ended = tokio::time::timeout(Duration::from_millis(50), stream.shutdown()).await;
+            assert!(!matches!(ended, Ok(Ok(()))));
             let mut got = Vec::new();
             let end = stream.read_to_end(&mut got).await;
             assert_eq!((&got[..], end.is_ok()), (answer, is_ordinary), "{end:?}");
+        }
+    }
+
+    /// Has the whole answer at once, and says of the upload one word after another, the last for ever.
+    struct Doubted {
+        answer: &'static [u8],
+        says: Arc<std::sync::Mutex<VecDeque<Upload>>>,
+    }
+
+    impl AsyncRead for Doubted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buf.put_slice(std::mem::take(&mut self.answer));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Doubted {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Doubted {
+        fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
+            let mut says = self.says.lock().unwrap();
+            let now = if says.len() > 1 {
+                says.pop_front().unwrap()
+            } else {
+                says[0]
+            };
+            if matches!(now, Upload::Asked | Upload::Awaited) {
+                cx.waker().wake_by_ref();
+            }
+            if now == Upload::Asked {
+                return Poll::Pending;
+            }
+            Poll::Ready(now)
+        }
+    }
+
+    /// The application's end was let through without the server's word. If that turns out to be a
+    /// loss, the reader hears of it, after the whole answer.
+    #[tokio::test]
+    async fn a_loss_after_the_end_of_an_application_is_an_error_after_the_answer() {
+        use Upload::{Asked, Awaited, Cut, Taken, Untold};
+        let lasts = [(Taken, true), (Untold, true), (Cut, false)];
+        for (first, (last, is_whole)) in [Untold, Awaited]
+            .into_iter()
+            .flat_map(|first| lasts.map(|last| (first, last)))
+        {
+            let says = Arc::new(std::sync::Mutex::new(VecDeque::from([first])));
+            let doubted = Doubted {
+                answer: b"answer",
+                says: says.clone(),
+            };
+            let mut stream = LayerStream::new(Box::new(zray_machine::Transparent), doubted);
+            stream.write_all(b"upload").await.unwrap();
+            stream.shutdown().await.unwrap();
+            *says.lock().unwrap() = [Awaited, Awaited, Asked, last].into();
+            let mut got = Vec::new();
+            let end = stream.read_to_end(&mut got).await;
+            assert_eq!(
+                (&got[..], end.is_ok()),
+                (&b"answer"[..], is_whole),
+                "{end:?}"
+            );
+        }
+    }
+
+    /// The server has answered and ended. What is written after that is lost.
+    struct Ended {
+        answer: BytesMut,
+        /// Of the upload until then.
+        said: Upload,
+        /// The connection broke after the answer.
+        is_broken: bool,
+    }
+
+    impl Ended {
+        fn stream(answer: &[u8], said: Upload) -> LayerStream<Self> {
+            let ended = Self {
+                answer: BytesMut::from(answer),
+                said,
+                is_broken: false,
+            };
+            LayerStream::new(Box::new(Transparent), ended)
+        }
+
+        fn broken(answer: &[u8]) -> LayerStream<Self> {
+            let mut stream = Self::stream(answer, Upload::Untold);
+            stream.wire.io.is_broken = true;
+            stream
+        }
+    }
+
+    /// What it writes, a flush and its end.
+    async fn upload(stream: &mut LayerStream<Ended>, count: usize) -> io::Result<()> {
+        stream.write_all(&vec![7; count]).await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    }
+
+    impl AsyncRead for Ended {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.answer.is_empty() && self.is_broken {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            let count = buf.remaining().min(self.answer.len());
+            buf.put_slice(&self.answer.split_to(count));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Ended {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.is_broken {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            self.said = Upload::Cut;
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Ended {
+        fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+            Poll::Ready(self.said)
+        }
+    }
+
+    /// `copy_bidirectional` gives up at the first error of either half, so an error of the writer must not
+    /// come before the whole answer. A goodbye to a server that has left is no loss.
+    #[tokio::test]
+    async fn a_loss_does_not_cost_the_rest_of_the_answer() {
+        let answer: Vec<u8> = (0..=250).cycle().take(1_000_000).collect();
+        for (stream, late, is_ordinary) in [
+            (Ended::stream(&answer, Upload::Taken), 24, true),
+            (Ended::stream(&answer, Upload::Cut), 24, false),
+            (Ended::stream(&answer, Upload::Taken), 100_000, false),
+            (Ended::broken(&answer), 100_000, false),
+        ] {
+            let what = format!("{:?}, {late}", stream.wire.io.said);
+            let mut stream = stream;
+            let (mut near, far) = tokio::io::duplex(1_000);
+            let copying =
+                async move { tokio::io::copy_bidirectional(&mut near, &mut stream).await };
+            let using = async move {
+                let (mut reader, mut writer) = tokio::io::split(far);
+                let mut got = vec![0; 10_000];
+                reader.read_exact(&mut got).await.unwrap();
+                let writing = async {
+                    let _ = writer.write_all(&vec![21; late]).await;
+                    let _ = writer.shutdown().await;
+                };
+                let ((), end) = tokio::join!(writing, reader.read_to_end(&mut got));
+                end.unwrap();
+                got
+            };
+            let both = async { tokio::join!(copying, using) };
+            let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+            let (copied, got) = both.expect(&what);
+            assert_eq!(got.len(), answer.len(), "{what}");
+            assert!(got == answer, "{what}: other bytes");
+            assert_eq!(copied.is_ok(), is_ordinary, "{what}: {copied:?}");
+        }
+    }
+
+    /// Nobody reads: the error comes in the end, and the answer is still there.
+    #[tokio::test(start_paused = true)]
+    async fn the_writers_error_waits_30_s_for_the_reader() {
+        for mut stream in [
+            Ended::stream(b"answer", Upload::Cut),
+            Ended::broken(b"answer"),
+        ] {
+            let started = tokio::time::Instant::now();
+            upload(&mut stream, 300_000).await.unwrap_err();
+            let waited = started.elapsed();
+            assert!((29..32).contains(&waited.as_secs()), "{waited:?}");
+            stream.write_all(b"more").await.unwrap_err();
+            assert_eq!(started.elapsed(), waited, "the second error waits, too");
+            let mut got = [0; 6];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"answer");
+        }
+    }
+
+    /// There is no answer to wait for, and whoever wants to repeat must not wait. The reason is the real one.
+    #[tokio::test(start_paused = true)]
+    async fn without_an_answer_the_writer_hears_of_a_loss_at_once() {
+        let started = tokio::time::Instant::now();
+        let error = upload(&mut Ended::broken(b""), 300_000).await.unwrap_err();
+        assert!(!is_cut(&error), "{error}");
+        let error = upload(&mut Ended::stream(b"", Upload::Cut), 300_000).await;
+        assert!(is_cut(&error.unwrap_err()));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// An early answer to a request that was not wanted.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_does_not_wait_for_the_reader() {
+        for mut stream in [
+            Ended::stream(b"answer", Upload::Taken),
+            Ended::broken(b"answer"),
+        ] {
+            let started = tokio::time::Instant::now();
+            stream.write_all(&[7; 20_000]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut got = [0; 6];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"answer");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            assert!(
+                stream.read(&mut got).await.is_err(),
+                "nobody tells of the loss"
+            );
+        }
+    }
+
+    /// The time to read it begins with the loss, not with the last read before a long silence.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_after_a_long_silence_is_read_before_the_writers_error() {
+        let (near, mut far) = tokio::io::duplex(100_000);
+        let mut stream = LayerStream::new(Box::new(Transparent), near);
+        far.write_all(b"first").await.unwrap();
+        stream.read_exact(&mut [0; 5]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        far.write_all(b"answer").await.unwrap();
+        drop(far);
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut got = Vec::new();
+        let writing = async {
+            for _ in 0..3 {
+                writer.write_all(b"upload").await?;
+            }
+            io::Result::Ok(())
+        };
+        // The writer goes first, and its error ends both.
+        let both: io::Result<_> = tokio::try_join!(writing, reader.read_to_end(&mut got));
+        both.unwrap_err();
+        assert_eq!(got, b"answer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_few_last_words_are_no_loss() {
+        for (count, is_ordinary) in [(16 * 1024, true), (17 * 1024, false)] {
+            let mut stream = Ended::stream(b"answer", Upload::Taken);
+            let written = upload(&mut stream, count).await;
+            assert_eq!(written.is_ok(), is_ordinary, "{count}: {written:?}");
+        }
+    }
+
+    /// Whoever reads on after an error need not wait, and asks for the reason: the local proxy does.
+    #[tokio::test]
+    async fn a_write_that_waits_for_the_reader_has_its_reason() {
+        for count in [17 * 1024, 24] {
+            let mut stream = Ended::stream(&[7; 100_000], Upload::Taken);
+            stream.write_all(&[7; 24]).await.unwrap();
+            assert!(Stream::upload_error(&stream).is_none(), "last words");
+            let data = vec![7; count];
+            let written =
+                tokio::time::timeout(Duration::from_millis(50), stream.write(&data)).await;
+            let is_waiting = written.is_err();
+            assert_eq!(is_waiting, count > 24);
+            assert_eq!(Stream::upload_error(&stream).is_some(), is_waiting);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_after_the_end_that_was_read_is_an_error() {
+        for said in [Upload::Taken, Upload::Cut] {
+            let mut stream = Ended::stream(b"answer", said);
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"answer");
+            let goodbye = stream.write_all(&[21; 24]).await;
+            // Until then nobody knows that the server takes nothing.
+            assert_eq!(goodbye.is_ok(), said == Upload::Taken);
+            assert!(is_cut(&stream.write_all(b"more").await.unwrap_err()));
+            assert!(is_cut(&stream.flush().await.unwrap_err()));
+            assert!(is_cut(&stream.shutdown().await.unwrap_err()));
         }
     }
 
@@ -1594,7 +2226,7 @@ mod tests {
         }
     }
 
-    /// Four bytes are a packet.
+    /// Four bytes are a packet. Takes none from the application.
     struct Fours;
 
     impl PacketLayer for Fours {
@@ -1611,6 +2243,9 @@ mod tests {
                     payload: payload.freeze(),
                     peer: Target::from(std::net::SocketAddr::from(([127, 0, 0, 1], 9))),
                 });
+            }
+            if wire.down.is_finished() {
+                app.down.finish();
             }
             Ok(())
         }
@@ -1645,6 +2280,44 @@ mod tests {
             };
             assert_eq!(got, whole);
             assert_eq!(end.unwrap_err().reason, Reason::Closed);
+        }
+    }
+
+    /// The server has ended its side and still takes ours: nobody reads there any more.
+    #[tokio::test]
+    async fn packets_after_the_servers_end_are_refused() {
+        let limit = Duration::from_secs(5);
+        let target = Target::from(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+        // More than the queue holds: then the end shows only when somebody reads.
+        for count in [0, 1, 70] {
+            let (io, mut server) = tokio::io::duplex(4_096);
+            server.write_all(&vec![7; 4 * count]).await.unwrap();
+            server.shutdown().await.unwrap();
+            let opening = Opening::silent(Instant::now() + limit, 1);
+            let UdpSession {
+                mut sender,
+                mut receiver,
+            } = packet_session(Box::new(Fours), io, &opening);
+            let target = target.clone();
+            let sending = tokio::spawn(async move {
+                loop {
+                    let sent = sender.send_to(Bytes::from_static(b"late"), &target).await;
+                    if let Err(error) = sent {
+                        break error;
+                    }
+                }
+            });
+            // Until the sender waits for room, if it has not heard of the end.
+            tokio::task::yield_now().await;
+            for _ in 0..count {
+                let next = tokio::time::timeout(limit, receiver.recv_from()).await;
+                assert!(next.expect("a packet").unwrap().is_some());
+            }
+            let next = tokio::time::timeout(limit, receiver.recv_from()).await;
+            assert!(next.expect("an end").unwrap().is_none());
+            let error = tokio::time::timeout(limit, sending).await;
+            let error = error.expect("the sender hears of the end").unwrap();
+            assert_eq!((error.stage, error.reason), (Stage::Proxy, Reason::Closed));
         }
     }
 

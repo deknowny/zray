@@ -24,13 +24,19 @@ pub trait Protocol: Send + 'static {
 
     /// The server has ended the stream, and whether that was a failure shows only after our side's
     /// end: a shutdown waits until the stream fails, which the protocol has to see to. It stays
-    /// true until the stream is dropped. Only together with [`Protocol::answers_after_the_end`]:
-    /// where our end is told late, the protocol cannot know that the application has ended.
+    /// true until the stream is dropped. Where our end is told late the protocol cannot know that
+    /// the application has ended: without [`Protocol::answers_after_the_end`] only a stream that
+    /// has failed already may be in doubt.
     fn doubts_end(&self, stream: StreamId) -> bool;
 
     fn open_udp(&mut self) -> SessionId;
     /// The datagrams of a session.
     fn udp(&mut self, session: SessionId) -> Option<&mut PacketDuplex>;
+    /// Why the server ended a session, if it did: [`Reason::Closed`](zray_outbound::Reason::Closed)
+    /// is an ordinary end. What came before may still be read.
+    fn udp_end(&self, _session: SessionId) -> Option<DialError> {
+        None
+    }
     fn close_udp(&mut self, session: SessionId);
 
     /// Does whatever is possible now; called from the end of the QUIC handshake on. Frees the

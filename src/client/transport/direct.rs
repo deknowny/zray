@@ -1,0 +1,222 @@
+//! For tests: a stream right on its multiplexer, without sockets and tasks, on tokio's clock. With
+//! that clock paused, minutes take milliseconds.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::{Instant, Sleep, timeout};
+use zray_machine::{
+    Env, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Transparent, Upload,
+};
+
+use crate::client::driver::{Below, LayerStream};
+
+/// A machine with its connections.
+pub(super) trait Muxed: Send + Unpin {
+    /// One round; `true`: something moved.
+    fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, cx: &mut Context<'_>) -> bool;
+}
+
+/// How often the machine gets its turn if nothing happens.
+const TICK: Duration = Duration::from_millis(20);
+
+struct Inner<M> {
+    muxed: M,
+    streams: Streams,
+    stream: StreamId,
+    tick: Pin<Box<Sleep>>,
+}
+
+pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>);
+
+impl<M> Drop for Direct<M> {
+    fn drop(&mut self) {
+        let inner = &mut *self.0.lock().unwrap();
+        if let Some(entry) = inner.streams.get_mut(inner.stream) {
+            entry.abandoned = true;
+        }
+    }
+}
+
+impl<M: Muxed> Direct<M> {
+    pub(super) fn new(muxed: M) -> Self {
+        let mut streams = Streams::default();
+        Self(Arc::new(Mutex::new(Inner {
+            muxed,
+            stream: streams.add(),
+            streams,
+            tick: Box::pin(tokio::time::sleep(TICK)),
+        })))
+    }
+
+    fn run(&self, cx: &mut Context<'_>) -> MutexGuard<'_, Inner<M>> {
+        run(&self.0, cx)
+    }
+
+    fn with<T>(&self, cx: &mut Context<'_>, act: impl FnOnce(&mut StreamEntry) -> T) -> T {
+        let mut inner = self.run(cx);
+        let id = inner.stream;
+        let done = act(inner.streams.get_mut(id).unwrap());
+        drop(inner);
+        drop(self.run(cx));
+        done
+    }
+}
+
+fn run<'a, M: Muxed>(inner: &'a Mutex<Inner<M>>, cx: &mut Context<'_>) -> MutexGuard<'a, Inner<M>> {
+    let mut inner = inner.lock().unwrap();
+    let Inner {
+        muxed,
+        streams,
+        tick,
+        ..
+    } = &mut *inner;
+    loop {
+        let env = &mut Env {
+            now: Instant::now().into_std(),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        while muxed.turn(env, streams, cx) {}
+        if tick.as_mut().poll(cx).is_pending() {
+            return inner;
+        }
+        tick.as_mut().reset(Instant::now() + TICK);
+    }
+}
+
+impl<M: Muxed> AsyncRead for Direct<M> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.with(cx, |entry| {
+            if let Some(chunk) = entry.pipes.down.pop_up_to(buf.remaining()) {
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            match &entry.state {
+                _ if entry.pipes.down.is_finished() => Poll::Ready(Ok(())),
+                StreamState::Failed(error) => Poll::Ready(Err(error.clone().into_io())),
+                _ => Poll::Pending,
+            }
+        })
+    }
+}
+
+impl<M: Muxed> AsyncWrite for Direct<M> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.with(cx, |entry| {
+            let count = data.len().min(entry.pipes.up.room());
+            entry.pipes.up.push_slice(&data[..count]);
+            if count == 0 && !data.is_empty() {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(count))
+            }
+        })
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.with(cx, |entry| entry.pipes.up.finish());
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<M: Muxed> Below for Direct<M> {
+    fn has_arrived(&self) -> bool {
+        let inner = self.0.lock().unwrap();
+        let entry = inner.streams.get(inner.stream).unwrap();
+        entry.pipes.up.is_empty() && !entry.is_sending
+    }
+
+    fn moves(&self) -> u64 {
+        let inner = self.0.lock().unwrap();
+        let entry = inner.streams.get(inner.stream).unwrap();
+        entry.pipes.up.version() + entry.moves
+    }
+
+    fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
+        let inner = self.run(cx);
+        let entry = inner.streams.get(inner.stream).unwrap();
+        entry.known_upload().map_or(Poll::Pending, Poll::Ready)
+    }
+}
+
+/// An application on a stream right on its machine.
+pub(super) struct Application<M>(LayerStream<Direct<M>>, Arc<Mutex<Inner<M>>>);
+
+/// For whatever should not take that long.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+impl<M: Muxed + 'static> Application<M> {
+    pub(super) fn new(muxed: M) -> Self {
+        let direct = Direct::new(muxed);
+        let inner = direct.0.clone();
+        Self(LayerStream::new(Box::new(Transparent), direct), inner)
+    }
+
+    /// Writes until nobody has taken anything for a while, `limit` bytes at most. How much it was.
+    pub(super) async fn fill(&mut self, limit: usize) -> usize {
+        let mut sent = 0;
+        while sent < limit {
+            let part = [7; 1_000];
+            let size = part.len().min(limit - sent);
+            let writing = self.0.write(&part[..size]);
+            match timeout(Duration::from_secs(5), writing).await {
+                Ok(count) => sent += count.unwrap(),
+                Err(_) => break,
+            }
+        }
+        sent
+    }
+
+    /// How long its end takes. `Err`: longer than anybody waits.
+    pub(super) async fn end(&mut self) -> Result<Duration, &'static str> {
+        let begun = Instant::now();
+        match timeout(PATIENCE, self.0.shutdown()).await {
+            Ok(ended) => ended.map(|()| begun.elapsed()).map_err(|_| "an error"),
+            Err(_) => Err("no end"),
+        }
+    }
+
+    /// Everything there is to read, and how that ends.
+    pub(super) async fn read(&mut self) -> (Vec<u8>, Result<(), String>) {
+        let mut got = Vec::new();
+        let end = match timeout(PATIENCE, self.0.read_to_end(&mut got)).await {
+            Ok(end) => end.map(drop).map_err(|error| error.to_string()),
+            Err(_) => Err("no end".to_owned()),
+        };
+        (got, end)
+    }
+
+    /// Leaves. How long the machine keeps the stream after that.
+    pub(super) async fn leave(self) -> Duration {
+        let Self(stream, inner) = self;
+        drop(stream);
+        let begun = Instant::now();
+        loop {
+            let is_over = run(&inner, &mut Context::from_waker(Waker::noop()))
+                .streams
+                .is_empty();
+            if is_over {
+                return begun.elapsed();
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+}

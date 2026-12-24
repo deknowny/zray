@@ -17,6 +17,9 @@
 //! would look delivered. But a target may also have ended its side at once and read on. So the
 //! application first sees an ordinary end and may go on sending; the error is for its own end,
 //! once all of ours has left or the server has long taken nothing of it. If it had ended before, the error is for the reader.
+//!
+//! After an answer the server's end is an ordinary one. Whether all of ours had arrived by then is not
+//! decided here: a transport that knows tells the writer, see [`Upload`](zray_machine::Upload).
 
 use std::time::{Duration, Instant};
 
@@ -60,8 +63,13 @@ pub fn is_end_answered(server: &StreamServer) -> bool {
 }
 
 /// Whether an answer without a byte of data means that the target was reached.
-pub const fn is_reach_told(server: &StreamServer) -> bool {
-    !matches!(server.protocol, Protocol::Vless(_))
+pub fn is_reach_told(server: &StreamServer) -> bool {
+    match &server.protocol {
+        Protocol::Vless(_) => false,
+        // Without encryption the server's end is all there is to see.
+        Protocol::Shadowsocks(settings) => settings.method != ShadowsocksMethod::None,
+        _ => true,
+    }
 }
 
 /// How what the application sent is doing on its way, as far as anybody knows.
@@ -224,7 +232,25 @@ fn given_up() -> DialError {
 
 #[cfg(test)]
 mod tests {
+    use crate::client::ServerSettings;
+    use crate::link::Link;
+
     use super::*;
+
+    #[test]
+    fn an_empty_answer_says_nothing_where_the_server_adds_nothing() {
+        for (link, is_told) in [
+            ("ss://none:a@example.com:1", false),
+            ("ss://aes-128-gcm:a@example.com:1", true),
+            ("trojan://a@example.com:1", true),
+        ] {
+            let link = Link::parse(link).unwrap();
+            let ServerSettings::Stream(server) = &link.settings else {
+                panic!("not a stream server");
+            };
+            assert_eq!(is_reach_told(server), is_told, "{server:?}");
+        }
+    }
 
     struct Bed {
         start: Instant,
