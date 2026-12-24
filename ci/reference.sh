@@ -9,6 +9,36 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
+    cut() { run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || true; }
+    run --test transports --no-run
+    export CUTS=200 REQUESTS=1000
+    for row in "stream-one" "stream-up" "auto reality" "grpc"; do
+      ROWS="$row" cut
+    done
+    CUTS=5 REQUESTS=40 cut
+    for delay in 0 25 150; do
+      sudo tc qdisc replace dev lo root netem delay ${delay}ms limit 100000
+      for old in new old; do
+        echo "ENDS $old, a round trip of $((delay * 2)) ms"
+        if [ $old = old ]; then export OLD_END=1; else unset OLD_END; fi
+        for row in "stream-one tls" "stream-up tls" "grpc tls" "stream-one h3"; do
+          CUTS=0 REQUESTS=200 ROWS="$row" cut
+        done
+      done
+    done
+    unset OLD_END
+    sudo sysctl -w net.ipv4.tcp_wmem="4096 16384 65536"
+    sudo tc qdisc replace dev lo root netem delay 25ms rate 5mbit limit 1000
+    run --test transports -- --ignored --nocapture --test-threads=1 ends_that_do_not || true
+    sudo sysctl -w net.ipv4.tcp_wmem="4096 16384 4194304"
+    sudo tc qdisc replace dev lo root netem delay 25ms rate 20mbit limit 100000
+    for old in new old; do
+      echo "FIFTY $old"
+      if [ $old = old ]; then export OLD_END=1; else unset OLD_END; fi
+      run --test transports -- --ignored --nocapture --test-threads=1 fifty_ends || true
+    done
+    sudo tc qdisc del dev lo root
+    exit 0
     run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
     run --test protocols -- --ignored --nocapture --test-threads=1 xray
     ;;

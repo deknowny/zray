@@ -75,6 +75,8 @@ pub struct QuicLink<Q> {
     /// There since `Open`. It stays when the connection breaks: what came before may still be
     /// read.
     pub quic: Option<Q>,
+    /// See [`QuicLinks::renew`].
+    pub is_renewal: bool,
 }
 
 /// The QUIC connections of a multiplexer.
@@ -98,11 +100,22 @@ impl<Q> Default for QuicLinks<Q> {
 impl<Q> QuicLinks<Q> {
     /// Asks for a connection (the multiplexer does).
     pub fn open(&mut self) -> LinkId {
+        self.add(false)
+    }
+
+    /// Asks for a connection in place of one that works but has carried its share, see
+    /// [`Links::renew`](crate::Links::renew).
+    pub fn renew(&mut self) -> LinkId {
+        self.add(true)
+    }
+
+    fn add(&mut self, is_renewal: bool) -> LinkId {
         let id = LinkId(self.next);
         self.next += 1;
         let link = QuicLink {
             state: LinkState::Connecting,
             quic: None,
+            is_renewal,
         };
         self.entries.insert(id, link);
         id

@@ -17,6 +17,9 @@
 //! would look delivered. But a target may also have ended its side at once and read on. So the
 //! application first sees an ordinary end and may go on sending; the error is for its own end,
 //! once all of ours has left or the server has long taken nothing of it. If it had ended before, the error is for the reader.
+//!
+//! After an answer the server's end is an ordinary one. Whether all of ours had arrived by then is not
+//! decided here: a transport that knows tells the writer, see [`Upload`](zray_machine::Upload).
 
 use std::time::{Duration, Instant};
 
