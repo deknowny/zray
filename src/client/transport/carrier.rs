@@ -119,7 +119,20 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn send_from(&mut self, id: u64, from: &mut Pipe, wire: &mut Wire<Self>) -> bool;
     /// Whether the request can take no more body: all sent, or the server does not want it.
     fn is_sent(&self, id: u64) -> bool;
+    /// The server stopped taking the body, and some of what [`Carrier::send_from`] took did not go out.
+    fn is_cut(&self, _id: u64) -> bool {
+        false
+    }
+    /// Some of what [`Carrier::send_from`] took still waits here.
+    fn has_unsent(&self, _id: u64) -> bool {
+        false
+    }
     fn reply(&mut self, id: u64) -> Option<Reply<'_>>;
+    /// The server has said itself that it did nothing with the request, so another one may take its
+    /// place.
+    fn is_refused(&self, _id: u64) -> bool {
+        false
+    }
     /// The requests something came for, or whose response ended or broke, since the last time.
     /// `false`: the connection does not know, it may be any.
     fn take_changed(&mut self, _changed: &mut Vec<u64>) -> bool {

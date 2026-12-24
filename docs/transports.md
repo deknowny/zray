@@ -33,6 +33,24 @@ longer for one, a loss included, such an upload is cut, and the application gets
 that was about 1 in 80 over HTTP/3, on slower lines it is more. `stream-up` and
 `stream-one` have no such pauses.
 
+When the server ends the download, the session is over and takes no more `POST`s. The application reads the whole
+answer and an ordinary end. If some of its own data had not left by then, or the server refuses the last `POST`s or
+does not answer them within 2 s, `flush`, `shutdown` and the next write return an error. So `shutdown` may take 2 s
+longer than the answer. An application that ends first waits in `shutdown` until all of its data has left, and up to
+2 s more until the server says that it took it. What turns out to be lost after that is an error for the reader, in
+place of the ordinary end and after the whole answer; that end may come up to 2 s later, only then. The local proxy
+hands on the whole answer and drops the rest of the upload without a word. An application that drops the stream
+without `flush` or `shutdown` hears of no loss, as with TCP.
+
+With `stream-up`, `stream-one`, `http` and gRPC the upload is the body of one request, and a server that wants no more
+of it says so after its answer (`RST_STREAM`, over HTTP/3 `STOP_SENDING`). If some of the data had not left by then,
+that is the same error in the same places, and the answer is whole. `shutdown` waits up to 2 s for the data to leave
+and then returns without an error, because on a slow line the rest may still arrive. If the server does not take it,
+the reader gets the error, after the whole answer and in place of the ordinary end. So an application that does not
+read to the end after `shutdown` does not hear of the loss.
+If all of it had left, nobody tells how much the target read, and the upload looks like a whole one. WebSocket and
+HTTPUpgrade have no such word from the server at all.
+
 ### Over HTTP/3
 
 XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `mode=auto` is `packet-up` then.
@@ -53,7 +71,9 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
 - When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
   about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client
-  up after 10 s. With BBR it made no difference in the simulator. The same goes for Hysteria 1 and 2 and TUIC.
+  up after 10 s. What is under way waits for twice the idle timeout of the server, at most 30 s: it may have heard us
+  and still wait for a probe of its own. New requests go to another connection once that timeout is over. After a
+  restart of such a server an old upload learns of it that much later. The same goes for Hysteria 1 and 2 and TUIC.
 - An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
   comes together with it, as when an application sends a few bytes and closes.
 - A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a
@@ -92,14 +112,22 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   when all of it is there, and with 1 MB in each, 5 of 12 uploads broke off when the line fell to 700 KB/s, with
   512 KiB none. After a full one the usual pause of 30 ms is shorter in the same proportion. A link that sets
   another pause keeps it as it is.
-- Over HTTP/2 a long upload in `packet-up` replaces a connection that has carried its share of requests at any time,
-  not only while the opening still has time and handshakes. Each replacement is one handshake of its own with 10 s of
-  time, and uploads on the same connection share it. Until it is open they go on over the old one: after 980 requests
-  one `POST` at a time, the uploads by turns, because nginx takes 1000 and drops those that are on their way then. If
-  it fails, all together try again after 2 s, then every 60 s, and the pause between two `POST`s is the usual one. When
-  the server takes no more over the old one, an upload waits up to 90 s for the new one, and then the application gets
-  the error. Over HTTP/3 the opening still pays for a replacement. An upload that needs one when the opening's time is
-  over stays on the old connection in the same way.
+- A long upload in `packet-up`, over HTTP/2 and HTTP/3, replaces a connection that has carried its share of requests at
+  any time, not only while the opening still has time and handshakes. Each replacement is one handshake of its own with
+  10 s of time, and uploads on the same connection share it. Until it is open they go on over the old one: after 980
+  requests one `POST` at a time, the uploads by turns, because nginx takes 1000 and drops those that are on their way
+  then. If it fails, all together try again after 2 s, then every 60 s, and the pause between two `POST`s is the usual
+  one. When the server takes no more over the old one, an upload waits up to 90 s for the new one, and then the
+  application gets the error.
+- Over HTTP/2 a `POST` of `packet-up` goes out a second time only if the server has said that it did nothing with the
+  first (RFC 9113, 8.7): its stream is above the last one that `GOAWAY` names, or was reset with `REFUSED_STREAM`, and no
+  part of an answer has come. It keeps its number and goes before anything new. In any doubt, when the connection
+  breaks without `GOAWAY` or the stream is reset for another reason, the server may have taken it: it is not repeated,
+  and the application gets the error. So it does when the same `POST` is refused twice. For this up to 200 KiB of an
+  upload are kept until they are answered, the newest, because those are what a server refuses. Nothing waits for
+  that: when the copy of a `POST` had to make room, or it is larger than all of it, its refusal is an error.
+  So an upload still breaks off, with an error, when more than 200 KiB of it are on their way as the server's
+  `GOAWAY` comes: with 300 ms there and back from about 0.7 MB/s on, with 100 ms from about 2 MB/s on.
 
 ## Several uploads at once (HTTP/2)
 
@@ -254,7 +282,8 @@ rules for silent connections below are all there is.
   has just become slow. Until something is measured it counts with 12 KB/s.
 - `Limits::resend`, off by default, sends the start of TLS a second time, before any data of the application: a
   whole first write that is a `ClientHello` without 0-RTT, and only while nothing came back. Requests are never repeated,
-  a `GET` neither: some links work only once. Everything else is sent once, and is lost with its connection,
+  a `GET` neither: some links work only once. A piece of an XHTTP upload that the server refused is the one exception,
+  see `packet-up` above. Everything else is sent once, and is lost with its connection,
   unless the application said with `Opening::with_replayable_start` that its first write may come twice (off
   by default). VLESS without encryption and Trojan can do it. Over gRPC such a first write has to fit a frame,
   16,367 bytes: a longer one is taken in parts, and then nothing is repeated. A `ClientHello` with a
@@ -284,26 +313,41 @@ rules for silent connections below are all there is.
     there were no clients;
   - a change of NAT or of anything else behind the own address;
   - any change under a VPN: the address of the tunnel stays.
-- A silent connection stays for 20 s, but at least 15 s after the question, and takes requests again if it
-  answers. Its streams are not broken sooner. If another connection shows within that time that the network
-  was away and is back, it has as long again as the pause was, because TCP repeats what was lost less and less
-  often. After the application has said that the network changed it is 15 s in any case. `Limits::silence`
-  sets how long it stays while nobody hears anything. In the simulator a pause of 15 s cost 9 of 24 requests
-  with 15 s, and none with 20 s. 60 s saved more than 20 s only after a pause of 20 s or longer, and only
-  where the application waits longer than 30 s, while a request on a connection that is dead for good got its
-  error 40 s later. Against real servers, five transports and delays of 20 to 160 ms, a pause of 15 s left 247
-  of 690 requests without an answer with 15 s, and 15 with 20 s. A pause of 20 s is too long for both: about
-  92 % were lost. On a connection that is dead for good the error comes after 20 to 21 s.
+- A silent connection stays for 30 s, but at least 15 s after the question, and takes requests again if it
+  answers. Its streams are not broken sooner. New requests do not wait for it: they go to another connection. If
+  another connection shows within that time that the network was away and is back, it has as long again as the
+  pause was, because TCP repeats what was lost less and less often. After the application has said that the network
+  changed it is 15 s in any case. `Limits::silence` sets how long it stays while nobody hears anything. Against
+  real servers, gRPC and XHTTP, a delay of 50 ms and an application that waits 60 s, a pause of 20 s or of 23 s
+  cost all of 640 requests that were under way with 20 s, and none with 30 s or with 45 s. The answers came 35 to
+  36 s after the pause began: only then the servers' TCP sends again. An application that waits only 30 s loses
+  them all the same. On a connection that is dead for good the error comes after 30 s.
 - While the server has not confirmed all we sent, 10 s of its silence bring a `PING`, one for the same data. Without
   it an upload on a connection that died waited for the usual `PING`: 60 s in the simulator, 345 s over gRPC. Now
-  it gets its error after about 25 s, plus the time the data on its way needs at the measured rate, at most 45 s.
+  it gets its error after about 30 s (`Limits::silence`, never less than 25 s), plus the time the data on its way
+  needs at the measured rate, at most 45 s.
   Over gRPC it is one of the two `PING`s that a server is sure to bear until it sends data. When they are used up,
   data that does not leave the system counts as the question, and if all has left, only the next keepalive tells:
   then the error still takes up to 345 s.
-  Measured against real servers: a large upload whose packets begin to disappear gets its error after 25 to 26 s with
-  every transport; without the `PING` there was none within 45 s. gRPC servers of eleven versions, from the oldest to
-  the newest in `lab/servers.json`, keep such a connection while the target says nothing for 50 s. A longer silence was
-  not measured.
+  Data that the system takes after a second of silence counts as a sign of life only from the second time on, a second
+  or more after the first: the room may have been there all along. Linux took half a megabyte 25 s after the server
+  was gone, and an upload with `Limits::silence` of 30 s got its error after 55 s. A line that is only slow takes again.
+  Known limit: on a line that was fast and suddenly lets the system take only every 16 s or less often (every 13 s
+  with 20 s) the second time comes too late, and the upload breaks. Where the line was measured to be slow the queue
+  has its time.
+  An upload of a megabyte a second, 15 times each, with 20 s and with 30 s: over XHTTP behind nginx, without a delay, 6
+  and 15 came whole through a pause of 15 s. Of a pause of 20 s with a delay of 50 ms it was none and all over XHTTP.
+  Known limit: over gRPC, where nobody else heard the server in between, it was none with 30 s either, because TCP sent
+  again only after 33 s; with 35 s it was all.
+  Known limit: a living server may say nothing for longer than that. Six uploads shared a fast line that suddenly got
+  slow, six times: at 25 KB/s for each, behind a queue of 30 s, 6 of 6 came whole with 30 s and 4 with 20 s; at half of
+  that, behind a queue of 60 s, 2 with 30 s and none with 20 s. There the server was silent for up to 52 s.
+  The rule about data that the system takes never came into play on these lines: that it may break a living upload is
+  known only from the tests of the state machine.
+  Measured against real servers: a large upload whose packets begin to disappear got its error after 25 to 26 s with
+  every transport while `Limits::silence` was 20 s; without the `PING` there was none within 45 s. gRPC servers of
+  eleven versions, from the oldest to the newest in `lab/servers.json`, keep such a connection while the target says
+  nothing for 50 s. A longer silence was not measured.
 - A new connection whose TCP handshake got no answer within 8 s is tried once more, up to a second later
   (rolled, so that clients which lost the network together do not come back together), while a request that
   waits for it has time and handshakes left, if the server has answered before on this network. All who wait

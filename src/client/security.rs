@@ -87,7 +87,7 @@ impl Default for Limits {
             resend: false,
             tries: 1,
             knock: false,
-            silence: Duration::from_secs(20),
+            silence: Duration::from_secs(30),
         }
     }
 }

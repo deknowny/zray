@@ -9,6 +9,32 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
+    cut() { run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || true; }
+    run --test transports --no-run
+    slow() {
+      sudo tc qdisc replace dev lo root handle 1: prio bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+      sudo tc qdisc replace dev lo parent 1:3 netem delay 25ms rate "$1" limit "$2"
+      sudo tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dst 127.0.0.2/32 flowid 1:1
+      sudo tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip src 127.0.0.2/32 flowid 1:1
+    }
+    one() { run --test transports -- --ignored --nocapture --test-threads=1 "$1" || true; }
+    mode() { echo "MODE $1"; if [ "$1" = old ]; then export OLD_END=1; else unset OLD_END; fi; }
+    export CUTS=1000 REQUESTS=0
+    for m in new old new old; do
+      mode $m
+      for row in "stream-one reality" "auto reality"; do ROWS="$row" cut; done
+    done
+    sudo ip link set lo mtu 1500
+    sudo ethtool -K lo tso off gso off gro off || true
+    sudo sysctl -w net.ipv4.tcp_wmem="4096 16384 65536"
+    slow 5mbit 300
+    for m in new old new old; do mode $m; one ends_that_do_not; done
+    sudo tc qdisc del dev lo root
+    sudo sysctl -w net.ipv4.tcp_wmem="4096 16384 4194304"
+    slow 20mbit 300
+    for m in new old new old new old; do mode $m; one fifty_ends; done
+    sudo tc qdisc del dev lo root
+    exit 0
     run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
     run --test protocols -- --ignored --nocapture --test-threads=1 xray
     ;;

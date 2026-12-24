@@ -35,6 +35,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// `shutdown` ends our direction only: the peer sees the end of data and may keep sending
 /// (half-close), as far as the protocol can express it.
 ///
+/// Written bytes may wait inside until the stream is polled again. All of them are on their way
+/// after a finished `flush` or `shutdown`, or while a read is pending, as in any relay; whoever
+/// writes and then leaves the stream alone has to flush it.
+///
 /// A type of your own that you hand out as a [`BoxStream`] needs a line: `impl Stream for X {}`.
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
     /// The most that one write takes, if the bytes travel in frames. Whoever copies an upload reads
