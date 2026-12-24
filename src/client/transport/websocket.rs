@@ -425,13 +425,16 @@ fn protocol(detail: &str) -> DialError {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
     use zray_machine::SeededRandom;
     use zray_simnet::hostile::{End, play};
 
-    use super::super::super::driver::LayerStream;
+    use super::super::super::driver::{Below, LayerStream};
     use super::super::deflate::tests::Deflater;
     use super::*;
 
@@ -544,6 +547,100 @@ mod tests {
                 assert_eq!(length, size, "{more}");
                 far.read_exact(&mut vec![0; 4 + length]).await.unwrap();
             }
+        }
+    }
+
+    /// Agrees, says all it has as fast as it is asked, then breaks.
+    struct Torn {
+        request: Vec<u8>,
+        frames: Vec<u8>,
+        said: Option<std::io::Cursor<Vec<u8>>>,
+    }
+
+    impl AsyncRead for Torn {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some(said) = &mut self.said else {
+                return Poll::Pending;
+            };
+            let count = io::Read::read(said, buf.initialize_unfilled())?;
+            buf.advance(count);
+            Poll::Ready(if count == 0 {
+                Err(io::ErrorKind::ConnectionReset.into())
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    impl AsyncWrite for Torn {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.said.is_none() {
+                self.request.extend_from_slice(data);
+                let request = String::from_utf8(self.request.clone()).unwrap();
+                if request.ends_with("\r\n\r\n") {
+                    let key = request
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "));
+                    let mut said = format!(
+                        "HTTP/1.1 101 Sure\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        accept(key.unwrap())
+                    )
+                    .into_bytes();
+                    said.append(&mut self.frames);
+                    self.said = Some(io::Cursor::new(said));
+                }
+            }
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Torn {}
+
+    /// A reset right behind the frames hides none of them, and after a close the end is an
+    /// ordinary one.
+    #[tokio::test]
+    async fn frames_before_a_reset_are_all_read() {
+        for (size, is_closed) in [12, 1_000_000]
+            .into_iter()
+            .flat_map(|size| [(size, false), (size, true)])
+        {
+            let answer: Vec<u8> = (0..=250).cycle().take(size).collect();
+            let mut frames = Vec::new();
+            for part in answer.chunks(5_000) {
+                frames.extend([0x82, 126]);
+                frames.extend(u16::try_from(part.len()).unwrap().to_be_bytes());
+                frames.extend_from_slice(part);
+            }
+            if is_closed {
+                frames.extend([0x88, 2, 0x03, 0xe8]);
+            }
+            let torn = Torn {
+                request: Vec::new(),
+                frames,
+                said: None,
+            };
+            let mut stream = LayerStream::new(Box::new(layer(0)), torn);
+            let mut got = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got));
+            let end = end.await.expect("an end");
+            assert_eq!((got.len(), end.is_ok()), (size, is_closed), "{end:?}");
+            assert!(got == answer, "{size}: other bytes");
         }
     }
 

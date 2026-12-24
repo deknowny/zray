@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
 use zray_machine::{
-    Env, LinkId, LinkState, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams,
+    Env, LinkId, LinkState, Links, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams,
 };
 use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
@@ -327,7 +327,7 @@ impl AsyncWrite for SharedStream {
 /// A connection on the task's side.
 enum Way {
     Connecting {
-        /// Whose opening pays for it.
+        /// Whose opening pays for it. `None`: nobody's, see [`QuicLinks::renew`].
         payer: Option<StreamId>,
         step: BoxFuture<'static, Result<(Quic, Sockets), DialError>>,
     },
@@ -503,8 +503,14 @@ impl State {
             if ways.contains_key(&id) {
                 continue;
             }
-            let payer = payer(&self.callers, &mut self.streams, ways);
-            let opening = payer.and_then(|id| Some(self.callers.get(&id)?.opening.clone()));
+            let (payer, opening) = if link.is_renewal {
+                let deadline = Instant::now() + Links::RENEWAL_LIMIT;
+                (None, Some(Opening::silent(deadline, 1)))
+            } else {
+                let payer = payer(&self.callers, &mut self.streams, ways);
+                let opening = payer.and_then(|id| Some(self.callers.get(&id)?.opening.clone()));
+                (payer, opening)
+            };
             let way = if let Some(opening) = opening {
                 let core = core.clone();
                 let step = Box::pin(async move { connect(&core, &opening).await });

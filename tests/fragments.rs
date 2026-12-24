@@ -50,16 +50,20 @@ impl Drop for Folder {
     }
 }
 
+/// What it says goes to [`LOG`] in `dir`.
 fn start(program: impl AsRef<std::ffi::OsStr>, args: &[&str], dir: &Path) -> Process {
+    let log = std::fs::File::create(dir.join(LOG)).unwrap();
     let child = Command::new(program)
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
         .spawn();
     Process(child.unwrap())
 }
+
+const LOG: &str = "output.log";
 
 fn mask(packets: &str, lengths: &[&str], delays: &[&str], most: &str) -> Value {
     json!({ "type": "fragment", "settings": {
@@ -193,7 +197,7 @@ async fn pieces_are_those_of_the_reference() {
         // Nobody answers; the recorder hangs up after a while.
         let connecting = connector.connect(Alpn::Default, &opening);
         let (ours, _) = tokio::join!(shape(recorder), connecting);
-        let (theirs, _app) = tokio::join!(shape(theirs), ask(entry));
+        let (theirs, _app) = tokio::join!(shape(theirs), ask(entry, &folder.0));
         let masks = Value::from(masks);
         assert_same(&ours.0, &theirs.0, 1, &masks);
         assert_same(&ours.1, &theirs.1, 10, &masks);
@@ -202,7 +206,7 @@ async fn pieces_are_those_of_the_reference() {
 }
 
 /// Makes the reference client open a connection.
-async fn ask(entry: u16) -> TcpStream {
+async fn ask(entry: u16, dir: &Path) -> TcpStream {
     for _ in 0..100 {
         if let Ok(mut app) = TcpStream::connect((Ipv4Addr::LOCALHOST, entry)).await {
             app.write_all(b"x").await.unwrap();
@@ -210,7 +214,9 @@ async fn ask(entry: u16) -> TcpStream {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("the reference client does not listen");
+    let said = std::fs::read(dir.join(LOG)).unwrap();
+    let said = String::from_utf8_lossy(&said);
+    panic!("the reference client does not listen on {entry}: {said}");
 }
 
 /// The same sizes as far as both go. A longer hello has some more at the end.

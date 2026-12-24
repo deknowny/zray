@@ -11,10 +11,10 @@
 
 mod request;
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use serde_json::{Map, Value};
 use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState};
 
@@ -40,6 +40,10 @@ const QUIET_DOWNLOAD: Duration = Duration::from_millis(500);
 /// So many `POST`s follow the oldest one without an answer, whether they have theirs or not: over
 /// another connection they may overtake it. A server keeps 30 that came out of order, then hangs up.
 const MAX_AHEAD: u64 = 16;
+/// How much of an upload is kept until its `POST`s are answered, for those that the server refuses
+/// because the connection has carried enough. Those are always the newest, so the oldest copies make
+/// room. One without a copy is lost if it is refused.
+const MAX_KEPT: usize = 200 * 1024;
 /// How long an upload waits for a new connection after the server has said that the old one takes no
 /// more. Long enough for the try that comes a minute after two that failed.
 const MAX_STUCK: Duration = Duration::from_secs(90);
@@ -138,7 +142,8 @@ fn tunnels<C: Carrier>(
                 received_at: None,
                 waiting: Pipe::new(MAX_WAITING),
                 sending: None,
-                unanswered: VecDeque::new(),
+                unanswered: BTreeMap::new(),
+                refused: BTreeMap::new(),
                 number: 0,
                 next_at: None,
                 wake_at: None,
@@ -557,6 +562,34 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
     }
 }
 
+/// A `POST` without an answer.
+struct Post {
+    request: Request,
+    /// What was in it, as long as it may be sent once more.
+    kept: Option<Bytes>,
+}
+
+/// How much more may be kept.
+fn room_to_keep(unanswered: &BTreeMap<u64, Post>) -> usize {
+    let kept = unanswered.values().filter_map(|post| post.kept.as_ref());
+    MAX_KEPT.saturating_sub(kept.map(Bytes::len).sum())
+}
+
+/// Whether a copy of so much fits. The oldest ones make room for it.
+fn make_room(unanswered: &mut BTreeMap<u64, Post>, size: usize) -> bool {
+    if size > MAX_KEPT {
+        return false;
+    }
+    let mut room = room_to_keep(unanswered);
+    for post in unanswered.values_mut() {
+        if size <= room {
+            break;
+        }
+        room += post.kept.take().map_or(0, |kept| kept.len());
+    }
+    true
+}
+
 struct PacketUp {
     shape: Shape,
     session: String,
@@ -579,9 +612,11 @@ struct PacketUp {
     received_at: Option<Instant>,
     waiting: Pipe,
     /// A `POST` on its way out: the next one must not overtake it.
-    sending: Option<(Request, Pipe)>,
-    /// With their numbers, the oldest first.
-    unanswered: VecDeque<(Request, u64)>,
+    sending: Option<(u64, Post, Pipe)>,
+    /// By their numbers.
+    unanswered: BTreeMap<u64, Post>,
+    /// Those the server did nothing with, by their numbers. They go out before anything new.
+    refused: BTreeMap<u64, Bytes>,
     number: u64,
     next_at: Option<Instant>,
     wake_at: Option<Instant>,
@@ -613,11 +648,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
             self.waiting.skip(self.waiting.len());
             // Others may wait for its turn or for the answer to its last `POST`.
             scene.pool.leave_line(scene.stream);
-            let sending = self.sending.take().map(|(request, _)| request);
-            let posts = self.unanswered.drain(..).map(|(request, _)| request);
-            for request in posts.chain(sending) {
-                scene.forget(request);
-            }
+            self.forget_posts(scene);
             let up = &mut entry.pipes.up;
             return Ok(up.skip(up.len()) > 0 || received);
         }
@@ -625,8 +656,10 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         let owed = self.unanswered.len();
         let sent = self.upload(scene, download.link)?;
         entry.moves += u64::from(sent || self.unanswered.len() != owed);
-        entry.is_sending =
-            !self.waiting.is_empty() || self.sending.is_some() || !self.unanswered.is_empty();
+        entry.is_sending = !self.waiting.is_empty()
+            || self.sending.is_some()
+            || !self.unanswered.is_empty()
+            || !self.refused.is_empty();
         // The server does not learn of the application's end, so this may last for seconds.
         if let Some(place) = self.place {
             let now = scene.env.now;
@@ -650,11 +683,9 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
     }
 
     fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
-        let sending = self.sending.take().map(|(request, _)| request);
-        let posts = self.unanswered.drain(..).map(|(request, _)| request);
-        let requests = posts.chain(sending);
-        for request in requests.chain(self.download.take()) {
-            scene.forget(request);
+        self.forget_posts(scene);
+        if let Some(download) = self.download.take() {
+            scene.forget(download);
         }
         scene.pool.leave_line(scene.stream);
         for place in self.former_places.drain(..) {
@@ -672,7 +703,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
     }
 
     fn is_restless(&self) -> bool {
-        !self.waiting.is_empty() || self.sending.is_some()
+        !self.waiting.is_empty() || self.sending.is_some() || !self.refused.is_empty()
     }
 
     fn request(&self) -> Option<Request> {
@@ -683,8 +714,48 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
 impl PacketUp {
     /// How many are out since the oldest one without an answer, with that one.
     fn ahead(&self) -> u64 {
-        let oldest = self.unanswered.front();
-        oldest.map_or(0, |(_, number)| self.number - number)
+        let oldest = self.unanswered.keys().chain(self.refused.keys()).min();
+        oldest.map_or(0, |number| self.number - number)
+    }
+
+    fn forget_posts<C: Carrier>(&mut self, scene: &mut Scene<'_, '_, C>) {
+        let sending = self.sending.take().map(|(_, post, _)| post);
+        let unanswered = std::mem::take(&mut self.unanswered);
+        for post in unanswered.into_values().chain(sending) {
+            scene.forget(post.request);
+        }
+        self.refused.clear();
+    }
+
+    /// Takes the answers. What the server refused goes out once more, but not twice more, and only if
+    /// it was kept; otherwise the upload ends with an error.
+    fn take_answers<C: Carrier>(&mut self, scene: &mut Scene<'_, '_, C>) -> Result<(), DialError> {
+        if let Some((number, post, _)) = &mut self.sending
+            && scene.pool.is_refused(post.request.link, post.request.id)
+            && let Some(kept) = post.kept.take()
+        {
+            scene.forget(post.request);
+            self.refused.insert(*number, kept);
+            self.sending = None;
+        }
+        let mut from = 0;
+        while let Some((number, post)) = self.unanswered.range_mut(from..).next() {
+            let (number, request) = (*number, post.request);
+            from = number + 1;
+            if scene.pool.is_refused(request.link, request.id)
+                && let Some(kept) = post.kept.take()
+            {
+                self.refused.insert(number, kept);
+            } else {
+                while scene.receive(request)?.is_some() {}
+                if !scene.is_received(request) {
+                    continue;
+                }
+            }
+            scene.forget(request);
+            self.unanswered.remove(&number);
+        }
+        Ok(())
     }
 
     fn upload<C: Carrier>(
@@ -692,44 +763,34 @@ impl PacketUp {
         scene: &mut Scene<'_, '_, C>,
         first: LinkId,
     ) -> Result<bool, DialError> {
-        for _ in 0..self.unanswered.len() {
-            let Some((request, number)) = self.unanswered.pop_front() else {
-                break;
-            };
-            // Back in the queue first: whatever happens next, it is not lost.
-            self.unanswered.push_back((request, number));
-            while scene.receive(request)?.is_some() {}
-            if scene.is_received(request) {
-                scene.forget(request);
-                self.unanswered.pop_back();
-            }
-        }
+        self.take_answers(scene)?;
         let now = scene.env.now;
         let has_next = self
             .upload_place
             .is_some_and(|link| scene.pool.takes(now, link));
         // The newest one carries on until there is another.
         let kept = self.former_places.last().copied().filter(|_| !has_next);
-        let sending = self.sending.as_ref().map(|(request, _)| request.link);
+        let sending = self.sending.as_ref().map(|(_, post, _)| post.request.link);
         let unanswered = &self.unanswered;
         self.former_places.retain(|place| {
             let is_needed = [kept, sending].contains(&Some(*place))
-                || unanswered.iter().any(|(request, _)| request.link == *place);
+                || unanswered.values().any(|post| post.request.link == *place);
             if !is_needed {
                 scene.pool.leave(now, &mut Some(*place));
             }
             is_needed
         });
-        if let Some((request, body)) = &mut self.sending {
-            let moved = scene.send_from(*request, body);
-            if scene.is_sent(*request) {
-                // `number` is already that of the next one.
-                self.unanswered.push_back((*request, self.number - 1));
-                self.sending = None;
+        if let Some((number, post, mut body)) = self.sending.take() {
+            let moved = scene.send_from(post.request, &mut body);
+            if scene.is_sent(post.request) {
+                self.unanswered.insert(number, post);
+            } else {
+                self.sending = Some((number, post, body));
             }
             return Ok(moved);
         }
-        if self.waiting.is_empty() || self.ahead() >= MAX_AHEAD {
+        let has_new = !self.waiting.is_empty() && self.ahead() < MAX_AHEAD;
+        if self.refused.is_empty() && !has_new {
             return Ok(false);
         }
         if let Some(next) = self.next_at.filter(|next| *next > now) {
@@ -744,11 +805,25 @@ impl PacketUp {
         if is_in_headers {
             size = size.min(MAX_IN_HEADERS);
         }
-        let is_full = size > MAX_WAITING && self.waiting.len() >= MAX_WAITING;
+        let again = self.refused.pop_first();
+        let is_full = again.is_none() && size > MAX_WAITING && self.waiting.len() >= MAX_WAITING;
         let mut body = Pipe::new(MAX_WAITING);
-        while let Some(part) = self.waiting.pop_up_to(size - body.len()) {
-            body.push(part);
-        }
+        let (number, kept) = if let Some((number, data)) = again {
+            body.push_slice(&data);
+            (number, None)
+        } else {
+            let length = size.min(self.waiting.len());
+            let mut kept =
+                make_room(&mut self.unanswered, length).then(|| BytesMut::with_capacity(length));
+            while let Some(part) = self.waiting.pop_up_to(size - body.len()) {
+                if let Some(kept) = &mut kept {
+                    kept.extend_from_slice(&part);
+                }
+                body.push(part);
+            }
+            self.number += 1;
+            (self.number - 1, kept.map(BytesMut::freeze))
+        };
         let data = if is_in_headers {
             body.take(body.len()).unwrap_or_default()
         } else {
@@ -763,17 +838,17 @@ impl PacketUp {
             scene.env,
             &self.shape.disguise.upload_method,
             Some(&self.session),
-            Some(self.number),
+            Some(number),
             kind,
         );
-        self.number += 1;
         let request = scene.request(link, &fields, is_in_headers);
         scene.pool.note_post(link, request.id, scene.stream);
+        let post = Post { request, kept };
         if is_in_headers {
-            self.unanswered.push_back((request, self.number - 1));
+            self.unanswered.insert(number, post);
         } else {
             body.finish();
-            self.sending = Some((request, body));
+            self.sending = Some((number, post, body));
         }
         let mut pause = u64::from(self.interval.roll(scene.env)) * 1_000;
         // It belongs to a `POST` of the size the link allows. After one that is full and still
@@ -866,6 +941,35 @@ mod tests {
     use zray_machine::{Reason, SeededRandom, Stage};
 
     use super::*;
+
+    #[test]
+    fn the_oldest_copies_make_room() {
+        const KB: usize = 1024;
+        let link = zray_machine::Links::default().open();
+        // Whatever the order they went out in.
+        let full = [(9, 50 * KB), (7, 50 * KB), (8, 100 * KB)];
+        for (size, is_kept, wanted) in [
+            (0, true, vec![7, 8, 9]),
+            (1, true, vec![8, 9]),
+            (51 * KB, true, vec![9]),
+            (200 * KB, true, vec![]),
+            // It is not protected in any case, so the others keep theirs.
+            (201 * KB, false, vec![7, 8, 9]),
+        ] {
+            let post = |size: usize| Post {
+                request: Request { link, id: 1 },
+                kept: Some(Bytes::from(vec![0; size])),
+            };
+            let mut posts: BTreeMap<u64, Post> = full
+                .iter()
+                .map(|(number, size)| (*number, post(*size)))
+                .collect();
+            assert_eq!(make_room(&mut posts, size), is_kept, "{size}");
+            let left = posts.iter().filter(|(_, post)| post.kept.is_some());
+            let left: Vec<u64> = left.map(|(number, _)| *number).collect();
+            assert_eq!(left, wanted, "{size}");
+        }
+    }
 
     fn parse(extra: &str) -> Result<Options, DialError> {
         Options::parse(Some(&serde_json::from_str(extra).unwrap()))
