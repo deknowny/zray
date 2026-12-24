@@ -14,8 +14,10 @@ use zray_browser_tls::verify::AcceptAnyChain;
 use zray_http3::connection::{Connection, RequestId};
 use zray_hysteria2::chrome::{self, ChromeHello};
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
-use zray_machine::{Env, LinkId, LinkState, MAX_REPLAY, PortRange, StreamId, StreamState, Streams};
-use zray_outbound::{DialError, Host, Opening, Reason, SystemDialer};
+use zray_machine::{
+    Env, LinkId, LinkState, Links, MAX_REPLAY, PortRange, StreamId, StreamState, Streams,
+};
+use zray_outbound::{DialError, Host, Opening, Reason, Stage, SystemDialer};
 use zray_quic::{Config, Quic, Sockets};
 use zray_quic_tokio::{Shared, with_env};
 
@@ -413,4 +415,63 @@ async fn a_stream_keeps_its_start_and_tells_what_has_arrived() {
     stream.write_all(b"plain").await.unwrap();
     eventually("all taken", || stream.has_arrived()).await;
     assert!(is_kept(None)());
+}
+
+/// Asks for one connection, in place of a worn-out one or not, and tells how it fails.
+struct Asks {
+    is_renewal: bool,
+    link: Option<LinkId>,
+}
+
+impl QuicMultiplexer<Quic> for Asks {
+    fn advance(&mut self, _: &mut Env<'_>, streams: &mut Streams, links: &mut QuicLinks<Quic>) {
+        let is_renewal = self.is_renewal;
+        let link = *self.link.get_or_insert_with(|| {
+            if is_renewal {
+                links.renew()
+            } else {
+                links.open()
+            }
+        });
+        if let Some(LinkState::Failed(error)) = links.get_mut(link).map(|link| &link.state) {
+            for (_, entry) in streams.iter_mut() {
+                entry.state = StreamState::Failed(error.clone());
+            }
+        }
+    }
+
+    fn close_code(&self) -> u32 {
+        0
+    }
+}
+
+/// A long upload needs it when the time and the handshakes of its opening are over.
+#[tokio::test]
+async fn no_opening_pays_for_a_renewal() {
+    for is_renewal in [false, true] {
+        let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (begun, until) = (Instant::now(), Arc::new(Mutex::new(None)));
+        let told = until.clone();
+        let make = move |_: IpAddr, deadline: Instant| -> Result<(Quic, Sockets), DialError> {
+            *told.lock().unwrap() = Some(deadline);
+            Err(DialError::new(Stage::Connect, Reason::Refused, "begun"))
+        };
+        let machine = Asks {
+            is_renewal,
+            link: None,
+        };
+        let shared = Shared::new(Box::new(machine), host, Arc::new(SystemDialer), make);
+        let over = opening(Duration::ZERO, 0);
+        let error = shared.open(&over).await.unwrap_err();
+        let until = *until.lock().unwrap();
+        if is_renewal {
+            assert_eq!(error.reason, Reason::Refused, "{error}");
+            let limit = until.unwrap().duration_since(begun);
+            assert!(limit >= Links::RENEWAL_LIMIT && limit < Links::RENEWAL_LIMIT * 2);
+        } else {
+            assert_eq!(error.reason, Reason::BudgetSpent, "{error}");
+            assert_eq!(until, None);
+        }
+        assert_eq!(over.spent(), 0);
+    }
 }

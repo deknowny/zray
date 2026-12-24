@@ -319,6 +319,9 @@ impl AeadKey for NoTokens {
     }
 }
 
+/// The whole answer of a server that wants no more.
+pub(crate) const REFUSAL: &[u8] = b"enough";
+
 /// Echoes streams and datagrams.
 struct EchoServer {
     endpoint: Endpoint,
@@ -329,6 +332,8 @@ struct EchoServer {
     pub peers: Vec<SocketAddr>,
     /// Reads and answers nothing.
     mute: bool,
+    /// Answers every stream with [`REFUSAL`] at its first bytes, and wants no more of it.
+    refuses: bool,
 }
 
 fn transport() -> TransportConfig {
@@ -354,6 +359,7 @@ impl EchoServer {
             streams: BTreeMap::new(),
             peers: Vec::new(),
             mute: false,
+            refuses: false,
         }
     }
 
@@ -403,6 +409,13 @@ impl EchoServer {
                 let _ = connection.datagrams().send(data, true);
             }
             self.streams.retain(|id, (data, ended)| {
+                if self.refuses {
+                    let mut stream = connection.send_stream(*id);
+                    let _ = stream.write(REFUSAL);
+                    let _ = stream.finish();
+                    let _ = connection.recv_stream(*id).stop(VarInt::from_u32(7));
+                    return false;
+                }
                 // Backpressure: read on only when the echo has left.
                 while !*ended && data.len() < 256 * 1024 {
                     let mut stream = connection.recv_stream(*id);
@@ -842,6 +855,19 @@ impl World {
     /// The server goes on reading but answers no more.
     pub(crate) fn mute(&mut self) {
         self.server.mute = true;
+    }
+
+    /// From now on the server answers every new stream with [`REFUSAL`] and stops it.
+    pub(crate) fn refuse(&mut self) {
+        self.server.refuses = true;
+    }
+
+    /// Streams whose end by a reset the server has seen.
+    pub(crate) fn resets_seen(&self) -> u64 {
+        let connection = self.server.connection.as_ref();
+        connection.map_or(0, |(_, connection)| {
+            connection.stats().frame_rx.reset_stream
+        })
     }
 
     /// Sends a small request on a new stream; how long the echo took, if it came.
