@@ -632,3 +632,59 @@ async fn sing_box_gets_over_a_pause_of_the_network() {
     let errors = pauses::many("tuic of sing-box", client, way, echo, (40, pause)).await;
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// A measurement.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUIC_SERVER_BIN"]
+async fn repeated_pauses() {
+    for (seconds, rounds) in [(5, 1), (7, 2)] {
+        let mut lost = Vec::new();
+        for _ in 0..rounds {
+            let server = Server::start(Program::Official, "h3").await.unwrap();
+            let echo = tcp_echo().await;
+            let client = |port: u16| Server::client_at(port, USER, PASSWORD, "");
+            let (way, pause) = ((server.port, 400_000.0), Duration::from_secs(seconds));
+            lost.extend(pauses::many("tuic", client, way, echo, (40, pause)).await);
+        }
+        println!(
+            "REPEATED {seconds} s: {} of {} lost: {lost:?}",
+            lost.len(),
+            rounds * 40
+        );
+    }
+    let mut lost = Vec::new();
+    for _ in 0..1 {
+        let server = Server::start(Program::Official, "h3").await.unwrap();
+        let echo = tcp_echo().await;
+        let client = |port: u16| Server::client_at(port, USER, PASSWORD, "");
+        lost.extend(pauses::long("tuic", client, (server.port, 1e6), echo, (24, [2, 4, 5])).await);
+    }
+    println!("REPEATED long: {} of 24 lost: {lost:?}", lost.len());
+}
+
+/// A measurement.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUIC_SERVER_BIN"]
+async fn fresh_requests() {
+    let client = |port: u16| Server::client_at(port, USER, PASSWORD, "");
+    for pause in [8, 12, 20] {
+        let server = Server::start(Program::Official, "h3").await.unwrap();
+        pauses::fresh("tuic", client, server.port, tcp_echo().await, pause, || ()).await;
+    }
+    for pause in [8, 15] {
+        let mut server = Server::start(Program::Official, "h3").await.unwrap();
+        let (port, echo) = (server.port, tcp_echo().await);
+        let restart = || {
+            server.process.kill().unwrap();
+            server.process.wait().unwrap();
+            let mut command = Command::new(std::env::var_os("TUIC_SERVER_BIN").unwrap());
+            command.current_dir(&server.folder).args(["-c", "config"]);
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            server.process = command.spawn().unwrap();
+        };
+        pauses::fresh("tuic restarted", client, port, echo, pause, restart).await;
+    }
+}

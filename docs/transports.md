@@ -52,7 +52,9 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
 - When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
   about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client
-  up after 10 s. With BBR it made no difference in the simulator. The same goes for Hysteria 1 and 2 and TUIC.
+  up after 10 s. What is under way waits for twice the idle timeout of the server, at most 30 s: it may have heard us
+  and still wait for a probe of its own. New requests go to another connection once that timeout is over. After a
+  restart of such a server an old upload learns of it that much later. The same goes for Hysteria 1 and 2 and TUIC.
 - An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
   comes together with it, as when an application sends a few bytes and closes.
 - A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a

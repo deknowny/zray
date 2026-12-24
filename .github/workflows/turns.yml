@@ -1,0 +1,45 @@
+name: Turns
+
+on:
+  push:
+    branches: ["run/turns*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: turns-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  turns:
+    name: turns ${{ matrix.round }}
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py tuic-server
+      - name: Both programs, one after the other
+        run: |
+          build() { cargo test --locked --test tuic --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1; }
+          cp "$(build)" "$RUNNER_TEMP/two"
+          git fetch --depth 1 origin 2f670c0cb6f9282f41634f5bd906625bf1187f0b
+          git checkout FETCH_HEAD -- crates src
+          cp "$(build)" "$RUNNER_TEMP/main"
+          for turn in 1 2 3; do
+            for side in main two; do
+              echo "SIDE $side"
+              "$RUNNER_TEMP/$side" --ignored --nocapture --test-threads=1 repeated_pauses
+            done
+          done
