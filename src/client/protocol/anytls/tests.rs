@@ -1,13 +1,19 @@
 use std::time::Duration;
 
-use zray_machine::{Host, Packet, PacketDuplex, PacketLayer, Pipe, SeededRandom, Stack};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use zray_machine::{Host, Packet, PacketDuplex, PacketLayer, Pipe, SeededRandom, Stack, Upload};
+use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play_shared};
 use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Path, ServerId, Service, World};
 
-use super::session::PAUSE;
+use super::session::{PATIENCE, PAUSE};
 use super::*;
-use crate::client::Limits;
+use crate::client::driver::{LayerStream, Shared, SharedStream};
+use crate::client::parting::Parting;
+use crate::client::security::Connector;
+use crate::client::{Limits, Platform};
 
 /// `printf password | openssl dgst -sha256`.
 const TOKEN: &str = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
@@ -35,7 +41,7 @@ fn nothing_is_sent_without_tls() {
     let crate::client::ServerSettings::Stream(mut server) = link.settings else {
         panic!("not a stream server");
     };
-    server.security = crate::client::settings::Security::None;
+    server.security = Security::None;
     let Err(error) = crate::client::transport::plan(&server, &Limits::default()) else {
         panic!("a plan without TLS");
     };
@@ -330,6 +336,13 @@ impl Bed {
         id
     }
 
+    /// These bytes come on the first connection.
+    fn deliver(&mut self, data: &[u8]) {
+        let (_, link) = self.links.iter_mut().next().unwrap();
+        link.pipes.down.push_slice(data);
+        self.run(Duration::ZERO);
+    }
+
     fn received(&mut self, id: StreamId) -> usize {
         let down = &mut self.streams.get_mut(id).unwrap().pipes.down;
         std::iter::from_fn(|| down.pop())
@@ -370,6 +383,250 @@ fn a_session_is_used_again_after_its_stream_and_not_before() {
     let newest = bed.servers.values().next_back().unwrap();
     let begun: Vec<_> = newest.seen.iter().filter(|seen| seen.0 == 1).collect();
     assert_eq!(begun, [&(1, 1, 0), &(1, 2, 0)]);
+}
+
+/// The server ends a stream that still uploads. What it did not take is lost, and the driver has to know.
+#[test]
+fn an_upload_ends_with_its_stream() {
+    let fin = |bed: &mut Bed| {
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        link.pipes.down.push_slice(&frame(3, 1, b""));
+        bed.run(Duration::ZERO);
+    };
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    fin(&mut bed);
+    let entry = bed.streams.get_mut(id).unwrap();
+    assert!(entry.pipes.down.is_ended() && matches!(entry.state, StreamState::Open));
+    assert_eq!(entry.upload, Upload::Taken);
+    // Nobody takes this any more.
+    entry.pipes.up.push_slice(b"more");
+    bed.run(Duration::ZERO);
+    let entry = bed.streams.get_mut(id).unwrap();
+    assert_eq!((entry.upload, entry.pipes.up.len()), (Upload::Cut, 0));
+
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    bed.is_cut = true;
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&[7; 200_000]);
+    bed.run(Duration::ZERO);
+    fin(&mut bed);
+    let entry = bed.streams.get_mut(id).unwrap();
+    assert_eq!((entry.upload, entry.pipes.up.len()), (Upload::Cut, 0));
+}
+
+/// Answers after `takes` bytes and ends the stream. Reads on: the connection is for others, too.
+async fn answer_and_end(listener: &TcpListener, takes: usize, answer: &[u8]) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let (mut server, mut wire) = (Server::default(), Duplex::new(usize::MAX));
+    let mut buffer = vec![0; 16 * 1024];
+    let mut has_ended = false;
+    loop {
+        let count = stream.read(&mut buffer).await.unwrap_or(0);
+        if count == 0 {
+            return std::future::pending().await;
+        }
+        wire.up.push_slice(&buffer[..count]);
+        server.read(&mut wire);
+        if server.inner.up.len() >= takes && !std::mem::replace(&mut has_ended, true) {
+            for part in answer.chunks(16_000) {
+                wire.down.push_slice(&frame(2, 1, part));
+            }
+            wire.down.push_slice(&frame(3, 1, b""));
+        }
+        while let Some(part) = wire.down.pop() {
+            stream.write_all(&part).await.unwrap();
+        }
+    }
+}
+
+/// A stream over AnyTLS to the server at `listener`.
+async fn stream_to(listener: &TcpListener) -> LayerStream<SharedStream> {
+    let server = listener.local_addr().unwrap().into();
+    let platform = Platform::new(Arc::new(SystemDialer));
+    let connector = Arc::new(Connector::new(server, &Security::None, &platform).unwrap());
+    let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+    let shared = Shared::new(sessions());
+    let stream = shared.open(&connector, Alpn::DefaultOrNone, &opening).await;
+    LayerStream::new(AnyTls.tcp(&target()).unwrap(), stream.unwrap())
+        .parting(Parting::new(true, true))
+}
+
+/// The server has ended the stream, and most of the answer waits with an application that reads slowly.
+/// Its goodbye costs neither the answer nor its ordinary end. An upload that was cut costs only that.
+#[tokio::test]
+async fn a_slow_reader_gets_the_whole_answer() {
+    let answer: Vec<u8> = (0..=250).cycle().take(1 << 20).collect();
+    for (size, is_ordinary) in [(100, true), (3_000_000, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let application = async {
+            let mut stream = stream_to(&listener).await;
+            let (mut near, far) = tokio::io::duplex(1_000);
+            let copying =
+                async move { tokio::io::copy_bidirectional(&mut near, &mut stream).await };
+            let using = async {
+                let (mut reader, mut writer) = tokio::io::split(far);
+                let mut got = vec![0; answer.len() - 20_000];
+                let reading = async {
+                    reader.read_exact(&mut got).await.unwrap();
+                    // The end is here by now, behind what nobody has read.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    reader.read_to_end(&mut got).await.unwrap();
+                };
+                let writing = async {
+                    let _ = writer.write_all(&vec![7; size]).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = writer.write_all(&[21; 24]).await;
+                    let _ = writer.shutdown().await;
+                };
+                tokio::join!(reading, writing);
+                got
+            };
+            let (copied, got) = tokio::join!(copying, using);
+            assert_eq!(got.len(), answer.len(), "{size}");
+            assert!(got == answer, "{size}: other bytes");
+            assert_eq!(copied.is_ok(), is_ordinary, "{size}: {copied:?}");
+        };
+        let serving = async {
+            answer_and_end(&listener, size.min(100_000), &answer).await;
+        };
+        tokio::select! {
+            () = serving => unreachable!("it serves until the end"),
+            result = tokio::time::timeout(Duration::from_secs(20), application) => {
+                result.unwrap_or_else(|_| panic!("{size}: hangs"));
+            }
+        }
+    }
+}
+
+/// The application has the whole answer either way, and one of its halves hears of the loss. A write
+/// into a stream that is over does not wait for ever.
+#[tokio::test]
+async fn an_upload_cut_by_the_target_is_an_error_for_somebody() {
+    for (size, is_whole) in [(1_000, true), (3_000_000, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let application = async {
+            let stream = stream_to(&listener).await;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let mut got = Vec::new();
+            let writing = async {
+                writer.write_all(&vec![7; size]).await?;
+                writer.flush().await
+            };
+            let (read, written) = tokio::join!(reader.read_to_end(&mut got), writing);
+            assert_eq!(got, b"answer", "{size}");
+            let shut = writer.shutdown().await;
+            let is_told = read.is_err() || written.is_err() || shut.is_err();
+            assert_eq!(
+                is_told, !is_whole,
+                "{size}: {read:?}, {written:?}, {shut:?}"
+            );
+        };
+        tokio::select! {
+            () = answer_and_end(&listener, size.min(100_000), b"answer") => {
+                unreachable!("it serves until the end");
+            }
+            result = tokio::time::timeout(Duration::from_secs(10), application) => {
+                result.unwrap_or_else(|_| panic!("{size}: hangs"));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rest_of_a_frame_is_not_for_the_next_stream() {
+    let mut bed = Bed::new(|| Server {
+        version: 1,
+        ..Server::default()
+    });
+    let one = bed.ask(10);
+    assert_eq!(bed.received(one), 14);
+    let whole = frame(2, 1, &[7; 100]);
+    let (begin, rest) = whole.split_at(HEADER + 60);
+    bed.deliver(begin);
+    assert_eq!(bed.received(one), 60);
+    bed.abandon(one);
+    bed.run(Duration::ZERO);
+    // The server's answer comes after the rest of the frame.
+    bed.is_cut = true;
+    let two = bed.ask(30);
+    bed.deliver(rest);
+    assert_eq!(bed.received(two), 0);
+    bed.is_cut = false;
+    bed.run(Duration::ZERO);
+    assert_eq!((bed.received(two), bed.servers.len()), (34, 1));
+}
+
+/// Data after our end does not make the connection free: only the answer to the end does.
+#[test]
+fn late_data_does_not_free_the_connection() {
+    let mut bed = Bed::new(Server::default);
+    let one = bed.ask(10);
+    assert_eq!(bed.received(one), 14);
+    bed.streams.get_mut(one).unwrap().pipes.up.finish();
+    bed.is_cut = true;
+    bed.run(PAUSE);
+    let whole = frame(2, 1, &[7; 100]);
+    let (begin, rest) = whole.split_at(HEADER + 60);
+    // The data gives the answer more time.
+    bed.run(PATIENCE - Duration::from_secs(1));
+    bed.deliver(begin);
+    assert_eq!(bed.received(one), 60);
+    bed.run(PATIENCE - Duration::from_secs(1));
+    assert_eq!(bed.error(one), None);
+    bed.abandon(one);
+    let two = bed.ask(30);
+    bed.deliver(rest);
+    assert_eq!(bed.received(two), 0);
+    bed.is_cut = false;
+    bed.run(Duration::ZERO);
+    assert_eq!((bed.received(two), bed.servers.len()), (34, 2));
+    // The answer has come by now: the first connection serves again.
+    let three = bed.ask(20);
+    assert_eq!((bed.received(three), bed.servers.len()), (24, 2));
+}
+
+/// The network stood still, so the answer to a question about the silence comes after our end. What the
+/// server sent behind it still counts.
+#[test]
+fn an_answer_to_an_earlier_question_is_not_the_end() {
+    let told = || {
+        let mut bed = Bed::new(Server::default);
+        let id = bed.ask(10);
+        assert_eq!(bed.received(id), 14);
+        bed.is_cut = true;
+        bed.run(Duration::from_secs(46));
+        bed.streams.get_mut(id).unwrap().pipes.up.finish();
+        bed.run(PAUSE);
+        bed.deliver(&[frame(9, 0, b""), frame(2, 1, &[7; 100])].concat());
+        assert_eq!(bed.received(id), 100);
+        assert!(!bed.streams.get_mut(id).unwrap().pipes.down.is_ended());
+        (bed, id)
+    };
+    let (mut bed, id) = told();
+    bed.deliver(&frame(9, 0, b""));
+    assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+    assert_eq!(bed.error(id), None);
+
+    // This server has answered both at once.
+    let (mut bed, id) = told();
+    let take_all = |bed: &mut Bed| {
+        let up = &mut bed.links.iter_mut().next().unwrap().1.pipes.up;
+        let count = up.skip(usize::MAX);
+        bed.run(Duration::ZERO);
+        count
+    };
+    assert!(take_all(&mut bed) > 0);
+    bed.run(PATIENCE - Duration::from_secs(1));
+    assert!(!bed.streams.get_mut(id).unwrap().pipes.down.is_ended());
+    // Its own question is no answer, and our answer to that is no sign of one.
+    bed.deliver(&frame(8, 0, b""));
+    assert!(take_all(&mut bed) > 0);
+    bed.run(Duration::from_secs(1));
+    assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+    // An answer that comes after all must find no other stream here.
+    assert_eq!((bed.error(id), bed.links.iter_mut().count()), (None, 0));
 }
 
 #[test]
@@ -605,7 +862,9 @@ fn datagrams_carry_their_peers() {
         ["192.0.2.1", "2001:db8::1", "chat.example"].map(|host| Target::new(Host::parse(host), 53));
     let mut layer = datagrams(&peers[0]);
     let (mut app, mut wire) = (PacketDuplex::default(), Duplex::default());
-    for peer in &peers {
+    // A name that does not fit costs only its own datagram, also as the first and between others.
+    let endless = Target::new(Host::Domain("x".repeat(256)), 53);
+    for peer in [&endless, &peers[0], &endless, &peers[1], &peers[2]] {
         app.up.push(Packet {
             payload: b"hi".as_slice().into(),
             peer: peer.clone(),

@@ -1,6 +1,7 @@
 //! The client on one QUIC connection: authentication, then TCP streams and UDP sessions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 pub use zray_machine::SessionId;
@@ -47,6 +48,9 @@ pub struct Client<S> {
     phase: Phase<S>,
     /// Streams the server opened for HTTP/3: read and forgotten.
     ignored: Vec<S>,
+    /// Streams that failed because of what [`Client::doubts_end`] tells, until the application
+    /// drops them.
+    refused: BTreeSet<StreamId>,
     tcp: BTreeMap<StreamId, Tcp<S>>,
     udp: BTreeMap<SessionId, PacketDuplex>,
     next_session: u32,
@@ -76,6 +80,10 @@ struct Tcp<S> {
     finished: bool,
     /// The answer, while it is incomplete; `None`: answered.
     head: Option<Vec<u8>>,
+    /// The target has said something.
+    has_target_spoken: bool,
+    /// The server stopped reading, and something was thrown away for it.
+    has_lost: bool,
 }
 
 impl<S: Copy + Ord> Client<S> {
@@ -85,6 +93,7 @@ impl<S: Copy + Ord> Client<S> {
             credentials,
             phase: Phase::Start,
             ignored: Vec::new(),
+            refused: BTreeSet::new(),
             tcp: BTreeMap::new(),
             udp: BTreeMap::new(),
             next_session: 1,
@@ -113,9 +122,18 @@ impl<S: Copy + Ord> Client<S> {
                 unsent: Bytes::new(),
                 finished: false,
                 head: Some(Vec::new()),
+                has_target_spoken: false,
+                has_lost: false,
             },
         );
         id
+    }
+
+    /// The server has thrown away a part of the upload and answered nothing: the stream has
+    /// failed, and a shutdown has to say so. True until the application drops the stream.
+    #[must_use]
+    pub fn doubts_end(&self, id: StreamId) -> bool {
+        self.refused.contains(&id)
     }
 
     /// How many bytes of a stream were taken from the application and wait for QUIC to take them.
@@ -160,9 +178,13 @@ impl<S: Copy + Ord> Client<S> {
             self.phase = Phase::Failed(error.clone());
             return Err(error);
         }
-        let Phase::Ready(accepted) = self.phase else {
+        let Phase::Ready(accepted) = &mut self.phase else {
             return Ok(());
         };
+        // Whatever it says: packets travel in datagrams, and nothing would tell of their loss.
+        accepted.udp &= quic.max_datagram_size().is_some();
+        let relays_udp = accepted.udp;
+        self.refused.retain(|id| streams.get(*id).is_some());
         self.tcp.retain(|id, tcp| {
             let Some(entry) = streams.get_mut(*id) else {
                 tcp.abandon(quic);
@@ -177,15 +199,18 @@ impl<S: Copy + Ord> Client<S> {
                 Ok(()) => true,
                 Err(error) => {
                     tcp.abandon(quic);
+                    if tcp.is_refused() {
+                        self.refused.insert(*id);
+                    }
                     entry.state = StreamState::Failed(error);
                     false
                 }
             }
         });
-        if accepted.udp {
+        if relays_udp {
             self.send_packets(quic);
         }
-        self.receive_packets(quic);
+        self.receive_packets(env.now, quic);
         Ok(())
     }
 
@@ -297,9 +322,9 @@ impl<S: Copy + Ord> Client<S> {
         }
     }
 
-    fn receive_packets<Q: Quic<Stream = S>>(&mut self, quic: &mut Q) {
+    fn receive_packets<Q: Quic<Stream = S>>(&mut self, now: Instant, quic: &mut Q) {
         while let Some(datagram) = quic.read_datagram() {
-            let Some(received) = self.reassembler.push(datagram) else {
+            let Some(received) = self.reassembler.push(now, datagram) else {
                 continue;
             };
             let Some(packets) = self.udp.get_mut(&SessionId(received.session)) else {
@@ -363,6 +388,7 @@ impl<S: Copy + Ord> Tcp<S> {
                     ));
                 }
                 entry.state = StreamState::Open;
+                self.has_target_spoken = !rest.is_empty();
                 entry.pipes.down.push_slice(rest);
                 self.head = None;
                 break;
@@ -370,17 +396,27 @@ impl<S: Copy + Ord> Tcp<S> {
         }
         while entry.pipes.down.room() > 0 {
             match quic.read(stream, entry.pipes.down.room()) {
-                Read::Data(data) => entry.pipes.down.push(BytesMut::from(data)),
+                Read::Data(data) => {
+                    self.has_target_spoken = true;
+                    entry.pipes.down.push(BytesMut::from(data));
+                }
                 Read::Blocked => break,
+                // The application may have ended already: then only reading tells it.
+                Read::End if self.is_refused() => return Err(lost_upload()),
                 Read::End => entry.pipes.down.finish(),
                 Read::Reset => return Err(closed("the server reset the stream")),
             }
+        }
+        // Lost after the end.
+        if entry.pipes.down.is_ended() && self.is_refused() {
+            return Err(lost_upload());
         }
         Ok(())
     }
 
     /// The server may stop reading while the target still talks: then what the application
-    /// writes is dropped, and the other direction goes on.
+    /// writes is dropped, and the other direction goes on. It is an error only if nothing comes
+    /// from there.
     fn send<Q: Quic<Stream = S>>(&mut self, quic: &mut Q, stream: S, entry: &mut StreamEntry) {
         while !self.finished {
             if self.unsent.is_empty() {
@@ -395,14 +431,20 @@ impl<S: Copy + Ord> Tcp<S> {
                     }
                 }
             }
-            let sent = quic
-                .write(stream, &self.unsent)
-                .unwrap_or(self.unsent.len());
+            let sent = quic.write(stream, &self.unsent).unwrap_or_else(|_| {
+                self.has_lost = true;
+                self.unsent.len()
+            });
             let _ = self.unsent.split_to(sent);
             if !self.unsent.is_empty() {
                 return;
             }
         }
+    }
+
+    /// See [`Client::doubts_end`]. It counts once the server has ended its side.
+    const fn is_refused(&self) -> bool {
+        self.has_lost && !self.has_target_spoken
     }
 
     fn abandon<Q: Quic<Stream = S>>(&mut self, quic: &mut Q) {
@@ -426,6 +468,12 @@ fn closed(detail: &str) -> DialError {
     DialError::new(Stage::Proxy, Reason::Closed, detail)
 }
 
+/// Not an ordinary end: nothing says that the target has got what was sent.
+fn lost_upload() -> DialError {
+    let detail = "the server ended without an answer and threw away a part of the upload";
+    DialError::new(Stage::Proxy, Reason::Closed, detail)
+}
+
 fn http_error(error: Http3Error) -> DialError {
     DialError::new(Stage::Transport, Reason::Protocol, error.to_string())
 }
@@ -437,4 +485,225 @@ fn frame_error(error: FrameError) -> DialError {
 fn parse_target(address: &str) -> Option<Target> {
     let (host, port) = address.rsplit_once(':')?;
     Some(Target::new(Host::parse(host), port.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use zray_machine::SeededRandom;
+
+    use super::*;
+    use crate::auth::ServerRate;
+    use crate::quic::{QuicStreams, Stopped};
+
+    /// A connection whose streams are numbered from 1.
+    #[derive(Default)]
+    struct Fake {
+        opened: u32,
+        answers: BTreeMap<u32, VecDeque<Read>>,
+        /// The server does not read any more.
+        is_stopped: bool,
+        takes_datagrams: bool,
+    }
+
+    impl QuicStreams for Fake {
+        type Stream = u32;
+
+        fn open_bi(&mut self) -> Option<u32> {
+            self.opened += 1;
+            Some(self.opened)
+        }
+
+        fn open_uni(&mut self) -> Option<u32> {
+            None
+        }
+
+        fn accept_uni(&mut self) -> Option<u32> {
+            None
+        }
+
+        fn read(&mut self, stream: u32, _max: usize) -> Read {
+            let answers = self.answers.get_mut(&stream);
+            answers
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(Read::Blocked)
+        }
+
+        /// Seven bytes at a time: nothing may rely on whole writes.
+        fn write(&mut self, _stream: u32, data: &[u8]) -> Result<usize, Stopped> {
+            if self.is_stopped {
+                return Err(Stopped);
+            }
+            Ok(data.len().min(7))
+        }
+
+        fn finish(&mut self, _stream: u32) {}
+
+        fn reset(&mut self, _stream: u32, _code: u32) {}
+
+        fn stop(&mut self, _stream: u32, _code: u32) {}
+    }
+
+    impl Quic for Fake {
+        fn max_datagram_size(&mut self) -> Option<usize> {
+            self.takes_datagrams.then_some(100)
+        }
+
+        fn send_datagram(&mut self, _datagram: Bytes) {}
+
+        fn read_datagram(&mut self) -> Option<Bytes> {
+            None
+        }
+    }
+
+    struct Bed {
+        quic: Fake,
+        streams: Streams,
+        client: Client<u32>,
+    }
+
+    impl Bed {
+        /// The server let us in and reached the target.
+        fn connected() -> (Self, StreamId) {
+            let mut client = Client::new(Credentials {
+                auth: "a secret".to_owned(),
+                receive_rate: None,
+            });
+            client.phase = Phase::Ready(Accepted {
+                udp: false,
+                rate: ServerRate::Auto,
+            });
+            let mut streams = Streams::default();
+            let target = Target::new(Host::parse("chat.example"), 443);
+            let id = client.open_tcp(&mut streams, target);
+            let mut bed = Self {
+                quic: Fake::default(),
+                streams,
+                client,
+            };
+            bed.run().unwrap();
+            // Connected, no message, no padding.
+            let answer = Read::Data(Bytes::from_static(&[0, 0, 0]));
+            bed.quic.answers.entry(1).or_default().push_back(answer);
+            bed.run().unwrap();
+            assert_eq!(bed.state(id), StreamState::Open);
+            (bed, id)
+        }
+
+        /// The server ends its side.
+        fn end(&mut self) {
+            let answers = self.quic.answers.entry(1).or_default();
+            answers.push_back(Read::End);
+            self.run().unwrap();
+        }
+
+        /// As often as it takes for what is written to leave.
+        fn run(&mut self) -> Result<(), DialError> {
+            for _ in 0..200 {
+                let env = &mut Env {
+                    now: Instant::now(),
+                    unix_time: Duration::ZERO,
+                    random: &mut SeededRandom(1),
+                };
+                self.client
+                    .advance(env, &mut self.quic, &mut self.streams)?;
+            }
+            Ok(())
+        }
+
+        fn state(&mut self, id: StreamId) -> StreamState {
+            self.streams.get_mut(id).unwrap().state.clone()
+        }
+    }
+
+    #[test]
+    fn a_server_without_datagrams_relays_no_udp() {
+        for takes_datagrams in [false, true] {
+            let (mut bed, _) = Bed::connected();
+            bed.client.phase = Phase::Ready(Accepted {
+                udp: true,
+                rate: ServerRate::Auto,
+            });
+            bed.quic.takes_datagrams = takes_datagrams;
+            bed.run().unwrap();
+            assert_eq!(bed.client.accepted().unwrap().udp, takes_datagrams);
+        }
+    }
+
+    /// Writes, and lets the client take it.
+    fn say(bed: &mut Bed, id: StreamId, words: &[u8]) {
+        let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+        up.push_slice(words);
+        bed.run().unwrap();
+    }
+
+    #[test]
+    fn an_upload_thrown_away_without_an_answer_is_an_error() {
+        // The server stops reading before its end, or only what comes after the end is lost.
+        for is_lost_first in [true, false] {
+            let (mut bed, id) = Bed::connected();
+            say(&mut bed, id, b"what the server still reads");
+            assert!(!bed.client.doubts_end(id));
+            if is_lost_first {
+                bed.quic.is_stopped = true;
+                say(&mut bed, id, b"what it does not");
+                // The answer may still come.
+                assert_eq!(bed.state(id), StreamState::Open);
+            }
+            bed.end();
+            if !is_lost_first {
+                assert_eq!(bed.state(id), StreamState::Open);
+                assert!(!bed.client.doubts_end(id));
+                bed.quic.is_stopped = true;
+                say(&mut bed, id, b"what it does not");
+            }
+            assert!(matches!(bed.state(id), StreamState::Failed(_)));
+            assert!(bed.client.doubts_end(id), "a shutdown hears of it");
+            // A reader hears of it only if the loss came before the end.
+            let down = &bed.streams.get_mut(id).unwrap().pipes.down;
+            assert_eq!(down.is_finished(), !is_lost_first);
+            // Nothing is kept once the application has left.
+            bed.streams.remove(id);
+            bed.run().unwrap();
+            assert!(!bed.client.doubts_end(id) && bed.client.tcp.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_whole_answer_stays_one_whatever_becomes_of_the_upload() {
+        let (mut bed, id) = Bed::connected();
+        bed.quic.is_stopped = true;
+        say(&mut bed, id, b"the rest of a long upload");
+        bed.quic
+            .answers
+            .entry(1)
+            .or_default()
+            .push_back(Read::Data(Bytes::from_static(b"enough")));
+        bed.end();
+        // TLS says goodbye after the answer.
+        say(&mut bed, id, &[7; 24]);
+        bed.streams.get_mut(id).unwrap().pipes.up.finish();
+        bed.run().unwrap();
+        assert_eq!(bed.state(id), StreamState::Open);
+        assert!(!bed.client.doubts_end(id));
+        let down = &mut bed.streams.get_mut(id).unwrap().pipes.down;
+        assert_eq!(&down.pop().unwrap()[..], b"enough");
+        assert!(down.is_finished());
+    }
+
+    #[test]
+    fn an_empty_answer_to_a_whole_upload_is_an_ordinary_end() {
+        let (mut bed, id) = Bed::connected();
+        say(&mut bed, id, b"a line of a log");
+        bed.streams.get_mut(id).unwrap().pipes.up.finish();
+        bed.run().unwrap();
+        // Everything has been taken: a server that stops now throws nothing away.
+        bed.quic.is_stopped = true;
+        bed.end();
+        assert_eq!(bed.state(id), StreamState::Open);
+        assert!(!bed.client.doubts_end(id));
+        assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+    }
 }

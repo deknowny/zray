@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use zray_machine::{
-    DialError, Duplex, Env, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState,
+    DialError, Duplex, Env, Pipe, Reason, Stage, StreamEntry, StreamId, StreamState, Upload,
 };
 
 use super::super::late_end::LateEnd;
@@ -39,7 +39,7 @@ const SILENCE: Duration = Duration::from_secs(45);
 const FIRST_SILENCE: Duration = Duration::from_secs(10);
 
 /// How long the answer may take: it waits behind everything sent before it.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The end of our side closes the stream for the server, the answer included. A target that has
 /// not said a word is given this long to begin.
@@ -62,14 +62,15 @@ struct Tenant {
     /// The application's end was seen.
     ended_at: Option<Instant>,
     end: LateEnd,
-    /// The end was sent; the stream is over with the server's next answer.
+    /// The end was sent; the stream is over with the server's answer to the question behind it.
     is_told: bool,
 }
 
 /// The rest of a data or padding frame.
 #[derive(Debug)]
 struct Body {
-    is_ours: bool,
+    /// Whose data it is; nobody's when it is padding or its stream was over already.
+    number: Option<u32>,
     left: usize,
 }
 
@@ -96,8 +97,17 @@ pub struct Session {
     heard_at: Instant,
     /// Asked and not answered yet.
     asked_at: Option<Instant>,
+    /// Questions the server has not answered, also those that other bytes have made needless.
+    /// Nothing in an answer surely says which question it is for, but they come in order.
+    unanswered: u32,
+    /// An answer came since the last end was told, but one to a question before it.
+    is_answered: bool,
+    /// Where in the upward pipe that end and its question stop.
+    told_to: u64,
     /// The upward pipe when it was last looked at: it moves while the network takes data.
     sent: u64,
+    /// How much of the upward pipe the network had taken then.
+    taken: u64,
     /// What is left of the last stream may still be on the way: the answer to our question comes
     /// after it.
     is_draining: bool,
@@ -148,7 +158,11 @@ impl Session {
             is_heard: false,
             heard_at: env.now,
             asked_at: None,
+            unanswered: 0,
+            is_answered: false,
+            told_to: 0,
             sent: wire.version(),
+            taken: wire.removed(),
             is_draining: false,
             idle_since: env.now,
             is_retired: false,
@@ -243,12 +257,17 @@ impl Session {
     ) -> Result<Received, DialError> {
         let mut received = Received::default();
         let before = wire.down.version();
+        let was_answered = self.is_answered;
+        let mut is_progress = false;
         loop {
             if let Some(body) = &mut self.body {
+                // The stream may have left in the middle of the frame: the rest is not the next one's.
+                let is_ours = self
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|tenant| body.number == Some(tenant.number));
                 while body.left > 0 {
-                    let to = entry
-                        .as_mut()
-                        .filter(|_| body.is_ours && self.tenant.is_some());
+                    let to = entry.as_mut().filter(|_| is_ours);
                     if to.as_ref().is_some_and(|to| to.pipes.down.room() == 0) {
                         received.is_blocked = true;
                         break;
@@ -259,6 +278,7 @@ impl Session {
                     body.left -= data.len();
                     if let Some(to) = to {
                         to.pipes.down.push(data);
+                        is_progress = true;
                     }
                 }
                 if body.left > 0 {
@@ -286,7 +306,7 @@ impl Session {
                     tenant.is_accepted = true;
                 }
                 self.body = Some(Body {
-                    is_ours,
+                    number: is_ours.then_some(number),
                     left: length,
                 });
                 continue;
@@ -319,12 +339,18 @@ impl Session {
                 // Several questions need one answer.
                 PING => self.pong_due = Some(number),
                 PONG => {
-                    if self.is_draining {
+                    self.unanswered = self.unanswered.saturating_sub(1);
+                    let is_last = self.unanswered == 0;
+                    if is_last && self.is_draining {
                         self.is_draining = false;
                         self.idle_since = env.now;
                     }
+                    self.is_answered = true;
                     if self.tenant.as_ref().is_some_and(|tenant| tenant.is_told) {
-                        self.release(env.now, entry.take());
+                        is_progress = true;
+                        if is_last {
+                            self.release(env.now, entry.take());
+                        }
                     }
                 }
                 SERVER_SETTINGS => {
@@ -337,20 +363,39 @@ impl Session {
                 _ => {}
             }
         }
-        let is_moving = self.sent != wire.up.version();
+        // After an answer only what we sent up to the end counts, not our answers to the server.
+        let is_told = self.is_draining || self.tenant.as_ref().is_some_and(|one| one.is_told);
+        let was_sent = is_told && self.is_answered && self.taken >= self.told_to;
+        let is_moving = self.sent != wire.up.version() && !was_sent;
         if wire.down.version() != before || received.is_blocked {
             self.heard_at = env.now;
-            if !self.is_draining {
+            if is_told && !self.is_draining {
+                // Late data is not the answer to our end, only a sign that the answer is coming. After
+                // an answer there may be no other, and the server's own questions are no sign of one.
+                if is_progress || received.is_blocked || !was_answered {
+                    self.asked_at = self.asked_at.map(|_| env.now);
+                }
+            } else if !self.is_draining {
                 self.asked_at = None;
             }
         }
         if is_moving && let Some(at) = &mut self.asked_at {
             *at = env.now;
         }
+        // A server may answer several questions at once. Then no other answer comes.
+        if !received.is_blocked
+            && self.is_answered
+            && self.tenant.as_ref().is_some_and(|one| one.is_told)
+            && self.asked_at.is_some_and(|at| env.now >= at + PATIENCE)
+        {
+            // If one comes after all, it must not end another stream.
+            self.is_retired = true;
+            self.release(env.now, entry.take());
+        }
         Ok(received)
     }
 
-    /// The stream is over on both sides.
+    /// The stream is over on both sides. Nobody tells how much of the upload the target read.
     fn release(&mut self, now: Instant, entry: Option<&mut StreamEntry>) {
         let is_silent = |tenant: &Tenant| tenant.is_told && !tenant.has_answer;
         if self.tenant.as_ref().is_some_and(is_silent) {
@@ -358,7 +403,8 @@ impl Session {
             fail(entry, DialError::new(Stage::Proxy, Reason::Timeout, detail));
         } else if let Some(entry) = entry {
             entry.pipes.down.finish();
-            entry.pipes.up.skip(usize::MAX);
+            entry.upload = Upload::Taken;
+            refuse(entry);
         }
         self.tenant = None;
         self.idle_since = now;
@@ -387,8 +433,11 @@ impl Session {
         if self.version >= 2 {
             put_header(&mut out, PING, 0, 0);
             self.asked_at = Some(env.now);
+            self.unanswered += 1;
         }
         self.write(env, out, wire);
+        self.is_answered = false;
+        self.told_to = wire.added();
     }
 
     /// Sends what the tenant has, its end, our questions and answers.
@@ -415,9 +464,11 @@ impl Session {
             put_header(&mut question, PING, 0, 0);
             self.write(env, question, wire);
             self.asked_at = Some(env.now);
+            self.unanswered += 1;
         }
         self.is_questioned = false;
         self.sent = wire.version();
+        self.taken = wire.removed();
     }
 
     fn send_data(&mut self, env: &mut Env<'_>, wire: &mut Pipe, from: &mut Pipe) {
@@ -481,5 +532,12 @@ impl Session {
         if !is_begun || self.version < 2 {
             self.release(env.now, Some(entry));
         }
+    }
+}
+
+/// The stream is over, but its answer may still be read: what the application sends now is lost.
+pub fn refuse(entry: &mut StreamEntry) {
+    if entry.pipes.up.skip(usize::MAX) > 0 {
+        entry.upload = Upload::Cut;
     }
 }

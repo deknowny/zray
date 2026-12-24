@@ -1,6 +1,8 @@
 //! Whatever a server sends, the parsers answer without a panic and keep their bounds.
 //! Repeatable: the seed is in the message of a failure.
 
+use std::time::Instant;
+
 use bytes::{Bytes, BytesMut};
 use zray_hysteria2::http3::ResponseReader;
 use zray_hysteria2::qpack::{self, NeverIndex};
@@ -113,9 +115,10 @@ fn udp_messages() {
             valid.push(datagram.to_vec());
         }
     }
+    let now = Instant::now();
     let mut reassembler = Reassembler::default();
     with_garbage(&valid, |_, input| {
-        if let Some(received) = reassembler.push(Bytes::copy_from_slice(input)) {
+        if let Some(received) = reassembler.push(now, Bytes::copy_from_slice(input)) {
             assert!(received.payload.len() <= 255 * 200);
         }
     });

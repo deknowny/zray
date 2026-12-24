@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
-    Event as ProtoEvent, RandomConnectionIdGenerator, ReadError, SendDatagramError, StreamEvent,
-    StreamId, TransportConfig, VarInt, WriteError,
+    Event as ProtoEvent, FrameStats, RandomConnectionIdGenerator, ReadError, SendDatagramError,
+    StreamEvent, StreamId, TransportConfig, VarInt, WriteError,
 };
 use zray_browser_tls::Error as TlsError;
 use zray_browser_tls::verify::ServerCertVerifier;
@@ -384,10 +384,10 @@ impl Quic {
             .handle(env.now, SERVER, None, None, packet, &mut reply);
         if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
             let was_silent = self.recovery.was_silent(env.now);
-            let before = self.connection.stats().frame_rx;
+            let before = counts(&self.connection.stats().frame_rx);
             self.connection.handle_event(event);
             // Only frames that decrypted prove that the server is there.
-            if format!("{before:?}") != format!("{:?}", self.connection.stats().frame_rx) {
+            if before != counts(&self.connection.stats().frame_rx) {
                 if !std::mem::replace(&mut self.heard, true) {
                     self.flight.clear();
                     // From here on the real round trip sets the pauses.
@@ -984,7 +984,7 @@ impl Quic {
         }
         match self.connection.send_stream(stream).write(data) {
             Ok(taken) => {
-                if stream.dir() == Dir::Bi {
+                if stream.dir() == Dir::Bi && self.may_be_answered(stream) {
                     // More of a first request is still the same request.
                     if self.unanswered.insert(stream) || self.warm.contains(&stream) {
                         self.nudged = 0;
@@ -996,6 +996,12 @@ impl Quic {
             Err(WriteError::Blocked) => Write::Blocked,
             Err(WriteError::Stopped(_) | WriteError::ClosedStream) => Write::Stopped,
         }
+    }
+
+    /// The server's side of the stream is not read to its end, nor given up by us. Looking takes
+    /// nothing from it.
+    fn may_be_answered(&mut self, stream: StreamId) -> bool {
+        self.connection.recv_stream(stream).read(true).is_ok()
     }
 
     /// From now on [`Quic::write`] takes little more than the network does at present, and never
@@ -1026,7 +1032,11 @@ impl Quic {
 
     /// The largest datagram that fits now; `None` when the server takes none.
     pub fn max_datagram_size(&mut self) -> Option<usize> {
-        self.connection.datagrams().max_size()
+        // A server says with a zero, too, that it takes none (RFC 9221, 3).
+        self.connection
+            .datagrams()
+            .max_size()
+            .filter(|size| *size > 0)
     }
 
     /// Queues a datagram. When the queue is full the oldest ones go: a call needs the newest.
@@ -1046,6 +1056,36 @@ impl Quic {
     pub fn read_datagram(&mut self) -> Option<Bytes> {
         self.connection.datagrams().recv()
     }
+}
+
+/// All of `frames`, which quinn gives no way to compare.
+pub(crate) fn counts(frames: &FrameStats) -> [u64; 24] {
+    [
+        frames.acks,
+        frames.ack_frequency,
+        frames.crypto,
+        frames.connection_close,
+        frames.data_blocked,
+        frames.datagram,
+        frames.handshake_done.into(),
+        frames.immediate_ack,
+        frames.max_data,
+        frames.max_stream_data,
+        frames.max_streams_bidi,
+        frames.max_streams_uni,
+        frames.new_connection_id,
+        frames.new_token,
+        frames.path_challenge,
+        frames.path_response,
+        frames.ping,
+        frames.reset_stream,
+        frames.retire_connection_id,
+        frames.stream_data_blocked,
+        frames.streams_blocked_bidi,
+        frames.streams_blocked_uni,
+        frames.stop_sending,
+        frames.stream,
+    ]
 }
 
 /// For the messages of tests.

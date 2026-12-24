@@ -22,7 +22,9 @@ bytes = { version = "1.11.1", default-features = false, features = ["std"] }
 tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+# A server without IO.
+zray-quic = { path = "../quic", features = ["testing", "tokio"] }
 # Requests for the tests of several connections, and a hello.
 zray-http3 = { path = "../http3" }
 zray-hysteria2 = { path = "../hysteria2", features = ["quic"] }
-tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

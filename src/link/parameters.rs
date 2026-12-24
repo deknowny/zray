@@ -71,7 +71,7 @@ impl Parameters {
                 .push((name.to_owned(), folded, value.to_owned())),
             Some(entry) if entry.2.is_empty() => entry.2 = value.to_owned(),
             Some(entry) if value.is_empty() || entry.2 == value => {}
-            Some(_) => return Err(LinkError::bad(name, value)),
+            Some(_) => return Err(LinkError::bad(&super::shown_name(name), value)),
         }
         Ok(())
     }
@@ -91,14 +91,27 @@ impl Parameters {
     }
 
     pub fn flag(&mut self, name: &str) -> Result<bool, LinkError> {
-        let Some(value) = self.take(name) else {
-            return Ok(false);
-        };
-        match value.to_ascii_lowercase().as_str() {
-            "1" | "true" => Ok(true),
-            "0" | "false" => Ok(false),
-            _ => Err(LinkError::bad(name, &value)),
+        self.same_flag(&[name])
+    }
+
+    /// Takes a flag that has several names: those that are there must agree.
+    pub fn same_flag(&mut self, names: &[&str]) -> Result<bool, LinkError> {
+        let mut known = None;
+        for name in names {
+            let Some(value) = self.take(name) else {
+                continue;
+            };
+            let is_on = match value.to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err(LinkError::bad(name, &value)),
+            };
+            if known.is_some_and(|known| known != is_on) {
+                return Err(LinkError::bad(name, &value));
+            }
+            known = Some(is_on);
         }
+        Ok(known.unwrap_or(false))
     }
 
     pub fn number<T: std::str::FromStr>(&mut self, name: &str) -> Result<Option<T>, LinkError> {
@@ -128,9 +141,9 @@ impl Parameters {
             let is_advertising =
                 name.contains("://") || name.contains('@') || name.starts_with("x_");
             if value.is_empty() || is_advertising || DECORATION.contains(&folded.as_str()) {
-                self.ignored.push(name);
+                self.ignored.push(super::shown_name(&name));
             } else {
-                return Err(LinkError::UnknownParameter(super::shorten(&name)));
+                return Err(LinkError::UnknownParameter(super::shown_name(&name)));
             }
         }
         Ok(self.ignored)

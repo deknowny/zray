@@ -35,7 +35,8 @@ pub struct Link {
     /// The part after `#`, or VMess's `ps`.
     pub name: String,
     pub settings: ServerSettings,
-    /// Parameters that do not affect the connection and were left out.
+    /// Parameters that do not affect the connection and were left out. A name that is none may be
+    /// the end of a password with a bare `&`: it says only `(hidden)`.
     pub ignored: Vec<String>,
     /// The certificate is not checked ([`ServerSettings::is_unverified`]).
     pub unverified: bool,
@@ -64,14 +65,14 @@ impl LinkError {
     fn bad(name: &str, value: &str) -> Self {
         Self::BadValue {
             name: name.to_owned(),
-            value: shorten(value),
+            value: shown(name, value),
         }
     }
 
     fn unsupported(name: &str, value: &str) -> Self {
         Self::Unsupported {
             name: name.to_owned(),
-            value: shorten(value),
+            value: shown(name, value),
         }
     }
 
@@ -93,6 +94,60 @@ impl LinkError {
 /// Enough of a foreign value to recognise it.
 fn shorten(value: &str) -> String {
     value.chars().take(60).collect()
+}
+
+/// Parameters whose values are never secret.
+const PUBLIC: [&str; 16] = [
+    "alpn",
+    "congestion_control",
+    "eh",
+    "flow",
+    "fp",
+    "headerType",
+    "method",
+    "mode",
+    "packetEncoding",
+    "protocol",
+    "quicSecurity",
+    "security",
+    "spx",
+    "type",
+    "udp_relay_mode",
+    "version",
+];
+
+/// The value of a parameter for an error, which ends up in logs: the rest may be a password, or
+/// have one inside.
+fn shown(name: &str, value: &str) -> String {
+    if PUBLIC.contains(&name) {
+        shorten(value)
+    } else if name == "plugin" {
+        // Its options come after the name.
+        shorten(value.split(';').next().unwrap_or_default())
+    } else {
+        HIDDEN.to_owned()
+    }
+}
+
+const HIDDEN: &str = "(hidden)";
+
+/// The name of an unknown parameter for an error. A password with a bare `&` ends in what looks
+/// like one: whatever is no usual name is not repeated. A password that looks like a name is.
+pub(crate) fn shown_name(name: &str) -> String {
+    let is_usual = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
+    if name.len() <= 32 && name.bytes().all(is_usual) {
+        name.to_owned()
+    } else {
+        HIDDEN.to_owned()
+    }
+}
+
+/// Whether it may be the scheme of a link. Other text before `://` may be anything, a password too.
+fn is_scheme(text: &str) -> bool {
+    let is_usual = |byte: u8| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte);
+    text.len() <= 16
+        && text.starts_with(|first: char| first.is_ascii_alphabetic())
+        && text.bytes().all(is_usual)
 }
 
 /// Longer links are not links.
@@ -124,7 +179,8 @@ impl Link {
             "hysteria" => hysteria1(&Uri::parse(rest)?),
             "hysteria2" | "hy2" => hysteria2(&Uri::parse(rest)?),
             "tuic" => tuic(&Uri::parse(rest)?),
-            other => Err(LinkError::UnknownScheme(shorten(other))),
+            other if is_scheme(other) => Err(LinkError::UnknownScheme(other.to_owned())),
+            _ => Err(LinkError::NotALink),
         }
     }
 }
@@ -141,7 +197,7 @@ fn quic_tls(parameters: &mut Parameters) -> Result<QuicTls, LinkError> {
         server_name: stream::same(parameters, &["sni", "peer", "servername"])?,
         disable_sni: parameters.flag("disable_sni")?,
         alpn: parameters.list("alpn"),
-        insecure: parameters.flag("insecure")? | parameters.flag("allowInsecure")?,
+        insecure: parameters.same_flag(&["insecure", "allowInsecure"])?,
         pin_sha256,
     })
 }

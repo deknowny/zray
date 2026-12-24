@@ -35,9 +35,9 @@ impl Protocol for Hysteria {
         self.client.unsent(stream)
     }
 
-    /// The server says whether it reached the target.
-    fn doubts_end(&self, _stream: StreamId) -> bool {
-        false
+    /// The server says whether it reached the target. What it threw away it does not tell.
+    fn doubts_end(&self, stream: StreamId) -> bool {
+        self.client.doubts_end(stream)
     }
 
     fn open_udp(&mut self) -> SessionId {
@@ -46,6 +46,10 @@ impl Protocol for Hysteria {
 
     fn udp(&mut self, session: SessionId) -> Option<&mut PacketDuplex> {
         self.client.udp(session)
+    }
+
+    fn udp_end(&self, session: SessionId) -> Option<DialError> {
+        self.client.udp_end(session)
     }
 
     fn close_udp(&mut self, session: SessionId) {
@@ -66,9 +70,10 @@ impl Protocol for Hysteria {
         Ok(())
     }
 
-    /// Whether it relays UDP a server says only when asked for a session.
+    /// Whether it has UDP turned off a server says only when asked for a session.
     fn accepted(&self) -> Option<Accepted> {
-        self.client.accepted().map(|_| Accepted { udp: true })
+        let udp = self.client.relays_udp();
+        self.client.accepted().map(|_| Accepted { udp })
     }
 
     fn explain(&self, error: DialError) -> DialError {

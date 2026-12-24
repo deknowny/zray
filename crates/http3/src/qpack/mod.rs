@@ -118,18 +118,24 @@ fn put_string(out: &mut Vec<u8>, flags: u8, prefix: u32, text: &[u8]) {
 }
 
 fn take_string(input: &mut &[u8], prefix: u32) -> Result<Vec<u8>, QpackError> {
-    let packed = input.first().ok_or(QpackError::Truncated)? & 1 << prefix != 0;
+    let (text, is_packed) = take_packed(input, prefix)?;
+    if is_packed {
+        huffman::decode(text)
+    } else {
+        Ok(text.to_vec())
+    }
+}
+
+/// The bytes of a string as they came, and whether they are in the Huffman code.
+fn take_packed<'a>(input: &mut &'a [u8], prefix: u32) -> Result<(&'a [u8], bool), QpackError> {
+    let is_packed = input.first().ok_or(QpackError::Truncated)? & 1 << prefix != 0;
     let length = take_integer(input, prefix)?;
     let length = usize::try_from(length).map_err(|_| QpackError::Overflow)?;
     let (text, rest) = input
         .split_at_checked(length)
         .ok_or(QpackError::Truncated)?;
     *input = rest;
-    if packed {
-        huffman::decode(text)
-    } else {
-        Ok(text.to_vec())
-    }
+    Ok((text, is_packed))
 }
 
 fn take_byte(input: &mut &[u8]) -> Result<u8, QpackError> {

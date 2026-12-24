@@ -167,7 +167,7 @@ pub(super) fn check(name: &str, text: &str) -> Result<(), DialError> {
         return Err(DialError::new(
             Stage::Transport,
             Reason::Unsupported,
-            format!("spaces or control characters in the {name}: {text:?}"),
+            format!("spaces or control characters in the {name}"),
         ));
     }
     Ok(())
@@ -286,6 +286,17 @@ mod tests {
             assert_eq!(app.down.pop().as_deref(), Some(&b"answer"[..]));
             assert!(layer.is_open() && app.up.is_empty());
         }
+    }
+
+    /// A path is often the only secret of a link.
+    #[test]
+    fn a_broken_path_is_named_and_not_repeated() {
+        for (name, text) in [("path", "/SECRET a"), ("host", "SECRET\r\nA: b")] {
+            let error = check(name, text).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains(name) && !shown.contains("SECRET"), "{shown}");
+        }
+        assert!(check("path", "/a?b=%20").is_ok());
     }
 
     #[test]

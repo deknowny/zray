@@ -43,6 +43,17 @@ impl ProxiedStream {
         }
     }
 
+    /// A stream that is open already.
+    #[cfg(test)]
+    pub(crate) const fn of(connection: Arc<Connection>, id: StreamId) -> Self {
+        Self {
+            connection,
+            id,
+            opening: None,
+            target_by: None,
+        }
+    }
+
     /// Waits until the server has shown that it still lives. False: try another connection.
     pub(crate) async fn alive(&self) -> Result<bool, DialError> {
         poll_fn(|cx| self.connection.poll_alive(self.id, cx)).await
@@ -77,7 +88,11 @@ impl AsyncRead for ProxiedStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let Poll::Ready(read) = self.connection.poll_read(self.id, cx, buf.remaining()) else {
+        let has_rest = !buf.filled().is_empty();
+        let read = self
+            .connection
+            .poll_read(self.id, cx, buf.remaining(), has_rest);
+        let Poll::Ready(read) = read else {
             return self.poll_target_limit(cx).map(|error| Err(error.into_io()));
         };
         self.target_by = None;
@@ -92,7 +107,12 @@ impl AsyncRead for ProxiedStream {
     }
 }
 
-impl zray_outbound::Stream for ProxiedStream {}
+impl zray_outbound::Stream for ProxiedStream {
+    fn upload_error(&self) -> Option<io::Error> {
+        let error = self.connection.upload_error(self.id);
+        error.map(DialError::into_io)
+    }
+}
 
 impl AsyncWrite for ProxiedStream {
     fn poll_write(
@@ -166,7 +186,7 @@ impl UdpReceiver for Receiver {
     fn recv_from(&mut self) -> BoxFuture<'_, Result<Option<(Bytes, Target)>, DialError>> {
         Box::pin(async move {
             let packet = poll_fn(|cx| self.0.connection.poll_packet(self.0.id, cx)).await?;
-            Ok(Some((packet.payload, packet.peer)))
+            Ok(packet.map(|packet| (packet.payload, packet.peer)))
         })
     }
 }

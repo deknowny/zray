@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use quinn_proto::StreamId;
 use quinn_proto::congestion::{self, ControllerFactory, CubicConfig, NewRenoConfig};
-use zray_machine::{PortRange, Reason, Stage};
+use zray_machine::{Env, PortRange, Reason, SeededRandom, Stage};
 
 use crate::bbr::BbrConfig;
 use crate::recovery::Recovering;
 use crate::spare::{Choice, choose};
-use crate::testing::{Conditions, REFUSAL, Setup, World, numbered, pattern};
-use crate::{Event, Read, Write};
+use crate::testing::{Conditions, REFUSAL, Server, Setup, World, numbered, pattern};
+use crate::{Event, Quic, Read, Write};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -330,6 +330,17 @@ fn waking_up_tells_quickly_whether_the_connection_lives() {
     assert_eq!(world.now, woken);
 }
 
+/// Whoever asks learns it before the first packet is lost.
+#[test]
+fn a_server_that_takes_no_datagrams_says_so_in_two_ways() {
+    for (limit, takes) in [(None, false), (Some(0), false), (Some(65_535), true)] {
+        let mut world = World::taking_datagrams(limit);
+        world.connect();
+        let size = world.client.max_datagram_size();
+        assert_eq!(size.is_some(), takes, "{limit:?}: {size:?}");
+    }
+}
+
 #[test]
 fn a_call_loses_only_what_the_network_loses() {
     let mut world = World::new(Setup {
@@ -535,6 +546,50 @@ fn messages_without_an_answer_cost_few_pings() {
     assert!(with <= without + 4 * MESSAGES);
 }
 
+/// The server has said all and reads on. What is still written there asks for nothing, and later
+/// requests that are answered at once cost no pings because of it.
+#[test]
+fn a_write_after_the_whole_answer_awaits_nothing() {
+    let sent = [0, crate::machine::NUDGES].map(|nudges| {
+        let mut env = Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        let mut client = Server::client(&mut env);
+        client.nudges = nudges;
+        let mut server = Server::answering(b"answer".to_vec(), 1_000);
+        let mut sent = 0;
+        let mut run = |client: &mut Quic, milliseconds: u32| {
+            for _ in 0..milliseconds {
+                client.advance(&mut env);
+                while let Some(transmit) = client.transmit(&mut env) {
+                    sent += 1;
+                    server.receive(env.now, transmit.datagram);
+                }
+                for datagram in server.run(env.now) {
+                    client.receive(&mut env, datagram);
+                }
+                env.now += Duration::from_millis(1);
+            }
+        };
+        run(&mut client, 100);
+        let first = client.open_bi().unwrap();
+        let second = client.open_bi().unwrap();
+        for stream in [first, second] {
+            assert_eq!(client.write(stream, b"question"), Write::Accepted(8));
+            // Read before the first ping is due.
+            run(&mut client, 10);
+            assert_eq!(client.read(stream, 100), Read::Data("answer".into()));
+            assert_eq!(client.read(stream, 100), Read::End);
+            assert_eq!(client.write(first, b"more"), Write::Accepted(4));
+            run(&mut client, 5_000);
+        }
+        sent
+    });
+    assert_eq!(sent[0], sent[1]);
+}
+
 /// The usual case of a messenger: one stream for all requests.
 #[test]
 fn requests_on_a_warm_stream_over_a_bad_network() {
@@ -561,6 +616,14 @@ fn requests_on_a_warm_stream_over_a_bad_network() {
     let line = format!("warm: 50/90/98/100 %: before {before:?}, now {now:?}\n");
     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     assert!(now[2] <= before[2]);
+}
+
+/// One left out would be a sign of life that nobody sees.
+#[test]
+fn every_kind_of_frame_counts() {
+    let none = quinn_proto::FrameStats::default();
+    let kinds = format!("{none:?}").matches(": ").count();
+    assert_eq!(crate::machine::counts(&none).len(), kinds, "{none:?}");
 }
 
 /// Only a server heard lately may be relied on at once.

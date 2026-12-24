@@ -83,6 +83,8 @@ hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 [dev-dependencies]
 # Tests of long waits run on a paused clock.
 tokio = { version = "1.52.3", default-features = false, features = ["test-util"] }
+# A QUIC server without IO.
+zray-quic = { path = "crates/quic", features = ["testing", "tokio"] }
 # Protocol machines over a network that repeats from a seed.
 zray-simnet = { path = "crates/simnet" }
 # Fixtures.

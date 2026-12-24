@@ -9,7 +9,7 @@ use zray_http3::message;
 use zray_http3::qpack::{self, NeverIndex};
 use zray_machine::quic::{QuicStreams, Read, Stopped};
 use zray_machine::varint;
-use zray_machine::{Pipe, Reason};
+use zray_machine::{DialError, Pipe, Reason, Stage};
 
 /// The client's unidirectional streams, as Chrome numbers them, and the first of the server's.
 const OURS: u64 = 2;
@@ -317,6 +317,77 @@ fn a_server_that_stops_reading_may_still_answer() {
     assert!(up.is_empty() && connection.is_sent(id));
     connection.advance(&mut server).unwrap();
     assert_eq!(body(&mut connection, id), b"enough");
+    assert!(connection.is_cut(id));
+}
+
+#[test]
+fn only_what_did_not_go_out_is_cut() {
+    for (window, is_cut) in [(usize::MAX, false), (10, true)] {
+        let mut server = Server::new();
+        let mut connection = started(&mut server);
+        let id = connection.request(&fields("/"), false, &mut server);
+        server.window = window;
+        let mut up = Pipe::default();
+        up.push_slice(&[7; 100]);
+        connection.send_from(id, &mut up, &mut server);
+        assert!(up.is_empty());
+        assert_eq!(connection.has_unsent(id), is_cut);
+        server.stream(0).refuses = true;
+        server.answer(0, b"200", b"enough");
+        connection.advance(&mut server).unwrap();
+        assert_eq!(connection.is_cut(id), is_cut);
+        assert_eq!(body(&mut connection, id), b"enough");
+    }
+}
+
+/// The connection ends with the answer here, read or not: what of the body had not left is lost.
+#[test]
+fn the_end_of_the_connection_cuts_a_body() {
+    for size in [6, 1_000_000] {
+        for (window, is_cut) in [(usize::MAX, false), (10, true)] {
+            let mut server = Server::new();
+            let mut connection = started(&mut server);
+            let id = connection.request(&fields("/"), false, &mut server);
+            server.window = window;
+            let mut up = Pipe::default();
+            up.push_slice(&[7; 100]);
+            connection.send_from(id, &mut up, &mut server);
+            server.window = 0;
+            server.answer(0, b"200", &vec![7; size]);
+            server.stream(0).end = Some(Read::End);
+            connection.advance(&mut server).unwrap();
+            connection.fail(DialError::new(Stage::Transport, Reason::Closed, "gone"));
+            assert!(connection.is_sent(id));
+            assert_eq!(connection.is_cut(id), is_cut, "{size}");
+            assert_eq!(reason(&mut connection, id), None);
+        }
+    }
+}
+
+/// The same without a whole answer: that of another request may be the one somebody reads. Headers that
+/// had not left are no body.
+#[test]
+fn a_body_without_an_answer_is_cut_too() {
+    for (before, after, size, is_cut) in [
+        (usize::MAX, usize::MAX, 100, false),
+        (usize::MAX, 10, 100, true),
+        (0, 0, 0, false),
+    ] {
+        let mut server = Server::new();
+        let mut connection = started(&mut server);
+        server.window = before;
+        let id = connection.request(&fields("/"), false, &mut server);
+        server.window = after;
+        let mut up = Pipe::default();
+        up.push_slice(&vec![7; size]);
+        connection.send_from(id, &mut up, &mut server);
+        assert!(up.is_empty());
+        assert_eq!(connection.has_unsent(id), after < 100);
+        connection.fail(DialError::new(Stage::Transport, Reason::Closed, "gone"));
+        assert!(connection.is_sent(id) && !connection.has_unsent(id));
+        assert_eq!(connection.is_cut(id), is_cut, "{after}, {size} bytes");
+        assert_eq!(reason(&mut connection, id), Some(Reason::Closed));
+    }
 }
 
 #[test]
@@ -325,9 +396,18 @@ fn goaway_ends_only_what_the_server_did_not_take() {
     let mut connection = started(&mut server);
     let kept = connection.request(&fields("/1"), true, &mut server);
     let lost = connection.request(&fields("/2"), true, &mut server);
+    let open = connection.request(&fields("/body"), false, &mut server);
     server.give(CONTROL, &frame(7, &[4]));
     connection.advance(&mut server).unwrap();
     assert!(connection.is_leaving() && !connection.has_place());
+    // Their streams are over for QUIC too, and only theirs.
+    let ends = [0, 4, 8].map(|id| (server.stream(id).was_reset, server.stream(id).was_stopped));
+    let cancelled = Some(0x10c);
+    assert_eq!(
+        ends,
+        [(None, None), (None, cancelled), (cancelled, cancelled)]
+    );
+    assert_eq!(reason(&mut connection, open), Some(Reason::Closed));
     assert_eq!(reason(&mut connection, kept), None);
     assert_eq!(reason(&mut connection, lost), Some(Reason::Closed));
     let late = connection.request(&fields("/3"), true, &mut server);

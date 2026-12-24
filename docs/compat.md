@@ -1,8 +1,9 @@
 # Which servers this client was tried against
 
 `.github/workflows/servers.yml` runs `lab/compat.py` every night: releases of the servers people really
-run (`lab/servers.json`: versions pinned by install scripts of panels, checked by SHA-256) and this
-client. This page and the table of each run hold its results only. A second client on the same links
+run (`lab/servers.json`: versions pinned by install scripts of panels, checked by SHA-256;
+shadowsocks-libev, trojan, nginx, haproxy and Caddy are the packages of Ubuntu) and this client.
+This page and the table of each run hold its results only. A second client on the same links
 tells a fault of ours from one of the server; how it did is not published.
 By hand: `ZRAY=… XRAY=… python3 -I lab/compat.py`.
 
@@ -55,7 +56,7 @@ With and without Vision, fingerprints chrome, firefox, safari, android, edge, qq
 | shoes 0.3.8 | | all pass | all pass |
 
 With a site of the second kind chrome, firefox, safari, edge and qq were tried, with Vision. For `android` this
-client sends the hello of Android's WebView, which has TLS 1.3.
+client sends Chrome's hello.
 
 The second, post-quantum signature of the server (ML-DSA-65, `pqv` in links) was tried with Xray 26.11.9 only, in
 `tests/signature.rs`: it is accepted, and with another key, or from a server that does not sign, refused.
@@ -134,28 +135,38 @@ All steps pass, with these remarks:
   ordinary end; without any answer it sees `proxy: timeout`. A target that waits for our end hears of it that late.
   An upload that the target takes and leaves unanswered until our end arrives whole but ends with `proxy: timeout`
   too: after our end neither the official server nor sing-box tells whether the target closed or is still silent.
-- Over Shadowsocks, Trojan and gRPC our end is told after 2 s of silence. Xray's server ends the connection a second
-  after it hears the end, so an answer that begins 3 s after the question or later is lost there, and so is the rest
-  of one that pauses that long. With sing-box and mihomo it arrives. The price of the 2 s: a target that waits
-  for our end answers that much later with sing-box. With Xray's server its answer never comes, over VMess, which
-  tells the end at once, neither.
+  If the server ends the stream in the middle of an upload, the answer is whole and the writer gets an error after
+  it; the reader does if the application had ended before. See [a cut upload](transports.md#a-cut-upload). How much
+  of what had left the target read, nobody tells: such an upload looks like a whole one.
+- Over Shadowsocks, Trojan, gRPC and XHTTP's `stream-one` and `stream-up` our end is told after 2 s of silence.
+  Xray's server ends the connection a second after it hears the end, so an answer that begins 3 s after the question
+  or later is lost there, and so is the rest of one that pauses that long. With sing-box and mihomo it arrives. The
+  price of the 2 s: a target that waits for our end answers that much later with sing-box. With Xray's server its
+  answer never comes, over VMess, which tells the end at once, neither.
+- What stays of it with Xray's server over `stream-one` and `stream-up`, on a line of 300 ms there and back that loses 1 % of its packets, 100
+  requests at once: of 4000 answers to applications that ended before them none was empty and 1 was cut (44 were empty when the
+  end was told at once); of 1000 that paused for 1.5 s in the middle 14 were cut (11, and 22 empty). In a run before that 2 of 4000
+  were empty. A pause that lasts longer than 2 s, the time of a lost packet included, still ends the answer. **A cut answer looks
+  whole**: the server ends it like any other. An application that ended first sees the end of its answer up to 1 s later, and
+  2.4 s later from a server that keeps such sessions for 4 s.
 - **An upload that is never answered** arrives whole, but the application sees an error, not an ordinary end, over
   VLESS, Shadowsocks, Trojan and TUIC. Programs that send and do not wait for an answer, such as some that ship
   logs, will notice. The server does not tell whether the target took everything and closed or could not be
   reached: Xray's sends the same VLESS answer without data and the same end for both. A false error is better
   than data that only look delivered. One byte from the target is enough, and the end is ordinary. VMess and
   Hysteria 2 do tell, and so does AnyTLS when the target closes before our end.
-- Over VLESS and TUIC a target may end its side at once without a word and read on (`nc -l < /dev/null > file`). So
-  while our side is open such an end is an ordinary one, seen at once, and the upload goes on for as long as the
-  server takes it, whatever the pauses. The error comes with the application's own end: `shutdown` returns it, and the
+- Over VLESS, TUIC and Shadowsocks with the method `none` a target may end its side at once without a word and read on
+  (`nc -l < /dev/null > file`). So while our side is open such an end is an ordinary one, seen at once, and the upload
+  goes on for as long as the server takes it, whatever the pauses. The error comes with the application's own end: `shutdown` returns it, and the
   local proxy resets the connection instead of ending it. An application that ended first gets it when it reads. One that
   leaves after reading the end, without ending its own side, does not hear of it; a direct connection to a target
   that says nothing would not tell it either. What the application sent before its own end is still delivered, however
   slowly; when the server takes nothing of it for 300 s, the error is `proxy: timeout`.
 - Some servers pass on only a part of such an upload, or nothing, once the target has ended its side. Whatever is
   lost, the application gets an error for it; if it closes the connection at once then, the last of what it sent may
-  not arrive. A target that answers and ends in the middle of an upload is an ordinary end. Checked with Xray 26.11.9,
-  sing-box 1.14.10, shoes 0.3.8 and the official TUIC server.
+  not arrive. If a target answers and ends in the middle of an upload, the whole answer comes first, and over XHTTP's
+  `packet-up` and AnyTLS an error for what was lost after it, see [a cut upload](transports.md#a-cut-upload). Checked
+  with Xray 26.11.9, sing-box 1.14.10, shoes 0.3.8 and the official TUIC server.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and
   XHTTP with TLS. Elsewhere Xray itself ends the connection earlier: after 1 s with Vision, XHTTP with REALITY and VMess
@@ -176,6 +187,11 @@ Remarks:
   Up to 1200 bytes pass everywhere.
 - hysteria 2.8.0 crashed under the first connections. Its notes to 2.8.1, a day later, name that crash, so
   2.8.2 is tried instead.
+- A server that stops reading and ends without a byte of an answer has thrown the rest of the upload away. That is
+  an error for whoever writes or ends after it. A reader gets it too, unless the server's end came first: then the
+  end looks ordinary, and an application that had already ended its side does not hear of the loss. After any
+  answer the end is ordinary. What QUIC had taken before the server stopped is not known to be lost, and nothing
+  is said about it. The same holds for Hysteria 1.
 
 ## Hysteria 1 (23.12.2026)
 
@@ -189,6 +205,9 @@ loses every 15th datagram, port hopping, and three refusals.
 - It returns no more than 4096 bytes of a UDP answer; the rest is lost. sing-box returns 7000 whole.
 - Both close the connection at once after a wrong password, and the reason may not arrive before that. The error is
   `proxy: auth` either way. A wrong XPlus password looks like UDP that does not get through.
+- A UDP session that the server refuses is an error with the server's words for whoever sends or receives; one that it
+  ends later is an ordinary end for the receiver, after the datagrams that came before. The server that ends a session
+  before any answer to it gives no reason, and that is a refusal without words, an error for both.
 - Both follow a client that hops: one stream lived through 35 s of hops every 10 s, from new sockets to other ports,
   and no answer took longer than 35 ms on a path of 30 ms.
 
@@ -214,7 +233,8 @@ Uploads of 2 MB to the official TUIC server and to hysteria, three times each. O
   hello without that group passes. This client tries one after `reality_rejected`, which costs a
   second handshake and needs a budget of more than one (`client::HANDSHAKES`).
 - **New Xray and a hello without ML-KEM.** From 26.9.30 on Xray's server refused the older hellos
-  of Edge and QQ, which have no such group. For these names this client sends Chrome's hello, and it passes.
+  of Edge and QQ, which have no such group. This client sends the hello of Edge 159 for `edge` and Chrome's for `qq`;
+  both have it.
 - **Some servers drop the answer when told of our end at once.** shadowsocks-libev, trojan and
   sometimes trojan-go lost part or all of 100 000 bytes when this client passed the application's
   half-close on within milliseconds. Now, with Trojan, Shadowsocks, Hysteria 2 and gRPC, it does so after 2 s of silence

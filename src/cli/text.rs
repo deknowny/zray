@@ -4,7 +4,7 @@
 
 /// Shown for `zray help` and when the command is unknown.
 pub const OVERVIEW: &str = "\
-zray carries connections through one share link: a local SOCKS5 and HTTP proxy.
+zray carries connections through share links: a local SOCKS5 and HTTP proxy.
 
   zray run -links links.txt  start the proxy with the links of links.txt
   zray check links.txt       tell which share links of a file work
@@ -23,8 +23,9 @@ zray run -links FILE [-index N] [-listen IP:PORT] [-user U -password P] [-allow-
 
 Starts a local SOCKS5 and HTTP proxy that sends everything through one share link at a
 time, and keeps it running until it is interrupted. It begins with the first link of the
-file. When that server refuses, or does not answer for 8 s, the next ones are tried, and
-the first that answers is used from then on.
+file, and does not start if it cannot use that one; others it cannot use are left out.
+When the server in use refuses, or does not answer for 8 s, others are tried. One that
+answers takes its place: at once after a refusal, later if the silence lasts.
 
   -links FILE             links, one per line, or a base64 subscription
   -index N                use this link only, from 0

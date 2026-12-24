@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
 use zray_machine::{
-    Env, LinkId, LinkState, Links, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams,
+    Env, LinkId, LinkState, Links, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams, Upload,
 };
 use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
@@ -61,7 +61,7 @@ struct State {
 struct Caller {
     reader: Option<Waker>,
     writer: Option<Waker>,
-    seen: Option<(u64, Discriminant<StreamState>)>,
+    seen: Option<(u64, Discriminant<StreamState>, Upload)>,
     /// New connections are at the expense of one of these.
     opening: Opening,
 }
@@ -208,6 +208,17 @@ impl SharedStream {
         let mut state = self.core.lock();
         let entry = state.streams.get_mut(self.id);
         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
+
+    /// What became of the upload if the server has ended the stream. Waits while the server may still
+    /// say so, see [`Upload`].
+    pub fn poll_upload(&self, cx: &Context<'_>) -> Poll<Upload> {
+        let mut state = self.core.lock();
+        state.wait(self.id, |caller| &mut caller.writer, cx);
+        let entry = state.streams.get(self.id);
+        entry
+            .map_or(Some(Upload::Untold), StreamEntry::known_upload)
+            .map_or(Poll::Pending, Poll::Ready)
     }
 
     fn poll_open(&self, cx: &Context<'_>) -> Poll<Result<(), DialError>> {
@@ -367,7 +378,10 @@ impl State {
     fn wake_callers(&mut self) {
         for (id, caller) in &mut self.callers {
             let entry = self.streams.get_mut(*id);
-            let now = entry.map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
+            let now = entry.map(|entry| {
+                let state = discriminant(&entry.state);
+                (entry.version(), state, entry.upload)
+            });
             if now != caller.seen {
                 caller.seen = now;
                 let wakers = [caller.reader.take(), caller.writer.take()];
@@ -625,20 +639,27 @@ enum Arrival {
 
 /// The next thing that happens to any of the connections. Dropping the future loses nothing.
 async fn arrival(ways: &mut Ways) -> (LinkId, Arrival) {
-    let mut all: Vec<(LinkId, BoxFuture<'_, Arrival>)> = Vec::new();
+    // First the handshakes: they are few and have an end, and a connection that always has a
+    // datagram ready would keep them waiting.
+    let (mut all, mut open) = (Vec::new(), Vec::new());
     for (id, way) in ways {
-        let wait: BoxFuture<'_, Arrival> = match way {
+        match way {
             Way::Connecting { step, .. } => {
-                Box::pin(async move { Arrival::Connected(Box::new(step.as_mut().await)) })
+                let wait: BoxFuture<'_, Arrival> =
+                    Box::pin(async move { Arrival::Connected(Box::new(step.as_mut().await)) });
+                all.push((*id, wait));
             }
-            Way::Open(sockets) => Box::pin(async move {
-                let (socket, datagram) = sockets.receive().await;
-                Arrival::Datagram(socket, datagram)
-            }),
-            Way::Closing(_) | Way::Dead => continue,
-        };
-        all.push((*id, wait));
+            Way::Open(sockets) => {
+                let wait: BoxFuture<'_, Arrival> = Box::pin(async move {
+                    let (socket, datagram) = sockets.receive().await;
+                    Arrival::Datagram(socket, datagram)
+                });
+                open.push((*id, wait));
+            }
+            Way::Closing(_) | Way::Dead => {}
+        }
     }
+    all.append(&mut open);
     poll_fn(|cx| {
         for (id, wait) in &mut all {
             if let Poll::Ready(arrival) = wait.as_mut().poll(cx) {
@@ -686,5 +707,45 @@ async fn run(core: Arc<Core>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use zray_quic::Path;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_busy_connection_does_not_keep_a_handshake_waiting() {
+        let home = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let server = tokio::net::UdpSocket::bind((home, 0)).await.unwrap();
+        let bind = |server: IpAddr| {
+            let socket = std::net::UdpSocket::bind((server, 0))?;
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        };
+        let mut sockets = Sockets::new(home, Box::new(bind));
+        let path = Path {
+            socket: 0,
+            port: server.local_addr().unwrap().port(),
+        };
+        let datagram = BytesMut::from(&b"ping"[..]);
+        sockets.send(&Transmit { path, datagram }).await.unwrap();
+        let (_, client) = server.recv_from(&mut [0; 16]).await.unwrap();
+        for answer in [b"1", b"2"] {
+            server.send_to(answer, client).await.unwrap();
+        }
+        // One has arrived, and so has the other, or will at once.
+        assert_eq!(sockets.receive().await.1, &b"1"[..]);
+        let step: BoxFuture<'static, Result<(Quic, Sockets), DialError>> =
+            Box::pin(async { Err(DialError::new(Stage::Connect, Reason::Refused, "over")) });
+        let connecting = Way::Connecting { payer: None, step };
+        let mut ways = Ways::from([(LinkId(0), Way::Open(sockets)), (LinkId(1), connecting)]);
+        let (id, arrival) = arrival(&mut ways).await;
+        assert_eq!(id, LinkId(1));
+        assert!(matches!(arrival, Arrival::Connected(_)));
     }
 }

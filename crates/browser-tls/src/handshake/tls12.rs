@@ -64,6 +64,9 @@ pub(super) struct State {
     messages: HandshakeBuffer,
     expect: Expect,
     certificate: Option<CertificateBody>,
+    /// Neither comes twice. Nothing is proven yet when they come, and all of it is kept.
+    has_status: bool,
+    has_ticket: bool,
     /// Our key exchange value and the shared secret.
     exchange: Option<(Vec<u8>, Vec<u8>)>,
     certificate_requested: bool,
@@ -185,6 +188,8 @@ impl Handshake {
             messages: std::mem::take(&mut self.plain),
             expect: Expect::Certificate,
             certificate: None,
+            has_status: false,
+            has_ticket: false,
             exchange: None,
             certificate_requested: false,
             master: Vec::new(),
@@ -295,7 +300,8 @@ impl Handshake {
                 state.certificate = Some(parse_certificate(&message[4..])?);
                 state.expect = Expect::KeyExchange;
             }
-            (Expect::KeyExchange, CERTIFICATE_STATUS) => {
+            (Expect::KeyExchange, CERTIFICATE_STATUS) if !state.has_status => {
+                state.has_status = true;
                 let mut reader = Reader::new(&message[4..]);
                 if let (1, Some(certificate)) = (reader.u8()?, &mut state.certificate) {
                     certificate.ocsp = Some(reader.block24()?.to_vec());
@@ -313,7 +319,9 @@ impl Handshake {
                 return self.tls12_client_flight();
             }
             // We do not resume TLS 1.2.
-            (Expect::ChangeCipherSpec, NEW_SESSION_TICKET) => {}
+            (Expect::ChangeCipherSpec, NEW_SESSION_TICKET) if !state.has_ticket => {
+                state.has_ticket = true;
+            }
             (Expect::Finished, FINISHED) => return self.tls12_finished(message),
             _ => return Err(out_of_order()),
         }

@@ -102,6 +102,11 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn heard_elsewhere(&mut self) {}
     /// The connection broke. What came before may still be read.
     fn fail(&mut self, now: Instant, error: &DialError, wire: Option<&mut Wire<Self>>);
+    /// After [`Carrier::fail`]: reads more of a response that came whole or in part before that, but
+    /// did not fit into its body. `true`: there is something to take.
+    fn drain(&mut self, _id: u64, _wire: &mut Wire<Self>) -> bool {
+        false
+    }
     /// Lets the server send more, once what came was taken.
     fn credit(&mut self, _wire: &mut Wire<Self>) {}
     fn now(&self) -> Instant;
@@ -117,8 +122,23 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn request(&mut self, fields: &[Field], is_last: bool, wire: &mut Wire<Self>) -> u64;
     /// Moves a request's body from a pipe, one frame at most; the pipe's end ends the request.
     fn send_from(&mut self, id: u64, from: &mut Pipe, wire: &mut Wire<Self>) -> bool;
+    /// The same, but the pipe's end is not told yet.
+    fn send_data(&mut self, id: u64, from: &mut Pipe, wire: &mut Wire<Self>) -> bool;
     /// Whether the request can take no more body: all sent, or the server does not want it.
     fn is_sent(&self, id: u64) -> bool;
+    /// The server stopped taking the body or the connection ended, and some of what
+    /// [`Carrier::send_from`] took did not go out. `false` also if nobody knows.
+    fn is_cut(&self, _id: u64) -> bool {
+        false
+    }
+    /// Some of what [`Carrier::send_from`] took still waits here.
+    fn has_unsent(&self, _id: u64) -> bool {
+        false
+    }
+    /// Something waits in the wire for the line to take it. `false` also if nobody knows.
+    fn is_held(_wire: &Wire<Self>) -> bool {
+        false
+    }
     fn reply(&mut self, id: u64) -> Option<Reply<'_>>;
     /// The server has said itself that it did nothing with the request, so another one may take its
     /// place.
@@ -137,6 +157,15 @@ pub(crate) trait Carrier: Send + Sized + 'static {
 
     /// Whether the server takes one more now.
     fn has_place(&self) -> bool;
+    /// Answers nobody reads take the place of others: whoever has a choice goes elsewhere.
+    fn is_clogged(&self) -> bool {
+        false
+    }
+    /// So much so that a second connection should be opened for the next ones, and nothing speaks
+    /// against this one otherwise: one that is asked whether it lives may need that handshake itself.
+    fn wants_relief(&self) -> bool {
+        false
+    }
     /// The server closes the connection when the running requests end.
     fn is_leaving(&self) -> bool;
     /// It has seen no request yet.
@@ -150,6 +179,16 @@ pub(crate) trait Carrier: Send + Sized + 'static {
 
     /// Whether a new request may go here now. Asks a connection that is quiet if it is alive.
     fn check(&mut self, wire: &mut Wire<Self>) -> Health;
+    /// Asks the same for a request that waits for another connection. One that may ask only so often
+    /// keeps the last question for a request of its own.
+    fn ask_beside(&mut self, wire: &mut Wire<Self>) {
+        self.check(wire);
+    }
+    /// Silent for so long that the network may have forgotten it, and it may not ask any more: a
+    /// request would find out for itself.
+    fn is_unsure(&self) -> bool {
+        false
+    }
     /// Takes a request now, without questions.
     fn is_good(&self) -> bool;
     /// Asked, and the answer should have been here.

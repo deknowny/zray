@@ -7,6 +7,13 @@ use bytes::{Buf, BytesMut};
 /// How much a pipe holds before its writer must wait.
 const DEFAULT_CAPACITY: usize = 64 * 1024;
 
+/// See [`Pipe::push_joined`].
+const JOINED: usize = 2 * 1024;
+
+/// A smaller chunk does not wait in the buffer it was cut from. A read of the network brings up to
+/// 16 KiB in one buffer, so what waits keeps at most four times its length.
+const OWN_BELOW: usize = 4 * 1024;
+
 /// One direction between two neighbours: a queue of chunks.
 ///
 /// Chunk boundaries mean "written together": TLS seals a chunk into a record of its own, a
@@ -18,6 +25,8 @@ const DEFAULT_CAPACITY: usize = 64 * 1024;
 pub struct Pipe {
     chunks: VecDeque<BytesMut>,
     len: usize,
+    /// Bytes ever added.
+    added: u64,
     capacity: usize,
     ended: bool,
     one_at_a_time: bool,
@@ -38,6 +47,7 @@ impl Pipe {
         Self {
             chunks: VecDeque::new(),
             len: 0,
+            added: 0,
             capacity,
             ended: false,
             one_at_a_time: false,
@@ -55,6 +65,18 @@ impl Pipe {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Bytes ever added: the place of the next one.
+    #[must_use]
+    pub const fn added(&self) -> u64 {
+        self.added
+    }
+
+    /// Bytes ever taken: what was added before that place is no longer here.
+    #[must_use]
+    pub const fn removed(&self) -> u64 {
+        self.added - self.len as u64
     }
 
     /// Chunks waiting: what was written together and not taken yet.
@@ -75,19 +97,56 @@ impl Pipe {
 
     /// Adds a chunk. Empty chunks vanish. After [`Pipe::finish`] nothing may follow; a late
     /// chunk is dropped.
+    ///
+    /// A little chunk behind others is copied: it may be the last piece of a large buffer, which
+    /// would stay for as long as it waits. A reader that keeps up leaves nothing to wait behind.
     pub fn push(&mut self, chunk: BytesMut) {
+        if self.chunks.is_empty() || chunk.len() >= OWN_BELOW {
+            self.add(chunk);
+        } else {
+            self.push_slice(&chunk);
+        }
+    }
+
+    fn add(&mut self, chunk: BytesMut) {
         debug_assert!(!self.ended, "a chunk after the end");
         if chunk.is_empty() || self.ended {
             return;
         }
         self.len += chunk.len();
+        self.added += chunk.len() as u64;
         self.chunks.push_back(chunk);
         self.version += 1;
     }
 
+    /// Adds bytes whose boundaries mean nothing. Little ones join the chunk before: a chunk costs
+    /// memory of its own, and whoever sends byte by byte would make a full pipe many times larger.
+    pub fn push_joined(&mut self, chunk: BytesMut) {
+        match self.chunks.back_mut() {
+            Some(last)
+                if !self.ended
+                    && self.direct_after.is_none()
+                    && !chunk.is_empty()
+                    && last.len() + chunk.len() <= JOINED =>
+            {
+                if last.capacity() > JOINED || last.capacity() - last.len() < chunk.len() {
+                    // It is a large buffer, or would grow to the size of the one it was cut from.
+                    let mut own = BytesMut::with_capacity(JOINED);
+                    own.extend_from_slice(last);
+                    *last = own;
+                }
+                last.extend_from_slice(&chunk);
+                self.len += chunk.len();
+                self.added += chunk.len() as u64;
+                self.version += 1;
+            }
+            _ => self.push(chunk),
+        }
+    }
+
     /// Adds a copy of `data` as one chunk.
     pub fn push_slice(&mut self, data: &[u8]) {
-        self.push(BytesMut::from(data));
+        self.add(BytesMut::from(data));
     }
 
     /// The writer is done: the reader sees the end after the remaining bytes.
@@ -139,12 +198,26 @@ impl Pipe {
         if count == 0 {
             return Some(&[]);
         }
-        while self.chunks[0].len() < count {
-            // Joining costs a copy, but only units split across chunks pay it.
-            let next = self.chunks.remove(1)?;
-            self.chunks[0].extend_from_slice(&next);
+        if self.chunks[0].len() < count {
+            // Joining costs a copy, but only units split across chunks pay it, and no more than they
+            // are long. The buffer the first piece was cut from would grow to twice its size.
+            let mut unit = BytesMut::with_capacity(count);
+            while let Some(next) = self.chunks.front_mut() {
+                let need = count - unit.len();
+                if next.len() > need {
+                    unit.extend_from_slice(&next[..need]);
+                    next.advance(need);
+                    break;
+                }
+                unit.extend_from_slice(next);
+                self.chunks.pop_front();
+                if let Some(after) = &mut self.direct_after {
+                    *after = after.saturating_sub(1);
+                }
+            }
+            self.chunks.push_front(unit);
             if let Some(after) = &mut self.direct_after {
-                *after = after.saturating_sub(1).max(1);
+                *after += 1;
             }
         }
         Some(&self.chunks[0][..count])
@@ -176,11 +249,17 @@ impl Pipe {
 
     /// Moves everything `to` has room for, and the end.
     pub fn forward(&mut self, to: &mut Self) {
+        // What waited behind the first has a buffer of its own already.
+        let mut is_first = true;
         while to.room() > 0 {
             let Some(chunk) = self.pop() else {
                 break;
             };
-            to.push(chunk);
+            if std::mem::take(&mut is_first) {
+                to.push(chunk);
+            } else {
+                to.add(chunk);
+            }
         }
         if self.is_finished() {
             to.finish();
@@ -266,6 +345,124 @@ mod tests {
         assert_eq!(pipe.pop().as_deref(), Some(&b"g"[..]));
         assert_eq!(pipe.skip(1), 0);
         assert!(pipe.is_empty() && !pipe.is_finished());
+    }
+
+    #[test]
+    fn little_chunks_are_joined_and_large_ones_stay() {
+        let mut pipe = Pipe::new(1_000_000);
+        let data: Vec<u8> = (0..100_000u32).map(|place| place as u8).collect();
+        // Cut from large buffers, as they come from the network.
+        for part in data.chunks(16_384) {
+            let mut buffer = BytesMut::from(part);
+            while !buffer.is_empty() {
+                pipe.push_joined(buffer.split_to(1));
+            }
+        }
+        let kept: usize = pipe.chunks.iter().map(BytesMut::capacity).sum();
+        assert!(kept <= data.len() + JOINED, "{kept}");
+        assert!(
+            pipe.chunks() <= data.len() / JOINED + 1,
+            "{}",
+            pipe.chunks()
+        );
+        assert_eq!(pipe.take(data.len()).as_deref(), Some(&data[..]));
+        // Or each in a large buffer of its own.
+        for byte in data.chunks(1).take(10_000) {
+            let mut buffer = BytesMut::with_capacity(16_384);
+            buffer.extend_from_slice(byte);
+            pipe.push_joined(buffer);
+        }
+        let kept: usize = pipe.chunks.iter().map(BytesMut::capacity).sum();
+        assert!(kept <= 10_000 + JOINED + 16_384, "{kept}");
+        pipe.skip(10_000);
+        for size in [JOINED, 1, JOINED] {
+            pipe.push_joined(BytesMut::zeroed(size));
+        }
+        assert_eq!((pipe.chunks(), pipe.len()), (3, 2 * JOINED + 1));
+    }
+
+    /// The memory behind a chunk cut from a buffer of `whole` bytes. Its own capacity does not
+    /// tell; but the only owner of a buffer may have the rest of it back without allocating.
+    fn kept(mut chunk: BytesMut, whole: usize) -> usize {
+        if chunk.try_reclaim(whole / 2) {
+            whole
+        } else {
+            chunk.capacity()
+        }
+    }
+
+    #[test]
+    fn waiting_chunks_do_not_keep_the_buffers_they_were_cut_from() {
+        const READ: usize = 16 * 1024;
+        type Push = fn(&mut Pipe, BytesMut);
+        let ways: [(&str, Push); 3] = [
+            ("push", Pipe::push),
+            ("push_joined", Pipe::push_joined),
+            ("forward", |to, chunk| {
+                let mut from = Pipe::default();
+                from.push(chunk);
+                from.forward(to);
+            }),
+        ];
+        // The measure itself: the rest of the buffer has to be gone.
+        let cut = BytesMut::zeroed(READ).split_to(1);
+        assert_eq!(kept(cut, READ), READ);
+        for (way, push) in ways {
+            for size in [1, JOINED / 2 + 1, OWN_BELOW - 1, OWN_BELOW] {
+                let mut pipe = Pipe::new(usize::MAX);
+                for _ in 0..100 {
+                    push(&mut pipe, BytesMut::zeroed(READ).split_to(size));
+                }
+                let len = pipe.len();
+                assert_eq!(len, 100 * size);
+                let mut sum = 0;
+                while let Some(chunk) = pipe.pop() {
+                    sum += kept(chunk, READ);
+                }
+                // The first one had nothing to wait behind.
+                assert!(sum <= 4 * len + READ + JOINED, "{way}, {size}: {sum}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_chunks_and_those_that_do_not_wait_are_not_copied() {
+        let mut pipe = Pipe::default();
+        for size in [1, OWN_BELOW, 16 * 1024] {
+            let chunk = BytesMut::zeroed(16 * 1024).split_to(size);
+            let place = chunk.as_ptr();
+            pipe.push(chunk);
+            assert_eq!(pipe.chunks.back().map(|last| last.as_ptr()), Some(place));
+        }
+    }
+
+    /// A unit may begin at the end of one read and go on in the next.
+    #[test]
+    fn a_split_unit_does_not_double_the_buffer() {
+        const READ: usize = 16 * 1024;
+        let mut pipe = Pipe::default();
+        for unit in [9, READ] {
+            pipe.push(BytesMut::zeroed(READ).split_off(READ - 1));
+            pipe.push(BytesMut::zeroed(READ));
+            assert_eq!(pipe.peek(unit).map(<[u8]>::len), Some(unit));
+            assert_eq!((pipe.chunks(), pipe.len()), (2, READ + 1));
+            // What is cut from it keeps no more than the unit itself.
+            let piece = pipe.pop().unwrap().split_to(1);
+            assert_eq!(kept(piece, 3 * READ), 1);
+            assert_eq!(pipe.pop().map(|rest| rest.len()), Some(READ + 1 - unit));
+        }
+    }
+
+    #[test]
+    fn chunks_with_buffers_of_their_own_are_forwarded_without_a_copy() {
+        let (mut from, mut to) = (Pipe::default(), Pipe::default());
+        for _ in 0..3 {
+            from.push_slice(b"little");
+        }
+        let places: Vec<_> = from.chunks.iter().map(|one| one.as_ptr()).collect();
+        from.forward(&mut to);
+        let moved: Vec<_> = to.chunks.iter().map(|one| one.as_ptr()).collect();
+        assert_eq!(moved, places);
     }
 
     #[test]

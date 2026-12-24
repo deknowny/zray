@@ -390,6 +390,29 @@ fn a_2022_answer_to_another_request_or_from_another_time_is_refused() {
     }
 }
 
+/// Data that is there before the request went out is no answer to it, whoever sent it.
+#[test]
+fn a_2022_answer_before_the_request_is_not_read() {
+    let method = ShadowsocksMethod::Blake3Aes128Gcm2022;
+    let master = master(method);
+    let mut client = layer(method);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    with_env(|env| {
+        let other = [7; 16];
+        wire.down
+            .push(reply(&master, &mut None, &other, env, b"answer"));
+        client.advance(env, &mut app, &mut wire).unwrap();
+        assert!(app.down.is_empty() && wire.up.is_empty());
+        // The application says nothing: the request goes alone, and the answer is not its own.
+        env.now = client.wake_at().unwrap();
+        let result = client
+            .advance(env, &mut app, &mut wire)
+            .and_then(|()| client.advance(env, &mut app, &mut wire));
+        assert_eq!(result.unwrap_err().reason, Reason::Protocol);
+        assert!(app.down.is_empty() && !wire.up.is_empty());
+    });
+}
+
 /// Every size around the chunk's border comes out whole on the other side, in chunks in limits.
 #[test]
 fn writes_of_every_size_are_cut_into_chunks() {

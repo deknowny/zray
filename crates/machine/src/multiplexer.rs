@@ -53,6 +53,26 @@ pub enum StreamState {
     Failed(DialError),
 }
 
+/// What a protocol knows of an upload once the server or the application has ended its side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Upload {
+    /// The protocol cannot tell, or not yet, and the reader will hear of a loss.
+    #[default]
+    Untold,
+    /// Nobody has ended anything. Once the application does, this is soon one of the others.
+    Open,
+    /// The server took everything, or it ended after all had left: then nobody tells what the target
+    /// read of it.
+    Taken,
+    /// Some of it has yet to leave, or the server may still say whether it took the last. Whoever waits
+    /// for one of the others should not do so for long while nothing moves.
+    Asked,
+    /// The same, but the application's end has waited long enough. Only the end of the answer waits.
+    Awaited,
+    /// Some of it did not arrive, or nobody knows. The reader still gets the whole answer.
+    Cut,
+}
+
 /// The most that [`StreamEntry::replay`] keeps.
 pub const MAX_REPLAY: usize = 16 * 1024;
 
@@ -70,6 +90,8 @@ pub struct StreamEntry {
     pub is_sending: bool,
     /// Grows whenever something moves of what `is_sending` is about.
     pub moves: u64,
+    /// Only a protocol where the rest of an upload may get lost in silence sets this.
+    pub upload: Upload,
 }
 
 impl fmt::Debug for StreamEntry {
@@ -81,6 +103,7 @@ impl fmt::Debug for StreamEntry {
             .field("abandoned", &self.abandoned)
             .field("replay", &self.replay.as_ref().map(BytesMut::len))
             .field("is_sending", &self.is_sending)
+            .field("upload", &self.upload)
             .finish()
     }
 }
@@ -94,6 +117,38 @@ impl Default for StreamEntry {
             replay: None,
             is_sending: false,
             moves: 0,
+            upload: Upload::Untold,
+        }
+    }
+}
+
+impl StreamEntry {
+    /// Changes whenever the application's side has a reason to look again. After its end that is also
+    /// what moves of its data later, see [`StreamEntry::moves`].
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        let moves = if self.pipes.up.is_ended() {
+            self.moves
+        } else {
+            0
+        };
+        self.pipes.version() + moves
+    }
+
+    /// [`StreamEntry::upload`], for the driver. `None`: ask again after the machine's next turn.
+    #[must_use]
+    pub fn known_upload(&self) -> Option<Upload> {
+        match self.upload {
+            Upload::Open | Upload::Asked | Upload::Awaited
+                if matches!(self.state, StreamState::Failed(_)) =>
+            {
+                Some(Upload::Cut)
+            }
+            Upload::Open if self.pipes.up.is_ended() => None,
+            Upload::Asked => None,
+            // Written after the end, and the machine has not seen it yet.
+            Upload::Taken if !self.pipes.up.is_empty() => None,
+            known => Some(known),
         }
     }
 }
@@ -323,6 +378,20 @@ mod tests {
         assert!(streams.get_mut(ids[0]).is_none());
         assert_eq!(streams.take_touched(), set(&[]));
     }
+
+    #[test]
+    fn what_moves_after_the_end_of_an_application_is_news() {
+        let mut entry = StreamEntry::default();
+        let before = entry.version();
+        entry.moves += 1;
+        assert_eq!(entry.version(), before);
+        entry.pipes.up.finish();
+        let ended = entry.version();
+        assert_ne!(ended, before);
+        entry.moves += 1;
+        assert_ne!(entry.version(), ended);
+    }
+
     #[test]
     fn the_driver_learns_of_new_and_closed_connections() {
         let mut links = Links::default();

@@ -1,6 +1,6 @@
 //! Connections shared by proxied connections, renewed from time to time.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage, StreamId};
@@ -120,12 +120,17 @@ struct Member<C> {
     /// `None` while connecting.
     connection: Option<C>,
     failed: Option<DialError>,
+    /// When it was first seen that it had. It may stay long after that, until somebody has read what
+    /// came over it.
+    failed_at: Option<Instant>,
     /// Still connecting when the device moved to another network. Nobody waits for it.
     is_outdated: bool,
     /// See [`Carrier::set_replacement`].
     is_replacement: bool,
-    /// Opened beside another one for speed.
+    /// Opened beside another one for speed, so it is closed sooner when nobody uses it.
     is_second: bool,
+    /// Takes a request though it [`Carrier::is_unsure`]: another could not be opened.
+    is_last_resort: bool,
     /// Its wire was used since the last [`Pool::settle`].
     is_stirred: bool,
     begun: Instant,
@@ -178,6 +183,11 @@ impl<C: Carrier> Member<C> {
     }
 
     fn accepts(&self, now: Instant) -> bool {
+        self.takes_blindly(now) && !self.is_unsure()
+    }
+
+    /// The same, whether anybody knows that it is alive or not.
+    fn takes_blindly(&self, now: Instant) -> bool {
         !self.is_retired(now)
             && self.users < self.max_users
             && self.connection.as_ref().is_none_or(C::has_place)
@@ -186,6 +196,14 @@ impl<C: Carrier> Member<C> {
 
     fn is_doubtful(&self) -> bool {
         self.connection.as_ref().is_some_and(C::is_doubtful)
+    }
+
+    fn is_unsure(&self) -> bool {
+        self.connection.as_ref().is_some_and(C::is_unsure)
+    }
+
+    fn is_clogged(&self) -> bool {
+        self.connection.as_ref().is_some_and(C::is_clogged)
     }
 
     /// Users that new ones would share the connection with.
@@ -518,6 +536,10 @@ impl<C: Carrier> Pool<C> {
                                 continue;
                             }
                         }
+                        // Whoever refused has answered: the network is there, and so may be the old one.
+                        if !is_unanswered(&error) && self.join_open(env.now, place, true) {
+                            continue;
+                        }
                         return Err(error);
                     }
                 }
@@ -541,7 +563,14 @@ impl<C: Carrier> Pool<C> {
             {
                 member.is_stirred = true;
                 match connection.check(wire) {
-                    Health::Good => return Ok(Some(id)),
+                    Health::Good => {
+                        let is_last_resort = std::mem::take(&mut member.is_last_resort);
+                        if connection.is_unsure() && !is_last_resort {
+                            self.leave(env.now, place);
+                            continue;
+                        }
+                        return Ok(Some(id));
+                    }
                     Health::Asked => {
                         self.ask_all(links);
                         return Ok(None);
@@ -592,20 +621,27 @@ impl<C: Carrier> Pool<C> {
                     None => return Ok(None),
                 };
                 self.leave(env.now, place);
+                // It may be a spare one that nobody has used for minutes, and the others work.
+                if self.join(env.now, place)
+                    || self.wait_for_opening(env.now, place)
+                    || self.join_open(env.now, place, false)
+                {
+                    continue;
+                }
                 return Err(error);
             }
             self.leave(env.now, place);
         }
     }
 
-    /// Asks all quiet connections at once, not one after another.
+    /// Asks all quiet connections at once, not one after another, as far as they may be asked.
     fn ask_all(&mut self, links: &mut C::Lines) {
         for (id, member) in &mut self.members {
             if member.failed.is_none()
                 && let (Some(connection), Some(wire)) = (&mut member.connection, links.wire(*id))
             {
                 member.is_stirred = true;
-                connection.check(wire);
+                connection.ask_beside(wire);
             }
         }
     }
@@ -738,12 +774,19 @@ impl<C: Carrier> Pool<C> {
             .iter_mut()
             .filter(|(_, member)| member.accepts(now))
             // Nobody waits for one that opens while another is open.
-            .min_by_key(|(_, member)| (member.connection.is_none(), member.busy()));
+            .min_by_key(|(_, member)| {
+                (
+                    member.connection.is_none(),
+                    member.is_clogged(),
+                    member.busy(),
+                )
+            });
         if alive >= connections as usize
             && let Some((id, member)) = shared
         {
             let (mut id, users) = (*id, member.users);
             let is_opening = member.connection.is_none();
+            let wants_relief = member.connection.as_ref().is_some_and(C::wants_relief);
             let is_worth = self.sharing.second >= Second::Crowded
                 && users >= CROWD
                 && (is_opening || self.is_limited);
@@ -752,6 +795,12 @@ impl<C: Carrier> Pool<C> {
                 if is_opening {
                     id = second;
                 }
+            } else if wants_relief && self.is_alone(now) && self.has_reserve(now) {
+                // For the next requests. This one gets through beside two unread answers; where three
+                // have taken the whole window, it waits until one of them is read. It is not marked as
+                // the second: closed after a minute, it would be gone before a rare request comes, and
+                // each of those would open one more.
+                self.open(env, links);
             }
             let member = self.members.get_mut(&id)?;
             member.users += 1;
@@ -802,12 +851,21 @@ impl<C: Carrier> Pool<C> {
 
     /// Whether there is one connection, a good or an opening one, and room for another.
     fn may_have_second(&self, now: Instant) -> bool {
-        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
         let is_well = |one: &Member<C>| one.connection.as_ref().is_none_or(C::is_good);
+        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
+        self.is_alone(now) && alive.next().is_some_and(is_well)
+    }
+
+    /// Whether there is one connection, whatever its state, and room for another.
+    fn is_alone(&self, now: Instant) -> bool {
         self.sharing.second > Second::Never
             && self.alone_until.is_none_or(|until| now >= until)
-            && alive.next().is_some_and(is_well)
-            && alive.next().is_none()
+            && self
+                .members
+                .values()
+                .filter(|one| !one.is_retired(now))
+                .count()
+                == 1
     }
 
     /// Whether a handshake now leaves one for a network that falls silent.
@@ -846,7 +904,7 @@ impl<C: Carrier> Pool<C> {
 
     /// Where a handshake or an answer failed to come, one more handshake may do harm.
     fn watch_for_trouble(&mut self, now: Instant) {
-        for member in self.members.values() {
+        for member in self.members.values_mut() {
             let connection = member.connection.as_ref();
             // Closed by the server while nobody used it, or left behind on another network.
             let is_harmless = connection.is_some_and(|one| member.users == 0 || one.is_suspect());
@@ -856,7 +914,11 @@ impl<C: Carrier> Pool<C> {
                 None if connection.is_some_and(C::is_silent) => AFTER_TROUBLE,
                 _ => continue,
             };
-            self.alone_until = self.alone_until.max(Some(now + pause));
+            let since = match &member.failed {
+                Some(_) => *member.failed_at.get_or_insert(now),
+                None => now,
+            };
+            self.alone_until = self.alone_until.max(Some(since + pause));
         }
     }
 
@@ -892,7 +954,30 @@ impl<C: Carrier> Pool<C> {
         let good = self.members.iter_mut().filter(|(_, member)| {
             member.accepts(now) && member.connection.as_ref().is_some_and(C::is_good)
         });
-        if let Some((id, member)) = good.min_by_key(|(_, member)| member.busy()) {
+        if let Some((id, member)) =
+            good.min_by_key(|(_, member)| (member.is_clogged(), member.busy()))
+        {
+            member.users += 1;
+            member.reuses -= 1;
+            *place = Some(*id);
+        }
+        place.is_some()
+    }
+
+    /// Takes a place on an open connection, also on one that has yet to answer, and if there is no
+    /// better one and `may_be_dead`, on one that [`Carrier::is_unsure`].
+    fn join_open(&mut self, now: Instant, place: &mut Option<LinkId>, may_be_dead: bool) -> bool {
+        // The first request there has asked for all: whoever comes next finds one that waits for its
+        // answer, not one that is unsure.
+        let open = self.members.iter_mut().filter(|(_, one)| {
+            one.connection.is_some()
+                && !one.is_doubtful()
+                && one.takes_blindly(now)
+                && (may_be_dead || !one.is_unsure())
+        });
+        let best = open.min_by_key(|(_, one)| (one.is_unsure(), one.is_clogged(), one.busy()));
+        if let Some((id, member)) = best {
+            member.is_last_resort = member.is_unsure();
             member.users += 1;
             member.reuses -= 1;
             *place = Some(*id);
@@ -919,9 +1004,11 @@ impl<C: Carrier> Pool<C> {
             Member {
                 connection: None,
                 failed: None,
+                failed_at: None,
                 is_outdated: false,
                 is_replacement,
                 is_second: false,
+                is_last_resort: false,
                 is_stirred: true,
                 begun: now,
                 opened: None,
@@ -1043,6 +1130,12 @@ impl<C: Carrier> Pool<C> {
         Some((member.connection.as_mut()?, links.wire(id)?))
     }
 
+    /// The connections whose line has not taken everything yet.
+    pub(super) fn held(&self, links: &mut C::Lines) -> BTreeSet<LinkId> {
+        let is_held = |id: &&LinkId| links.wire(**id).is_some_and(|wire| C::is_held(wire));
+        self.members.keys().filter(is_held).copied().collect()
+    }
+
     /// Counts a request.
     pub(crate) fn count(&mut self, id: LinkId) {
         if let Some(member) = self.members.get_mut(&id) {
@@ -1124,7 +1217,156 @@ impl<C: Carrier> Pool<C> {
 
 #[cfg(test)]
 mod tests {
+    use zray_machine::{Links, SeededRandom};
+
+    use super::super::connection::Connection;
     use super::*;
+
+    fn env(now: Instant, random: &mut SeededRandom) -> Env<'_> {
+        Env {
+            now,
+            unix_time: Duration::ZERO,
+            random,
+        }
+    }
+
+    /// A connection that broke stays as long as somebody reads what came over it. The pause before a
+    /// second one begins with the failure, not with every look at it.
+    #[test]
+    fn a_failure_that_is_still_read_does_not_prolong_the_pause() {
+        let sharing = Sharing {
+            second: Second::Limited,
+            ..Sharing::default()
+        };
+        let mut pool: Pool<Connection> = Pool::new(sharing);
+        let mut links = Links::default();
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let begun = &mut env(start, &mut random);
+        let mut place = None;
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(None));
+        let broken = place.unwrap();
+        links.get_mut(broken).unwrap().state = LinkState::Open { alpn: None };
+        pool.receive(begun, &mut links);
+        let found = pool.ready(begun, &mut links, &mut place);
+        assert_eq!(found, Ok(Some(broken)));
+
+        let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+        links.get_mut(broken).unwrap().state = LinkState::Failed(error);
+        let later = &mut env(start + Duration::from_secs(1), &mut random);
+        pool.receive(later, &mut links);
+        // Another one is there, and there would be room for a second.
+        let mut other = None;
+        assert_eq!(pool.ready(later, &mut links, &mut other), Ok(None));
+        for (seconds, is_alone) in [(200, false), (400, false), (600, false), (601, true)] {
+            let now = start + Duration::from_secs(seconds);
+            pool.receive(&mut env(now, &mut random), &mut links);
+            assert_eq!(pool.is_alone(now), is_alone, "{seconds} s");
+        }
+    }
+
+    /// Its two `PING`s are used up, and it was silent for half a minute. A request goes there only when
+    /// the server refuses another connection.
+    #[test]
+    fn a_connection_that_may_not_ask_is_the_last_choice() {
+        let mut pool: Pool<Connection> = Pool::new(Sharing::default());
+        let mut links = Links::default();
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let begun = &mut env(start, &mut random);
+        let mut place = None;
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(None));
+        let old = place.unwrap();
+        links.get_mut(old).unwrap().state = LinkState::Open { alpn: None };
+        pool.receive(begun, &mut links);
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(Some(old)));
+        links
+            .get_mut(old)
+            .unwrap()
+            .pipes
+            .down
+            .push_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        pool.receive(begun, &mut links);
+        // Two requests ask and are given up before they are sent.
+        for second in [2, 4] {
+            let now = &mut env(start + Duration::from_secs(second), &mut random);
+            pool.receive(now, &mut links);
+            assert_eq!(pool.ready(now, &mut links, &mut place), Ok(None));
+            let pipes = &mut links.get_mut(old).unwrap().pipes;
+            let sent = std::iter::from_fn(|| pipes.up.pop());
+            let ping = sent.filter(|frame| frame[3] == 6).last().unwrap();
+            pipes.down.push_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0]);
+            pipes.down.push_slice(&ping[9..]);
+            pool.receive(now, &mut links);
+            assert_eq!(pool.ready(now, &mut links, &mut place), Ok(Some(old)));
+        }
+        let later = &mut env(start + Duration::from_secs(40), &mut random);
+        pool.receive(later, &mut links);
+        assert_eq!(pool.ready(later, &mut links, &mut place), Ok(None));
+        let new = place.unwrap();
+        assert_ne!(new, old);
+        let mut other = None;
+        assert_eq!(pool.ready(later, &mut links, &mut other), Ok(None));
+        assert_eq!(other, Some(new));
+        let error = DialError::new(Stage::Connect, Reason::Refused, "no more");
+        links.get_mut(new).unwrap().state = LinkState::Failed(error);
+        pool.receive(later, &mut links);
+        assert_eq!(pool.ready(later, &mut links, &mut place), Ok(Some(old)));
+        // All who waited get there, also after the first has sent its request.
+        let connection = pool.members.get_mut(&old).unwrap().connection.as_mut();
+        let wire = &mut links.get_mut(old).unwrap().pipes;
+        connection
+            .unwrap()
+            .request(&[(":method".into(), "GET".into())], true, wire);
+        let found = pool.ready(later, &mut links, &mut other);
+        assert!(found.is_ok(), "{found:?}");
+        assert_eq!(other, Some(old));
+    }
+
+    /// The spare connection was forgotten on the way, and the reset comes in answer to the question
+    /// before its first request.
+    #[test]
+    fn a_dead_spare_connection_costs_a_request_nothing() {
+        let mut pool: Pool<Connection> = Pool::new(Sharing::default());
+        let mut links = Links::default();
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let begun = &mut env(start, &mut random);
+        let mut place = None;
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(None));
+        let first = place.unwrap();
+        let spare = pool.open(begun, &mut links);
+        for link in [first, spare] {
+            let entry = links.get_mut(link).unwrap();
+            entry.state = LinkState::Open { alpn: None };
+            entry.pipes.down.push_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        }
+        pool.receive(begun, &mut links);
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(Some(first)));
+        let connection = pool.members.get_mut(&first).unwrap().connection.as_mut();
+        let wire = &mut links.get_mut(first).unwrap().pipes;
+        connection
+            .unwrap()
+            .request(&[(":method".into(), "GET".into())], true, wire);
+        // It lives: its question is answered. The spare one is asked by nobody.
+        let sent = std::iter::from_fn(|| wire.up.pop());
+        let ping = sent.filter(|frame| frame[3] == 6).last().unwrap();
+        wire.down.push_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0]);
+        wire.down.push_slice(&ping[9..]);
+        pool.receive(begun, &mut links);
+
+        let later = &mut env(start + Duration::from_secs(30), &mut random);
+        pool.receive(later, &mut links);
+        let mut other = None;
+        assert_eq!(pool.ready(later, &mut links, &mut other), Ok(None));
+        assert_eq!(other, Some(spare));
+        let error = DialError::new(Stage::Transport, Reason::Closed, "reset");
+        links.get_mut(spare).unwrap().state = LinkState::Failed(error);
+        pool.receive(later, &mut links);
+        let found = pool.ready(later, &mut links, &mut other);
+        assert!(found.is_ok(), "{found:?}");
+        assert_eq!(other, Some(first));
+    }
 
     #[test]
     fn silence_is_no_answer_over_tcp_and_over_udp() {
