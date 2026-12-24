@@ -4,6 +4,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -462,8 +463,13 @@ async fn relay(
         }
         Some(request) => remote.write_all(&request).await?,
     }
-    let up_buffer = remote.max_piece().min(UP_BUFFER);
+    let piece = Arc::new(AtomicUsize::new(remote.max_piece()));
+    let mut measured = Measured {
+        stream: &mut client,
+        piece: piece.clone(),
+    };
     let mut remote = Answering {
+        piece,
         stream: remote,
         is_deaf: false,
         has_answer: false,
@@ -471,9 +477,13 @@ async fn relay(
         refusal: None,
         failure: None,
     };
-    let copied =
-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
-            .await;
+    let copied = tokio::io::copy_bidirectional_with_sizes(
+        &mut measured,
+        &mut remote,
+        UP_BUFFER,
+        DOWN_BUFFER,
+    )
+    .await;
     if let Some(failure) = remote.failure {
         // Dropped as it is, the client's socket would say that the answer was whole.
         let _ = client.set_zero_linger();
@@ -482,12 +492,67 @@ async fn relay(
     copied.map(drop)
 }
 
+/// The application's side, of which no more is read than the next frame to the server takes: what
+/// is left of a longer read would travel in a tiny one. See
+/// [`Stream::max_piece`](zray_outbound::Stream::max_piece).
+struct Measured<'a> {
+    stream: &'a mut TcpStream,
+    /// How much of what is still to be read goes into that frame.
+    piece: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for Measured<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let piece = self.piece.load(Ordering::Relaxed);
+        if piece == usize::MAX {
+            return Pin::new(&mut *self.stream).poll_read(cx, buffer);
+        }
+        if piece == 0 {
+            // The frame's bytes are all here and wait to be written. That write wakes the copying,
+            // and nothing read would mean the end.
+            return Poll::Pending;
+        }
+        let most = piece.min(buffer.remaining());
+        let mut part = ReadBuf::new(buffer.initialize_unfilled_to(most));
+        let result = Pin::new(&mut *self.stream).poll_read(cx, &mut part);
+        let count = part.filled().len();
+        buffer.advance(count);
+        // Another read may come before the write.
+        self.piece.store(piece - count, Ordering::Relaxed);
+        result
+    }
+}
+
+impl AsyncWrite for Measured<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
+
 /// The server's side, of which only the answer counts: a server may refuse a long request with
 /// a whole answer and take no more of it. What it does not take is dropped, and how the answer
 /// ends tells how the connection does. Without a byte of an answer there is nothing to count: then
 /// what the server does not take is a failure.
 struct Answering {
     stream: BoxStream,
+    /// See [`Measured`].
+    piece: Arc<AtomicUsize>,
     /// It takes nothing any more.
     is_deaf: bool,
     has_answer: bool,
@@ -547,10 +612,24 @@ impl AsyncWrite for Answering {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.is_deaf {
+            // It may have become so in a flush.
+            self.piece.store(usize::MAX, Ordering::Relaxed);
             return Poll::Ready(Ok(bytes.len()));
         }
         let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
-        self.sent(result, bytes.len())
+        let taken = match &result {
+            Poll::Ready(Ok(count)) => *count,
+            _ => 0,
+        };
+        let result = self.sent(result, bytes.len());
+        let piece = if self.is_deaf {
+            usize::MAX
+        } else {
+            let left = bytes.len() - taken;
+            self.stream.max_piece().saturating_sub(left)
+        };
+        self.piece.store(piece, Ordering::Relaxed);
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -902,6 +981,201 @@ mod tests {
         let sizes = sizes.lock().unwrap();
         assert_eq!(sizes.iter().sum::<usize>(), 100_000);
         assert_eq!(sizes.iter().max(), Some(&16_367), "{sizes:?}");
+    }
+
+    /// Every frame carries another number of bytes, and a write has to wait several times.
+    struct Uneven {
+        /// What was offered for a frame, and what it carries.
+        frames: Arc<Mutex<Vec<(usize, usize)>>>,
+        /// How often each write waits, how long each time, and how often this one has.
+        waits: usize,
+        pause: Duration,
+        waited: usize,
+    }
+
+    impl AsyncRead for Uneven {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Uneven {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.waited < self.waits {
+                self.waited += 1;
+                let (waker, pause) = (cx.waker().clone(), self.pause);
+                tokio::spawn(async move {
+                    tokio::time::sleep(pause).await;
+                    waker.wake();
+                });
+                return Poll::Pending;
+            }
+            self.waited = 0;
+            let piece = self.max_piece();
+            self.frames.lock().unwrap().push((bytes.len(), piece));
+            Poll::Ready(Ok(bytes.len().min(piece)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Uneven {
+        fn max_piece(&self) -> usize {
+            16_295 + self.frames.lock().unwrap().len() * 37 % 64
+        }
+    }
+
+    /// Sends `total` bytes by `write` through [`relay`]; the frames they went in.
+    async fn frames_of(
+        total: usize,
+        write: usize,
+        waits: usize,
+        pause: Duration,
+    ) -> Vec<(usize, usize)> {
+        let (mut application, client) = pair().await;
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let uneven = Box::new(Uneven {
+            frames: frames.clone(),
+            waits,
+            pause,
+            waited: 0,
+        });
+        let relay = tokio::spawn(relay(client, uneven, Some(Vec::new())));
+        for part in vec![7; total].chunks(write) {
+            application.write_all(part).await.unwrap();
+            if write < total {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        application.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+        let frames = frames.lock().unwrap().clone();
+        assert_eq!(
+            frames.iter().map(|(offered, _)| offered).sum::<usize>(),
+            total
+        );
+        assert!(
+            frames.iter().all(|(offered, piece)| offered <= piece),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().any(|(offered, piece)| offered == piece),
+            "{frames:?}"
+        );
+        frames
+    }
+
+    #[tokio::test]
+    async fn a_read_is_never_longer_than_the_next_frame() {
+        for waits in [0, 1, 3] {
+            frames_of(2_000_000, 2_000_000, waits, Duration::ZERO).await;
+        }
+    }
+
+    /// The copying may read twice before it writes: with several threads more comes in between.
+    #[tokio::test]
+    async fn reads_without_a_write_between_share_a_frame() {
+        let (mut application, mut client) = pair().await;
+        application.write_all(&[7; 5_000]).await.unwrap();
+        client.readable().await.unwrap();
+        // Shorter than the buffer, and longer than what is left of it after the first read.
+        for (piece, size) in [(1_000, 4_000), (1_000, 1_500)] {
+            let left = Arc::new(AtomicUsize::new(piece));
+            let mut measured = Measured {
+                stream: &mut client,
+                piece: left.clone(),
+            };
+            let mut space = vec![0; size];
+            let mut buffer = ReadBuf::new(&mut space);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let first = Pin::new(&mut measured).poll_read(&mut cx, &mut buffer);
+            assert!(first.is_ready());
+            assert_eq!(buffer.filled().len(), piece);
+            let second = Pin::new(&mut measured).poll_read(&mut cx, &mut buffer);
+            assert!(second.is_pending(), "nothing read would mean the end");
+            assert_eq!(buffer.filled().len(), piece);
+            // A write that takes everything makes room for the next frame.
+            left.store(500, Ordering::Relaxed);
+            let third = Pin::new(&mut measured).poll_read(&mut cx, &mut buffer);
+            assert!(third.is_ready());
+            assert_eq!(buffer.filled().len(), piece + 500);
+        }
+    }
+
+    /// While a write waits, more comes and is read, again and again: together no more than a frame.
+    #[tokio::test]
+    async fn reads_while_a_write_waits_stay_within_its_frame() {
+        let frames = frames_of(600_000, 3_000, 12, Duration::from_millis(2)).await;
+        assert!(
+            frames.len() < 100,
+            "nothing was read while a write waited: {frames:?}"
+        );
+    }
+
+    /// The server's side goes deaf outside a write: the rest is still read, and dropped.
+    #[tokio::test]
+    async fn an_upload_ends_when_a_flush_was_refused() {
+        /// Refuses a flush, after an answer.
+        struct Deaf(&'static [u8]);
+
+        impl AsyncRead for Deaf {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buffer: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                buffer.put_slice(std::mem::take(&mut self.0));
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for Deaf {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(bytes.len().min(1_000)))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Stream for Deaf {
+            fn max_piece(&self) -> usize {
+                1_000
+            }
+        }
+
+        let (mut application, client) = pair().await;
+        let relay = tokio::spawn(relay(client, Box::new(Deaf(b"answer")), Some(Vec::new())));
+        for _ in 0..50 {
+            application.write_all(&[7; 700]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        application.shutdown().await.unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(10), relay).await;
+        done.expect("the copying hangs").unwrap().unwrap();
     }
 
     #[tokio::test]

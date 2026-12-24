@@ -57,6 +57,12 @@ impl Pipe {
         self.len == 0
     }
 
+    /// Chunks waiting: what was written together and not taken yet.
+    #[must_use]
+    pub fn chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
     /// How much the writer may still add; zero: wait until the reader takes some.
     #[must_use]
     pub const fn room(&self) -> usize {
