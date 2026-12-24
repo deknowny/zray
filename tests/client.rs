@@ -4,6 +4,7 @@
 //! `cargo test --test client -- --ignored`.
 
 mod ports;
+mod receiver;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use zray_browser_tls::{ClientConfig, Profile};
 use zray_outbound::{Opening, Outbound, Reason, SystemDialer, Target};
 
 use ports::free_port;
+use receiver::Carries;
 
 const USER: &str = "5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a";
 const STRANGER: &str = "00000000-93f1-4d27-8c6a-1f2e3d4c5b6a";
@@ -356,6 +358,66 @@ async fn links_carry_traffic_through_xray() {
         limited(name, datagrams(name, &*outbound, stand.udp_echo)).await;
         println!("{name}: udp");
     }
+}
+
+/// An upload to a target that is not there must not look delivered.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires XRAY_BIN=/path/to/xray and openssl"]
+async fn a_missing_target_is_an_error() {
+    let Some(stand) = Stand::start("missing").await else {
+        return;
+    };
+    let missing = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    let mut silent = Vec::new();
+    for (name, link) in stand.links() {
+        for size in [100, 300_000] {
+            let outbound = client(&link);
+            let attempt = async {
+                let mut stream = outbound
+                    .connect_tcp(&missing.into(), &opening())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let io = |error: std::io::Error| error.to_string();
+                stream.write_all(&vec![7; size]).await.map_err(io)?;
+                stream.shutdown().await.map_err(io)?;
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).await.map_err(io)
+            };
+            let end = limited(name, attempt).await;
+            println!("{name}, {size} bytes: {end:?}");
+            if end.is_ok() {
+                silent.push((name, size));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "looked delivered: {silent:?}");
+}
+
+/// See `tests/transports.rs`; here with Vision, too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires XRAY_BIN=/path/to/xray and openssl"]
+async fn a_silent_target_gets_the_whole_upload() {
+    let Some(stand) = Stand::start("silent").await else {
+        return;
+    };
+    let mut wrong = Vec::new();
+    let mut all = tokio::task::JoinSet::new();
+    for (name, link) in stand.links() {
+        all.spawn(async move {
+            let outbound = client(&link);
+            // Without Vision the server closes a TLS connection with the target's end.
+            let carries = if name == "tls" {
+                Carries::Nothing
+            } else {
+                Carries::Moving
+            };
+            receiver::check(name, &*outbound, &*outbound, opening, carries).await
+        });
+    }
+    while let Some(row) = all.join_next().await {
+        wrong.extend(row.unwrap().err());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Every way to be refused ends in an error that says what happened, and soon.

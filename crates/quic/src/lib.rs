@@ -12,6 +12,7 @@ pub mod bbr;
 mod keys;
 mod machine;
 mod pace;
+mod recovery;
 #[cfg(feature = "tokio")]
 mod sockets;
 pub mod spare;
@@ -30,6 +31,7 @@ pub use quinn_proto::{Dir, StreamId, TransportConfig, VarInt};
 /// What decides how much to send. The BBR of quinn-proto is left out on purpose: it overfills
 /// queues, [`bbr`] is the one to take.
 pub mod congestion {
+    pub use crate::recovery::Recovering;
     pub use quinn_proto::congestion::{
         Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
     };

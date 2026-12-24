@@ -19,6 +19,7 @@ use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 
 use crate::keys::ResetKey;
 use crate::pace::Pace;
+use crate::recovery::Recovery;
 use crate::spare::Health;
 use crate::tls::{ClientConfig, Hello};
 
@@ -156,6 +157,7 @@ pub struct Quic {
     endpoint: Endpoint,
     handle: ConnectionHandle,
     connection: Connection,
+    recovery: Recovery,
     mask: Option<Box<dyn PacketMask>>,
     ports: Vec<PortRange>,
     hop_interval: Duration,
@@ -280,6 +282,7 @@ impl Quic {
         Ok(Self {
             endpoint,
             handle,
+            recovery: Recovery::new(&connection),
             connection,
             mask: config.mask,
             ports: config.ports,
@@ -360,6 +363,7 @@ impl Quic {
             .endpoint
             .handle(env.now, SERVER, None, None, packet, &mut reply);
         if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+            let was_silent = self.recovery.was_silent(env.now);
             let before = self.connection.stats().frame_rx;
             self.connection.handle_event(event);
             // Only frames that decrypted prove that the server is there.
@@ -372,6 +376,10 @@ impl Quic {
                     self.events.push_back(Event::Heard);
                 }
                 if !is_late {
+                    if self.connected {
+                        self.recovery
+                            .heard(env.now, was_silent, &mut self.connection);
+                    }
                     self.revive_until = None;
                     self.trust();
                     self.heard_at = Some(env.now);
@@ -565,7 +573,7 @@ impl Quic {
             return;
         }
         let limit = self.revive_limit();
-        self.connection.path_changed(env.now);
+        self.recovery.start_afresh(env.now, &mut self.connection);
         self.move_to_new_socket(env);
         self.trusted_socket = self.path.socket;
         self.heard_at = None;
@@ -585,7 +593,7 @@ impl Quic {
         let limit = self.revive_limit();
         // Those datagrams waited as long as we slept, and quinn took that for the path's
         // round-trip time: it would repeat lost packets only after seconds.
-        self.connection.path_changed(env.now);
+        self.recovery.start_afresh(env.now, &mut self.connection);
         self.connection.ping();
         // A second call must not give a silent server more time.
         self.revive_until.get_or_insert(env.now + limit);
@@ -613,6 +621,36 @@ impl Quic {
         }
         let lately = self.heard_at.is_some_and(|at| now < at + LATELY);
         self.silent |= !lately;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> String {
+        state(&self.connection, self.path.socket)
+    }
+
+    /// Bytes that left above the congestion window.
+    #[cfg(test)]
+    pub(crate) fn above(&self) -> u64 {
+        self.recovery.above()
+    }
+
+    /// How often the path was started afresh, and forgotten again because of an old packet.
+    #[cfg(test)]
+    pub(crate) fn resets(&self) -> (u64, u64) {
+        self.recovery.resets
+    }
+
+    /// The usual round trip, which tells how long a silence is a pause.
+    #[cfg(test)]
+    pub(crate) fn usual_round_trip(&self) -> Duration {
+        self.recovery.round_trip()
+    }
+
+    /// What a server sees of a client that moves: checks of the path and changes of its ID.
+    #[cfg(test)]
+    pub(crate) fn moves(&self) -> u64 {
+        let sent = self.connection.stats().frame_tx;
+        sent.path_challenge + sent.path_response + sent.retire_connection_id
     }
 
     /// Whether to wait for the sign of life asked for before relying on the connection.
@@ -882,6 +920,24 @@ impl Quic {
     pub fn read_datagram(&mut self) -> Option<Bytes> {
         self.connection.datagrams().recv()
     }
+}
+
+/// For the messages of tests.
+#[cfg(test)]
+pub(crate) fn state(connection: &Connection, socket: u64) -> String {
+    let stats = connection.stats();
+    format!(
+        "socket {socket}, window {}, rtt {:?}, lost {}, black holes {}, sent {}, got {}, streams {}/{}, closed {}",
+        stats.path.cwnd,
+        stats.path.rtt,
+        stats.path.lost_packets,
+        stats.path.black_holes_detected,
+        stats.udp_tx.datagrams,
+        stats.udp_rx.datagrams,
+        stats.frame_tx.stream,
+        stats.frame_rx.stream,
+        connection.is_closed(),
+    )
 }
 
 fn tls_error(error: &TlsError) -> DialError {

@@ -103,7 +103,7 @@ impl Layer for Stream {
             return Err(DialError::new(
                 Stage::Proxy,
                 Reason::Closed,
-                "closed without an answer: wrong password or unreachable target",
+                "closed without an answer: wrong password, unreachable target, or a target that said nothing",
             ));
         }
         wire.down.forward(&mut app.down);

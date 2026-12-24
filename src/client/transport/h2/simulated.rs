@@ -76,6 +76,10 @@ struct Echo {
     out: BytesMut,
     /// Says nothing to the first upload until this much of it came.
     holds: usize,
+    /// Ends a download after this much of it, and takes the rest of its upload in silence.
+    ends_after: usize,
+    /// How much went into each download.
+    echoed: BTreeMap<u32, usize>,
     /// Says nothing at all for so long.
     sleeps: Duration,
     awake_at: Option<Instant>,
@@ -96,6 +100,8 @@ impl Echo {
     fn new() -> Self {
         Self {
             holds: 0,
+            ends_after: usize::MAX,
+            echoed: BTreeMap::new(),
             sleeps: Duration::ZERO,
             awake_at: None,
             held: Vec::new(),
@@ -119,6 +125,11 @@ impl Echo {
         frame(&mut self.out, 1, 4 | u8::from(is_last), id, &block);
     }
 
+    fn has_ended(&self, download: u32) -> bool {
+        let echoed = self.echoed.get(&download);
+        echoed.is_some_and(|echoed| *echoed >= self.ends_after)
+    }
+
     /// Sends upload data back and lets more come.
     fn echo(&mut self, id: u32, payload: &[u8]) {
         self.heard.borrow_mut().extend(payload.last());
@@ -127,8 +138,10 @@ impl Echo {
             let mut posts = self.posts.borrow_mut();
             posts.entry(*number).or_default().extend(payload);
         }
-        if to != ELSEWHERE {
-            frame(&mut self.out, 0, 0, to, payload);
+        if to != ELSEWHERE && !self.has_ended(to) {
+            *self.echoed.entry(to).or_default() += payload.len();
+            let is_last = self.has_ended(to);
+            frame(&mut self.out, 0, u8::from(is_last), to, payload);
         }
         let more = (payload.len() as u32).to_be_bytes();
         frame(&mut self.out, 8, 0, 0, &more);
@@ -204,7 +217,9 @@ impl Service for Echo {
                         self.echo(id, payload);
                     }
                     if is_last && to == id {
-                        frame(&mut self.out, 0, 1, to, &[]);
+                        if !self.has_ended(to) {
+                            frame(&mut self.out, 0, 1, to, &[]);
+                        }
                     } else if is_last {
                         self.answer(id, true);
                     }
@@ -1105,6 +1120,38 @@ fn a_refusal_says_what_it_was() {
     }
 }
 
+/// The answer ends while an upload waits for its own: nobody must wait for that any more.
+#[test]
+fn an_upload_is_not_on_its_way_after_the_end() {
+    let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    app.up.push_slice(&[7; 1_000]);
+    for (second, answer) in [(0, Vec::new()), (1, whole_answer(b"word"))] {
+        wire.down.push_slice(&answer);
+        let env = &mut Env {
+            now: start + Duration::from_secs(second),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        layer.advance(env, &mut app, &mut wire).unwrap();
+        let id = layer.stream;
+        let is_sending = layer.streams.get_mut(id).unwrap().is_sending;
+        assert_eq!(is_sending, second == 0, "after {second} s");
+    }
+    assert!(app.down.is_ended() && app.up.is_empty());
+    // The application has sent all and got its answer. That a packet's own one never comes is no
+    // error, then or later.
+    app.up.finish();
+    let env = &mut Env {
+        now: start + Duration::from_secs(60),
+        unix_time: Duration::ZERO,
+        random: &mut SeededRandom(1),
+    };
+    layer.advance(env, &mut app, &mut wire).unwrap();
+    assert!(!layer.streams.get_mut(layer.stream).unwrap().is_sending);
+}
+
 /// Some servers drop the rest of the answer at the end of a gRPC request.
 #[test]
 fn a_grpc_request_ends_after_a_quiet_answer() {
@@ -1376,7 +1423,8 @@ fn a_long_time_away_takes_one_more_try() {
 
 /// Whatever is left alone would have done nothing: with a turn for every tunnel every time the same
 /// packets go out at the same moments. Silent tunnels, uploads that wait for the server's window,
-/// lost requests, a network that goes away and one that changes.
+/// lost requests, a network that goes away and one that changes, and downloads that end while their
+/// uploads still run.
 #[test]
 fn silent_tunnels_miss_nothing() {
     let bad = Path {
@@ -1387,7 +1435,7 @@ fn silent_tunnels_miss_nothing() {
         ..Path::default()
     };
     for transport in MODES {
-        for seed in 0..12 {
+        for seed in 0..18 {
             let run = |is_thorough| {
                 let mut tasks: Vec<_> = (0..30).map(|number| (number * 40, 2_000)).collect();
                 tasks.extend([(1_500, 200_000), (1_500, 90_000), (1_600, 1_000)]);
@@ -1397,7 +1445,15 @@ fn silent_tunnels_miss_nothing() {
                 } else {
                     bad.clone()
                 };
-                let mut world = world(seed, transport, path, &tasks);
+                let mut world = World::new(seed, Phone::new(transport, &tasks));
+                let server = world.add_server(path);
+                world.listen(server, move || {
+                    let mut echo = Echo::new();
+                    if seed >= 12 {
+                        echo.ends_after = 30_000;
+                    }
+                    Box::new(echo)
+                });
                 world.client.is_thorough = is_thorough;
                 world.client.replays = seed % 3 > 0;
                 world.client.endures = true;
@@ -1418,6 +1474,17 @@ fn silent_tunnels_miss_nothing() {
                 world.run(Duration::from_secs(20));
                 world.net().set_offline(false);
                 world.run(Duration::from_secs(90));
+                if seed == 12 {
+                    // A good network: nobody is left with an upload that nobody takes.
+                    let sent = world.client.tasks[30..].iter();
+                    assert!(
+                        sent.clone().all(|task| task.sent == task.size),
+                        "{transport}"
+                    );
+                    let left = world.client.streams.iter_mut();
+                    let left: usize = left.map(|(_, entry)| entry.pipes.up.len()).sum();
+                    assert_eq!(left, 0, "{transport}");
+                }
                 let tasks = world.client.tasks.iter();
                 let ends: Vec<_> = tasks.map(|task| (task.received, task.done)).collect();
                 (world.net().trace().digest(), ends)

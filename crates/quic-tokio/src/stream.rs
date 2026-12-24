@@ -108,9 +108,11 @@ impl AsyncWrite for ProxiedStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.connection.finish(self.id);
-        Poll::Ready(Ok(()))
+        self.connection
+            .poll_finished(self.id, cx)
+            .map_err(DialError::into_io)
     }
 }
 

@@ -11,7 +11,7 @@ use zray_outbound::{
     BoxFuture, BoxStream, DialError, Dialer, Opening, Outbound, Reason, Stage, Target, UdpSession,
 };
 use zray_quic::bbr::BbrConfig;
-use zray_quic::congestion::{ControllerFactory, CubicConfig, NewRenoConfig};
+use zray_quic::congestion::{ControllerFactory, CubicConfig, NewRenoConfig, Recovering};
 use zray_quic::{Config, Quic, Sockets, TransportConfig};
 use zray_quic_chrome::chrome::{self, ChromeHello};
 use zray_quic_chrome::flight::ChromeFlight;
@@ -152,7 +152,7 @@ fn transport(congestion_control: CongestionControl, seed: u64) -> TransportConfi
         .keep_alive_interval(Some(KEEP_ALIVE))
         .initial_rtt(FIRST_RTT)
         .allow_spin(false)
-        .congestion_controller_factory(controller);
+        .congestion_controller_factory(Arc::new(Recovering(controller)));
     transport
 }
 

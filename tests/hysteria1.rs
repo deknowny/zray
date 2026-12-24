@@ -5,6 +5,7 @@
 //! no internet. Run with `cargo test --test hysteria1 -- --ignored --nocapture`.
 
 mod last_words;
+mod pauses;
 
 use std::fmt::Display;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -533,4 +534,20 @@ async fn official_follows_port_hops() {
 #[ignore = "requires SING_BOX_BIN"]
 async fn sing_box_follows_port_hops() {
     hopping(Program::SingBox).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires HYSTERIA1_BIN"]
+async fn official_gets_over_a_pause_of_the_network() {
+    let Some(server) = Server::start(Program::Official, false).await else {
+        return;
+    };
+    let echo = tcp_echo().await;
+    let client = |port: u16| Server::client_at(port, PASSWORD, false);
+    // The rate is agreed: as wide as that.
+    let (way, pause) = ((server.port, 1.25e7), Duration::from_secs(15));
+    let long = pauses::long("hysteria 1", client, way, echo, (2, [3, 12, 15]));
+    let many = pauses::many("hysteria 1", client, way, echo, (20, pause));
+    let (long, errors) = tokio::join!(long, many);
+    assert!(long.is_empty() && errors.is_empty(), "{long:?} {errors:?}");
 }

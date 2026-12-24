@@ -59,6 +59,8 @@ pub struct StreamEntry {
     /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
     /// protocol that hears of it sets this.
     pub is_sending: bool,
+    /// Grows whenever something moves of what `is_sending` is about.
+    pub moves: u64,
 }
 
 impl fmt::Debug for StreamEntry {
@@ -82,6 +84,7 @@ impl Default for StreamEntry {
             abandoned: false,
             replay: None,
             is_sending: false,
+            moves: 0,
         }
     }
 }

@@ -892,6 +892,21 @@ impl World {
         }
     }
 
+    pub(crate) fn state(&mut self) -> String {
+        let now = self.now;
+        let after = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(now));
+        let server = self.server.connection.as_mut().map(|(_, connection)| {
+            let timer = after(connection.poll_timeout());
+            format!("{}, timer {timer:?}", crate::machine::state(connection, 0))
+        });
+        format!(
+            "client: {}, timer {:?}; server: {server:?}, {} peers",
+            self.client.state(),
+            after(self.client.wake_at()),
+            self.server.peers.len()
+        )
+    }
+
     pub(crate) fn failure(&self) -> Option<&zray_machine::DialError> {
         self.events.iter().find_map(|event| match event {
             Event::Closed(error) => Some(error),

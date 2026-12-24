@@ -33,6 +33,10 @@ impl Protocol for Tuic {
         self.client.unsent(stream)
     }
 
+    fn doubts_end(&self, stream: StreamId) -> bool {
+        self.client.doubts_end(stream)
+    }
+
     fn open_udp(&mut self) -> SessionId {
         self.client.open_udp()
     }

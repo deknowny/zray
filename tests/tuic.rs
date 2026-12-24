@@ -5,6 +5,8 @@
 //! and `openssl`; no internet. Run with `cargo test --test tuic -- --ignored --nocapture`.
 
 mod last_words;
+mod pauses;
+mod receiver;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -20,6 +22,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use zray::client::{Platform, outbound};
 use zray::link::Link;
 use zray_outbound::{DialError, Host, Opening, Outbound, Reason, Stage, SystemDialer, Target};
+
+use receiver::Carries;
 
 const USER: &str = "5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a";
 const STRANGER: &str = "0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a2b";
@@ -251,6 +255,25 @@ async fn half_close(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialE
     Ok(())
 }
 
+/// An upload to a target that is not there never looks delivered.
+async fn no_target(client: &dyn Outbound) -> Result<(), DialError> {
+    let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = Target::from(gone.local_addr().unwrap());
+    drop(gone);
+    for size in [100, 300_000] {
+        let work = async {
+            let mut stream = client.connect_tcp(&target, &opening()).await?;
+            stream.write_all(&vec![7; size]).await.map_err(failed)?;
+            stream.shutdown().await.map_err(failed)?;
+            stream.read(&mut [0; 1]).await.map_err(failed)
+        };
+        let end = tokio::time::timeout(Duration::from_secs(20), work).await;
+        println!("no target, {size} bytes: {end:?}");
+        assert!(matches!(end, Ok(Err(_))), "{size} bytes: {end:?}");
+    }
+    Ok(())
+}
+
 async fn by_name(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialError> {
     let target = Target::new(Host::parse("localhost"), echo.port());
     let mut stream = client.connect_tcp(&target, &opening()).await?;
@@ -293,6 +316,20 @@ async fn step(server: &Server, what: &str, step: impl Future<Output = Result<(),
     );
 }
 
+async fn silent_target(program: Program) {
+    let Some(server) = Server::start(program, "h3").await else {
+        return;
+    };
+    let client = server.client(USER, PASSWORD, "");
+    let name = format!("{program:?}");
+    let carries = match program {
+        Program::SingBox => Carries::Nothing,
+        Program::Official | Program::Shoes => Carries::Everything,
+    };
+    let result = receiver::check(&name, &*client, &*client, opening, carries).await;
+    assert!(result.is_ok(), "{result:?}\n{}", server.log());
+}
+
 async fn traffic(program: Program) {
     let Some(server) = Server::start(program, "h3").await else {
         return;
@@ -318,6 +355,7 @@ async fn traffic(program: Program) {
         .await;
         let last = last_words::after_the_targets_end(&*client, opening);
         step(&server, "last words after an end", last).await;
+        step(&server, "no target", no_target(&*client)).await;
         step(&server, "a name", by_name(&*client, echo)).await;
         step(&server, "udp", datagrams(&*client, peers)).await;
         let mut many = tokio::task::JoinSet::new();
@@ -465,6 +503,12 @@ async fn official_carries_traffic() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUIC_SERVER_BIN"]
+async fn official_and_a_silent_target() {
+    silent_target(Program::Official).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUIC_SERVER_BIN"]
 async fn official_keeps_a_silent_stream() {
     silence(Program::Official).await;
 }
@@ -489,6 +533,12 @@ async fn sing_box_carries_traffic() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires SING_BOX_BIN"]
+async fn sing_box_and_a_silent_target() {
+    silent_target(Program::SingBox).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires SING_BOX_BIN"]
 async fn sing_box_keeps_a_silent_stream() {
     silence(Program::SingBox).await;
 }
@@ -509,6 +559,12 @@ async fn sing_box_names_the_refusal() {
 #[ignore = "requires SHOES_BIN"]
 async fn shoes_carries_traffic() {
     traffic(Program::Shoes).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires SHOES_BIN"]
+async fn shoes_and_a_silent_target() {
+    silent_target(Program::Shoes).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -545,4 +601,33 @@ async fn sing_box_works_over_a_bad_network() {
 #[ignore = "requires SHOES_BIN"]
 async fn shoes_works_over_a_bad_network() {
     bad_network(Program::Shoes).await;
+}
+
+/// The official server gives a client up after 10 s of silence.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUIC_SERVER_BIN"]
+async fn official_gets_over_a_pause_of_the_network() {
+    let Some(server) = Server::start(Program::Official, "h3").await else {
+        return;
+    };
+    let echo = tcp_echo().await;
+    let client = |port: u16| Server::client_at(port, USER, PASSWORD, "");
+    let (way, pause) = ((server.port, 400_000.0), Duration::from_secs(5));
+    let long = pauses::long("tuic", client, (server.port, 1e6), echo, (8, [2, 4, 5]));
+    let many = pauses::many("tuic", client, way, echo, (40, pause));
+    let (long, errors) = tokio::join!(long, many);
+    assert!(long.is_empty() && errors.is_empty(), "{long:?} {errors:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires SING_BOX_BIN"]
+async fn sing_box_gets_over_a_pause_of_the_network() {
+    let Some(server) = Server::start(Program::SingBox, "h3").await else {
+        return;
+    };
+    let echo = tcp_echo().await;
+    let client = |port: u16| Server::client_at(port, USER, PASSWORD, "");
+    let (way, pause) = ((server.port, 400_000.0), Duration::from_secs(15));
+    let errors = pauses::many("tuic of sing-box", client, way, echo, (40, pause)).await;
+    assert!(errors.is_empty(), "{errors:?}");
 }

@@ -1,0 +1,190 @@
+//! Uploads to a target that ends its side at once without a word and reads on
+//! (`nc -l < /dev/null > file`), and to one that is not there.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use zray_outbound::{DialError, Opening, Outbound, Reason, Stage};
+
+const PART: usize = 1_000_000;
+
+/// What a server is known to pass on after the target's end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Carries {
+    Nothing,
+    /// What comes without a long pause. No TUIC server is like that.
+    #[allow(dead_code)]
+    Moving,
+    Everything,
+}
+
+fn failed(error: std::io::Error) -> DialError {
+    DialError::from_io(Stage::Proxy, &error)
+}
+
+/// Two parts with `pause` between them. How much of 2 MB the target got, and whether the
+/// application heard of an error.
+async fn upload(
+    outbound: &dyn Outbound,
+    opening: fn() -> Opening,
+    pause: Duration,
+) -> (usize, Result<(), DialError>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let mut hearing = tokio::spawn(async move {
+        let (mut arrival, _) = listener.accept().await.unwrap();
+        arrival.shutdown().await.unwrap();
+        let (mut buffer, mut got) = (vec![0; 65_536], 0);
+        while let Ok(more @ 1..) = arrival.read(&mut buffer).await {
+            assert!(buffer[..more].iter().all(|byte| *byte == 7));
+            got += more;
+        }
+        got
+    });
+    let step = Mutex::new("opening");
+    // Both ways at the same time, as a local proxy does.
+    let mut held = None;
+    let work = async {
+        let stream = outbound.connect_tcp(&target.into(), &opening()).await?;
+        let (reader, writer) = held.insert(tokio::io::split(stream));
+        let writing = async {
+            *step.lock().unwrap() = "the first part";
+            writer.write_all(&vec![7; PART]).await.map_err(failed)?;
+            writer.flush().await.map_err(failed)?;
+            tokio::time::sleep(pause).await;
+            *step.lock().unwrap() = "the second part";
+            writer.write_all(&vec![7; PART]).await.map_err(failed)?;
+            *step.lock().unwrap() = "our end";
+            writer.shutdown().await.map_err(failed)
+        };
+        let reading = async {
+            let mut answer = Vec::new();
+            reader.read_to_end(&mut answer).await.map_err(failed)?;
+            assert!(answer.is_empty());
+            Ok(())
+        };
+        tokio::try_join!(writing, reading).map(drop)
+    };
+    let end = tokio::time::timeout(pause + Duration::from_secs(45), work).await;
+    // Closed at once, a stream takes back what is still on its way. That is not the server's doing.
+    let got = match tokio::time::timeout(Duration::from_secs(5), &mut hearing).await {
+        Ok(got) => Ok(got),
+        Err(_) => {
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(10), hearing).await
+        }
+    };
+    let got = got.map_or(0, Result::unwrap);
+    let hangs = || {
+        let detail = format!("the upload hangs in {}", step.lock().unwrap());
+        Err(DialError::new(Stage::Proxy, Reason::Timeout, detail))
+    };
+    (got, end.unwrap_or_else(|_| hangs()))
+}
+
+/// A request to a target that is not there, our side left open: how long the opening took, how
+/// soon after it the end is seen, and what our own end brings then.
+async fn request(
+    outbound: &dyn Outbound,
+    opening: fn() -> Opening,
+) -> (Duration, Duration, Result<(), DialError>) {
+    let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target: SocketAddr = gone.local_addr().unwrap();
+    drop(gone);
+    let began = Instant::now();
+    let (mut opened, mut heard) = (None, None);
+    let work = async {
+        let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
+        opened = Some(began.elapsed());
+        stream.write_all(&[7; 100]).await.map_err(failed)?;
+        stream.flush().await.map_err(failed)?;
+        let end = stream.read(&mut [0; 1]).await;
+        heard = Some(began.elapsed());
+        assert_eq!(end.map_err(failed)?, 0);
+        stream.shutdown().await.map_err(failed)
+    };
+    let end = tokio::time::timeout(Duration::from_secs(45), work).await;
+    let end = end.expect("the request hangs");
+    let opened = opened.unwrap_or_else(|| began.elapsed());
+    let heard = heard.unwrap_or_else(|| began.elapsed());
+    (opened, heard - opened, end)
+}
+
+/// A target may also have heard enough: it answers in the middle of an upload and ends its side.
+/// That is a whole answer and an ordinary end, whatever became of the rest.
+async fn enough(outbound: &dyn Outbound, opening: fn() -> Opening) -> Result<(), DialError> {
+    const ANSWER: &[u8] = b"that will do";
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.read_exact(&mut [0; 1_000]).await.unwrap();
+        stream.write_all(ANSWER).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut rest = vec![0; 1 << 16];
+        while matches!(stream.read(&mut rest).await, Ok(1..)) {}
+    });
+    let work = async {
+        let stream = outbound.connect_tcp(&target.into(), &opening()).await?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let writing = async {
+            writer.write_all(&vec![7; PART]).await?;
+            writer.shutdown().await
+        };
+        let reading = async {
+            let mut answer = Vec::new();
+            reader.read_to_end(&mut answer).await.map_err(failed)?;
+            assert_eq!(answer, ANSWER);
+            Ok(())
+        };
+        let (written, read) = tokio::join!(writing, reading);
+        // The server may have closed the connection, but there was an answer.
+        if let Err(error) = written {
+            assert!(!error.to_string().contains("empty answer"), "{error}");
+        }
+        read
+    };
+    let end = tokio::time::timeout(Duration::from_secs(45), work).await;
+    serving.abort();
+    end.unwrap_or_else(|_| {
+        let detail = "the early answer hangs";
+        Err(DialError::new(Stage::Proxy, Reason::Timeout, detail))
+    })
+}
+
+/// All of it, the upload also with a pause of a minute. `narrow`: the same server over a slow way.
+/// What does not arrive must be told.
+pub async fn check(
+    name: &str,
+    outbound: &dyn Outbound,
+    narrow: &dyn Outbound,
+    opening: fn() -> Opening,
+    carries: Carries,
+) -> Result<(), String> {
+    let minute = Duration::from_secs(60);
+    let (slow, paused, (opened, heard, refused), enough) = tokio::join!(
+        upload(narrow, opening, Duration::ZERO),
+        upload(outbound, opening, minute),
+        request(outbound, opening),
+        enough(outbound, opening),
+    );
+    let row = format!(
+        "{name}: slow {slow:?}; paused {paused:?}; missing: open {opened:?}, end {heard:?}, {refused:?}; enough {enough:?}"
+    );
+    println!("{row}");
+    let ends = [&slow.1, &paused.1, &refused];
+    let is_told = ends
+        .iter()
+        .all(|end| matches!(end, Err(error) if error.reason != Reason::Timeout));
+    let whole = 2 * PART;
+    // One that cuts the upload may still have taken all of it before: that is a matter of time.
+    let is_expected = slow.0 == whole || carries == Carries::Nothing;
+    let is_expected = is_expected && (paused.0 == whole) == (carries == Carries::Everything);
+    if is_told && is_expected && enough.is_ok() && heard < Duration::from_secs(3) {
+        return Ok(());
+    }
+    Err(row)
+}

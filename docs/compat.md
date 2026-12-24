@@ -110,13 +110,23 @@ All steps pass, with these remarks:
   of one that pauses that long. With sing-box and mihomo it arrives. The price of the 2 s: a target that waits
   for our end answers that much later with sing-box. With Xray's server its answer never comes, over VMess, which
   tells the end at once, neither.
-- **An ordinary end without any answer does not prove that an upload arrived.** When nobody listens at the target,
-  Xray 26.11.9 accepts VLESS all the same and ends the connection a second after our end, with no word of the
-  failure. The application then saw an ordinary end though nothing had reached the target, five times of five:
-  over gRPC with TLS after 100 bytes and after 300 KB, over WebSocket with TLS after 100 bytes. TUIC to sing-box
-  1.14.10 did the same with both sizes. HTTPUpgrade and XHTTP were not tried. The same uploads ended with an error over
-  Vision, Trojan, Shadowsocks and VMess, and with sing-box 1.14.10 over WebSocket, gRPC, AnyTLS and Hysteria 2.
-  A program that must know needs an answer from the target.
+- **An upload that is never answered** arrives whole, but the application sees an error, not an ordinary end, over
+  VLESS, Shadowsocks, Trojan and TUIC. Programs that send and do not wait for an answer, such as some that ship
+  logs, will notice. The server does not tell whether the target took everything and closed or could not be
+  reached: Xray's sends the same VLESS answer without data and the same end for both. A false error is better
+  than data that only look delivered. One byte from the target is enough, and the end is ordinary. VMess and
+  Hysteria 2 do tell, and so does AnyTLS when the target closes before our end.
+- Over VLESS and TUIC a target may end its side at once without a word and read on (`nc -l < /dev/null > file`). So
+  while our side is open such an end is an ordinary one, seen at once, and the upload goes on for as long as the
+  server takes it, whatever the pauses. The error comes with the application's own end: `shutdown` returns it, and the
+  local proxy resets the connection instead of ending it. An application that ended first gets it when it reads. One that
+  leaves after reading the end, without ending its own side, does not hear of it; a direct connection to a target
+  that says nothing would not tell it either. What the application sent before its own end is still delivered, however
+  slowly; when the server takes nothing of it for 300 s, the error is `proxy: timeout`.
+- Some servers pass on only a part of such an upload, or nothing, once the target has ended its side. Whatever is
+  lost, the application gets an error for it; if it closes the connection at once then, the last of what it sent may
+  not arrive. A target that answers and ends in the middle of an upload is an ordinary end. Checked with Xray 26.11.9,
+  sing-box 1.14.10, shoes 0.3.8 and the official TUIC server.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and
   XHTTP with TLS. Elsewhere Xray itself ends the connection earlier: after 1 s with Vision, XHTTP with REALITY and VMess
