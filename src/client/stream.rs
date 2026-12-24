@@ -13,7 +13,7 @@ use zray_outbound::{BoxFuture, BoxStream, Dialer, Outbound, UdpSession};
 
 use super::Platform;
 use super::driver::{LayerStream, Shared, datagram_session, packet_session, within};
-use super::parting::{Parting, is_end_answered};
+use super::parting::{Parting, is_end_answered, is_reach_told};
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
 use super::settings::StreamServer;
@@ -27,6 +27,7 @@ pub struct StreamOutbound {
     dialer: Arc<dyn Dialer>,
     limits: Limits,
     is_end_answered: bool,
+    is_reach_told: bool,
 }
 
 enum Transport {
@@ -79,11 +80,12 @@ impl StreamOutbound {
             dialer: platform.dialer.clone(),
             limits: platform.limits,
             is_end_answered: is_end_answered(server),
+            is_reach_told: is_reach_told(server),
         })
     }
 
     const fn parting(&self) -> Parting {
-        Parting::new(self.is_end_answered)
+        Parting::new(self.is_end_answered, self.is_reach_told)
     }
 
     async fn open_layer(

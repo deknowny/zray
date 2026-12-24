@@ -589,11 +589,19 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         let received = scene.receive_into(download, &mut entry.pipes.down)?;
         self.wake_at = None;
         if entry.pipes.down.is_ended() {
+            // The session is over: servers refuse further requests of it. Nothing is on its way.
+            entry.is_sending = false;
+            self.waiting.skip(self.waiting.len());
+            if let Some((request, _)) = self.sending.take() {
+                scene.forget(request);
+            }
             let up = &mut entry.pipes.up;
             return Ok(up.skip(up.len()) > 0 || received);
         }
         entry.pipes.up.forward(&mut self.waiting);
+        let owed = self.unanswered.len();
         let sent = self.upload(scene, download.link)?;
+        entry.moves += u64::from(sent || self.unanswered.len() != owed);
         entry.is_sending =
             !self.waiting.is_empty() || self.sending.is_some() || !self.unanswered.is_empty();
         Ok(sent || received)

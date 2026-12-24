@@ -3,6 +3,8 @@
 //! Needs `HYSTERIA_BIN` and `openssl`; no traffic leaves this machine. Run with
 //! `cargo test --test hysteria2 -- --ignored`.
 
+mod pauses;
+
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -1204,4 +1206,26 @@ async fn calls_next_to_the_official_client() {
         worse.is_empty(),
         "worse than the official client at {worse:?} %"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn uploads_get_over_a_pause_of_the_network() {
+    let server = Server::start("pauses", "").await;
+    let echo = tcp_echo().await;
+    let client = |port: u16| {
+        let link = server.link("");
+        dial(&link.replace(&format!(":{}/", server.port), &format!(":{port}/")))
+    };
+    let (way, pause) = ((server.port, 400_000.0), Duration::from_secs(15));
+    let long = pauses::long(
+        "hysteria 2",
+        client,
+        (server.port, 1e6),
+        echo,
+        (8, [3, 12, 15]),
+    );
+    let many = pauses::many("hysteria 2", client, way, echo, (40, pause));
+    let (long, errors) = tokio::join!(long, many);
+    assert!(long.is_empty() && errors.is_empty(), "{long:?} {errors:?}");
 }

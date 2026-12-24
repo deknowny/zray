@@ -36,14 +36,17 @@ async fn carries_after_the_targets_end(
     let target = Target::from(listener.local_addr().unwrap());
     let hearing = tokio::spawn(async move {
         let (mut arrival, _) = listener.accept().await?;
+        // An end without a word would look like a target that was not reached.
+        arrival.write_all(b"1").await?;
         arrival.shutdown().await?;
         let mut got = [0; 5];
         let heard = tokio::time::timeout(Duration::from_secs(3), arrival.read_exact(&mut got));
         Ok::<_, std::io::Error>(matches!(heard.await, Ok(Ok(_))) && got == *b"hello")
     });
     let mut stream = client.connect_tcp(&target, &opening()).await?;
-    let ended = stream.read(&mut [0; 1]).await.map_err(failed)?;
-    assert_eq!(ended, 0);
+    let mut word = Vec::new();
+    stream.read_to_end(&mut word).await.map_err(failed)?;
+    assert_eq!(word, b"1");
     // The server may have stopped listening, which is an answer, too.
     let written = stream.write_all(b"hello").await;
     let heard = hearing.await.unwrap().map_err(failed)?;
@@ -67,6 +70,8 @@ pub async fn after_the_targets_end(
     let target = Target::from(listener.local_addr().unwrap());
     let hearing = tokio::spawn(async move {
         let (mut arrival, _) = listener.accept().await?;
+        // An end without a word would look like a target that was not reached.
+        arrival.write_all(b"1").await?;
         arrival.shutdown().await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let mut got = Vec::new();
@@ -74,8 +79,9 @@ pub async fn after_the_targets_end(
         Ok::<_, std::io::Error>(got.len())
     });
     let mut stream = client.connect_tcp(&target, &opening()).await?;
-    let ended = stream.read(&mut [0; 1]).await.map_err(failed)?;
-    assert_eq!(ended, 0);
+    let mut word = Vec::new();
+    stream.read_to_end(&mut word).await.map_err(failed)?;
+    assert_eq!(word, b"1");
     stream.write_all(&vec![7; LENGTH]).await.map_err(failed)?;
     stream.shutdown().await.map_err(failed)?;
     drop(stream);

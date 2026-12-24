@@ -237,7 +237,7 @@ impl Exchange {
             return Err(DialError::new(
                 Stage::Proxy,
                 Reason::Closed,
-                "the server closed the connection without an answer (it does so to unknown users)",
+                "closed without an answer: unknown user, unreachable target, or a target that said nothing",
             ));
         }
         let Some(&version) = from.peek(1).and_then(<[u8]>::first) else {

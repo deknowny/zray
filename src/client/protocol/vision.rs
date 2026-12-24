@@ -389,7 +389,7 @@ impl Vision {
             Reading::Version | Reading::AddonsLength | Reading::Addons(_) => Err(DialError::new(
                 Stage::Proxy,
                 Reason::Closed,
-                "closed without an answer: unknown user or unreachable target",
+                "closed without an answer: unknown user, unreachable target, or a target that said nothing",
             )),
             Reading::Block { .. } | Reading::Header { filled: 1.., .. } => Err(DialError::new(
                 Stage::Proxy,

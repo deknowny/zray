@@ -16,6 +16,7 @@ use zray_outbound::{
     Target, UdpSession,
 };
 use zray_quic::bbr::BbrConfig;
+use zray_quic::congestion::Recovering;
 use zray_quic::{Config, PacketMask, Quic, Sockets, TransportConfig};
 use zray_quic_tokio::{Parts, Server, server_name, verifier, with_env};
 
@@ -157,11 +158,11 @@ fn transport(rate: &Rate, ordinary: BbrConfig, masked: bool) -> TransportConfig 
         .keep_alive_interval(Some(KEEP_ALIVE))
         .initial_rtt(FIRST_RTT)
         .allow_spin(false)
-        .congestion_controller_factory(Arc::new(BrutalConfig {
+        .congestion_controller_factory(Arc::new(Recovering(Arc::new(BrutalConfig {
             rate: rate.clone(),
             ordinary: Arc::new(ordinary),
             tuning: Tuning::default(),
-        }));
+        }))));
     transport
 }
 

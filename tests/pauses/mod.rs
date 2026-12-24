@@ -1,0 +1,253 @@
+//! A network that goes away in the middle of an upload and comes back, on the way to a real server.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use zray_outbound::{BoxStream, Opening, Outbound};
+
+const ONE_WAY: Duration = Duration::from_millis(40);
+/// The longest wait before the narrow place; a datagram that would wait longer is lost.
+const QUEUE: Duration = Duration::from_millis(500);
+
+struct State {
+    client: Option<SocketAddr>,
+    is_away: bool,
+    /// When the narrow place is free again, to the server and back.
+    free_at: [Instant; 2],
+}
+
+/// The way to a server on this machine, `rate` bytes per second wide.
+pub struct Road {
+    pub port: u16,
+    state: Arc<Mutex<State>>,
+}
+
+impl Road {
+    pub async fn new(server: u16, rate: f64) -> Self {
+        let near = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let far = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
+        let port = near.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(State {
+            client: None,
+            is_away: false,
+            free_at: [Instant::now(); 2],
+        }));
+        for way in [0, 1] {
+            let (near, far, state) = (near.clone(), far.clone(), state.clone());
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 65_536];
+                loop {
+                    let received = if way == 0 {
+                        near.recv_from(&mut buffer).await
+                    } else {
+                        far.recv(&mut buffer)
+                            .await
+                            .map(|count| (count, SocketAddr::from(([0, 0, 0, 0], 0))))
+                    };
+                    let Ok((count, from)) = received else {
+                        continue;
+                    };
+                    let at = {
+                        let mut state = state.lock().unwrap();
+                        if way == 0 {
+                            state.client = Some(from);
+                        }
+                        let leaves = state.free_at[way].max(Instant::now());
+                        if state.is_away || leaves > Instant::now() + QUEUE {
+                            continue;
+                        }
+                        let leaves = leaves + Duration::from_secs_f64(count as f64 / rate);
+                        state.free_at[way] = leaves;
+                        leaves + ONE_WAY
+                    };
+                    let datagram = buffer[..count].to_vec();
+                    let (near, far, state) = (near.clone(), far.clone(), state.clone());
+                    tokio::spawn(async move {
+                        sleep_until(at).await;
+                        let client = state.lock().unwrap().client;
+                        let _ = match client {
+                            Some(client) if way == 1 => near.send_to(&datagram, client).await,
+                            _ => far.send(&datagram).await,
+                        };
+                    });
+                }
+            });
+        }
+        Self { port, state }
+    }
+
+    async fn pause(&self, time: Duration) {
+        self.state.lock().unwrap().is_away = true;
+        sleep(time).await;
+        self.state.lock().unwrap().is_away = false;
+    }
+}
+
+/// Seen in the logs of passed tests, too.
+fn tell(line: &str) {
+    let line = format!("pauses: {line}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+}
+
+fn opening() -> Opening {
+    Opening::silent(std::time::Instant::now() + Duration::from_secs(10), 1)
+}
+
+/// All of it there and back.
+async fn echo(stream: BoxStream, size: usize) -> Result<(), String> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let data = vec![7; size];
+    let mut back = vec![0; size];
+    let writing = async {
+        writer.write_all(&data).await?;
+        writer.flush().await
+    };
+    let reading = async { reader.read_exact(&mut back).await.map(|_| ()) };
+    tokio::try_join!(writing, reading)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Eight uploads of 40 KB begin, `before` later the network is away for `pause`. How long after
+/// its return everything has come back.
+async fn one(
+    client: Arc<dyn Outbound>,
+    road: Road,
+    target: SocketAddr,
+    before: Duration,
+    pause: Duration,
+) -> Result<Duration, String> {
+    let mut streams = Vec::new();
+    for _ in 0..8 {
+        let stream = client.connect_tcp(&target.into(), &opening()).await;
+        streams.push(stream.map_err(|error| format!("no stream: {error}"))?);
+    }
+    sleep(Duration::from_secs(1)).await;
+    let mut all = JoinSet::new();
+    for stream in streams {
+        all.spawn(echo(stream, 40_000));
+    }
+    sleep(before).await;
+    road.pause(pause).await;
+    let back = Instant::now();
+    let done = async {
+        while let Some(one) = all.join_next().await {
+            one.unwrap()?;
+        }
+        Ok(())
+    };
+    match timeout(Duration::from_secs(45), done).await {
+        Ok(result) => result.map(|()| back.elapsed()),
+        Err(_) => Err("stuck".to_owned()),
+    }
+}
+
+/// `count` connections of `client`, all at once, each broken off at another moment. The errors.
+pub async fn many(
+    name: &str,
+    client: impl Fn(u16) -> Arc<dyn Outbound>,
+    (server, rate): (u16, f64),
+    target: SocketAddr,
+    (count, pause): (u32, Duration),
+) -> Vec<String> {
+    let mut all = JoinSet::new();
+    for number in 0..count {
+        let road = Road::new(server, rate).await;
+        let client = client(road.port);
+        let before = Duration::from_millis(5) * number;
+        all.spawn(one(client, road, target, before, pause));
+    }
+    let (mut times, mut errors) = (Vec::new(), Vec::new());
+    while let Some(result) = all.join_next().await {
+        match result.unwrap() {
+            Ok(time) => times.push(time.as_secs_f64()),
+            Err(error) => errors.push(error),
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let middle = times.get(times.len() / 2);
+    tell(&format!(
+        "{name}, {pause:?} away: {} of {count} came back, the middle one after {middle:.1?} s, the last after {:.1?} s, errors {errors:?}",
+        times.len(),
+        times.last(),
+    ));
+    errors
+}
+
+/// Uploads for as long as `is_over` is not set; then waits for the rest of the echo.
+async fn endless(stream: BoxStream, is_over: Arc<AtomicBool>) -> Result<usize, String> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let writing = async {
+        let mut sent = 0;
+        while !is_over.load(Ordering::Relaxed) {
+            writer.write_all(&[7; 16 * 1024]).await?;
+            sent += 16 * 1024;
+        }
+        writer.shutdown().await?;
+        Ok(sent)
+    };
+    let reading = async {
+        let mut buffer = vec![0; 64 * 1024];
+        let mut back = 0;
+        loop {
+            let count = reader.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok(back);
+            }
+            assert!(buffer[..count].iter().all(|byte| *byte == 7));
+            back += count;
+        }
+    };
+    let result: std::io::Result<(usize, usize)> = tokio::try_join!(writing, reading);
+    let (sent, back) = result.map_err(|error| error.to_string())?;
+    if sent == back {
+        Ok(back)
+    } else {
+        Err(format!("{back} bytes of {sent}"))
+    }
+}
+
+/// `count` uploads, each over its own connection, during which the network goes away three times.
+/// Before the next pause it is there for longer than the last one took: the probes that find it
+/// again come ever more rarely, and without them no client could know. The errors.
+pub async fn long(
+    name: &str,
+    client: impl Fn(u16) -> Arc<dyn Outbound>,
+    (server, rate): (u16, f64),
+    target: SocketAddr,
+    (count, pauses): (u32, [u64; 3]),
+) -> Vec<String> {
+    let mut all = JoinSet::new();
+    for number in 0..count {
+        let road = Road::new(server, rate).await;
+        let client = client(road.port);
+        all.spawn(async move {
+            let stream = client.connect_tcp(&target.into(), &opening()).await;
+            let stream = stream.map_err(|error| error.to_string())?;
+            let is_over = Arc::new(AtomicBool::new(false));
+            let upload = tokio::spawn(endless(stream, is_over.clone()));
+            sleep(Duration::from_millis(3000 + 130 * u64::from(number))).await;
+            for pause in pauses {
+                road.pause(Duration::from_secs(pause)).await;
+                sleep(Duration::from_secs(pause + 3)).await;
+            }
+            is_over.store(true, Ordering::Relaxed);
+            match timeout(Duration::from_secs(60), upload).await {
+                Ok(result) => result.unwrap(),
+                Err(_) => Err("stuck".to_owned()),
+            }
+        });
+    }
+    let results: Vec<_> = all.join_all().await;
+    tell(&format!(
+        "{name}, long uploads with {pauses:?} s away: {results:?}"
+    ));
+    results.into_iter().filter_map(Result::err).collect()
+}

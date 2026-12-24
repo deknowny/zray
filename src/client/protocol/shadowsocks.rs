@@ -515,7 +515,9 @@ impl Down {
             }
             _ if self.is_known => "cut off inside a chunk",
             // It does not know the key, or could not reach the target. It does not say.
-            _ => "closed without an answer: wrong password or method, or unreachable target",
+            _ => {
+                "closed without an answer: wrong password or method, unreachable target, or a target that said nothing"
+            }
         };
         Err(DialError::new(Stage::Proxy, Reason::Closed, detail))
     }

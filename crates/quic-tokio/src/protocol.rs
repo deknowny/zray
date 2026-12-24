@@ -22,6 +22,12 @@ pub trait Protocol: Send + 'static {
     /// taken yet. A stream dropped meanwhile is kept until there are none.
     fn unsent(&self, stream: StreamId) -> usize;
 
+    /// The server has ended the stream, and whether that was a failure shows only after our side's
+    /// end: a shutdown waits until the stream fails, which the protocol has to see to. It stays
+    /// true until the stream is dropped. Only together with [`Protocol::answers_after_the_end`]:
+    /// where our end is told late, the protocol cannot know that the application has ended.
+    fn doubts_end(&self, stream: StreamId) -> bool;
+
     fn open_udp(&mut self) -> SessionId;
     /// The datagrams of a session.
     fn udp(&mut self, session: SessionId) -> Option<&mut PacketDuplex>;

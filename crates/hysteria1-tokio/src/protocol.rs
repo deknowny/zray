@@ -35,6 +35,11 @@ impl Protocol for Hysteria {
         self.client.unsent(stream)
     }
 
+    /// The server says whether it reached the target.
+    fn doubts_end(&self, _stream: StreamId) -> bool {
+        false
+    }
+
     fn open_udp(&mut self) -> SessionId {
         self.client.open_udp()
     }

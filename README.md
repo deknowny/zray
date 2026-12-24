@@ -54,6 +54,8 @@ As a client, from a share link:
 - Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3.
 - No JSON configuration files.
 - It does not repeat requests: one that was lost with its connection is the application's to send again.
+- No ordinary end without an answer where the server does not say if the target was reached: over VLESS,
+  Shadowsocks, Trojan and TUIC an upload that nobody answers ends with an error, even if it arrived.
 
 ## What it is checked against
 

@@ -11,6 +11,12 @@
 //! comes. And an application that left altogether looks to us like one that only finished
 //! sending. So such a connection is given up as well, and as a failure: nobody can say that the
 //! answer was whole. The same goes for a server that has not said a word.
+//!
+//! And a server may end in order without a byte from the target, also when it could not reach it.
+//! Where the protocol does not tell which it was, that end is an error, or an upload into nowhere
+//! would look delivered. But a target may also have ended its side at once and read on. So the
+//! application first sees an ordinary end and may go on sending; the error is for its own end,
+//! once all of ours has left or the server has long taken nothing of it. If it had ended before, the error is for the reader.
 
 use std::time::{Duration, Instant};
 
@@ -53,11 +59,27 @@ pub fn is_end_answered(server: &StreamServer) -> bool {
     is_carried && !is_2022
 }
 
+/// Whether an answer without a byte of data means that the target was reached.
+pub const fn is_reach_told(server: &StreamServer) -> bool {
+    !matches!(server.protocol, Protocol::Vless(_))
+}
+
+/// How what the application sent is doing on its way, as far as anybody knows.
+#[derive(Clone, Copy, Debug)]
+pub struct Ours {
+    /// Nothing of it is still on its way.
+    pub has_arrived: bool,
+    /// Another number whenever some of it has moved on.
+    pub moves: u64,
+}
+
 /// Watches one connection.
 #[derive(Debug)]
 pub struct Parting {
     /// See [`is_end_answered`].
     is_end_answered: bool,
+    /// See [`is_reach_told`].
+    is_reach_told: bool,
     has_answer: bool,
     /// How long a silence ends the wait.
     patience: Duration,
@@ -66,37 +88,44 @@ pub struct Parting {
     /// Since when, besides, everything we sent has arrived.
     arrived_since: Option<Instant>,
     looks_at: Option<Instant>,
+    /// After an empty answer: since when nothing of ours has moved, and [`Ours::moves`] then.
+    stuck_since: Option<(Instant, u64)>,
     is_over: bool,
 }
 
 impl Parting {
-    pub const fn new(is_end_answered: bool) -> Self {
+    pub const fn new(is_end_answered: bool, is_reach_told: bool) -> Self {
         Self {
             is_end_answered,
+            is_reach_told,
             has_answer: false,
             patience: BEFORE_ANSWER,
             silent_since: None,
             arrived_since: None,
             looks_at: None,
+            stuck_since: None,
             is_over: false,
         }
     }
 
     /// Called after the layers. `is_answer`: they have just given the application something;
-    /// `has_arrived`: nothing of ours is still on its way, as far as anybody knows. Ends `app`
-    /// when it is time.
+    /// `ours`: how the upload is doing. Ends `app` when it is time.
     pub fn advance(
         &mut self,
         now: Instant,
         app: &mut Duplex,
         is_answer: bool,
-        has_arrived: bool,
+        ours: Ours,
     ) -> Result<(), DialError> {
+        let has_arrived = ours.has_arrived;
         if is_answer {
             self.has_answer = true;
             if app.up.is_ended() && !self.is_end_answered {
                 self.patience = AFTER_ANSWER;
             }
+        }
+        if self.is_withheld() && app.down.is_ended() {
+            return self.withhold(now, app, ours);
         }
         // An application that reads slowly is not a silent server.
         let is_waiting = app.up.is_finished() && app.down.is_empty() && !app.down.is_ended();
@@ -129,6 +158,48 @@ impl Parting {
         Ok(())
     }
 
+    /// The server's end came after nothing.
+    fn withhold(&mut self, now: Instant, app: &Duplex, ours: Ours) -> Result<(), DialError> {
+        self.looks_at = None;
+        if !app.up.is_ended() {
+            return Ok(());
+        }
+        if ours.has_arrived && app.up.is_empty() {
+            return Err(DialError::new(
+                Stage::Proxy,
+                Reason::Closed,
+                "closed after an empty answer: unreachable target, or a target that said nothing",
+            ));
+        }
+        // A slow upload goes on for as long as the server takes anything.
+        let since = match self.stuck_since {
+            Some((since, moves)) if moves == ours.moves => since,
+            _ => now,
+        };
+        self.stuck_since = Some((since, ours.moves));
+        if now >= since + FORGOTTEN {
+            return Err(DialError::new(
+                Stage::Proxy,
+                Reason::Timeout,
+                "the server ended without an answer and takes no more of the upload",
+            ));
+        }
+        self.looks_at = Some(now + LOOK);
+        Ok(())
+    }
+
+    /// The layers have given the application something. Told before the wire has its turn: that
+    /// may fail, and what was answered stays answered.
+    pub const fn hear(&mut self) {
+        self.has_answer = true;
+    }
+
+    /// An end now would say nothing about the target, and an application that has sent all must
+    /// not take it for an ordinary one.
+    pub const fn is_withheld(&self) -> bool {
+        !self.is_reach_told && !self.has_answer
+    }
+
     /// The end was made: whatever else the server says is late.
     pub const fn is_over(&self) -> bool {
         self.is_over
@@ -156,6 +227,7 @@ mod tests {
         parting: Parting,
         app: Duplex,
         has_arrived: bool,
+        moves: u64,
     }
 
     impl Bed {
@@ -167,9 +239,17 @@ mod tests {
         fn with(is_end_answered: bool) -> Self {
             Self {
                 start: Instant::now(),
-                parting: Parting::new(is_end_answered),
+                parting: Parting::new(is_end_answered, true),
                 app: Duplex::default(),
                 has_arrived: true,
+                moves: 0,
+            }
+        }
+
+        const fn ours(&self) -> Ours {
+            Ours {
+                has_arrived: self.has_arrived,
+                moves: self.moves,
             }
         }
 
@@ -187,8 +267,9 @@ mod tests {
 
         fn step(&mut self, seconds: u64, is_answer: bool) -> Result<(bool, Option<u64>), Reason> {
             let now = self.start + Duration::from_secs(seconds);
+            let ours = self.ours();
             self.parting
-                .advance(now, &mut self.app, is_answer, self.has_arrived)
+                .advance(now, &mut self.app, is_answer, ours)
                 .map_err(|error| error.reason)?;
             let wake = self.parting.wake_at().map(|at| (at - self.start).as_secs());
             assert_eq!(self.app.down.is_finished(), self.parting.is_over());
@@ -291,7 +372,8 @@ mod tests {
         assert_eq!(bed.at(0), Ok((false, Some(30))));
         bed.app.down.finish();
         let end = bed.start + Duration::from_secs(1_000);
-        bed.parting.advance(end, &mut bed.app, false, true).unwrap();
+        let ours = bed.ours();
+        bed.parting.advance(end, &mut bed.app, false, ours).unwrap();
         assert_eq!(bed.parting.wake_at(), None);
     }
 
@@ -309,6 +391,85 @@ mod tests {
         assert_eq!(bed.at(97), Ok((false, Some(98))));
         assert_eq!(bed.at(98), Err(Reason::Timeout));
         assert!(!bed.app.down.is_ended());
+    }
+
+    fn empty() -> Bed {
+        let mut bed = Bed::with(true);
+        bed.parting = Parting::new(true, false);
+        bed.app.down.finish();
+        bed
+    }
+
+    /// `Ok`: when to look again.
+    fn after(bed: &mut Bed, seconds: u64) -> Result<Option<u64>, Reason> {
+        let now = bed.start + Duration::from_secs(seconds);
+        let ours = bed.ours();
+        let result = bed.parting.advance(now, &mut bed.app, false, ours);
+        assert!(bed.parting.is_withheld());
+        result.map_err(|error| error.reason)?;
+        Ok(bed.parting.wake_at().map(|at| (at - bed.start).as_secs()))
+    }
+
+    #[test]
+    fn an_empty_answer_is_an_error_once_all_of_ours_has_left() {
+        let mut bed = empty();
+        // The application goes on when it likes.
+        for second in [0, 60, 3_600] {
+            assert_eq!(after(&mut bed, second), Ok(None));
+            bed.app.up.push_slice(b"more");
+            bed.has_arrived = false;
+            assert_eq!(after(&mut bed, second), Ok(None));
+            bed.app.up.pop();
+            bed.has_arrived = true;
+        }
+        bed.app.up.push_slice(b"last");
+        bed.app.up.finish();
+        assert_eq!(after(&mut bed, 3_601), Ok(Some(3_602)));
+        bed.app.up.pop();
+        bed.has_arrived = false;
+        assert_eq!(after(&mut bed, 3_900), Ok(Some(3_901)));
+        bed.has_arrived = true;
+        assert_eq!(after(&mut bed, 3_901), Err(Reason::Closed));
+    }
+
+    /// The server takes the rest little by little, or no more of it at all.
+    #[test]
+    fn an_upload_after_an_empty_answer_goes_on_while_it_moves() {
+        for stops_at in [None, Some(4_000)] {
+            let mut bed = empty();
+            bed.app.up.finish();
+            bed.has_arrived = false;
+            for second in (0..=10_000).step_by(100) {
+                if second % 200 == 0 && stops_at.is_none_or(|stop| second <= stop) {
+                    bed.moves += 1;
+                }
+                let result = after(&mut bed, second);
+                if stops_at.is_some_and(|stop| second >= stop + 300) {
+                    assert_eq!((second, result), (4_300, Err(Reason::Timeout)));
+                    break;
+                }
+                assert_eq!(result, Ok(Some(second + 1)));
+            }
+            if stops_at.is_none() {
+                bed.has_arrived = true;
+                assert_eq!(after(&mut bed, 10_001), Err(Reason::Closed));
+            }
+        }
+    }
+
+    /// One byte is enough, however long ago and even in the middle of an upload.
+    #[test]
+    fn an_end_after_an_answer_is_ordinary() {
+        let mut bed = Bed::with(true);
+        bed.parting = Parting::new(true, false);
+        bed.answer_at(0);
+        bed.app.up.push_slice(b"more");
+        bed.app.down.finish();
+        let now = bed.start + Duration::from_secs(3_600);
+        bed.has_arrived = false;
+        let ours = bed.ours();
+        bed.parting.advance(now, &mut bed.app, false, ours).unwrap();
+        assert!(!bed.parting.is_withheld() && bed.parting.wake_at().is_none());
     }
 
     #[test]

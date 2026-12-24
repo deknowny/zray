@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use quinn_proto::congestion::{self, ControllerFactory, CubicConfig};
+use quinn_proto::congestion::{self, ControllerFactory, CubicConfig, NewRenoConfig};
 use zray_machine::{PortRange, Reason, Stage};
 
 use crate::bbr::BbrConfig;
+use crate::recovery::Recovering;
 use crate::spare::{Choice, choose};
 use crate::testing::{Conditions, Setup, World, numbered, pattern};
 use crate::{Event, Read, Write};
@@ -941,4 +942,343 @@ fn bbr_does_not_stop_a_call_to_measure() {
         world.now - start
     ));
     assert!(longest < Duration::from_millis(5));
+}
+
+type Congestion = Arc<dyn ControllerFactory + Send + Sync>;
+
+/// Eight uploads leave just before all datagrams disappear for `pause`. How long after the last
+/// word of the server it is heard again, and when all the echoes are here.
+fn heard_after_a_pause(
+    seed: u64,
+    pause: Duration,
+    congestion: Congestion,
+) -> Result<(Duration, Duration), String> {
+    let mut world = World::new(Setup {
+        seed,
+        conditions: Conditions {
+            delay: Duration::from_millis(40),
+            jitter: Duration::from_millis(5),
+            narrow: Some((400_000, SECOND)),
+            ..Conditions::default()
+        },
+        congestion: Some(congestion),
+        ..Setup::default()
+    });
+    world.connect();
+    assert_eq!(world.echo(b"warm", SECOND, |_, _| {}), b"warm");
+    world.run_for(5 * SECOND);
+    let data = pattern(40_000);
+    let streams: Vec<_> = (0..8)
+        .map(|_| {
+            let stream = world.client.open_bi().unwrap();
+            assert_eq!(world.client.write(stream, &data), Write::Accepted(40_000));
+            world.client.finish(stream);
+            world.run_for(Duration::from_millis(10));
+            stream
+        })
+        .collect();
+    world.with_env(|client, env| client.check(env));
+    world.conditions.blocked = true;
+    let mut story = vec![format!("the break: {}", world.state())];
+    // What is on its way still arrives.
+    world.run_for(SECOND);
+    let last = world.client.heard_at().unwrap();
+    world.run_for(pause.saturating_sub(SECOND));
+    world.conditions.blocked = false;
+    story.push(format!(
+        "{:?}, the end: {}",
+        world.now - last,
+        world.state()
+    ));
+    let is_heard = |world: &World| world.client.heard_at() > Some(last);
+    if !world.run_until(60 * SECOND, is_heard) {
+        story.push(format!("never heard, {}", world.state()));
+        story.push(format!("{:?}", world.failure()));
+        return Err(story.join("\n"));
+    }
+    let heard = world.now - last;
+    let mut left = 8 * data.len();
+    let limit = world.now + 60 * SECOND;
+    let mut told = last;
+    loop {
+        for stream in &streams {
+            while let Read::Data(bytes) = world.client.read(*stream, 64 * 1024) {
+                left -= bytes.len();
+            }
+        }
+        if left == 0 {
+            return Ok((heard, world.now - last));
+        }
+        if world.now >= told + SECOND / 2 && story.len() < 40 {
+            told = world.now;
+            let state = world.state();
+            story.push(format!("{:?}: {left} left, {state}", world.now - last));
+        }
+        if !world.step(limit) {
+            let state = world.state();
+            story.push(format!("heard after {heard:?}, {left} left, {state}"));
+            story.push(format!("{:?}", world.failure()));
+            return Err(story.join("\n"));
+        }
+    }
+}
+
+/// quinn's Cubic and NewReno and our BBR, each with [`Recovering`] if `is_new`.
+fn controllers(is_new: bool) -> [(&'static str, Congestion); 3] {
+    let cubic: Congestion = Arc::new(CubicConfig::default());
+    let reno: Congestion = Arc::new(NewRenoConfig::default());
+    let bbr: Congestion = Arc::new(BbrConfig { seed: 1 });
+    [("cubic", cubic), ("new reno", reno), ("bbr", bbr)].map(|(name, congestion)| {
+        if is_new {
+            (name, Arc::new(Recovering(congestion)) as Congestion)
+        } else {
+            (name, congestion)
+        }
+    })
+}
+
+/// How many of `seeds` got stuck and their stories, and the times of the others.
+fn after_pauses(
+    congestion: &Congestion,
+    pause: u32,
+    seeds: u64,
+) -> (Vec<String>, Vec<(Duration, Duration)>) {
+    let mut stories = Vec::new();
+    let mut times = Vec::new();
+    for seed in 0..seeds {
+        match heard_after_a_pause(seed, pause * SECOND, congestion.clone()) {
+            Ok(time) => times.push(time),
+            Err(story) => stories.push(format!("{pause} s, seed {seed}\n{story}")),
+        }
+    }
+    let longest = |time: fn(&(Duration, Duration)) -> Duration| times.iter().map(time).max();
+    let (heard, back) = (longest(|time| time.0), longest(|time| time.1));
+    tell(&format!(
+        "  {pause} s: {} of {seeds} stuck, heard after {heard:?} at most, all back after {back:?}",
+        stories.len()
+    ));
+    (stories, times)
+}
+
+fn pauses_are_survived(name: &str, congestion: &Congestion) {
+    for pause in [2, 3, 5, 8, 10, 12, 14, 15] {
+        let seeds = if pause < 12 { 5 } else { 40 };
+        let (stories, times) = after_pauses(congestion, pause, seeds);
+        assert!(stories.is_empty(), "{name}: {}", stories.join("\n\n"));
+        // The pool gives a connection up after 20 s of silence. The probes come ever more rarely,
+        // with and without recovery, so after more than 10 s the next one may come later than that.
+        let is_late = |(heard, _): &(Duration, Duration)| *heard >= 20 * SECOND;
+        assert!(
+            pause > 10 || !times.iter().any(is_late),
+            "{name}, {pause} s: {times:?}"
+        );
+    }
+}
+
+#[test]
+fn cubic_survives_a_pause_of_the_network() {
+    let [cubic, _, _] = controllers(true);
+    tell("cubic");
+    pauses_are_survived(cubic.0, &cubic.1);
+}
+
+#[test]
+fn new_reno_survives_a_pause_of_the_network() {
+    let [_, reno, _] = controllers(true);
+    tell("new reno");
+    pauses_are_survived(reno.0, &reno.1);
+}
+
+#[test]
+fn bbr_survives_a_pause_of_the_network() {
+    let [_, _, bbr] = controllers(true);
+    tell("bbr");
+    pauses_are_survived(bbr.0, &bbr.1);
+}
+
+/// What the machine does after a pause is worth something: without it some get stuck.
+#[test]
+fn without_recovery_a_pause_is_not_always_survived() {
+    for (name, congestion) in controllers(false) {
+        tell(&format!("{name} as before"));
+        let stuck: usize = [12, 14, 15]
+            .map(|pause| after_pauses(&congestion, pause, 40).0.len())
+            .iter()
+            .sum();
+        assert!(name != "cubic" || stuck > 0);
+    }
+}
+
+#[test]
+fn every_pause_costs_a_few_packets_at_most() {
+    const PAUSES: u64 = 20;
+    for (name, congestion) in controllers(true) {
+        let mut world = World::new(Setup {
+            conditions: Conditions {
+                narrow: Some((400_000, SECOND)),
+                ..Conditions::default()
+            },
+            congestion: Some(congestion),
+            ..Setup::default()
+        });
+        world.connect();
+        let before = world.client.moves();
+        let stream = world.client.open_bi().unwrap();
+        let data = pattern(64 * 1024);
+        let (mut received, mut last) = (0, 0);
+        let (mut seen, mut slowest) = (0, Duration::ZERO);
+        for _ in 0..PAUSES {
+            for is_away in [false, true] {
+                world.conditions.blocked = is_away;
+                let until = world.now + if is_away { 3 * SECOND } else { 5 * SECOND };
+                while world.now < until {
+                    while let Write::Accepted(1..) = world.client.write(stream, &data) {}
+                    world.run_for(Duration::from_millis(1));
+                    if world.client.resets().1 > seen {
+                        seen = world.client.resets().1;
+                        slowest = slowest.max(world.client.usual_round_trip());
+                    }
+                    while let Read::Data(bytes) = world.client.read(stream, 64 * 1024) {
+                        received += bytes.len();
+                    }
+                }
+            }
+            assert!(received > last, "{name}: nothing came between two pauses");
+            last = received;
+        }
+        let above = world.client.above();
+        tell(&format!(
+            "{name}: {PAUSES} pauses, {received} bytes, {above} above the window"
+        ));
+        assert!(above > 0 && above <= PAUSES * 4 * 1500, "{name}: {above}");
+        let (starts, olds) = world.client.resets();
+        tell(&format!(
+            "{name}: {starts} fresh starts, {olds} old answers, the usual round trip after them {slowest:?} at most"
+        ));
+        // At most 1 s in the queue and 0.1 s on the way. With a pause in it, the next pause would have
+        // to be ten times as long to be noticed.
+        assert!(slowest < 2 * SECOND, "{name}: {slowest:?}");
+        assert!(
+            starts <= PAUSES && olds <= PAUSES,
+            "{name}: {starts}, {olds}"
+        );
+        // For the server the client has not moved.
+        assert_eq!(world.client.moves(), before, "{name}");
+        assert!(!world.state().contains("2 peers"), "{}", world.state());
+    }
+}
+
+/// An upload over 10 Mbit/s: its time, the datagrams, and how often the path was started afresh and
+/// forgotten because of an old packet. From a third of it on the way takes `later`. `None`: the
+/// connection did not survive it.
+fn way(
+    seed: u64,
+    congestion: &Congestion,
+    (round_trip, later, loss): (u64, u64, u32),
+    len: usize,
+) -> Option<(Duration, u64, (u64, u64))> {
+    let one_way = |round_trip| Duration::from_millis(round_trip / 2);
+    let mut world = World::new(Setup {
+        seed,
+        conditions: Conditions {
+            delay: one_way(round_trip),
+            ..narrow(200, loss, 0)
+        },
+        congestion: Some(congestion.clone()),
+        ..Setup::default()
+    });
+    let run = std::panic::AssertUnwindSafe(move || {
+        world.mute();
+        world.connect();
+        let (start, before) = (world.now, world.sent.0);
+        world.echo(&pattern(len), 3000 * SECOND, |world, back| {
+            if back >= len / 3 {
+                world.conditions.delay = one_way(later);
+            }
+        });
+        (
+            world.now - start,
+            world.sent.0 - before,
+            world.client.resets(),
+        )
+    });
+    std::panic::catch_unwind(run).ok()
+}
+
+/// Where the network does not go away nothing gets worse, whatever the path.
+fn no_pause(place: usize) {
+    let (name, old) = controllers(false)[place].clone();
+    let (_, new) = controllers(true)[place].clone();
+    let mut worse = Vec::new();
+    let paths = [50, 300, 1000, 2000].into_iter().flat_map(|round_trip| {
+        let losses = [(0, 2_000_000), (10, 300_000), (50, 100_000), (200, 30_000)];
+        losses.map(|(loss, len)| ((round_trip, round_trip, loss), len))
+    });
+    for (path, len) in paths.chain([((50, 1500, 0), 5_000_000)]) {
+        let [old, new] = [&old, &new].map(|congestion| {
+            let all = (0..4).map(|seed| way(seed, congestion, path, len));
+            all.collect::<Vec<_>>()
+        });
+        let (mut times, mut sent) = ([Duration::ZERO; 2], [0; 2]);
+        let (mut starts, mut olds, mut dead) = (0, 0, [0; 2]);
+        for (old, new) in old.iter().zip(&new) {
+            dead[0] += u32::from(old.is_none());
+            dead[1] += u32::from(new.is_none());
+            if let Some(new) = new {
+                starts = starts.max(new.2.0);
+                olds = olds.max(new.2.1);
+            }
+            // Only what got through both ways can be compared.
+            if let (Some(old), Some(new)) = (old, new) {
+                times = [times[0] + old.0, times[1] + new.0];
+                sent = [sent[0] + old.1, sent[1] + new.1];
+            }
+        }
+        let (round_trip, later, loss) = path;
+        let line = format!(
+            "{name}, {round_trip} ms, then {later}, loss {} %: {:.2?}, {} sent, {} dead; with recovery {:.2?}, {} sent, {} dead, at most {starts} starts, {olds} old",
+            loss / 10,
+            times[0],
+            sent[0],
+            dead[0],
+            times[1],
+            sent[1],
+            dead[1]
+        );
+        tell(&line);
+        let is_jump = round_trip != later;
+        if times[1] > times[0].mul_f64(1.1)
+            || sent[1] * 100 > sent[0] * 105
+            || dead[1] > dead[0]
+            || olds > starts
+            || starts > u64::from(is_jump) && (is_jump || round_trip >= 300)
+        {
+            worse.push(line);
+        }
+    }
+    assert!(worse.is_empty(), "{}", worse.join("\n"));
+}
+
+#[test]
+fn cubic_without_a_pause_is_as_before() {
+    no_pause(0);
+}
+
+#[test]
+fn new_reno_without_a_pause_is_as_before() {
+    no_pause(1);
+}
+
+#[test]
+fn bbr_without_a_pause_is_as_before() {
+    no_pause(2);
+}
+
+/// Once every late answer started the path afresh, and this took 273 s instead of 6.
+#[test]
+fn a_slow_path_with_losses_is_not_started_afresh() {
+    let [(_, cubic), ..] = controllers(true);
+    let (time, _, resets) = way(0, &cubic, (1000, 1000, 10), 200_000).unwrap();
+    assert!(time < 20 * SECOND, "{time:?}");
+    assert_eq!(resets, (0, 0));
 }

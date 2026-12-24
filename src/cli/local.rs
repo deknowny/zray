@@ -427,6 +427,9 @@ async fn relay(
     let mut remote = Answering {
         stream: remote,
         is_deaf: false,
+        has_answer: false,
+        is_over: false,
+        refusal: None,
         failure: None,
     };
     let copied =
@@ -442,19 +445,30 @@ async fn relay(
 
 /// The server's side, of which only the answer counts: a server may refuse a long request with
 /// a whole answer and take no more of it. What it does not take is dropped, and how the answer
-/// ends tells how the connection does.
+/// ends tells how the connection does. Without a byte of an answer there is nothing to count: then
+/// what the server does not take is a failure.
 struct Answering {
     stream: BoxStream,
     /// It takes nothing any more.
     is_deaf: bool,
+    has_answer: bool,
+    /// The answer has ended.
+    is_over: bool,
+    /// Why it takes nothing.
+    refusal: Option<String>,
     /// Why the answer has no end.
     failure: Option<String>,
 }
 
 impl Answering {
     fn sent<T>(&mut self, result: Poll<io::Result<T>>, dropped: T) -> Poll<io::Result<T>> {
-        if matches!(result, Poll::Ready(Err(_))) {
+        if let Poll::Ready(Err(error)) = &result {
             self.is_deaf = true;
+            if self.is_over && !self.has_answer {
+                self.failure = Some(error.to_string());
+                return result;
+            }
+            self.refusal = Some(error.to_string());
             return Poll::Ready(Ok(dropped));
         }
         result
@@ -467,9 +481,21 @@ impl AsyncRead for Answering {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buffer);
-        if let Poll::Ready(Err(error)) = &result {
-            self.failure = Some(error.to_string());
+        match &result {
+            Poll::Pending => {}
+            Poll::Ready(Err(error)) => self.failure = Some(error.to_string()),
+            Poll::Ready(Ok(())) if buffer.filled().len() > before => self.has_answer = true,
+            Poll::Ready(Ok(())) => {
+                self.is_over = true;
+                if !self.has_answer
+                    && let Some(refusal) = self.refusal.take()
+                {
+                    self.failure = Some(refusal.clone());
+                    return Poll::Ready(Err(io::Error::other(refusal)));
+                }
+            }
         }
         result
     }
@@ -770,6 +796,73 @@ mod tests {
         application.write_all(&[7; 5_000]).await.unwrap();
         application.shutdown().await.unwrap();
         relay.await.unwrap().unwrap();
+    }
+
+    /// Without an answer a refused upload must not look delivered.
+    #[tokio::test]
+    async fn an_upload_that_was_not_taken_and_not_answered_is_a_failure() {
+        let (mut application, client) = pair().await;
+        application.write_all(&[7; 5_000]).await.unwrap();
+        application.shutdown().await.unwrap();
+        let relay = tokio::spawn(relay(client, Box::new(Refusing(b"")), Some(Vec::new())));
+        let mut answer = Vec::new();
+        let end = application.read_to_end(&mut answer).await;
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        assert!(relay.await.unwrap().is_err());
+    }
+
+    /// Ends at once without a word, takes everything, and has something to say about our end.
+    struct Doubtful {
+        taken: Arc<Mutex<usize>>,
+    }
+
+    impl AsyncRead for Doubtful {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Doubtful {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            *self.taken.lock().unwrap() += bytes.len();
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("closed after an empty answer")))
+        }
+    }
+
+    /// The application hears of the end at once, goes on sending, and its own end breaks.
+    #[tokio::test]
+    async fn an_upload_goes_on_after_an_empty_answer_and_ends_in_a_reset() {
+        let (mut application, client) = pair().await;
+        let taken = Arc::new(Mutex::new(0));
+        let remote = Doubtful {
+            taken: taken.clone(),
+        };
+        let relay = tokio::spawn(relay(client, Box::new(remote), Some(Vec::new())));
+        let mut answer = Vec::new();
+        application.read_to_end(&mut answer).await.unwrap();
+        for _ in 0..3 {
+            application.write_all(&[7; 5_000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        application.shutdown().await.unwrap();
+        assert!(relay.await.unwrap().is_err());
+        assert_eq!(*taken.lock().unwrap(), 15_000);
     }
 
     #[test]

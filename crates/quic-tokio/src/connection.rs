@@ -49,6 +49,7 @@ struct Wakers {
     alive: Option<Waker>,
     read: Option<Waker>,
     write: Option<Waker>,
+    shutdown: Option<Waker>,
 }
 
 pub(crate) struct State {
@@ -201,6 +202,9 @@ impl State {
         }
         let is_alive = !self.quic.is_silent();
         for (id, wakers) in &mut self.stream_wakers {
+            let is_doubtful = self.protocol.doubts_end(*id);
+            let entry = self.streams.get_mut(*id);
+            let shutdown = verdict(is_doubtful, self.error.as_ref(), entry).is_some();
             let (alive, read, write) = match self.streams.get_mut(*id) {
                 Some(entry) if !over => (
                     is_alive || in_doubt || entry.state != StreamState::Opening,
@@ -213,6 +217,7 @@ impl State {
                 (alive, &mut wakers.alive),
                 (read, &mut wakers.read),
                 (write, &mut wakers.write),
+                (shutdown, &mut wakers.shutdown),
             ] {
                 if ready && let Some(waker) = waker.take() {
                     waker.wake();
@@ -237,6 +242,23 @@ fn readable(entry: &StreamEntry) -> bool {
     !entry.pipes.down.is_empty()
         || entry.pipes.down.is_ended()
         || matches!(entry.state, StreamState::Failed(_))
+}
+
+/// How the end of our side went; `None`: not known yet. Only a stream whose end is in doubt can
+/// fail here: elsewhere the answer has told all there is.
+fn verdict(
+    is_doubtful: bool,
+    over: Option<&DialError>,
+    entry: Option<&mut StreamEntry>,
+) -> Option<Result<(), DialError>> {
+    if !is_doubtful {
+        return Some(Ok(()));
+    }
+    match entry.map(|entry| &entry.state) {
+        Some(StreamState::Failed(error)) => Some(Err(error.clone())),
+        Some(_) => over.cloned().map(Err),
+        None => Some(Err(gone())),
+    }
 }
 
 fn writable(entry: &StreamEntry) -> bool {
@@ -555,6 +577,24 @@ impl Connection {
         self.shared.work.notify_one();
     }
 
+    /// After [`Connection::finish`]. Ready at once, unless the end that the application has seen
+    /// may still turn out a failure.
+    pub(crate) fn poll_finished(
+        &self,
+        id: StreamId,
+        cx: &Context<'_>,
+    ) -> Poll<Result<(), DialError>> {
+        let mut state = self.shared.lock();
+        let is_doubtful = state.protocol.doubts_end(id);
+        let over = state.error.clone();
+        let result = verdict(is_doubtful, over.as_ref(), state.streams.get_mut(id));
+        if let Some(result) = result {
+            return Poll::Ready(result);
+        }
+        state.wait(id, |wakers| &mut wakers.shutdown, cx);
+        Poll::Pending
+    }
+
     pub(crate) fn abandon(&self, id: StreamId) {
         let mut state = self.shared.lock();
         let state = &mut *state;
@@ -649,5 +689,32 @@ impl Member for Connection {
         let state = self.shared.lock();
         let is_over = state.error.is_some();
         (!is_over).then(|| state.quic.health(Instant::now()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shutdown_waits_only_while_the_end_is_in_doubt() {
+        let mut streams = Streams::default();
+        let id = streams.add();
+        let broken = DialError::new(Stage::Transport, Reason::Closed, "broken");
+        // Room to write and an answer read to its end are no reasons to wake it.
+        let entry = streams.get_mut(id).unwrap();
+        entry.state = StreamState::Open;
+        entry.pipes.down.finish();
+        assert_eq!(verdict(true, None, Some(entry)), None);
+        assert_eq!(
+            verdict(true, Some(&broken), Some(entry)),
+            Some(Err(broken.clone()))
+        );
+        assert_eq!(verdict(true, None, None), Some(Err(gone())));
+        // A whole answer stays one, whatever breaks after it.
+        assert_eq!(verdict(false, Some(&broken), Some(entry)), Some(Ok(())));
+        entry.state = StreamState::Failed(broken.clone());
+        assert_eq!(verdict(false, None, Some(entry)), Some(Ok(())));
+        assert_eq!(verdict(true, None, Some(entry)), Some(Err(broken)));
     }
 }

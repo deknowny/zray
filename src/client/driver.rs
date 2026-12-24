@@ -25,7 +25,7 @@ use zray_machine::{
 use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
 
 use super::harmless::{MAX_START, is_harmless};
-use super::parting::Parting;
+use super::parting::{Ours, Parting};
 use super::security::{Alpn, Connector, SecureStream};
 
 /// The operating system's randomness.
@@ -63,6 +63,10 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn has_arrived(&self) -> bool {
         true
     }
+    /// Another number whenever something written has moved on towards the server.
+    fn moves(&self) -> u64 {
+        0
+    }
 }
 
 impl Below for SecureStream {
@@ -81,6 +85,10 @@ impl<S: Below> Below for LayerStream<S> {
     fn has_arrived(&self) -> bool {
         self.app.up.is_empty() && self.wire.has_arrived()
     }
+
+    fn moves(&self) -> u64 {
+        self.app.up.version() + self.wire.moves()
+    }
 }
 
 /// What one read asks the socket for.
@@ -92,10 +100,14 @@ struct Wire<S> {
     io: S,
     pipes: Duplex,
     writing: BytesMut,
+    /// How much `io` has taken.
+    written: u64,
     needs_flush: bool,
     is_shut: bool,
     read_buffer: BytesMut,
     stage: Stage,
+    /// The other side takes no more of ours. What it said before is still to be read.
+    refusal: Option<DialError>,
 }
 
 impl<S: Below> Wire<S> {
@@ -104,10 +116,12 @@ impl<S: Below> Wire<S> {
             io,
             pipes: Duplex::default(),
             writing: BytesMut::new(),
+            written: 0,
             needs_flush: false,
             is_shut: false,
             read_buffer: BytesMut::new(),
             stage: Stage::Proxy,
+            refusal: None,
         }
     }
 
@@ -117,6 +131,23 @@ impl<S: Below> Wire<S> {
         self.write(cx)
             .and_then(|()| self.read(cx))
             .map_err(|error| DialError::from_io(stage, &error))
+    }
+
+    /// The same, but a refused write is only noted: a whole answer may have come before it.
+    fn pump_past_refusal(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+        if self.refusal.is_none()
+            && let Err(error) = self.write(cx)
+        {
+            self.refusal = Some(DialError::from_io(self.stage, &error));
+            self.writing.clear();
+        }
+        if self.refusal.is_some() {
+            self.pipes.up.skip(self.pipes.up.len());
+        }
+        self.read(cx).map_err(|error| {
+            let refusal = self.refusal.clone();
+            refusal.unwrap_or_else(|| DialError::from_io(self.stage, &error))
+        })
     }
 
     fn write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -134,6 +165,7 @@ impl<S: Below> Wire<S> {
                 Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(count)) => {
                     let _ = self.writing.split_to(count);
+                    self.written += count as u64;
                     self.needs_flush = true;
                 }
                 Poll::Ready(Err(error)) => return Err(error),
@@ -187,7 +219,11 @@ impl<S: Below> Wire<S> {
     }
 
     fn has_arrived(&self) -> bool {
-        self.is_flushed() && self.io.has_arrived()
+        self.refusal.is_none() && self.is_flushed() && self.io.has_arrived()
+    }
+
+    fn moves(&self) -> u64 {
+        self.written + self.pipes.up.version() + self.io.moves()
     }
 }
 
@@ -331,13 +367,20 @@ impl<S: Below> LayerStream<S> {
                 while self.wire.pipes.down.pop().is_some() {}
                 self.wire.pump(cx)
             } else {
-                self.layer
-                    .advance(env, &mut self.app, &mut self.wire.pipes)
-                    .and_then(|()| self.wire.pump(cx))
+                let result = self.layer.advance(env, &mut self.app, &mut self.wire.pipes);
+                if self.app.down.len() > unread
+                    && let Some(parting) = &mut self.parting
+                {
+                    parting.hear();
+                }
+                result
+                    .and_then(|()| self.wire.pump_past_refusal(cx))
                     .and_then(|()| self.part(now, unread))
             };
             if let Err(error) = result {
                 self.failed = Some(error);
+                // The other half may wait in a task of its own.
+                self.wakers.wake_by_ref();
                 return;
             }
             if !self.app.down.is_empty()
@@ -356,7 +399,19 @@ impl<S: Below> LayerStream<S> {
                     .min(),
                 None => self.layer.wake_at(),
             };
-            if !moved && !self.timer.poll(wake_at, cx) {
+            if moved {
+                continue;
+            }
+            // All that came before the refusal is read, unless the application has yet to make
+            // room for it.
+            if (self.app.down.is_ended() || self.app.down.room() > 0)
+                && let Some(refusal) = self.wire.refusal.clone()
+            {
+                self.failed = Some(refusal);
+                self.wakers.wake_by_ref();
+                return;
+            }
+            if !self.timer.poll(wake_at, cx) {
                 return;
             }
         }
@@ -368,16 +423,29 @@ impl<S: Below> LayerStream<S> {
             return Ok(());
         };
         let is_answer = self.app.down.len() > unread;
-        let has_arrived = self.wire.has_arrived();
-        parting.advance(now, &mut self.app, is_answer, has_arrived)?;
+        let ours = Ours {
+            has_arrived: self.wire.has_arrived(),
+            moves: self.app.up.version() + self.wire.moves(),
+        };
+        parting.advance(now, &mut self.app, is_answer, ours)?;
         if parting.is_over() {
             self.wire.pipes.up.finish();
         }
         Ok(())
     }
 
+    fn is_withheld(&self) -> bool {
+        self.parting.as_ref().is_some_and(Parting::is_withheld)
+    }
+
     fn failure(&self) -> Option<io::Error> {
         self.failed.clone().map(DialError::into_io)
+    }
+
+    /// What the writer hears; the reader first gets what came before.
+    fn refusal(&self) -> Option<io::Error> {
+        let refusal = self.failed.as_ref().or(self.wire.refusal.as_ref());
+        refusal.cloned().map(DialError::into_io)
     }
 
     /// Waits until the layer's own handshake is over.
@@ -414,7 +482,7 @@ impl<S: Below> AsyncRead for LayerStream<S> {
         if buf.filled().len() > before {
             return Poll::Ready(Ok(()));
         }
-        if this.app.down.is_finished() {
+        if this.app.down.is_finished() && !(this.is_withheld() && this.app.up.is_ended()) {
             return Poll::Ready(Ok(()));
         }
         this.failure()
@@ -436,7 +504,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if this.app.up.room() == 0 {
             this.drive();
         }
-        if let Some(error) = this.failure() {
+        if let Some(error) = this.refusal() {
             return Poll::Ready(Err(error));
         }
         let count = this.app.up.room().min(data.len());
@@ -458,7 +526,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         let this = self.get_mut();
         BothWakers::store(&this.wakers.writer, cx.waker());
         this.drive();
-        if let Some(error) = this.failure() {
+        if let Some(error) = this.refusal() {
             return Poll::Ready(Err(error));
         }
         if this.app.up.is_empty() && this.wire.is_flushed() {
@@ -473,10 +541,12 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         this.app.up.finish();
         BothWakers::store(&this.wakers.writer, cx.waker());
         this.drive();
-        if let Some(error) = this.failure() {
+        if let Some(error) = this.refusal() {
             return Poll::Ready(Err(error));
         }
-        if this.app.up.is_finished() && this.wire.is_flushed() {
+        // The server has ended without a word: an error follows when all of ours has left.
+        let is_doubtful = this.is_withheld() && this.app.down.is_ended();
+        if this.app.up.is_finished() && this.wire.is_flushed() && !is_doubtful {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -852,6 +922,12 @@ impl Below for SharedStream {
             .get_mut(self.id)
             .is_none_or(|entry| entry.pipes.up.is_empty() && !entry.is_sending)
     }
+
+    fn moves(&self) -> u64 {
+        let state = &mut *locked(&self.state);
+        let entry = state.streams.get_mut(self.id);
+        entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
 }
 
 impl Drop for SharedStream {
@@ -1185,6 +1261,69 @@ mod tests {
     use super::*;
     use crate::client::Platform;
     use crate::client::settings::Security;
+
+    /// Says `answer` and ends, and then takes no more, or takes nothing from the start.
+    struct Refusing {
+        answer: &'static [u8],
+        is_over: bool,
+    }
+
+    impl AsyncRead for Refusing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buf.put_slice(std::mem::take(&mut self.answer));
+            self.is_over |= buf.filled().is_empty();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Refusing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.is_over {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Refusing {}
+
+    /// The refusal of the rest comes right after the end, or before anything was read: an
+    /// application that has sent all must not see an ordinary end unless the target has said
+    /// something, and then it gets all of it.
+    #[tokio::test]
+    async fn a_refusal_right_after_the_end_does_not_hide_an_empty_answer() {
+        let answers = [(&b""[..], false), (b"1", true)];
+        let cases = answers
+            .iter()
+            .flat_map(|case| [(case, false), (case, true)]);
+        for (&(answer, is_ordinary), is_over) in cases {
+            let refusing = Refusing { answer, is_over };
+            let mut stream = LayerStream::new(Box::new(zray_machine::Transparent), refusing)
+                .parting(Parting::new(true, false));
+            let _ = stream.write(b"upload").await;
+            assert!(stream.shutdown().await.is_err());
+            let mut got = Vec::new();
+            let end = stream.read_to_end(&mut got).await;
+            assert_eq!((&got[..], end.is_ok()), (answer, is_ordinary), "{end:?}");
+        }
+    }
 
     /// Opens a connection for every stream.
     #[derive(Default)]
