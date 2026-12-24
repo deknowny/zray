@@ -79,6 +79,8 @@ pub(crate) struct Shared {
     work: Notify,
     /// The server let us in, or it is over.
     settled: Notify,
+    /// It is over and nothing is left to send, see [`Member::over`].
+    over: Arc<Notify>,
 }
 
 /// A user of the connection. When the last one goes, the connection is closed.
@@ -307,6 +309,7 @@ async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
             continue;
         }
         if over {
+            shared.over.notify_one();
             return;
         }
         let wake_at = wake_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
@@ -362,6 +365,7 @@ impl Connection {
             }),
             work: Notify::new(),
             settled: Notify::new(),
+            over: Arc::default(),
         });
         tokio::spawn(drive(shared.clone(), parts.sockets));
         let connection = Self { shared };
@@ -689,6 +693,10 @@ impl Member for Connection {
         let state = self.shared.lock();
         let is_over = state.error.is_some();
         (!is_over).then(|| state.quic.health(Instant::now()))
+    }
+
+    fn over(&self) -> Arc<Notify> {
+        self.shared.over.clone()
     }
 }
 
