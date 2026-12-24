@@ -94,6 +94,9 @@ impl<S: Below> Below for LayerStream<S> {
 /// What one read asks the socket for.
 const READ_SIZE: usize = 16 * 1024;
 
+/// How long the end of a connection that refuses our writes may take to show itself to the reader.
+const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
+
 /// A socket and the bytes in between.
 #[derive(Debug)]
 struct Wire<S> {
@@ -302,6 +305,8 @@ pub struct LayerStream<S> {
     timer: Timer,
     wakers: Arc<BothWakers>,
     failed: Option<DialError>,
+    /// The server takes no more, and until then its answer or its end may still show.
+    refused_until: Option<Instant>,
     /// The application has written something.
     has_written: bool,
     /// It says that this may be sent twice.
@@ -331,6 +336,7 @@ impl<S: Below> LayerStream<S> {
             timer: Timer::default(),
             wakers: Arc::default(),
             failed: None,
+            refused_until: None,
             has_written: false,
             has_replayable_start: false,
             waiting: None,
@@ -389,7 +395,7 @@ impl<S: Below> LayerStream<S> {
                 opening.report(Progress::Answered);
             }
             let moved = self.app.version() + self.wire.pipes.version() != before;
-            let wake_at = match &self.parting {
+            let mut wake_at = match &self.parting {
                 Some(parting) if parting.is_over() => None,
                 Some(parting) => self
                     .layer
@@ -400,16 +406,23 @@ impl<S: Below> LayerStream<S> {
                 None => self.layer.wake_at(),
             };
             if moved {
+                self.refused_until = None;
                 continue;
             }
-            // All that came before the refusal is read, unless the application has yet to make
-            // room for it.
-            if (self.app.down.is_ended() || self.app.down.room() > 0)
-                && let Some(refusal) = self.wire.refusal.clone()
-            {
-                self.failed = Some(refusal);
-                self.wakers.wake_by_ref();
-                return;
+            if let Some(refusal) = &self.wire.refusal {
+                // That there is nothing to read now does not mean that nothing came before the
+                // refusal: the runtime may not have heard of it yet. Its end will show. And the
+                // application may have yet to make room.
+                let has_ended = self.app.down.is_ended();
+                if has_ended || self.app.down.room() > 0 {
+                    let until = *self.refused_until.get_or_insert(now + REFUSAL_LIMIT);
+                    if has_ended || now >= until {
+                        self.failed = Some(refusal.clone());
+                        self.wakers.wake_by_ref();
+                        return;
+                    }
+                    wake_at = Some(wake_at.map_or(until, |at| at.min(until)));
+                }
             }
             if !self.timer.poll(wake_at, cx) {
                 return;
@@ -1252,6 +1265,8 @@ pub(crate) async fn within<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use zray_machine::Transparent;
@@ -1266,14 +1281,20 @@ mod tests {
     struct Refusing {
         answer: &'static [u8],
         is_over: bool,
+        /// The runtime learns of the answer only after the refusal.
+        is_late: bool,
     }
 
     impl AsyncRead for Refusing {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.is_late) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             buf.put_slice(std::mem::take(&mut self.answer));
             self.is_over |= buf.filled().is_empty();
             Poll::Ready(Ok(()))
@@ -1310,17 +1331,102 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_right_after_the_end_does_not_hide_an_empty_answer() {
         let answers = [(&b""[..], false), (b"1", true)];
-        let cases = answers
-            .iter()
-            .flat_map(|case| [(case, false), (case, true)]);
-        for (&(answer, is_ordinary), is_over) in cases {
-            let refusing = Refusing { answer, is_over };
+        let cases = answers.iter().flat_map(|case| {
+            [
+                (case, false, false),
+                (case, true, false),
+                (case, true, true),
+            ]
+        });
+        for (&(answer, is_ordinary), is_over, is_late) in cases {
+            let refusing = Refusing {
+                answer,
+                is_over,
+                is_late,
+            };
             let mut stream = LayerStream::new(Box::new(zray_machine::Transparent), refusing)
                 .parting(Parting::new(true, false));
             let _ = stream.write(b"upload").await;
             assert!(stream.shutdown().await.is_err());
             let mut got = Vec::new();
             let end = stream.read_to_end(&mut got).await;
+            assert_eq!((&got[..], end.is_ok()), (answer, is_ordinary), "{end:?}");
+        }
+    }
+
+    /// Refuses every write, and says its parts one by one, 100 ms apart. An empty part is the end.
+    struct Late {
+        parts: VecDeque<&'static [u8]>,
+        pause: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl Late {
+        const PAUSE: Duration = Duration::from_millis(100);
+
+        fn new(parts: &[&'static [u8]]) -> Self {
+            Self {
+                parts: parts.iter().copied().collect(),
+                pause: Box::pin(tokio::time::sleep(Self::PAUSE)),
+            }
+        }
+    }
+
+    impl AsyncRead for Late {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.parts.is_empty() {
+                return Poll::Pending;
+            }
+            if self.pause.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.pause = Box::pin(tokio::time::sleep(Self::PAUSE));
+            buf.put_slice(self.parts.pop_front().unwrap());
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Late {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Late {}
+
+    /// First the refusal, then the answer, then the end: the answer is whole and its end an
+    /// ordinary one. Without an end the refusal is told, soon, and after the answer.
+    #[tokio::test]
+    async fn an_answer_that_shows_after_the_refusal_is_read_to_its_end() {
+        type Case = (&'static [&'static [u8]], &'static [u8], bool);
+        let cases: [Case; 3] = [
+            (&[b"that ", b"will do", b""], b"that will do", true),
+            (&[b"that ", b"will do"], b"that will do", false),
+            (&[], b"", false),
+        ];
+        for (parts, answer, is_ordinary) in cases {
+            let mut stream =
+                LayerStream::new(Box::new(zray_machine::Transparent), Late::new(parts))
+                    .parting(Parting::new(true, false));
+            let _ = stream.write(b"upload").await;
+            let mut got = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got));
+            let end = end.await.expect("an end, or the refusal");
             assert_eq!((&got[..], end.is_ok()), (answer, is_ordinary), "{end:?}");
         }
     }

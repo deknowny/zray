@@ -136,7 +136,11 @@ async fn enough(outbound: &dyn Outbound, opening: fn() -> Opening) -> Result<(),
         };
         let reading = async {
             let mut answer = Vec::new();
-            reader.read_to_end(&mut answer).await.map_err(failed)?;
+            let end = reader.read_to_end(&mut answer).await.map_err(failed);
+            if end.is_err() {
+                println!("the early answer: {} bytes, then {end:?}", answer.len());
+            }
+            end?;
             assert_eq!(answer, ANSWER);
             Ok(())
         };
