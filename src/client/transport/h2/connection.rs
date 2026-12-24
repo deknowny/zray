@@ -28,6 +28,8 @@ const CONNECTION_WINDOW: usize = 15 * 1024 * 1024;
 
 /// What both windows are before anybody changes them.
 const INITIAL_WINDOW: i64 = 65_535;
+/// Less of the connection's window is not worth a frame, unless there is no more of it.
+const LEAST_RETURN: usize = 64 * 1024;
 const MAX_WINDOW: i64 = 0x7fff_ffff;
 
 const FRAME_HEADER: usize = 9;
@@ -141,6 +143,10 @@ pub(crate) struct Exchange {
     is_heard: bool,
     window: i64,
     is_sent: bool,
+    /// Where the last piece of its body ends among all that was put in the wire.
+    sent_to: u64,
+    /// See [`Connection::is_cut`].
+    is_cut: bool,
     /// Body bytes the server was not yet given new window for.
     owed: usize,
     /// The part of [`Connection::queued`] that is in `body`.
@@ -414,6 +420,18 @@ impl Connection {
         !self.is_leaving && self.running < self.peer_max_streams as usize
     }
 
+    /// Answers nobody reads hold so much of the window that a new one would hardly get through.
+    pub(crate) const fn is_clogged(&self) -> bool {
+        self.queued > CONNECTION_WINDOW - STREAM_WINDOW
+    }
+
+    /// See [`Carrier::wants_relief`](crate::client::transport::carrier::Carrier::wants_relief).
+    /// It may well be quiet: the server has sent all it could.
+    pub(crate) fn wants_relief(&self) -> bool {
+        let must_wait = self.question.as_ref().is_some_and(|one| one.must_wait);
+        self.is_clogged() && !self.is_doubtful() && !must_wait
+    }
+
     /// Whether it has seen no request yet.
     pub(crate) const fn is_fresh(&self) -> bool {
         self.next_id == 1
@@ -638,6 +656,8 @@ impl Connection {
                 is_heard: false,
                 window: self.peer_stream_window,
                 is_sent: is_last,
+                sent_to: 0,
+                is_cut: false,
                 owed: 0,
                 queued: 0,
                 is_running: true,
@@ -690,6 +710,19 @@ impl Connection {
         self.exchanges.get(&id).is_some_and(|one| one.is_refused)
     }
 
+    /// The connection broke, and what still waits in the wire goes nowhere.
+    pub(super) fn cut(&mut self, wire: &Duplex) {
+        for one in self.exchanges.values_mut() {
+            one.is_cut |= one.sent_to > wire.up.removed();
+        }
+    }
+
+    /// Some of the request's body was in the wire when the connection broke. What the system held is
+    /// not known.
+    pub(super) fn is_cut(&self, id: u32) -> bool {
+        self.exchanges.get(&id).is_some_and(|one| one.is_cut)
+    }
+
     /// How much of the request's body may go out now.
     pub(crate) fn quota(&self, id: u32, wire: &Duplex) -> usize {
         match self.exchanges.get(&id) {
@@ -717,6 +750,9 @@ impl Connection {
         one.is_sent = is_last;
         let flags = if is_last { flag::END_STREAM } else { 0 };
         push_frame(wire, kind::DATA, flags, id, data);
+        if !data.is_empty() {
+            one.sent_to = wire.up.added();
+        }
         if is_last {
             self.note(id);
         }
@@ -776,8 +812,20 @@ impl Connection {
             .is_none_or(|one| one.is_sent || one.broken.is_some())
     }
 
-    /// Moves a request's body from a pipe, one frame at most; the pipe's end ends the request.
+    #[cfg(test)]
     pub(crate) fn send_from(&mut self, id: u32, from: &mut Pipe, wire: &mut Duplex) -> bool {
+        self.send_body(id, from, true, wire)
+    }
+
+    /// Moves a request's body from a pipe, one frame at most. `tells_end`: the pipe's end ends the
+    /// request.
+    pub(crate) fn send_body(
+        &mut self,
+        id: u32,
+        from: &mut Pipe,
+        tells_end: bool,
+        wire: &mut Duplex,
+    ) -> bool {
         // A body that is all there goes in frames as large as the server lets in. One that still comes
         // goes as it comes: joined chunks would leave a few bytes of a window that opens in the
         // size of a chunk.
@@ -787,7 +835,7 @@ impl Connection {
         } else {
             from.pop_up_to(quota)
         };
-        let is_last = from.is_finished();
+        let is_last = tells_end && from.is_finished();
         if data.is_none() && (!is_last || self.is_sent(id)) {
             return false;
         }
@@ -1004,7 +1052,7 @@ impl Connection {
                 if let Some(one) = self.exchanges.get_mut(&id)
                     && one.broken.is_none()
                 {
-                    one.body.push(data);
+                    one.body.push_joined(data);
                     self.note(id);
                 }
                 return Ok(true);
@@ -1353,7 +1401,10 @@ impl Connection {
             "the counts follow the exchanges"
         );
         let taken = self.owed.saturating_sub(self.queued);
-        if taken >= CONNECTION_WINDOW / 2 {
+        // What nobody reads holds its part of the window. The others live on the rest, and have to
+        // get it back before it is used up.
+        let rest = CONNECTION_WINDOW.saturating_sub(self.queued);
+        if taken > 0 && taken >= (rest / 2).max(rest.min(LEAST_RETURN)) {
             self.owed -= taken;
             push_frame(
                 wire,
@@ -1482,6 +1533,24 @@ mod tests {
             wire.up.pop().as_deref(),
             Some(&[0, 0, 0, 4, 1, 0, 0, 0, 0][..])
         );
+    }
+
+    /// The queue is everybody's, the loss is not.
+    #[test]
+    fn a_break_cuts_only_the_bodies_that_wait() {
+        let (mut connection, mut wire, _) = start();
+        let [one, two, three] = [(); 3].map(|()| connection.request(&fields(), false, &mut wire));
+        connection.send(one, b"has left", false, &mut wire);
+        wire.up.skip(usize::MAX);
+        connection.send(two, b"leaves", false, &mut wire);
+        let left = wire.up.len();
+        connection.send(three, b"waits", false, &mut wire);
+        wire.up.skip(left);
+        // An end alone is no data.
+        connection.send(one, b"", true, &mut wire);
+        connection.cut(&wire);
+        let cut = [one, two, three].map(|id| connection.is_cut(id));
+        assert_eq!(cut, [false, false, true]);
     }
 
     /// As nginx does before Xray: the headers end the response, and then an empty frame does.
@@ -1649,6 +1718,92 @@ mod tests {
             Some(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0x30, 0, 0][..])
         );
         assert!(wire.up.is_empty());
+    }
+
+    /// The window counts bytes: a server that sends them one by one must not cost more memory.
+    #[test]
+    fn a_body_that_comes_in_bytes_stays_small() {
+        let (mut connection, mut wire, now) = heard();
+        for _ in 0..100 {
+            for _ in 0..1_000 {
+                come(&mut wire, kind::DATA, 0, 1, b"x");
+            }
+            connection.receive(now, &mut wire).unwrap();
+        }
+        let body = &connection.exchange(1).unwrap().body;
+        assert_eq!(body.len(), 100_000);
+        assert!(body.chunks() < 100, "{}", body.chunks());
+    }
+
+    /// Two answers nobody reads leave the third its share of the connection's window.
+    #[test]
+    fn unread_answers_do_not_stop_the_others() {
+        let (mut connection, mut wire, now) = start();
+        for id in [3, 5] {
+            assert_eq!(connection.request(&fields(), false, &mut wire), id);
+        }
+        while wire.up.pop().is_some() {}
+        for id in [1, 3, 5] {
+            come(&mut wire, kind::HEADERS, flag::END_HEADERS, id, OK);
+        }
+        for id in [1, 3] {
+            assert!(!connection.is_clogged());
+            for _ in 0..STREAM_WINDOW / MAX_FRAME {
+                come(&mut wire, kind::DATA, 0, id, &[0; MAX_FRAME]);
+                connection.receive(now, &mut wire).unwrap();
+            }
+            connection.credit(&mut wire);
+        }
+        // A new request is better off elsewhere.
+        assert!(connection.is_clogged() && wire.up.is_empty());
+        // The server sends as much as it may, and the third is read at once.
+        let mut window = CONNECTION_WINDOW - 2 * STREAM_WINDOW;
+        for _ in 0..2 * CONNECTION_WINDOW / MAX_FRAME {
+            assert!(window >= MAX_FRAME, "the server may not send");
+            window -= MAX_FRAME;
+            come(&mut wire, kind::DATA, 0, 5, &[0; MAX_FRAME]);
+            connection.receive(now, &mut wire).unwrap();
+            let body = &mut connection.exchange(5).unwrap().body;
+            body.skip(body.len());
+            connection.credit(&mut wire);
+            while let Some(frame) = wire.up.pop() {
+                assert_eq!(frame[3], kind::WINDOW_UPDATE);
+                if frame[5..FRAME_HEADER] == [0; 4] {
+                    window += number(&frame[FRAME_HEADER..]).unwrap() as usize;
+                }
+            }
+        }
+        // Once they are read, all is as before.
+        for id in [1, 3] {
+            let body = &mut connection.exchange(id).unwrap().body;
+            body.skip(body.len());
+        }
+        connection.credit(&mut wire);
+        assert!(!connection.is_clogged());
+    }
+
+    /// Whatever is left of the window comes back, in frames worth it and never empty.
+    #[test]
+    fn the_last_of_the_window_comes_back_too() {
+        for (rest, wanted) in [
+            (0, None),
+            (10_000, Some(10_000)),
+            (100_000, Some(LEAST_RETURN)),
+            (1_000_000, Some(500_000)),
+        ] {
+            let (mut connection, mut wire, _) = start();
+            connection.queued = CONNECTION_WINDOW - rest;
+            connection.exchanges.get_mut(&1).unwrap().body = Pipe::new(CONNECTION_WINDOW);
+            let body = &mut connection.exchanges.get_mut(&1).unwrap().body;
+            body.push(BytesMut::zeroed(CONNECTION_WINDOW - rest));
+            connection.exchanges.get_mut(&1).unwrap().queued = CONNECTION_WINDOW - rest;
+            let first = (0..=rest).find(|taken| {
+                connection.owed = CONNECTION_WINDOW - rest + taken;
+                connection.return_window(&mut wire);
+                !wire.up.is_empty()
+            });
+            assert_eq!(first, wanted, "{rest}");
+        }
     }
 
     /// A connection whose server spoke, with one request on it.

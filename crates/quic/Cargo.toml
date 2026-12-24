@@ -15,6 +15,8 @@ default = ["tokio"]
 tokio = ["dep:tokio"]
 # A server for the fuzzer that sees the secrets of the handshake. Never in a product.
 fuzzing = []
+# The server of our own tests for the tests of other crates. Never in a product.
+testing = []
 
 [dependencies]
 # Time, randomness and typed errors shared by all machines.

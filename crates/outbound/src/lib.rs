@@ -2,8 +2,8 @@
 //! protocols themselves are sans-IO machines (`zray-machine`); this is what a caller holds.
 //!
 //! A share link becomes typed settings, settings become an [`Outbound`], and an outbound opens
-//! TCP streams and UDP sessions to a [`Target`] through a proxy server. VLESS, VMess, Trojan and
-//! Shadowsocks (crate `zray`) and Hysteria2 (crate `zray-hysteria2-tokio`) implement the same
+//! TCP streams and UDP sessions to a [`Target`] through a proxy server. VLESS, VMess, Trojan,
+//! Shadowsocks and AnyTLS (crate `zray`) and Hysteria and TUIC (crates of their own) implement the same
 //! trait, so callers never look at the protocol. Every failure is a [`DialError`]: at which
 //! stage it happened and a machine-readable reason.
 //!
@@ -21,7 +21,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub use dialer::{Dialer, SystemDialer, connect_tcp};
+pub use dialer::{Dialer, NEXT_ADDRESS_AFTER, SystemDialer, connect_tcp, in_turns};
 pub use zray_machine::{
     CongestionControl, DialError, Host, Hysteria1Settings, Hysteria2Settings, Observer, Opening,
     PortRange, Progress, QuicTls, Reason, Stage, Target, TuicSettings, TuicUdpMode,
@@ -45,6 +45,15 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
     /// that much at a time: each read is a full frame then, without a tiny one behind it.
     fn max_piece(&self) -> usize {
         usize::MAX
+    }
+
+    /// Why the server takes nothing more of the upload, if that is known. A write tells it only when the
+    /// answer has been read; whoever reads on after an error of the writer need not wait.
+    ///
+    /// That says nothing of the answer. If the end of a whole one is still to be read, there may be an
+    /// error here now and `None` later: ask again then.
+    fn upload_error(&self) -> Option<std::io::Error> {
+        None
     }
 }
 

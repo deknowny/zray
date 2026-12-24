@@ -52,6 +52,10 @@ impl Carrier for Connection {
         connection
     }
 
+    fn is_held(wire: &Duplex) -> bool {
+        !wire.up.is_empty()
+    }
+
     fn has_news(&self) -> bool {
         Self::has_news(self)
     }
@@ -61,7 +65,12 @@ impl Carrier for Connection {
     }
 
     fn receive(&mut self, now: Instant, wire: &mut Duplex) -> Result<(), DialError> {
-        Self::receive(self, now, wire)
+        let result = Self::receive(self, now, wire);
+        if result.is_err() {
+            // Nothing goes out after this.
+            self.cut(wire);
+        }
+        result
     }
 
     fn rest(&mut self, now: Instant) -> bool {
@@ -74,6 +83,7 @@ impl Carrier for Connection {
 
     fn fail(&mut self, now: Instant, _error: &DialError, wire: Option<&mut Duplex>) {
         if let Some(wire) = wire {
+            self.cut(wire);
             // Its own complaint adds nothing.
             let _ = Self::receive(self, now, wire);
         }
@@ -96,11 +106,19 @@ impl Carrier for Connection {
     }
 
     fn send_from(&mut self, id: u64, from: &mut Pipe, wire: &mut Duplex) -> bool {
-        Self::send_from(self, number(id), from, wire)
+        self.send_body(number(id), from, true, wire)
+    }
+
+    fn send_data(&mut self, id: u64, from: &mut Pipe, wire: &mut Duplex) -> bool {
+        self.send_body(number(id), from, false, wire)
     }
 
     fn is_sent(&self, id: u64) -> bool {
         Self::is_sent(self, number(id))
+    }
+
+    fn is_cut(&self, id: u64) -> bool {
+        Self::is_cut(self, number(id))
     }
 
     fn reply(&mut self, id: u64) -> Option<Reply<'_>> {
@@ -138,6 +156,14 @@ impl Carrier for Connection {
 
     fn has_place(&self) -> bool {
         Self::has_place(self)
+    }
+
+    fn is_clogged(&self) -> bool {
+        Self::is_clogged(self)
+    }
+
+    fn wants_relief(&self) -> bool {
+        Self::wants_relief(self)
     }
 
     fn is_leaving(&self) -> bool {

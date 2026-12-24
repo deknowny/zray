@@ -67,7 +67,8 @@ impl fmt::Debug for Opening {
 
 impl Opening {
     /// `handshakes`: how many connections to the server may be started. Trying several
-    /// addresses of its name in parallel is one: only the first that answers gets a handshake.
+    /// addresses of its name in parallel is one over TCP, where only the first that answers gets a
+    /// handshake. Over QUIC an attempt is a handshake, so each address counts.
     #[must_use]
     pub fn new(deadline: Instant, handshakes: u32, observer: Arc<dyn Observer>) -> Self {
         Self {

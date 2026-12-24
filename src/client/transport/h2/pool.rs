@@ -1,6 +1,6 @@
 //! Connections shared by proxied connections, renewed from time to time.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage, StreamId};
@@ -120,6 +120,9 @@ struct Member<C> {
     /// `None` while connecting.
     connection: Option<C>,
     failed: Option<DialError>,
+    /// When it was first seen that it had. It may stay long after that, until somebody has read what
+    /// came over it.
+    failed_at: Option<Instant>,
     /// Still connecting when the device moved to another network. Nobody waits for it.
     is_outdated: bool,
     /// See [`Carrier::set_replacement`].
@@ -186,6 +189,10 @@ impl<C: Carrier> Member<C> {
 
     fn is_doubtful(&self) -> bool {
         self.connection.as_ref().is_some_and(C::is_doubtful)
+    }
+
+    fn is_clogged(&self) -> bool {
+        self.connection.as_ref().is_some_and(C::is_clogged)
     }
 
     /// Users that new ones would share the connection with.
@@ -738,12 +745,19 @@ impl<C: Carrier> Pool<C> {
             .iter_mut()
             .filter(|(_, member)| member.accepts(now))
             // Nobody waits for one that opens while another is open.
-            .min_by_key(|(_, member)| (member.connection.is_none(), member.busy()));
+            .min_by_key(|(_, member)| {
+                (
+                    member.connection.is_none(),
+                    member.is_clogged(),
+                    member.busy(),
+                )
+            });
         if alive >= connections as usize
             && let Some((id, member)) = shared
         {
             let (mut id, users) = (*id, member.users);
             let is_opening = member.connection.is_none();
+            let wants_relief = member.connection.as_ref().is_some_and(C::wants_relief);
             let is_worth = self.sharing.second >= Second::Crowded
                 && users >= CROWD
                 && (is_opening || self.is_limited);
@@ -752,6 +766,10 @@ impl<C: Carrier> Pool<C> {
                 if is_opening {
                     id = second;
                 }
+            } else if wants_relief && self.is_alone(now) && self.has_reserve(now) {
+                // For the next requests. This one gets through beside two unread answers; where three
+                // have taken the whole window, it waits until one of them is read.
+                self.open_second(env, links);
             }
             let member = self.members.get_mut(&id)?;
             member.users += 1;
@@ -802,12 +820,21 @@ impl<C: Carrier> Pool<C> {
 
     /// Whether there is one connection, a good or an opening one, and room for another.
     fn may_have_second(&self, now: Instant) -> bool {
-        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
         let is_well = |one: &Member<C>| one.connection.as_ref().is_none_or(C::is_good);
+        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
+        self.is_alone(now) && alive.next().is_some_and(is_well)
+    }
+
+    /// Whether there is one connection, whatever its state, and room for another.
+    fn is_alone(&self, now: Instant) -> bool {
         self.sharing.second > Second::Never
             && self.alone_until.is_none_or(|until| now >= until)
-            && alive.next().is_some_and(is_well)
-            && alive.next().is_none()
+            && self
+                .members
+                .values()
+                .filter(|one| !one.is_retired(now))
+                .count()
+                == 1
     }
 
     /// Whether a handshake now leaves one for a network that falls silent.
@@ -846,7 +873,7 @@ impl<C: Carrier> Pool<C> {
 
     /// Where a handshake or an answer failed to come, one more handshake may do harm.
     fn watch_for_trouble(&mut self, now: Instant) {
-        for member in self.members.values() {
+        for member in self.members.values_mut() {
             let connection = member.connection.as_ref();
             // Closed by the server while nobody used it, or left behind on another network.
             let is_harmless = connection.is_some_and(|one| member.users == 0 || one.is_suspect());
@@ -856,7 +883,11 @@ impl<C: Carrier> Pool<C> {
                 None if connection.is_some_and(C::is_silent) => AFTER_TROUBLE,
                 _ => continue,
             };
-            self.alone_until = self.alone_until.max(Some(now + pause));
+            let since = match &member.failed {
+                Some(_) => *member.failed_at.get_or_insert(now),
+                None => now,
+            };
+            self.alone_until = self.alone_until.max(Some(since + pause));
         }
     }
 
@@ -892,7 +923,9 @@ impl<C: Carrier> Pool<C> {
         let good = self.members.iter_mut().filter(|(_, member)| {
             member.accepts(now) && member.connection.as_ref().is_some_and(C::is_good)
         });
-        if let Some((id, member)) = good.min_by_key(|(_, member)| member.busy()) {
+        if let Some((id, member)) =
+            good.min_by_key(|(_, member)| (member.is_clogged(), member.busy()))
+        {
             member.users += 1;
             member.reuses -= 1;
             *place = Some(*id);
@@ -919,6 +952,7 @@ impl<C: Carrier> Pool<C> {
             Member {
                 connection: None,
                 failed: None,
+                failed_at: None,
                 is_outdated: false,
                 is_replacement,
                 is_second: false,
@@ -1043,6 +1077,12 @@ impl<C: Carrier> Pool<C> {
         Some((member.connection.as_mut()?, links.wire(id)?))
     }
 
+    /// The connections whose line has not taken everything yet.
+    pub(super) fn held(&self, links: &mut C::Lines) -> BTreeSet<LinkId> {
+        let is_held = |id: &&LinkId| links.wire(**id).is_some_and(|wire| C::is_held(wire));
+        self.members.keys().filter(is_held).copied().collect()
+    }
+
     /// Counts a request.
     pub(crate) fn count(&mut self, id: LinkId) {
         if let Some(member) = self.members.get_mut(&id) {
@@ -1124,7 +1164,53 @@ impl<C: Carrier> Pool<C> {
 
 #[cfg(test)]
 mod tests {
+    use zray_machine::{Links, SeededRandom};
+
+    use super::super::connection::Connection;
     use super::*;
+
+    fn env(now: Instant, random: &mut SeededRandom) -> Env<'_> {
+        Env {
+            now,
+            unix_time: Duration::ZERO,
+            random,
+        }
+    }
+
+    /// A connection that broke stays as long as somebody reads what came over it. The pause before a
+    /// second one begins with the failure, not with every look at it.
+    #[test]
+    fn a_failure_that_is_still_read_does_not_prolong_the_pause() {
+        let sharing = Sharing {
+            second: Second::Limited,
+            ..Sharing::default()
+        };
+        let mut pool: Pool<Connection> = Pool::new(sharing);
+        let mut links = Links::default();
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let begun = &mut env(start, &mut random);
+        let mut place = None;
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(None));
+        let broken = place.unwrap();
+        links.get_mut(broken).unwrap().state = LinkState::Open { alpn: None };
+        pool.receive(begun, &mut links);
+        let found = pool.ready(begun, &mut links, &mut place);
+        assert_eq!(found, Ok(Some(broken)));
+
+        let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+        links.get_mut(broken).unwrap().state = LinkState::Failed(error);
+        let later = &mut env(start + Duration::from_secs(1), &mut random);
+        pool.receive(later, &mut links);
+        // Another one is there, and there would be room for a second.
+        let mut other = None;
+        assert_eq!(pool.ready(later, &mut links, &mut other), Ok(None));
+        for (seconds, is_alone) in [(200, false), (400, false), (600, false), (601, true)] {
+            let now = start + Duration::from_secs(seconds);
+            pool.receive(&mut env(now, &mut random), &mut links);
+            assert_eq!(pool.is_alone(now), is_alone, "{seconds} s");
+        }
+    }
 
     #[test]
     fn silence_is_no_answer_over_tcp_and_over_udp() {

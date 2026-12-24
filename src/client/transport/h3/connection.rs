@@ -4,6 +4,7 @@
 //! rules are those of HTTP/2, only the question and the answer differ. QUIC repeats a lost
 //! question itself, and any packet that comes after it is an answer.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use zray_http3::connection::{self as http3, RequestId};
@@ -43,6 +44,12 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// often. Requests that come meanwhile do not wait for it.
 const SILENCE: Duration = Duration::from_secs(30);
 
+/// A body full for this long is one that nobody reads, or not as fast as it comes.
+const UNREAD_AFTER: Duration = Duration::from_secs(1);
+/// So many of them may hold 12 MiB of the connection's window of 15. QUIC does not say how much it
+/// really is.
+const MANY_UNREAD: usize = 2;
+
 /// Something the server has to answer.
 #[derive(Debug)]
 struct Question {
@@ -79,9 +86,17 @@ pub(crate) struct Connection<Q: QuicStreams> {
     keep_alive: Duration,
     /// Something was left unread for want of room, and there is room now.
     has_more: bool,
+    /// Since when the bodies that are full have been so.
+    full_since: BTreeMap<RequestId, Instant>,
 }
 
 impl<Q: QuicStreams + Liveness> Connection<Q> {
+    fn note_full(&mut self) {
+        let mut before = std::mem::take(&mut self.full_since);
+        let since = |id| (id, before.remove(&id).unwrap_or(self.now));
+        self.full_since = self.http.held().map(since).collect();
+    }
+
     fn ask(&mut self, must_wait: bool, quic: &mut Q) {
         quic.check(self.now);
         self.asked_at = Some(self.now);
@@ -112,6 +127,13 @@ impl<Q: QuicStreams + Liveness> Connection<Q> {
 
     fn must_wait(&self) -> bool {
         self.question.as_ref().is_some_and(|one| one.must_wait)
+    }
+
+    fn after_sending(&mut self, has_moved: bool, quic: &mut Q) -> bool {
+        if has_moved && self.is_quiet() {
+            self.ask_along(quic);
+        }
+        has_moved
     }
 
     fn is_quiet(&self) -> bool {
@@ -168,6 +190,7 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
                 .keep_alive
                 .map_or(KEEP_ALIVE, |period| period.min(KEEP_ALIVE)),
             has_more: false,
+            full_since: BTreeMap::new(),
         };
         connection.ask(false, quic);
         connection
@@ -212,6 +235,7 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
             self.is_suspect &= self.must_ask;
         }
         self.http.advance(quic)?;
+        self.note_full();
         // An old question may be overdue only because the process slept.
         if std::mem::take(&mut self.must_ask) {
             self.ask(true, quic);
@@ -241,6 +265,10 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
         self.http.fail(error.clone());
     }
 
+    fn drain(&mut self, id: u64, quic: &mut Q) -> bool {
+        self.http.drain(RequestId(id), quic)
+    }
+
     fn credit(&mut self, _: &mut Q) {
         // QUIC gives the server new room itself, once we have read what waits there.
         self.has_more = self.http.has_room_again();
@@ -263,14 +291,24 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
 
     fn send_from(&mut self, id: u64, from: &mut Pipe, quic: &mut Q) -> bool {
         let has_moved = self.http.send_from(RequestId(id), from, quic);
-        if has_moved && self.is_quiet() {
-            self.ask_along(quic);
-        }
-        has_moved
+        self.after_sending(has_moved, quic)
+    }
+
+    fn send_data(&mut self, id: u64, from: &mut Pipe, quic: &mut Q) -> bool {
+        let has_moved = self.http.send_data(RequestId(id), from, quic);
+        self.after_sending(has_moved, quic)
     }
 
     fn is_sent(&self, id: u64) -> bool {
         self.http.is_sent(RequestId(id))
+    }
+
+    fn is_cut(&self, id: u64) -> bool {
+        self.http.is_cut(RequestId(id))
+    }
+
+    fn has_unsent(&self, id: u64) -> bool {
+        self.http.has_unsent(RequestId(id))
     }
 
     fn reply(&mut self, id: u64) -> Option<Reply<'_>> {
@@ -286,11 +324,22 @@ impl<Q: QuicStreams + Liveness + Send + 'static> Carrier for Connection<Q> {
     }
 
     fn forget(&mut self, id: u64, quic: &mut Q) {
+        self.full_since.remove(&RequestId(id));
         self.http.forget(RequestId(id), quic);
     }
 
     fn has_place(&self) -> bool {
         self.http.has_place()
+    }
+
+    fn is_clogged(&self) -> bool {
+        let is_unread = |since: &&Instant| self.now >= **since + UNREAD_AFTER;
+        self.full_since.values().filter(is_unread).count() >= MANY_UNREAD
+    }
+
+    /// It may well be quiet: the server has sent all it could.
+    fn wants_relief(&self) -> bool {
+        self.is_clogged() && !self.is_doubtful() && !self.must_wait()
     }
 
     fn is_leaving(&self) -> bool {
@@ -441,14 +490,23 @@ impl<Q: QuicStreams + Liveness + Send + 'static> QuicMultiplexer<Q> for Tunnels<
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+    use std::task::Context;
 
     use bytes::Bytes;
     use zray_http3::message;
     use zray_http3::qpack::NeverIndex;
     use zray_machine::quic::{Read, Stopped};
-    use zray_machine::{SeededRandom, StreamState};
+    use zray_machine::{SeededRandom, StreamState, Upload};
 
+    use crate::client::security::Second;
+    use crate::client::settings::XhttpMode;
+
+    use super::super::super::direct::{Application, Muxed};
+    use super::super::super::h2::pool::Span;
+    use super::super::super::h2::tunnels::Body;
     use super::super::super::http2::OneRequest;
+    use super::super::super::xhttp::plain_tunnels;
     use super::*;
 
     const TRIP: Duration = Duration::from_millis(200);
@@ -458,10 +516,18 @@ mod tests {
     struct Server {
         sent: BTreeMap<u64, Vec<u8>>,
         incoming: BTreeMap<u64, VecDeque<Bytes>>,
+        /// The first request's answer ends after what has come.
+        is_ended: bool,
+        /// Nothing more goes out.
+        is_closed: bool,
         opened: u64,
         opened_uni: u64,
         questions: usize,
         heard_at: Option<Instant>,
+        /// Takes no more than this for now.
+        room: Option<usize>,
+        /// Streams with an end from us.
+        finished: Vec<u64>,
     }
 
     impl QuicStreams for Server {
@@ -483,15 +549,28 @@ mod tests {
 
         fn read(&mut self, stream: u64, _: usize) -> Read {
             let next = self.incoming.entry(stream).or_default().pop_front();
-            next.map_or(Read::Blocked, Read::Data)
+            match next {
+                Some(end) if end.is_empty() => Read::End,
+                Some(data) => Read::Data(data),
+                None if self.is_ended && stream == 0 => Read::End,
+                None => Read::Blocked,
+            }
         }
 
         fn write(&mut self, stream: u64, data: &[u8]) -> Result<usize, Stopped> {
-            self.sent.entry(stream).or_default().extend_from_slice(data);
-            Ok(data.len())
+            if self.is_closed {
+                return Ok(0);
+            }
+            let count = self.room.map_or(data.len(), |room| room.min(data.len()));
+            self.room = self.room.map(|room| room - count);
+            let sent = self.sent.entry(stream).or_default();
+            sent.extend_from_slice(&data[..count]);
+            Ok(count)
         }
 
-        fn finish(&mut self, _: u64) {}
+        fn finish(&mut self, stream: u64) {
+            self.finished.push(stream);
+        }
         fn reset(&mut self, _: u64, _: u32) {}
         fn stop(&mut self, _: u64, _: u32) {}
     }
@@ -750,6 +829,312 @@ mod tests {
         assert_eq!(reply.broken.unwrap().reason, Reason::Closed);
     }
 
+    /// What the application has written when the connection ends, or writes later.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Writes {
+        /// All of it has left.
+        Before,
+        /// The last of it was taken and could not leave.
+        Stuck,
+        /// 200 KiB more follow.
+        After,
+    }
+
+    /// What the application got, whether that was all, the failure it heard of and what became of its
+    /// upload.
+    type Rest = (usize, bool, Option<DialError>, Upload);
+
+    /// An answer of 300 000 bytes has come when the connection ends, and the application begins to read
+    /// only then.
+    fn read_after_the_end(mode: XhttpMode, is_whole: bool, writes: Writes) -> Rest {
+        let mut machine: Tunnels<Connection<Server>> = plain_tunnels(mode, Sharing::default());
+        let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let id = streams.add();
+        streams.get_mut(id).unwrap().pipes.up.push_slice(b"first");
+        let mut length = 0;
+        let mut unwritten = if writes == Writes::After {
+            200 * 1024
+        } else {
+            0
+        };
+        for step in 0..100_u32 {
+            let mut env = Env {
+                now: start + Duration::from_millis(10) * step,
+                unix_time: Duration::ZERO,
+                random: &mut random,
+            };
+            machine.advance(&mut env, &mut streams, &mut links);
+            for (_, link) in links.iter_mut() {
+                if step == 0 {
+                    let mut server = Server::default();
+                    let mut answer = message::request(&[(":status", b"200", NeverIndex(false))]);
+                    for _ in 0..30 {
+                        // A DATA frame of 10 000 bytes.
+                        answer.extend(b"\x00\x67\x10");
+                        answer.extend([7; 10_000]);
+                    }
+                    let pieces = answer.chunks(1_200).map(Bytes::copy_from_slice);
+                    server.incoming.insert(0, pieces.collect());
+                    server.is_ended = is_whole;
+                    if mode == XhttpMode::PacketUp {
+                        // Nothing of the upload waits for an answer when the connection ends.
+                        let head = message::request(&[(":status", b"200", NeverIndex(false))]);
+                        let answer = [Bytes::from(head), Bytes::new()];
+                        server.incoming.insert(4, answer.into());
+                    }
+                    link.quic = Some(server);
+                    link.state = LinkState::Open {
+                        alpn: Some("h3".to_owned()),
+                    };
+                }
+                if step == 5 && writes == Writes::Stuck {
+                    link.quic.as_mut().unwrap().room = Some(0);
+                    let entry = streams.get_mut(id).unwrap();
+                    entry.pipes.up.push_slice(b"more");
+                }
+                if step == 10 {
+                    let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+                    link.state = LinkState::Failed(error);
+                    link.quic.as_mut().unwrap().is_closed = true;
+                }
+            }
+            if step > 10
+                && let Some(entry) = streams.get_mut(id)
+            {
+                let count = entry.pipes.up.room().min(unwritten);
+                entry.pipes.up.push_slice(&vec![0; count]);
+                unwritten -= count;
+            }
+            if step == 20 {
+                assert_eq!(unwritten, 0, "the writer waits for the reader");
+                // The writer hears of a loss before anybody reads.
+                let is_cut = streams.get_mut(id).unwrap().upload == Upload::Cut;
+                assert_eq!(is_cut, writes != Writes::Before, "{mode:?}, {writes:?}");
+            }
+            if step > 20
+                && let Some(entry) = streams.get_mut(id)
+            {
+                while let Some(data) = entry.pipes.down.pop() {
+                    length += data.len();
+                }
+            }
+        }
+        let entry = streams.get_mut(id).unwrap();
+        let error = match &entry.state {
+            StreamState::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        (length, entry.pipes.down.is_finished(), error, entry.upload)
+    }
+
+    #[test]
+    fn a_slow_reader_gets_what_came_before_the_end() {
+        for mode in [
+            XhttpMode::StreamOne,
+            XhttpMode::StreamUp,
+            XhttpMode::PacketUp,
+        ] {
+            let whole = read_after_the_end(mode, true, Writes::After);
+            assert_eq!(whole, (300_000, true, None, Upload::Cut), "{mode:?}");
+            let (length, is_finished, error, _) = read_after_the_end(mode, false, Writes::After);
+            assert_eq!((length, is_finished), (300_000, false), "{mode:?}");
+            assert_eq!(error.unwrap().reason, Reason::Closed, "{mode:?}");
+        }
+    }
+
+    /// The end of the connection is a loss only for what had not left: then the writer has to know, and
+    /// otherwise nobody hears of an error after a whole answer.
+    #[test]
+    fn the_end_of_the_connection_is_a_loss_only_for_what_had_not_left() {
+        for mode in [
+            XhttpMode::StreamOne,
+            XhttpMode::StreamUp,
+            XhttpMode::PacketUp,
+        ] {
+            for (writes, upload) in [
+                (Writes::Before, Upload::Taken),
+                (Writes::Stuck, Upload::Cut),
+            ] {
+                let whole = read_after_the_end(mode, true, writes);
+                let expected = (300_000, true, None, upload);
+                assert_eq!(whole, expected, "{mode:?}, {writes:?}");
+            }
+        }
+    }
+
+    /// The `POST`s go over another connection than the download, and that one ends with a part of one
+    /// `POST` still here. The loss is told in the same turn, even if the server has answered that `POST`.
+    #[test]
+    fn a_post_that_did_not_leave_whole_is_lost_with_its_connection() {
+        let head = || Bytes::from(message::request(&[(":status", b"200", NeverIndex(false))]));
+        // The second size does not fit into one frame, so the rest is still in the tunnel.
+        for (size, is_answered) in [(12_000, false), (12_000, true), (20_000, true)] {
+            let what = format!("{size} bytes, answered: {is_answered}");
+            let sharing = Sharing {
+                requests: Span::new(1, 1),
+                ..Sharing::default()
+            };
+            let mut machine: Tunnels<Connection<Server>> =
+                plain_tunnels(XhttpMode::PacketUp, sharing);
+            let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
+            let mut random = SeededRandom(1);
+            let start = Instant::now();
+            let id = streams.add();
+            streams.get_mut(id).unwrap().pipes.up.push_slice(b"first");
+            for step in 0..13_u32 {
+                let now = start + Duration::from_millis(50) * step;
+                let mut env = Env {
+                    now,
+                    unix_time: Duration::ZERO,
+                    random: &mut random,
+                };
+                machine.advance(&mut env, &mut streams, &mut links);
+                if step == 9 {
+                    let second = links.get_mut(LinkId(1)).unwrap().quic.as_mut().unwrap();
+                    assert!(second.sent[&0].len() > 9_000, "{what}");
+                    assert_eq!(second.room, Some(0), "{what}");
+                }
+                if step < 12 {
+                    let upload = streams.get(id).unwrap().upload;
+                    assert_ne!(upload, Upload::Cut, "{what}, step {step}");
+                }
+                for (_, link) in links.iter_mut() {
+                    if link.state == LinkState::Connecting {
+                        // Both the download and the first `POST` are on the first connection.
+                        let incoming: BTreeMap<u64, VecDeque<Bytes>> = if link.is_renewal {
+                            BTreeMap::new()
+                        } else {
+                            [(0, [head()].into()), (4, [head(), Bytes::new()].into())].into()
+                        };
+                        link.quic = Some(Server {
+                            incoming,
+                            ..Server::default()
+                        });
+                        link.state = LinkState::Open {
+                            alpn: Some("h3".to_owned()),
+                        };
+                    }
+                    if let Some(server) = &mut link.quic {
+                        server.heard_at = Some(now);
+                    }
+                }
+                let entry = streams.get_mut(id).unwrap();
+                let Some(second) = links.get_mut(LinkId(1)) else {
+                    continue;
+                };
+                let server = second.quic.as_mut().unwrap();
+                match step {
+                    8 => {
+                        entry.pipes.up.push_slice(&vec![7; size]);
+                        server.room = Some(10_000);
+                    }
+                    9 if is_answered => {
+                        server.incoming.insert(0, [head(), Bytes::new()].into());
+                    }
+                    11 => {
+                        let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+                        second.state = LinkState::Failed(error);
+                        server.is_closed = true;
+                    }
+                    _ => {}
+                }
+            }
+            let entry = streams.get(id).unwrap();
+            assert_eq!(entry.upload, Upload::Cut, "{what}");
+            // The answer may still come over the other one.
+            assert_eq!(entry.state, StreamState::Open, "{what}");
+        }
+    }
+
+    /// `count` answers of 300 000 bytes come first, and nobody reads them. How many requests each
+    /// connection has got after one more at 70 s and another at 72 s.
+    fn requests_beside_unread(count: usize, second: Second) -> Vec<u64> {
+        const STEP: Duration = Duration::from_millis(100);
+        let sharing = Sharing {
+            second,
+            ..Sharing::default()
+        };
+        let mut machine: Tunnels<Connection<Server>> = plain_tunnels(XhttpMode::StreamOne, sharing);
+        let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        for _ in 0..count {
+            streams.add();
+        }
+        for step in 0..750 {
+            let now = start + STEP * step;
+            if step == 700 || step == 720 {
+                streams.add();
+            }
+            let mut env = Env {
+                now,
+                unix_time: Duration::ZERO,
+                random: &mut random,
+            };
+            machine.advance(&mut env, &mut streams, &mut links);
+            for (_, link) in links.iter_mut() {
+                let quic = link.quic.get_or_insert_with(|| {
+                    let mut server = Server::default();
+                    let mut answer = message::request(&[(":status", b"200", NeverIndex(false))]);
+                    for _ in 0..30 {
+                        answer.extend(b"\x00\x67\x10");
+                        answer.extend([7; 10_000]);
+                    }
+                    for id in 0..count as u64 {
+                        let answer = Bytes::from(answer.clone());
+                        server.incoming.insert(id * 4, VecDeque::from([answer]));
+                    }
+                    server
+                });
+                quic.heard_at = Some(now);
+                link.state = LinkState::Open {
+                    alpn: Some("h3".to_owned()),
+                };
+            }
+        }
+        let quics = links.iter_mut().filter_map(|(_, link)| link.quic.as_ref());
+        quics.map(|quic| quic.opened).collect()
+    }
+
+    #[test]
+    fn the_next_requests_leave_unread_answers_alone() {
+        // One leaves room enough.
+        assert_eq!(requests_beside_unread(1, Second::Limited), [3]);
+        assert_eq!(requests_beside_unread(2, Second::Limited), [3, 1]);
+        assert_eq!(requests_beside_unread(2, Second::Never), [4]);
+    }
+
+    #[test]
+    fn a_body_counts_as_unread_after_a_second_and_until_it_is_read() {
+        let mut bench = Bench::new();
+        let ids = [bench.request(), bench.request()];
+        for stream in [0, 4] {
+            let mut answer = message::request(&[(":status", b"200", NeverIndex(false))]);
+            answer.extend(b"\x00\x80\x04\x93\xe0");
+            answer.extend([7; 300_000]);
+            let pieces = answer.chunks(1_200).map(Bytes::copy_from_slice);
+            bench.server.incoming.insert(stream, pieces.collect());
+        }
+        bench.packet(200).unwrap();
+        assert!(!bench.connection.is_clogged());
+        bench.packet(1_100).unwrap();
+        assert!(!bench.connection.is_clogged());
+        bench.packet(1_200).unwrap();
+        assert!(bench.connection.is_clogged() && bench.connection.wants_relief());
+        let mut length = 0;
+        while let Some(piece) = bench.connection.reply(ids[0]).unwrap().body.pop() {
+            length += piece.len();
+            bench.at(1_300).unwrap();
+        }
+        assert_eq!(length, 300_000);
+        assert!(!bench.connection.is_clogged());
+        assert_eq!(bench.connection.full_since.len(), 1);
+        bench.connection.forget(ids[1], &mut bench.server);
+        assert!(bench.connection.full_since.is_empty());
+    }
+
     /// Three minutes of requests to a server that is not there: every attempt ends with `error`
     /// after `patience`, every request waits for 30 s. How many connections began in each minute,
     /// and how long the first request waited for its error.
@@ -766,7 +1151,7 @@ mod tests {
         let fields = || vec![(":method".to_owned(), "POST".to_owned())];
         let mut machine: Tunnels<Connection<Server>> = Tunnels::new(
             sharing,
-            Box::new(move |_| Box::new(OneRequest::new(fields()))),
+            Box::new(move |_| Box::new(OneRequest::new(fields(), Body::ends_at_once()))),
         );
         let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
         let mut random = SeededRandom(seed);
@@ -852,7 +1237,7 @@ mod tests {
         let fields = || vec![(":method".to_owned(), "POST".to_owned())];
         let mut machine: Tunnels<Connection<Server>> = Tunnels::new(
             Sharing::default(),
-            Box::new(move |_| Box::new(OneRequest::new(fields()))),
+            Box::new(move |_| Box::new(OneRequest::new(fields(), Body::ends_at_once()))),
         );
         let (mut streams, mut links) = (Streams::default(), QuicLinks::default());
         let mut random = SeededRandom(1);
@@ -916,6 +1301,111 @@ mod tests {
             }
         }
         (ends[1].unwrap(), ends[0].unwrap())
+    }
+
+    /// What a server does next, and how much of an upload it has.
+    #[derive(Clone, Copy, Default)]
+    struct Script {
+        takes_all: bool,
+        ends: bool,
+        received: usize,
+    }
+
+    /// XHTTP's `packet-up` over a connection to a server that takes little until its script goes on.
+    struct Scripted {
+        machine: Tunnels<Connection<Server>>,
+        links: QuicLinks<Server>,
+        script: Arc<Mutex<Script>>,
+        has_ended: bool,
+    }
+
+    impl Muxed for Scripted {
+        fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, _: &mut Context<'_>) -> bool {
+            self.machine.advance(env, streams, &mut self.links);
+            // Another connection never opens.
+            let Some(link) = self.links.get_mut(LinkId(0)) else {
+                return false;
+            };
+            let head = || Bytes::from(message::request(&[(":status", b"200", NeverIndex(false))]));
+            let mut moved = false;
+            if link.state == LinkState::Connecting {
+                let alpn = Some("h3".to_owned());
+                link.state = LinkState::Open { alpn };
+                link.quic = Some(Server {
+                    room: Some(30_000),
+                    incoming: [(0, [head()].into())].into(),
+                    ..Server::default()
+                });
+                moved = true;
+            }
+            let server = link.quic.as_mut().unwrap();
+            server.heard_at = Some(env.now);
+            let mut script = self.script.lock().unwrap();
+            if script.takes_all && server.room.take().is_some() {
+                moved = true;
+            }
+            for post in std::mem::take(&mut server.finished) {
+                if post % 4 == 0 && post > 0 {
+                    let answer = server.incoming.entry(post).or_default();
+                    answer.extend([head(), Bytes::new()]);
+                    moved = true;
+                }
+            }
+            if script.ends && !std::mem::replace(&mut self.has_ended, true) {
+                let answer = server.incoming.entry(0).or_default();
+                answer.extend([Bytes::from_static(b"\x00\x05hello"), Bytes::new()]);
+                moved = true;
+            }
+            let posts = server.sent.iter().filter(|(id, _)| **id % 4 == 0);
+            script.received = posts.map(|(_, sent)| sent.len()).sum();
+            moved
+        }
+    }
+
+    /// The same as over HTTP/2: the application's end does not wait for a server that takes nothing,
+    /// nothing is thrown away, and a loss is an error after the whole answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
+        let mut wrong = Vec::new();
+        for limit in [150_000, usize::MAX] {
+            for is_cut in [false, true] {
+                let what = format!("{limit} bytes at most, cut: {is_cut}");
+                let script = Arc::<Mutex<Script>>::default();
+                let sharing = Sharing {
+                    second: Second::Crowded,
+                    ..Sharing::default()
+                };
+                let mut application = Application::new(Scripted {
+                    machine: plain_tunnels(XhttpMode::PacketUp, sharing),
+                    links: QuicLinks::default(),
+                    script: script.clone(),
+                    has_ended: false,
+                });
+                let sent = application.fill(limit).await;
+                assert!(sent == limit || limit == usize::MAX, "{what}: {sent}");
+                let ended = application.end().await;
+                if !matches!(ended, Ok(took) if took.as_millis().abs_diff(2_000) < 100) {
+                    wrong.push(format!("{what}, {sent} bytes: {ended:?}"));
+                    continue;
+                }
+                assert_eq!(application.end().await, Ok(Duration::ZERO), "{what}");
+                assert!(script.lock().unwrap().received < 40_000, "{what}");
+                script.lock().unwrap().takes_all = !is_cut;
+                let later = async {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    script.lock().unwrap().ends = true;
+                };
+                let ((got, end), ()) = tokio::join!(application.read(), later);
+                assert_eq!(got, b"hello", "{what}");
+                if is_cut {
+                    assert!(end.unwrap_err().contains("whole upload"), "{what}");
+                } else {
+                    assert_eq!(end, Ok(()), "{what}");
+                    assert!(script.lock().unwrap().received > sent, "{what}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// The long patience is only for who already waits on the silent connection.

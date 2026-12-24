@@ -71,7 +71,7 @@ impl Parameters {
                 .push((name.to_owned(), folded, value.to_owned())),
             Some(entry) if entry.2.is_empty() => entry.2 = value.to_owned(),
             Some(entry) if value.is_empty() || entry.2 == value => {}
-            Some(_) => return Err(LinkError::bad(name, value)),
+            Some(_) => return Err(LinkError::bad(&super::shown_name(name), value)),
         }
         Ok(())
     }
@@ -128,9 +128,9 @@ impl Parameters {
             let is_advertising =
                 name.contains("://") || name.contains('@') || name.starts_with("x_");
             if value.is_empty() || is_advertising || DECORATION.contains(&folded.as_str()) {
-                self.ignored.push(name);
+                self.ignored.push(super::shown_name(&name));
             } else {
-                return Err(LinkError::UnknownParameter(super::shorten(&name)));
+                return Err(LinkError::UnknownParameter(super::shown_name(&name)));
             }
         }
         Ok(self.ignored)

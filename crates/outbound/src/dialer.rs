@@ -67,9 +67,25 @@ impl Dialer for SystemDialer {
 }
 
 /// How long one address gets before the next one is tried as well.
-const NEXT_ADDRESS_AFTER: Duration = Duration::from_millis(300);
+pub const NEXT_ADDRESS_AFTER: Duration = Duration::from_millis(300);
 /// Addresses tried at most.
 const MAX_ADDRESSES: usize = 4;
+
+/// The addresses in the order to try: the first stays the first, and from there on both versions
+/// of IP take turns, so that a few of one that leads nowhere do not hide the other.
+pub fn in_turns(addresses: Vec<IpAddr>) -> Vec<IpAddr> {
+    let is_first_v6 = addresses.first().is_some_and(IpAddr::is_ipv6);
+    let (same, other): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(|ip| ip.is_ipv6() == is_first_v6);
+    let (mut same, mut other) = (same.into_iter(), other.into_iter());
+    let mut all = Vec::with_capacity(same.len() + other.len());
+    while same.len() + other.len() > 0 {
+        all.extend(same.next());
+        all.extend(other.next());
+    }
+    all
+}
 
 /// Resolves `server` and connects to the first address that answers, within `limit`.
 ///
@@ -103,6 +119,7 @@ async fn connect_any(dialer: &dyn Dialer, server: &Target) -> Result<TcpStream, 
             .await
             .map_err(|error| DialError::new(Stage::Resolve, Reason::Dns, error.to_string()))?,
     };
+    addresses = in_turns(addresses);
     addresses.truncate(MAX_ADDRESSES);
     let mut waiting = addresses.into_iter();
     let Some(first) = waiting.next() else {
@@ -186,6 +203,25 @@ mod tests {
             .await
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn both_versions_of_ip_take_turns() {
+        let turns = |all: &[&str]| {
+            let all = all.iter().map(|ip| ip.parse().unwrap()).collect();
+            let all: Vec<_> = in_turns(all).iter().map(IpAddr::to_string).collect();
+            all.join(" ")
+        };
+        assert_eq!(turns(&[]), "");
+        assert_eq!(
+            turns(&["::1", "::2", "::3", "1.1.1.1"]),
+            "::1 1.1.1.1 ::2 ::3"
+        );
+        assert_eq!(
+            turns(&["1.1.1.1", "1.1.1.2", "::1", "::2"]),
+            "1.1.1.1 ::1 1.1.1.2 ::2"
+        );
+        assert_eq!(turns(&["1.1.1.1", "1.1.1.2"]), "1.1.1.1 1.1.1.2");
     }
 
     #[tokio::test]

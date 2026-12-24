@@ -80,12 +80,16 @@ struct Active<S> {
     /// They are encoded when there is a stream: the table changes with every request.
     fields: Vec<Field>,
     unsent: VecDeque<Bytes>,
+    /// Some of the body was taken. Before that `unsent` has only the headers, and never both.
+    has_body: bool,
     /// The request ends after `unsent`.
     is_last: bool,
     /// Its fields say how long the body is.
     has_length: bool,
     /// It is with QUIC, or the server stopped taking it.
     is_sent: bool,
+    /// The server stopped taking it or the connection ended, and some of the body was not with QUIC yet.
+    is_cut: bool,
     reader: ResponseReader,
     /// Nothing more is to be read.
     is_read: bool,
@@ -269,7 +273,9 @@ impl<S: Copy + Ord> Connection<S> {
         if self.broken.is_none()
             && let Err(broken) = self.work(quic)
         {
-            self.fail(broken.error.clone());
+            for active in self.active.values_mut() {
+                active.fail(&broken.error);
+            }
             self.broken = Some(broken);
         }
         self.broken
@@ -305,15 +311,39 @@ impl<S: Copy + Ord> Connection<S> {
         self.encoder_stream.out.flush(quic)
     }
 
-    /// The QUIC connection is gone: no request will get more than it has.
+    /// The QUIC connection is gone: no request will get more than has arrived. What there was no
+    /// room for waits in QUIC, see [`Connection::drain`]. Nothing is sent any more: who writes must
+    /// not wait for a reader who may come later.
     pub fn fail(&mut self, error: DialError) {
         for active in self.active.values_mut() {
-            active.fail(&error);
+            if active.is_held {
+                active.stop_sending();
+            } else {
+                active.fail(&error);
+            }
         }
         self.broken.get_or_insert(Broken {
             code: H3_NO_ERROR,
             error,
         });
+    }
+
+    /// After [`Connection::fail`]: reads on where a full body was in the way. `true`: the body has
+    /// something, or its end; otherwise the response is broken now, if it was not whole.
+    pub fn drain<Q: QuicStreams<Stream = S>>(&mut self, id: RequestId, quic: &mut Q) -> bool {
+        let (Some(active), Some(broken)) = (self.active.get_mut(&id), &self.broken) else {
+            return false;
+        };
+        if active.is_held {
+            let result = active.receive(&mut self.decoder, quic);
+            if let Err(own) = result {
+                active.is_held = false;
+                active.fail(&own.error);
+            } else if !active.is_held {
+                active.fail(&broken.error);
+            }
+        }
+        !active.exchange.body.is_empty() || active.exchange.body.is_ended()
     }
 
     /// The code to close the QUIC connection with.
@@ -342,9 +372,11 @@ impl<S: Copy + Ord> Connection<S> {
             number: None,
             fields: fields.to_vec(),
             unsent: VecDeque::new(),
+            has_body: false,
             is_last,
             has_length: fields.iter().any(|(name, _)| name == "content-length"),
             is_sent: false,
+            is_cut: false,
             reader: ResponseReader::default(),
             is_read: false,
             is_held: false,
@@ -381,6 +413,26 @@ impl<S: Copy + Ord> Connection<S> {
         from: &mut Pipe,
         quic: &mut Q,
     ) -> bool {
+        self.send_body(id, from, true, quic)
+    }
+
+    /// Like [`Connection::send_from`], but the end of `from` is not told yet.
+    pub fn send_data<Q: QuicStreams<Stream = S>>(
+        &mut self,
+        id: RequestId,
+        from: &mut Pipe,
+        quic: &mut Q,
+    ) -> bool {
+        self.send_body(id, from, false, quic)
+    }
+
+    fn send_body<Q: QuicStreams<Stream = S>>(
+        &mut self,
+        id: RequestId,
+        from: &mut Pipe,
+        tells_end: bool,
+        quic: &mut Q,
+    ) -> bool {
         let Some(active) = self
             .active
             .get_mut(&id)
@@ -397,9 +449,10 @@ impl<S: Copy + Ord> Connection<S> {
             varint::put(&mut head, FRAME_DATA);
             varint::put(&mut head, chunk.len() as u64);
             active.unsent.extend([Bytes::from(head), chunk.freeze()]);
+            active.has_body = true;
             moved = true;
         }
-        if from.is_finished() {
+        if tells_end && from.is_finished() {
             active.is_last = true;
             if !active.has_length {
                 // Some servers lose a body when the end of the stream comes together with it. An
@@ -424,6 +477,21 @@ impl<S: Copy + Ord> Connection<S> {
         self.active.get(&id).is_none_or(|active| active.is_sent)
     }
 
+    /// The server stopped taking the body, or the connection ended, before QUIC had all that
+    /// [`Connection::send_from`] took.
+    #[must_use]
+    pub fn is_cut(&self, id: RequestId) -> bool {
+        self.active.get(&id).is_some_and(|active| active.is_cut)
+    }
+
+    /// Something that [`Connection::send_from`] took is not with QUIC yet.
+    #[must_use]
+    pub fn has_unsent(&self, id: RequestId) -> bool {
+        self.active
+            .get(&id)
+            .is_some_and(|active| !active.unsent.is_empty())
+    }
+
     /// What came. Taking from the body makes room: call [`Connection::advance`] afterwards.
     pub fn exchange(&mut self, id: RequestId) -> Option<&mut Exchange> {
         self.active.get_mut(&id).map(|active| &mut active.exchange)
@@ -445,6 +513,13 @@ impl<S: Copy + Ord> Connection<S> {
         self.active
             .values()
             .any(|one| one.is_held && one.exchange.body.room() > 0)
+    }
+
+    /// The requests whose body is full: more of it waits in QUIC and holds a part of the
+    /// connection's window.
+    pub fn held(&self) -> impl Iterator<Item = RequestId> {
+        let held = self.active.iter().filter(|(_, one)| one.is_held);
+        held.map(|(id, _)| *id)
     }
 
     /// Requests wait only for the packet before them: send it, then call [`Connection::advance`]
@@ -767,8 +842,7 @@ impl<S: Copy> Active<S> {
                 }
                 // It may answer all the same.
                 Err(Stopped) => {
-                    self.unsent.clear();
-                    self.is_sent = true;
+                    self.stop_sending();
                     return true;
                 }
             }
@@ -840,9 +914,18 @@ impl<S: Copy> Active<S> {
         Ok(())
     }
 
-    fn fail(&mut self, error: &DialError) {
+    /// Nothing more goes out, and what has not is lost.
+    fn stop_sending(&mut self) {
+        let is_body = |chunk: &Bytes| chunk[..] != *EMPTY_DATA;
+        self.is_cut |= self.has_body && self.unsent.iter().any(is_body);
         self.unsent.clear();
         self.is_sent = true;
+    }
+
+    fn fail(&mut self, error: &DialError) {
+        self.is_held = false;
+        // A loss even without a whole answer: the one that matters may be another request's.
+        self.stop_sending();
         if !self.is_read {
             self.is_read = true;
             self.exchange.broken = Some(error.clone());

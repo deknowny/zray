@@ -139,6 +139,17 @@ impl DialError {
         }
     }
 
+    /// The answer is whole, and a part of the upload was lost. A reader may get it in place of the
+    /// ordinary end, and tells it from other failures by comparing.
+    #[must_use]
+    pub fn upload_cut() -> Self {
+        Self::new(
+            Stage::Transport,
+            Reason::Closed,
+            "the server did not take the whole upload",
+        )
+    }
+
     /// Classifies an IO error seen at `stage`. A [`DialError`] travelling inside an
     /// [`io::Error`] (see [`DialError::into_io`]) comes out unchanged.
     #[must_use]
