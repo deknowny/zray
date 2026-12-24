@@ -94,6 +94,10 @@ All steps pass, with these remarks:
   connection itself: after 7 s of silence in an answer that went on after our end, after 30 s if all of it
   came before, counted from when our last bytes have arrived. An answer with longer pauses is cut there, and
   the application sees an ordinary end. Without any answer 30 s of silence are an error, `proxy: timeout`.
+  So over these transports the server keeps a connection for up to 30 s after the application has left. Behind an
+  nginx with 512 `worker_connections` 20 new short ones a second, for a minute, over XHTTP brought HTTP 500 for 226 and
+  228 of 1200; 5 a second brought none. More `worker_connections` on the server help: count
+  30 for every new connection a second.
 - Everywhere else the server ends the connection after our end, unless the path to it has died, with a change of
   network for one: then nothing comes any more. This client gives such a connection up with `proxy: timeout`
   after 30 s of silence, with an answer or without. An application that closed its connection altogether looks

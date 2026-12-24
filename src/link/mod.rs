@@ -131,15 +131,14 @@ impl Link {
 
 /// The TLS parameters QUIC protocols share.
 fn quic_tls(parameters: &mut Parameters) -> Result<QuicTls, LinkError> {
-    let pin_sha256 = match parameters
-        .take("pinSHA256")
-        .or_else(|| parameters.take("pcs"))
-    {
+    // Here a fingerprint is the certificate's, not a browser.
+    let names = ["pinSHA256", "pcs", "fingerprint", "tls_fingerprint"];
+    let pin_sha256 = match stream::same(parameters, &names)? {
         Some(pin) => Some(stream::sha256_pin("pinSHA256", &pin)?),
         None => None,
     };
     Ok(QuicTls {
-        server_name: parameters.take("sni").or_else(|| parameters.take("peer")),
+        server_name: stream::same(parameters, &["sni", "peer", "servername"])?,
         disable_sni: parameters.flag("disable_sni")?,
         alpn: parameters.list("alpn"),
         insecure: parameters.flag("insecure")? | parameters.flag("allowInsecure")?,
@@ -164,9 +163,18 @@ fn hopping_ports(uri: &Uri, parameters: &mut Parameters) -> Result<Vec<PortRange
 fn hysteria1(uri: &Uri) -> Result<Link, LinkError> {
     let mut parameters = Parameters::from_query(&uri.query)?;
     let ports = hopping_ports(uri, &mut parameters)?;
-    if !uri.user.is_empty() {
-        return Err(LinkError::Malformed("user: hysteria:// has auth for it"));
+    // The format has `auth`; many links have it where Hysteria 2 does, or call it a password.
+    let user = Some(uri.user.clone()).filter(|user| !user.is_empty());
+    let mut auth = user;
+    for name in ["auth", "auth_str", "password"] {
+        if let Some(other) = parameters.take(name) {
+            if auth.as_ref().is_some_and(|auth| *auth != other) {
+                return Err(LinkError::Malformed("auth: two different ones"));
+            }
+            auth = Some(other);
+        }
     }
+    always_tls(&mut parameters)?;
     // The others look like WeChat's video calls or like TCP.
     if let Some(protocol) = parameters.take("protocol")
         && protocol != "udp"
@@ -185,7 +193,7 @@ fn hysteria1(uri: &Uri) -> Result<Link, LinkError> {
         hop_interval: parameters
             .number::<u64>("hopInterval")?
             .map(Duration::from_secs),
-        auth: parameters.take("auth").unwrap_or_default(),
+        auth: auth.unwrap_or_default(),
         tls: quic_tls(&mut parameters)?,
         xplus,
         upload_bps: megabits(&mut parameters, "upmbps")?.ok_or(LinkError::Missing("upmbps"))?,
@@ -214,11 +222,7 @@ fn hysteria2(uri: &Uri) -> Result<Link, LinkError> {
         ),
         Some(other) => return Err(LinkError::unsupported("obfs", other)),
     };
-    if let Some(security) = parameters.take("security")
-        && security != "tls"
-    {
-        return Err(LinkError::bad("security", &security));
-    }
+    always_tls(&mut parameters)?;
     // The hello inside QUIC is the QUIC stack's own.
     parameters.ignore("fp");
     stream::no_masks(&mut parameters)?;
@@ -241,11 +245,25 @@ fn hysteria2(uri: &Uri) -> Result<Link, LinkError> {
     ))
 }
 
+/// What links say of a protocol that has no other security, and UDP that always goes through.
+fn always_tls(parameters: &mut Parameters) -> Result<(), LinkError> {
+    if let Some(security) = parameters.take("security")
+        && security != "tls"
+    {
+        return Err(LinkError::bad("security", &security));
+    }
+    parameters.ignore("udp");
+    Ok(())
+}
+
 fn megabits(parameters: &mut Parameters, name: &'static str) -> Result<Option<u64>, LinkError> {
-    Ok(parameters
-        .number::<u32>(name)?
-        .filter(|&value| value > 0)
-        .map(|value| u64::from(value) * 1_000_000))
+    let Some(text) = parameters.take(name) else {
+        return Ok(None);
+    };
+    let lower = text.to_ascii_lowercase();
+    let number = lower.strip_suffix("mbps").unwrap_or(&lower).trim_end();
+    let value: u32 = number.parse().map_err(|_| LinkError::bad(name, &text))?;
+    Ok((value > 0).then(|| u64::from(value) * 1_000_000))
 }
 
 fn port_ranges(name: &str, text: &str) -> Result<Vec<PortRange>, LinkError> {
@@ -267,7 +285,14 @@ fn tuic(uri: &Uri) -> Result<Link, LinkError> {
         .user
         .split_once(':')
         .ok_or(LinkError::Malformed("user: expected uuid:password"))?;
-    let congestion_control = match parameters.take("congestion_control").as_deref() {
+    always_tls(&mut parameters)?;
+    if let Some(version) = parameters.take("version")
+        && version != "5"
+    {
+        return Err(LinkError::unsupported("version", &version));
+    }
+    let names = ["congestion_control", "congestion_controller"];
+    let congestion_control = match stream::same(&mut parameters, &names)?.as_deref() {
         None | Some("cubic") => CongestionControl::Cubic,
         Some("new_reno") => CongestionControl::NewReno,
         Some("bbr") => CongestionControl::Bbr,

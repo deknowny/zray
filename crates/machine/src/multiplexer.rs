@@ -36,6 +36,12 @@ pub trait Multiplexer: Send {
     /// The process was suspended and runs again: the present connections may be dead. `advance`
     /// follows.
     fn revive(&mut self, _now: Instant) {}
+
+    /// The most bytes of a stream that one frame carries, see
+    /// [`Layer::max_piece`](crate::Layer::max_piece). The same for all streams at all times.
+    fn max_piece(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// How a stream is doing, set by the multiplexer.
