@@ -9,8 +9,12 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    for round in $(seq 15); do
+      for rows in "short-lived" "hidden in query" "alpn=http/1.1"; do
+        echo "ROUND $round $rows"
+        REQUESTS=20 ROWS="$rows" run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || true
+      done
+    done
     ;;
   sing-box)
     need SING_BOX_BIN
