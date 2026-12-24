@@ -1,16 +1,17 @@
 //! `zray run -links`: a local proxy in front of the links of a file. SOCKS5 (TCP and UDP) and HTTP share a
 //! port, the first byte tells them apart.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -102,10 +103,9 @@ impl LocalOptions {
     }
 }
 
-/// Copy buffers of a connection. Downloads are what people wait for; tokio's 8 KiB would mean
-/// a pair of system calls for every half of a TLS record.
-const UP_BUFFER: usize = 16 * 1024;
-const DOWN_BUFFER: usize = 64 * 1024;
+/// The most that is copied at once. Downloads are what people wait for.
+const MOST_UP: usize = 32 * 1024;
+const MOST_DOWN: usize = 64 * 1024;
 
 /// What every connection needs.
 struct Local {
@@ -462,7 +462,8 @@ async fn relay(
         }
         Some(request) => remote.write_all(&request).await?,
     }
-    let up_buffer = remote.max_piece().min(UP_BUFFER);
+    // Read by whole frames, an upload has none that is not full.
+    let most_up = remote.max_piece().min(MOST_UP);
     let mut remote = Answering {
         stream: remote,
         is_deaf: false,
@@ -471,15 +472,89 @@ async fn relay(
         refusal: None,
         failure: None,
     };
-    let copied =
-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
-            .await;
+    let (mut up, mut down) = (Way::new(most_up), Way::new(MOST_DOWN));
+    let copied = std::future::poll_fn(|cx| {
+        let up = up.advance(cx, &mut client, &mut remote)?;
+        let down = down.advance(cx, &mut remote, &mut client)?;
+        if up.is_ready() && down.is_ready() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
     if let Some(failure) = remote.failure {
         // Dropped as it is, the client's socket would say that the answer was whole.
         let _ = client.set_zero_linger();
         eprintln!("zray: a connection broke before its end: {failure}");
     }
-    copied.map(drop)
+    copied
+}
+
+/// Copies one way. Unlike tokio's copy it holds a buffer only while there is something to copy: most
+/// connections of a proxy are silent most of the time.
+struct Way {
+    buffer: BytesMut,
+    most: usize,
+    needs_flush: bool,
+    is_ended: bool,
+    is_shut: bool,
+}
+
+impl Way {
+    fn new(most: usize) -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            most,
+            needs_flush: false,
+            is_ended: false,
+            is_shut: false,
+        }
+    }
+
+    /// Ready when `from` has ended and `to` knows it.
+    fn advance<A, B>(
+        &mut self,
+        cx: &mut Context<'_>,
+        from: &mut A,
+        to: &mut B,
+    ) -> Poll<io::Result<()>>
+    where
+        A: AsyncRead + Unpin,
+        B: AsyncWrite + Unpin,
+    {
+        while !self.is_shut {
+            while !self.buffer.is_empty() {
+                let count = ready!(Pin::new(&mut *to).poll_write(cx, &self.buffer))?;
+                if count == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.buffer.advance(count);
+                self.needs_flush = true;
+            }
+            if self.is_ended {
+                ready!(Pin::new(&mut *to).poll_shutdown(cx))?;
+                self.is_shut = true;
+                break;
+            }
+            self.buffer.clear();
+            self.buffer.reserve(self.most);
+            let reading = pin!(from.read_buf(&mut self.buffer)).poll(cx);
+            let Poll::Ready(count) = reading else {
+                self.buffer = BytesMut::new();
+                if self.needs_flush {
+                    ready!(Pin::new(&mut *to).poll_flush(cx))?;
+                    self.needs_flush = false;
+                }
+                return Poll::Pending;
+            };
+            if count? == 0 {
+                self.is_ended = true;
+                self.buffer = BytesMut::new();
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// The server's side, of which only the answer counts: a server may refuse a long request with
@@ -707,6 +782,34 @@ mod tests {
     use zray_outbound::{BoxFuture, Stream};
 
     use super::*;
+
+    /// All of it arrives over a narrow way, then the end, and a silent way holds nothing.
+    #[tokio::test]
+    async fn a_way_copies_all_and_holds_nothing_when_silent() {
+        let (mut client, mut from) = tokio::io::duplex(100_000);
+        let (mut to, mut server) = tokio::io::duplex(1_000);
+        let copying = tokio::spawn(async move {
+            let mut way = Way::new(MOST_DOWN);
+            std::future::poll_fn(|cx| {
+                let copied = way.advance(cx, &mut from, &mut to);
+                assert!(!way.buffer.is_empty() || way.buffer.capacity() == 0);
+                copied
+            })
+            .await
+        });
+        let sent: Vec<u8> = (0..1_000_000_u32).map(|place| place as u8).collect();
+        let mut got = vec![0; sent.len()];
+        let (written, read) = tokio::join!(client.write_all(&sent), server.read_exact(&mut got));
+        written.unwrap();
+        read.unwrap();
+        assert!(got == sent);
+        client.write_all(b"last").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"last");
+        copying.await.unwrap().unwrap();
+    }
 
     /// Says what the notes were when it was told.
     #[derive(Debug, Default)]

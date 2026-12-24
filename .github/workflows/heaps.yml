@@ -1,0 +1,103 @@
+# What a connection holds in memory, silent and busy, before a change and after it, on the same machine.
+name: Heaps
+
+on:
+  push:
+    branches: ["run/heaps*"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: heaps-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  programs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: With the whole change
+        run: mkdir programs && cargo build --locked --release --bin zray && cp target/release/zray programs/after
+      - name: Without it
+        run: |
+          git apply lab/before.patch
+          cargo build --locked --release --bin zray && cp target/release/zray programs/before
+      - run: sha256sum programs/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: programs
+          if-no-files-found: error
+          retention-days: 3
+  held:
+    name: ws-tls ${{ matrix.shard }}
+    needs: programs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - name: All in turns
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CASES: downloads
+          TURNS: 48
+        run: |
+          gh run download "$GITHUB_RUN_ID" -n programs -D .
+          chmod +x before after
+          export ZRAY="$PWD/after" BEFORE="$PWD/before" XRAY="$PWD/.tools/xray"
+          python3 -I lab/heaps.py --held ws-tls | tee rows-ws-tls.jsonl
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rows-64-ws-tls-${{ matrix.shard }}
+          path: rows-ws-tls.jsonl
+          retention-days: 30
+  memory:
+    name: memory ${{ matrix.kind }}
+    needs: [programs, held]  # the speed first
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [ws-tls, vision, ss-aes256, ss-chacha, xhttp-reality]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - run: python3 ci/tools.py xray
+      - name: All in turns
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CASES: silent,silent after 1 MB,down,up
+          KIND: ${{ matrix.kind }}
+          TURNS: 8
+        run: |
+          gh run download "$GITHUB_RUN_ID" -n programs -D .
+          chmod +x before after
+          export ZRAY="$PWD/after" BEFORE="$PWD/before" XRAY="$PWD/.tools/xray"
+          python3 -I lab/heaps.py --held "$KIND" | tee "rows-$KIND.jsonl"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memory-${{ matrix.kind }}
+          path: rows-${{ matrix.kind }}.jsonl
+          retention-days: 30

@@ -1,0 +1,743 @@
+diff --git a/crates/browser-tls/src/stream.rs b/crates/browser-tls/src/stream.rs
+index d16521d..6526d53 100644
+--- a/crates/browser-tls/src/stream.rs
++++ b/crates/browser-tls/src/stream.rs
+@@ -6,12 +6,11 @@
+ //! Closing does not send close_notify (Chrome closes idle sockets without it).
+ 
+ use std::io;
+-use std::pin::{Pin, pin};
++use std::pin::Pin;
+ use std::task::{Context, Poll, ready};
+ use std::time::{Duration, Instant};
+ 
+-use bytes::{Buf, BytesMut};
+-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ 
+ use crate::Error;
+ use crate::codec::Reader;
+@@ -28,15 +27,6 @@ const KEY_UPDATE: u8 = 24;
+ /// Longest ticket lifetime honoured (RFC 8446 §4.6.1: 7 days).
+ const MAX_TICKET_LIFETIME: u32 = 7 * 24 * 3600;
+ 
+-/// What one read asks the transport for: a record. More made long downloads slower: a read that
+-/// brings less than it asked for ends the turn, and four small turns cost more than a long one.
+-const READ_SIZE: usize = 16 * 1024 + 512;
+-/// What it asks for at the start of a connection. With small reads the kernel may leave the receive
+-/// window small for seconds.
+-const FIRST_READ_SIZE: usize = 64 * 1024;
+-/// How many bytes are the start: enough for the window to grow.
+-const FIRST_BYTES: usize = 32 * 1024 * 1024;
+-
+ /// A TLS 1.3 client stream.
+ pub struct TlsStream<S> {
+     io: S,
+@@ -48,9 +38,7 @@ pub struct TlsStream<S> {
+     shaping: Shaping,
+     record_limit: usize,
+     /// Raw bytes from the peer not yet a whole record.
+-    incoming: BytesMut,
+-    /// What is left of [`FIRST_BYTES`].
+-    first_left: usize,
++    incoming: Vec<u8>,
+     /// Decrypted application data not yet read.
+     plaintext: Vec<u8>,
+     plaintext_read: usize,
+@@ -98,8 +86,7 @@ impl<S> TlsStream<S> {
+             session: parts.session,
+             shaping: parts.shaping,
+             record_limit: parts.record_limit,
+-            incoming: BytesMut::from(&incoming[..]),
+-            first_left: FIRST_BYTES,
++            incoming,
+             plaintext: Vec::new(),
+             plaintext_read: 0,
+             pending: Vec::new(),
+@@ -124,17 +111,6 @@ impl<S> TlsStream<S> {
+         self.raw_read = true;
+     }
+ 
+-    /// Gives back the read buffers that are empty. Reads keep them, for a stream that flows needs
+-    /// them again at once; so this is for one that has been silent for a while.
+-    pub fn release(&mut self) {
+-        if self.incoming.is_empty() {
+-            self.incoming = BytesMut::new();
+-        }
+-        if self.plaintext.is_empty() {
+-            self.plaintext = Vec::new();
+-        }
+-    }
+-
+     /// From now on writes go to the transport as they are, after the records already sealed.
+     /// Irreversible; no close_notify is sent afterwards.
+     pub fn write_raw(&mut self) {
+@@ -311,7 +287,7 @@ impl<S> TlsStream<S> {
+                 return Ok(());
+             }
+             let body = self.incoming[5..5 + header.length].to_vec();
+-            self.incoming.advance(5 + header.length);
++            self.incoming.drain(..5 + header.length);
+             if !self.read_keys.expects(header.content_type)? {
+                 continue;
+             }
+@@ -392,11 +368,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
+                 if !this.incoming.is_empty() {
+                     let count = this.incoming.len().min(buf.remaining());
+                     buf.put_slice(&this.incoming[..count]);
+-                    this.incoming.advance(count);
++                    this.incoming.drain(..count);
+                     return Poll::Ready(Ok(()));
+                 }
+-                // It is never needed again.
+-                this.incoming = BytesMut::new();
+                 return Pin::new(&mut this.io).poll_read(cx, buf);
+             }
+             if this.read_closed {
+@@ -416,20 +390,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
+             if this.plaintext_read < this.plaintext.len() || this.read_closed {
+                 continue;
+             }
+-            let reading = if this.first_left > 0 {
+-                let missing = FIRST_READ_SIZE.saturating_sub(this.incoming.len());
+-                this.incoming.reserve(missing);
+-                pin!(this.io.read_buf(&mut this.incoming)).poll(cx)
+-            } else {
+-                let mut chunk = [0; READ_SIZE];
+-                let mut read_buf = ReadBuf::new(&mut chunk);
+-                let reading = Pin::new(&mut this.io).poll_read(cx, &mut read_buf);
+-                this.incoming.extend_from_slice(read_buf.filled());
+-                reading.map_ok(|()| read_buf.filled().len())
+-            };
+-            let count = ready!(reading)?;
+-            this.first_left = this.first_left.saturating_sub(count);
+-            if count == 0 {
++            let mut chunk = [0u8; 16 * 1024 + 512];
++            let mut read_buf = ReadBuf::new(&mut chunk);
++            ready!(Pin::new(&mut this.io).poll_read(cx, &mut read_buf))?;
++            let filled = read_buf.filled();
++            if filled.is_empty() {
+                 if this.incoming.is_empty() {
+                     // EOF without close_notify: browsers treat it as the end too.
+                     this.read_closed = true;
+@@ -440,6 +405,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
+                     "TLS stream ended inside a record",
+                 )));
+             }
++            this.incoming.extend_from_slice(filled);
+         }
+     }
+ }
+@@ -568,38 +534,6 @@ mod tests {
+         Pin::new(stream).poll_read(&mut cx, &mut ReadBuf::new(&mut space))
+     }
+ 
+-    /// Neither when it is told to release them nor below TLS, whether something was left there or not.
+-    #[test]
+-    fn empty_buffers_are_released() {
+-        for rest in [&b""[..], b"below TLS"] {
+-            let mut inner = b"in TLS".to_vec();
+-            inner.push(record::APPLICATION_DATA);
+-            let record = DirectionKeys::new(SUITE, &[2; 32]).seal_record(inner);
+-            let mut stream = stream([&record[..], rest].concat());
+-            let mut got = Vec::new();
+-            let mut take = |stream: &mut TlsStream<OneWay>| {
+-                let mut space = [0; 16];
+-                let mut buffer = ReadBuf::new(&mut space);
+-                let mut cx = Context::from_waker(std::task::Waker::noop());
+-                let result = Pin::new(stream).poll_read(&mut cx, &mut buffer);
+-                got.extend_from_slice(buffer.filled());
+-                result.is_ready()
+-            };
+-            assert!(take(&mut stream));
+-            if rest.is_empty() {
+-                assert!(!take(&mut stream));
+-                assert!(stream.incoming.capacity() > 0);
+-                stream.release();
+-                assert_eq!(stream.incoming.capacity(), 0);
+-                assert_eq!(stream.plaintext.capacity(), 0);
+-            }
+-            stream.read_raw();
+-            while take(&mut stream) {}
+-            assert_eq!(stream.incoming.capacity(), 0);
+-            assert_eq!(got, [b"in TLS", rest].concat());
+-        }
+-    }
+-
+     #[test]
+     fn key_updates_get_one_answer() {
+         let mut keys = DirectionKeys::new(SUITE, &[2; 32]);
+diff --git a/src/cli/local.rs b/src/cli/local.rs
+index 3b145de..568cf56 100644
+--- a/src/cli/local.rs
++++ b/src/cli/local.rs
+@@ -1,17 +1,16 @@
+ //! `zray run -links`: a local proxy in front of the links of a file. SOCKS5 (TCP and UDP) and HTTP share a
+ //! port, the first byte tells them apart.
+ 
+-use std::future::Future;
+ use std::io;
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+-use std::pin::{Pin, pin};
++use std::pin::Pin;
+ use std::sync::{Arc, Mutex, PoisonError};
+-use std::task::{Context, Poll, ready};
++use std::task::{Context, Poll};
+ use std::time::{Duration, Instant};
+ 
+ use base64::Engine;
+ use base64::engine::general_purpose::STANDARD;
+-use bytes::{Buf, Bytes, BytesMut};
++use bytes::Bytes;
+ use subtle::ConstantTimeEq;
+ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+ use tokio::net::{TcpListener, TcpStream, UdpSocket};
+@@ -103,9 +102,10 @@ impl LocalOptions {
+     }
+ }
+ 
+-/// The most that is copied at once. Downloads are what people wait for.
+-const MOST_UP: usize = 32 * 1024;
+-const MOST_DOWN: usize = 64 * 1024;
++/// Copy buffers of a connection. Downloads are what people wait for; tokio's 8 KiB would mean
++/// a pair of system calls for every half of a TLS record.
++const UP_BUFFER: usize = 16 * 1024;
++const DOWN_BUFFER: usize = 64 * 1024;
+ 
+ /// What every connection needs.
+ struct Local {
+@@ -462,8 +462,7 @@ async fn relay(
+         }
+         Some(request) => remote.write_all(&request).await?,
+     }
+-    // Read by whole frames, an upload has none that is not full.
+-    let most_up = remote.max_piece().min(MOST_UP);
++    let up_buffer = remote.max_piece().min(UP_BUFFER);
+     let mut remote = Answering {
+         stream: remote,
+         is_deaf: false,
+@@ -472,89 +471,15 @@ async fn relay(
+         refusal: None,
+         failure: None,
+     };
+-    let (mut up, mut down) = (Way::new(most_up), Way::new(MOST_DOWN));
+-    let copied = std::future::poll_fn(|cx| {
+-        let up = up.advance(cx, &mut client, &mut remote)?;
+-        let down = down.advance(cx, &mut remote, &mut client)?;
+-        if up.is_ready() && down.is_ready() {
+-            Poll::Ready(Ok(()))
+-        } else {
+-            Poll::Pending
+-        }
+-    })
+-    .await;
++    let copied =
++        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, up_buffer, DOWN_BUFFER)
++            .await;
+     if let Some(failure) = remote.failure {
+         // Dropped as it is, the client's socket would say that the answer was whole.
+         let _ = client.set_zero_linger();
+         eprintln!("zray: a connection broke before its end: {failure}");
+     }
+-    copied
+-}
+-
+-/// Copies one way. Unlike tokio's copy it holds a buffer only while there is something to copy: most
+-/// connections of a proxy are silent most of the time.
+-struct Way {
+-    buffer: BytesMut,
+-    most: usize,
+-    needs_flush: bool,
+-    is_ended: bool,
+-    is_shut: bool,
+-}
+-
+-impl Way {
+-    fn new(most: usize) -> Self {
+-        Self {
+-            buffer: BytesMut::new(),
+-            most,
+-            needs_flush: false,
+-            is_ended: false,
+-            is_shut: false,
+-        }
+-    }
+-
+-    /// Ready when `from` has ended and `to` knows it.
+-    fn advance<A, B>(
+-        &mut self,
+-        cx: &mut Context<'_>,
+-        from: &mut A,
+-        to: &mut B,
+-    ) -> Poll<io::Result<()>>
+-    where
+-        A: AsyncRead + Unpin,
+-        B: AsyncWrite + Unpin,
+-    {
+-        while !self.is_shut {
+-            while !self.buffer.is_empty() {
+-                let count = ready!(Pin::new(&mut *to).poll_write(cx, &self.buffer))?;
+-                if count == 0 {
+-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+-                }
+-                self.buffer.advance(count);
+-                self.needs_flush = true;
+-            }
+-            if self.is_ended {
+-                ready!(Pin::new(&mut *to).poll_shutdown(cx))?;
+-                self.is_shut = true;
+-                break;
+-            }
+-            self.buffer.clear();
+-            self.buffer.reserve(self.most);
+-            let reading = pin!(from.read_buf(&mut self.buffer)).poll(cx);
+-            let Poll::Ready(count) = reading else {
+-                self.buffer = BytesMut::new();
+-                if self.needs_flush {
+-                    ready!(Pin::new(&mut *to).poll_flush(cx))?;
+-                    self.needs_flush = false;
+-                }
+-                return Poll::Pending;
+-            };
+-            if count? == 0 {
+-                self.is_ended = true;
+-                self.buffer = BytesMut::new();
+-            }
+-        }
+-        Poll::Ready(Ok(()))
+-    }
++    copied.map(drop)
+ }
+ 
+ /// The server's side, of which only the answer counts: a server may refuse a long request with
+@@ -783,34 +708,6 @@ mod tests {
+ 
+     use super::*;
+ 
+-    /// All of it arrives over a narrow way, then the end, and a silent way holds nothing.
+-    #[tokio::test]
+-    async fn a_way_copies_all_and_holds_nothing_when_silent() {
+-        let (mut client, mut from) = tokio::io::duplex(100_000);
+-        let (mut to, mut server) = tokio::io::duplex(1_000);
+-        let copying = tokio::spawn(async move {
+-            let mut way = Way::new(MOST_DOWN);
+-            std::future::poll_fn(|cx| {
+-                let copied = way.advance(cx, &mut from, &mut to);
+-                assert!(!way.buffer.is_empty() || way.buffer.capacity() == 0);
+-                copied
+-            })
+-            .await
+-        });
+-        let sent: Vec<u8> = (0..1_000_000_u32).map(|place| place as u8).collect();
+-        let mut got = vec![0; sent.len()];
+-        let (written, read) = tokio::join!(client.write_all(&sent), server.read_exact(&mut got));
+-        written.unwrap();
+-        read.unwrap();
+-        assert!(got == sent);
+-        client.write_all(b"last").await.unwrap();
+-        client.shutdown().await.unwrap();
+-        let mut rest = Vec::new();
+-        server.read_to_end(&mut rest).await.unwrap();
+-        assert_eq!(rest, b"last");
+-        copying.await.unwrap().unwrap();
+-    }
+-
+     /// Says what the notes were when it was told.
+     #[derive(Debug, Default)]
+     struct Told {
+diff --git a/src/client/driver.rs b/src/client/driver.rs
+index ac2cb86..cad5a26 100644
+--- a/src/client/driver.rs
++++ b/src/client/driver.rs
+@@ -8,18 +8,18 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::future::Future;
+ use std::io;
+ use std::mem::{Discriminant, discriminant};
+-use std::pin::{Pin, pin};
++use std::pin::Pin;
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::task::{Context, Poll, Wake, Waker};
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+-use bytes::{BufMut, Bytes, BytesMut};
+-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
++use bytes::{Bytes, BytesMut};
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tokio::net::UdpSocket;
+ use tokio::time::Sleep;
+ use zray_machine::{
+     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
+-    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
++    Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
+     StreamId, StreamState, Streams, Target,
+ };
+ use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
+@@ -50,15 +50,15 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
+     }
+ }
+ 
+-/// How much of a write of `size` bytes is taken now, with `room` left beside the `held` bytes. With
+-/// frames there is none when there is none for a whole piece, not only for the last byte: the few
+-/// that still fit would travel as a tiny frame.
+-fn accepted(room: usize, held: usize, size: usize, piece: usize) -> usize {
++/// How much of a write of `size` bytes a pipe takes now. With frames it counts as full when it has no
++/// room for a whole piece, not only for the last byte: the few that still fit would travel as a tiny
++/// frame.
++fn accepted(up: &Pipe, size: usize, piece: usize) -> usize {
+     let count = size.min(piece);
+-    if piece != usize::MAX && room < count && held > 0 {
++    if piece != usize::MAX && up.room() < count && !up.is_empty() {
+         return 0;
+     }
+-    count.min(room)
++    count.min(up.room())
+ }
+ 
+ /// What a machine's wire can be put on.
+@@ -82,12 +82,6 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
+     fn max_piece(&self) -> usize {
+         usize::MAX
+     }
+-    /// The most that one read brings.
+-    fn most_at_once(&self) -> usize {
+-        SMALL_READ_SIZE
+-    }
+-    /// Nothing has come for a while: gives back the read buffers that are empty.
+-    fn release(&mut self) {}
+ }
+ 
+ impl Below for zray_quic_tokio::SharedStream {
+@@ -112,18 +106,6 @@ impl Below for SecureStream {
+     fn read_raw(&mut self) {
+         Self::read_raw(self);
+     }
+-
+-    fn most_at_once(&self) -> usize {
+-        if self.is_tls() {
+-            SMALL_READ_SIZE
+-        } else {
+-            READ_SIZE
+-        }
+-    }
+-
+-    fn release(&mut self) {
+-        Self::release(self);
+-    }
+ }
+ 
+ impl Below for tokio::io::DuplexStream {}
+@@ -146,25 +128,10 @@ impl<S: Below> Below for LayerStream<S> {
+     fn moves(&self) -> u64 {
+         self.app.up.version() + self.wire.moves()
+     }
+-
+-    fn release(&mut self) {
+-        self.wire.release();
+-    }
+ }
+ 
+-/// What one read asks the socket for. Mostly it brings less; but a download through a kernel that
+-/// sees only small reads may crawl, its receive window never growing.
+-const READ_SIZE: usize = 64 * 1024;
+-
+-/// The same where a read brings no more than a TLS record, or the pipe has little room.
+-const SMALL_READ_SIZE: usize = 16 * 1024;
+-
+-/// After so long without a byte a connection gives its read buffers back. Not at once: a download
+-/// waits for the next bytes all the time, and new buffers for each of them cost speed.
+-const SILENCE: Duration = Duration::from_secs(1);
+-
+-/// How much of an upload one connection holds, above the layers and below them together.
+-const MOST_HELD: usize = 64 * 1024;
++/// What one read asks the socket for.
++const READ_SIZE: usize = 16 * 1024;
+ 
+ /// How long the end of a connection that refuses our writes may take to show itself to the reader.
+ const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
+@@ -180,10 +147,6 @@ struct Wire<S> {
+     needs_flush: bool,
+     is_shut: bool,
+     read_buffer: BytesMut,
+-    read_size: usize,
+-    /// Something came since `silence` began.
+-    has_read: bool,
+-    silence: Option<Pin<Box<Sleep>>>,
+     stage: Stage,
+     /// The other side takes no more of ours. What it said before is still to be read.
+     refusal: Option<DialError>,
+@@ -192,7 +155,6 @@ struct Wire<S> {
+ impl<S: Below> Wire<S> {
+     fn new(io: S) -> Self {
+         Self {
+-            read_size: io.most_at_once(),
+             io,
+             pipes: Duplex::default(),
+             writing: BytesMut::new(),
+@@ -200,41 +162,11 @@ impl<S: Below> Wire<S> {
+             needs_flush: false,
+             is_shut: false,
+             read_buffer: BytesMut::new(),
+-            has_read: false,
+-            silence: None,
+             stage: Stage::Proxy,
+             refusal: None,
+         }
+     }
+ 
+-    /// Nothing to read now. Whoever holds buffers for a flow gives them back when it has ended;
+-    /// without one there is nothing to hold them for.
+-    fn wait(&mut self, cx: &mut Context<'_>) {
+-        if self.silence.is_none() && !self.has_read {
+-            self.release();
+-            return;
+-        }
+-        loop {
+-            let silence = self.silence.get_or_insert_with(|| {
+-                self.has_read = false;
+-                Box::pin(tokio::time::sleep(SILENCE))
+-            });
+-            if silence.as_mut().poll(cx).is_pending() {
+-                return;
+-            }
+-            self.silence = None;
+-            if !self.has_read {
+-                self.release();
+-                return;
+-            }
+-        }
+-    }
+-
+-    fn release(&mut self) {
+-        self.read_buffer = BytesMut::new();
+-        self.io.release();
+-    }
+-
+     /// Moves what can be moved both ways.
+     fn pump(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+         let stage = self.stage;
+@@ -276,10 +208,6 @@ impl<S: Below> Wire<S> {
+                 Poll::Ready(Ok(count)) => {
+                     let _ = self.writing.split_to(count);
+                     self.written += count as u64;
+-                    if self.writing.is_empty() {
+-                        // Even an empty rest would keep the whole chunk in memory.
+-                        self.writing = BytesMut::new();
+-                    }
+                     self.needs_flush = true;
+                 }
+                 Poll::Ready(Err(error)) => return Err(error),
+@@ -299,45 +227,29 @@ impl<S: Below> Wire<S> {
+         while self.pipes.down.room() > 0 {
+             if self.pipes.down.is_direct() {
+                 self.io.read_raw();
+-                self.read_size = READ_SIZE;
+             }
+-            // No more than there is room for, so that a pipe holds no more than it did.
+-            let size = if self.read_size > self.pipes.down.room() {
+-                SMALL_READ_SIZE
+-            } else {
+-                self.read_size
+-            };
+-            if self.read_buffer.capacity() < size {
+-                self.read_buffer = BytesMut::with_capacity(size);
++            if self.read_buffer.len() < READ_SIZE {
++                self.read_buffer.resize(READ_SIZE, 0);
+             }
+-            // The buffer may be a large one, left from a small read.
+-            let mut space = (&mut self.read_buffer).limit(size);
+-            let reading = pin!(self.io.read_buf(&mut space)).poll(cx);
+-            let count = match reading {
+-                Poll::Pending => {
+-                    self.wait(cx);
+-                    return Ok(());
+-                }
++            let mut chunk = ReadBuf::new(&mut self.read_buffer);
++            match Pin::new(&mut self.io).poll_read(cx, &mut chunk) {
++                Poll::Pending => return Ok(()),
+                 Poll::Ready(result) => result?,
+-            };
++            }
++            let count = chunk.filled().len();
+             if count == 0 {
+                 self.pipes.down.finish();
+                 self.read_buffer = BytesMut::new();
+                 return Ok(());
+             }
+-            self.has_read = true;
+             // A full read is handed over as it is, a small one copied: a pipe full of tiny
+-            // chunks must not pin a whole buffer each.
+-            let parts = if self.read_buffer.capacity() > SMALL_READ_SIZE {
+-                2
++            // chunks must not pin 16 KiB each.
++            if count * 4 >= READ_SIZE {
++                let mut full = std::mem::take(&mut self.read_buffer);
++                full.truncate(count);
++                self.pipes.down.push(full);
+             } else {
+-                4
+-            };
+-            if count * parts >= self.read_buffer.capacity() {
+-                self.pipes.down.push(std::mem::take(&mut self.read_buffer));
+-            } else {
+-                self.pipes.down.push_slice(&self.read_buffer);
+-                self.read_buffer.clear();
++                self.pipes.down.push_slice(&self.read_buffer[..count]);
+             }
+         }
+         Ok(())
+@@ -583,13 +495,6 @@ impl<S: Below> LayerStream<S> {
+         self.parting.as_ref().is_some_and(Parting::is_withheld)
+     }
+ 
+-    /// How much of a write of `size` bytes is taken now.
+-    fn accepts(&self, size: usize) -> usize {
+-        let held = self.app.up.len() + self.wire.pipes.up.len() + self.wire.writing.len();
+-        let room = self.app.up.room().min(MOST_HELD.saturating_sub(held));
+-        accepted(room, held, size, self.piece())
+-    }
+-
+     fn failure(&self) -> Option<io::Error> {
+         self.failed.clone().map(DialError::into_io)
+     }
+@@ -653,13 +558,13 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
+         if this.app.up.is_ended() {
+             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+         }
+-        if this.accepts(data.len()) == 0 {
++        if accepted(&this.app.up, data.len(), this.piece()) == 0 {
+             this.drive();
+         }
+         if let Some(error) = this.refusal() {
+             return Poll::Ready(Err(error));
+         }
+-        let count = this.accepts(data.len());
++        let count = accepted(&this.app.up, data.len(), this.piece());
+         if count == 0 && !data.is_empty() {
+             return Poll::Pending;
+         }
+@@ -1168,7 +1073,7 @@ impl AsyncWrite for SharedStream {
+     ) -> Poll<io::Result<usize>> {
+         self.poll_up(cx, |entry| {
+             let up = &mut entry.pipes.up;
+-            let count = accepted(up.room(), up.len(), data.len(), self.max_piece);
++            let count = accepted(up, data.len(), self.max_piece);
+             if count == 0 && !data.is_empty() {
+                 return Poll::Pending;
+             }
+@@ -1587,98 +1492,6 @@ mod tests {
+         }
+     }
+ 
+-    /// Brings so much at a time, or as much as is asked for.
+-    struct Brings(VecDeque<usize>);
+-
+-    impl AsyncRead for Brings {
+-        fn poll_read(
+-            mut self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            buf: &mut ReadBuf<'_>,
+-        ) -> Poll<io::Result<()>> {
+-            let Some(size) = self.0.pop_front() else {
+-                return Poll::Pending;
+-            };
+-            let size = size.min(buf.remaining());
+-            buf.put_slice(&vec![7; size]);
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl AsyncWrite for Brings {
+-        fn poll_write(
+-            self: Pin<&mut Self>,
+-            _cx: &mut Context<'_>,
+-            data: &[u8],
+-        ) -> Poll<io::Result<usize>> {
+-            Poll::Ready(Ok(data.len()))
+-        }
+-
+-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-
+-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
+-        }
+-    }
+-
+-    impl Below for Brings {}
+-
+-    /// A small read leaves a large buffer. Without room for as much the next ones must not fill it.
+-    #[test]
+-    fn a_large_buffer_does_not_overfill_a_pipe() {
+-        let steps = [20_000, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
+-        let mut wire = Wire::new(Brings(steps.into()));
+-        wire.read_size = READ_SIZE;
+-        let mut cx = Context::from_waker(Waker::noop());
+-        wire.read(&mut cx).unwrap();
+-        // The last of them starts with room for 12,768 bytes.
+-        assert_eq!(wire.pipes.down.len(), 20_000 + 3 * SMALL_READ_SIZE);
+-    }
+-
+-    /// Bursts both ways with silence between them: every byte comes, and a connection that has been
+-    /// silent for a while holds neither a buffer, however large they were, nor a timer.
+-    #[tokio::test(start_paused = true)]
+-    async fn buffers_are_given_back_in_every_silence() {
+-        const BURST: usize = 1_000_000;
+-        let (near, mut far) = tokio::io::duplex(256 * 1024);
+-        let mut stream = LayerStream::new(Box::new(Transparent), near);
+-        stream.wire.read_size = READ_SIZE;
+-        for round in 0..5 {
+-            let sent: Vec<u8> = (0..BURST).map(|place| (place / 7 + round) as u8).collect();
+-            let (mut down, mut up) = (vec![0; BURST], vec![0; BURST]);
+-            let (mut far_reader, mut far_writer) = tokio::io::split(&mut far);
+-            let near = async {
+-                let mut got = 0;
+-                while got < BURST {
+-                    got += stream.read(&mut down[got..]).await.unwrap();
+-                }
+-                stream.write_all(&sent).await.unwrap();
+-                stream.flush().await.unwrap();
+-            };
+-            let (_, written, read) = tokio::join!(
+-                near,
+-                far_writer.write_all(&sent),
+-                far_reader.read_exact(&mut up)
+-            );
+-            written.unwrap();
+-            read.unwrap();
+-            assert!(down == sent && up == sent, "round {round}");
+-            for (silence, waits) in [(SILENCE / 10, true), (SILENCE * 2, false)] {
+-                let end = tokio::time::timeout(silence, stream.read(&mut [0; 9])).await;
+-                assert!(end.is_err(), "round {round}: something came");
+-                assert_eq!(stream.wire.silence.is_some(), waits, "round {round}");
+-            }
+-            let wire = &stream.wire;
+-            assert_eq!(
+-                (wire.read_buffer.capacity(), wire.writing.capacity()),
+-                (0, 0),
+-                "round {round}"
+-            );
+-        }
+-    }
+-
+     /// Opens a connection for every stream.
+     #[derive(Default)]
+     struct OneEach(BTreeMap<StreamId, LinkId>);
+diff --git a/src/client/security.rs b/src/client/security.rs
+index 90e2a88..6c44fc3 100644
+--- a/src/client/security.rs
++++ b/src/client/security.rs
+@@ -127,13 +127,6 @@ impl SecureStream {
+         }
+     }
+ 
+-    /// Gives back empty read buffers (see [`TlsStream::release`]).
+-    pub fn release(&mut self) {
+-        if let Self::Tls(stream) = self {
+-            stream.release();
+-        }
+-    }
+-
+     /// Writes continue below TLS (see [`TlsStream::write_raw`]).
+     pub fn write_raw(&mut self) {
+         if let Self::Tls(stream) = self {
