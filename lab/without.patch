@@ -1,0 +1,13 @@
+diff --git a/src/client/driver.rs b/src/client/driver.rs
+index 667763f..7c5feb3 100644
+--- a/src/client/driver.rs
++++ b/src/client/driver.rs
+@@ -212,7 +212,7 @@ impl<S: Below> Wire<S> {
+ 
+     /// An error now, or, if the layer has yet to go through what came before, [`Self::broken`].
+     fn after_the_layer(&mut self, result: Result<(), DialError>) -> Result<(), DialError> {
+-        if self.pipes.down.is_empty() {
++        if self.pipes.down.is_empty() || result.is_err() {
+             return result;
+         }
+         self.broken = result.err();

@@ -1,0 +1,39 @@
+# A target that answers early, on a network of small segments, with a capture.
+name: Rough
+
+on:
+  push:
+    branches: ["run/rough-early*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rough:
+    name: early answers, ${{ matrix.build }}, ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [fixed, without]
+        shard: [1]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - if: matrix.build == 'without'
+        run: git apply lab/without.patch
+      - if: matrix.build == 'fixed'
+        run: cargo clippy --locked --lib --tests -- -D warnings
+      - name: Tests of the client
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          if cargo test --locked --lib client:: > unit.log 2>&1; then end=passed; else end=failed; fi
+          grep -E "FAILED|panicked|^error|test result" -A6 unit.log | head -120; echo "$BUILD: $end"
+          test "$BUILD $end" = "fixed passed" || test "$BUILD $end" = "without failed"

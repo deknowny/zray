@@ -27,6 +27,7 @@ const DECORATION: &[&str] = &[
     "serverport",
     "serverdescription",
     "survivedpasses",
+    "subtag",
 ];
 
 /// Named values with bookkeeping of what was used.
@@ -123,7 +124,9 @@ impl Parameters {
     /// names left out.
     pub fn finish(mut self) -> Result<Vec<String>, LinkError> {
         for (name, folded, value) in std::mem::take(&mut self.entries) {
-            let is_advertising = name.contains("://") || name.contains('@');
+            // `x_`: what a converter noted for itself.
+            let is_advertising =
+                name.contains("://") || name.contains('@') || name.starts_with("x_");
             if value.is_empty() || is_advertising || DECORATION.contains(&folded.as_str()) {
                 self.ignored.push(name);
             } else {

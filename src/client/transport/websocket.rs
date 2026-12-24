@@ -15,12 +15,14 @@ use zray_machine::{DialError, Duplex, Env, Layer, Reason, Stage};
 
 use super::deflate::{Inflater, stored};
 use super::h1::{BAD_REQUEST, OtherWay};
-use super::{Plan, browser, h1};
+use super::{Plan, browser, h1, whole_piece};
 use crate::client::security::Alpn;
 use crate::client::settings::{StreamServer, WebSocketSettings};
 
-/// A frame of ours with its header fills one TLS record.
-const MAX_PAYLOAD: usize = 16_384 - 14;
+/// A frame of ours with its header (2, the length 2, the mask 4) fills one TLS record.
+const MAX_PAYLOAD: usize = 16_384 - 8;
+/// What stands around a message in a frame that may be compressed.
+const STORED: usize = 6;
 /// More does not fit into the headers servers accept.
 const MAX_EARLY_DATA: usize = 8192;
 
@@ -85,6 +87,11 @@ enum Incoming {
 }
 
 impl WebSocket {
+    /// The most of the application's bytes in one frame.
+    fn max_payload(&self) -> usize {
+        MAX_PAYLOAD - if self.inflater.is_some() { STORED } else { 0 }
+    }
+
     const fn new(scheme: &'static str, settings: WebSocketSettings, plainly: OtherWay) -> Self {
         Self {
             scheme,
@@ -289,7 +296,7 @@ impl WebSocket {
             return Ok(());
         }
         while wire.up.room() > 0 {
-            let Some(data) = app.up.pop_up_to(MAX_PAYLOAD) else {
+            let Some(data) = whole_piece(&mut app.up, self.max_payload()) else {
                 break;
             };
             wire.up.push(if self.inflater.is_some() {
@@ -305,6 +312,10 @@ impl WebSocket {
 }
 
 impl Layer for WebSocket {
+    fn max_piece(&self, _below: usize) -> usize {
+        self.max_payload()
+    }
+
     fn advance(
         &mut self,
         env: &mut Env<'_>,
@@ -414,11 +425,16 @@ fn protocol(detail: &str) -> DialError {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
     use zray_machine::SeededRandom;
     use zray_simnet::hostile::{End, play};
 
+    use super::super::super::driver::{Below, LayerStream};
     use super::super::deflate::tests::Deflater;
     use super::*;
 
@@ -487,6 +503,145 @@ mod tests {
         .into_bytes();
         out.extend_from_slice(frames);
         out
+    }
+
+    /// From the application's write to the frame.
+    #[tokio::test]
+    async fn a_long_upload_is_full_records() {
+        for (more, payload) in [("", 16_376), (AGREED, 16_370)] {
+            let (near, mut far) = tokio::io::duplex(1 << 20);
+            let mut stream = LayerStream::new(Box::new(layer(0)), near);
+            let server = async {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(far.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let key = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                    .unwrap();
+                let answer = format!(
+                    "HTTP/1.1 101 Sure\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {}\r\n{more}\r\n",
+                    accept(key)
+                );
+                far.write_all(answer.as_bytes()).await.unwrap();
+            };
+            let (opened, ()) = tokio::join!(stream.opened(), server);
+            opened.unwrap();
+            stream.write_all(&vec![7; 128 * 1024]).await.unwrap();
+            stream.write_all(b"short").await.unwrap();
+            stream.flush().await.unwrap();
+            let around = 16_376 - payload;
+            let last = 128 * 1024 % payload + around;
+            let mut expected = vec![16_376; 128 * 1024 / payload];
+            expected.extend([last, 5 + around]);
+            for size in expected {
+                far.read_u8().await.unwrap();
+                let short = usize::from(far.read_u8().await.unwrap() & 0x7f);
+                let length = match short {
+                    126 => usize::from(far.read_u16().await.unwrap()),
+                    _ => short,
+                };
+                assert_eq!(length, size, "{more}");
+                far.read_exact(&mut vec![0; 4 + length]).await.unwrap();
+            }
+        }
+    }
+
+    /// Agrees, says all it has as fast as it is asked, then breaks.
+    struct Torn {
+        request: Vec<u8>,
+        frames: Vec<u8>,
+        said: Option<std::io::Cursor<Vec<u8>>>,
+    }
+
+    impl AsyncRead for Torn {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some(said) = &mut self.said else {
+                return Poll::Pending;
+            };
+            let count = io::Read::read(said, buf.initialize_unfilled())?;
+            buf.advance(count);
+            Poll::Ready(if count == 0 {
+                Err(io::ErrorKind::ConnectionReset.into())
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    impl AsyncWrite for Torn {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.said.is_none() {
+                self.request.extend_from_slice(data);
+                let request = String::from_utf8(self.request.clone()).unwrap();
+                if request.ends_with("\r\n\r\n") {
+                    let key = request
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "));
+                    let mut said = format!(
+                        "HTTP/1.1 101 Sure\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        accept(key.unwrap())
+                    )
+                    .into_bytes();
+                    said.append(&mut self.frames);
+                    self.said = Some(io::Cursor::new(said));
+                }
+            }
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Torn {}
+
+    /// A reset right behind the frames hides none of them, and after a close the end is an
+    /// ordinary one.
+    #[tokio::test]
+    async fn frames_before_a_reset_are_all_read() {
+        for (size, is_closed) in [12, 1_000_000]
+            .into_iter()
+            .flat_map(|size| [(size, false), (size, true)])
+        {
+            let answer: Vec<u8> = (0..=250).cycle().take(size).collect();
+            let mut frames = Vec::new();
+            for part in answer.chunks(5_000) {
+                frames.extend([0x82, 126]);
+                frames.extend(u16::try_from(part.len()).unwrap().to_be_bytes());
+                frames.extend_from_slice(part);
+            }
+            if is_closed {
+                frames.extend([0x88, 2, 0x03, 0xe8]);
+            }
+            let torn = Torn {
+                request: Vec::new(),
+                frames,
+                said: None,
+            };
+            let mut stream = LayerStream::new(Box::new(layer(0)), torn);
+            let mut got = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got));
+            let end = end.await.expect("an end");
+            assert_eq!((got.len(), end.is_ok()), (size, is_closed), "{end:?}");
+            assert!(got == answer, "{size}: other bytes");
+        }
     }
 
     #[test]
@@ -637,7 +792,7 @@ mod tests {
         let (mut app, mut wire) = (Duplex::default(), Duplex::default());
         layer.state = State::Open;
         layer.inflater = Some(Inflater::new());
-        app.up.push_slice(&[1; MAX_PAYLOAD + 1]);
+        app.up.push_slice(&[1; MAX_PAYLOAD - STORED + 1]);
         step(&mut layer, &mut app, &mut wire).unwrap();
         assert_eq!(wire.up.pop().unwrap().len(), 16_384);
         assert_eq!(wire.up.pop().unwrap().len(), 1 + 6 + 6);

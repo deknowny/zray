@@ -889,7 +889,10 @@ async fn narrow_after(server: u16, rate: usize, before: usize) -> u16 {
                     far_writer.write_all(&buffer[..count]).await?;
                     carried += count;
                     if carried > before {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // As long as these bytes take: on loopback every other read is a short one,
+                        // the rest of a segment of 64 KB.
+                        let time = Duration::from_secs(1) * u32::try_from(count).unwrap();
+                        tokio::time::sleep(time / u32::try_from(rate).unwrap()).await;
                     }
                 }
             });
@@ -1225,9 +1228,9 @@ async fn every_transport_uploads_to_a_silent_target() {
             let (port, after) = after.split_once('?').unwrap();
             let server = port.trim_end_matches('/').parse().unwrap();
             let port = if row.link.contains("alpn=h3") {
-                over_udp(server, 1_000_000).await.0
+                over_udp(server, 2_000_000).await.0
             } else {
-                narrow(server, 1_000_000).await
+                narrow(server, 2_000_000).await
             };
             let slow = client(&format!("{before}@127.0.0.1:{port}?{after}"));
             let carries = carries(&row.name);

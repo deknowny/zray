@@ -19,10 +19,10 @@ use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
-    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
+    Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
     StreamId, StreamState, Streams, Target,
 };
-use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
+use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
 
 use super::harmless::{MAX_START, is_harmless};
 use super::parting::{Ours, Parting};
@@ -50,6 +50,17 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
     }
 }
 
+/// How much of a write of `size` bytes a pipe takes now. With frames it counts as full when it has no
+/// room for a whole piece, not only for the last byte: the few that still fit would travel as a tiny
+/// frame.
+fn accepted(up: &Pipe, size: usize, piece: usize) -> usize {
+    let count = size.min(piece);
+    if piece != usize::MAX && up.room() < count && !up.is_empty() {
+        return 0;
+    }
+    count.min(up.room())
+}
+
 /// What a machine's wire can be put on.
 pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     /// Writes go around this stream's own framing from now on; see
@@ -66,6 +77,10 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     /// Another number whenever something written has moved on towards the server.
     fn moves(&self) -> u64 {
         0
+    }
+    /// See [`Layer::max_piece`].
+    fn max_piece(&self) -> usize {
+        usize::MAX
     }
 }
 
@@ -95,7 +110,17 @@ impl Below for SecureStream {
 
 impl Below for tokio::io::DuplexStream {}
 
+impl<S: Below> Stream for LayerStream<S> {
+    fn max_piece(&self) -> usize {
+        self.piece()
+    }
+}
+
 impl<S: Below> Below for LayerStream<S> {
+    fn max_piece(&self) -> usize {
+        self.piece()
+    }
+
     fn has_arrived(&self) -> bool {
         self.app.up.is_empty() && self.wire.has_arrived()
     }
@@ -125,6 +150,8 @@ struct Wire<S> {
     stage: Stage,
     /// The other side takes no more of ours. What it said before is still to be read.
     refusal: Option<DialError>,
+    /// Reading has failed, but the layer has yet to go through what came before.
+    broken: Option<DialError>,
 }
 
 impl<S: Below> Wire<S> {
@@ -139,6 +166,7 @@ impl<S: Below> Wire<S> {
             read_buffer: BytesMut::new(),
             stage: Stage::Proxy,
             refusal: None,
+            broken: None,
         }
     }
 
@@ -150,8 +178,12 @@ impl<S: Below> Wire<S> {
             .map_err(|error| DialError::from_io(stage, &error))
     }
 
-    /// The same, but a refused write is only noted: a whole answer may have come before it.
+    /// The same, but a refused write is only noted: a whole answer may have come before it. So is
+    /// a failed read while something read before it waits for the layer.
     fn pump_past_refusal(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+        if self.broken.is_some() {
+            return Ok(());
+        }
         if self.refusal.is_none()
             && let Err(error) = self.write(cx)
         {
@@ -161,10 +193,30 @@ impl<S: Below> Wire<S> {
         if self.refusal.is_some() {
             self.pipes.up.skip(self.pipes.up.len());
         }
-        self.read(cx).map_err(|error| {
+        let result = self.read(cx).map_err(|error| {
             let refusal = self.refusal.clone();
             refusal.unwrap_or_else(|| DialError::from_io(self.stage, &error))
-        })
+        });
+        self.after_the_layer(result)
+    }
+
+    /// The same for packets: read first, for a refused write must not hide what has come either.
+    fn pump_packets(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+        if self.broken.is_some() {
+            return Ok(());
+        }
+        let result = self.read(cx).and_then(|()| self.write(cx));
+        let result = result.map_err(|error| DialError::from_io(self.stage, &error));
+        self.after_the_layer(result)
+    }
+
+    /// An error now, or, if the layer has yet to go through what came before, [`Self::broken`].
+    fn after_the_layer(&mut self, result: Result<(), DialError>) -> Result<(), DialError> {
+        if self.pipes.down.is_empty() {
+            return result;
+        }
+        self.broken = result.err();
+        Ok(())
     }
 
     fn write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -358,6 +410,11 @@ impl<S: Below> LayerStream<S> {
         }
     }
 
+    /// See [`Layer::max_piece`].
+    fn piece(&self) -> usize {
+        self.layer.max_piece(self.wire.io.max_piece())
+    }
+
     /// The stream does not wait for the server's end for ever after the application's.
     #[must_use]
     pub(super) fn parting(mut self, parting: Parting) -> Self {
@@ -423,6 +480,14 @@ impl<S: Below> LayerStream<S> {
                 self.refused_until = None;
                 continue;
             }
+            if let Some(error) = &self.wire.broken {
+                // The layer has taken all it could, unless the application has yet to make room.
+                if self.app.down.is_ended() || self.app.down.room() > 0 {
+                    self.failed = Some(error.clone());
+                    self.wakers.wake_by_ref();
+                }
+                return;
+            }
             if let Some(refusal) = &self.wire.refusal {
                 // That there is nothing to read now does not mean that nothing came before the
                 // refusal: the runtime may not have heard of it yet. Its end will show. And the
@@ -471,7 +536,9 @@ impl<S: Below> LayerStream<S> {
 
     /// What the writer hears; the reader first gets what came before.
     fn refusal(&self) -> Option<io::Error> {
-        let refusal = self.failed.as_ref().or(self.wire.refusal.as_ref());
+        let wire = &self.wire;
+        let refusal = [&self.failed, &wire.refusal, &wire.broken];
+        let refusal = refusal.into_iter().flatten().next();
         refusal.cloned().map(DialError::into_io)
     }
 
@@ -528,13 +595,13 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if this.app.up.is_ended() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if this.app.up.room() == 0 {
+        if accepted(&this.app.up, data.len(), this.piece()) == 0 {
             this.drive();
         }
         if let Some(error) = this.refusal() {
             return Poll::Ready(Err(error));
         }
-        let count = this.app.up.room().min(data.len());
+        let count = accepted(&this.app.up, data.len(), this.piece());
         if count == 0 && !data.is_empty() {
             return Poll::Pending;
         }
@@ -604,9 +671,10 @@ impl<S: Below> PacketStream<S> {
             let result = self
                 .layer
                 .advance(env, &mut self.app, &mut self.wire.pipes)
-                .and_then(|()| self.wire.pump(cx));
+                .and_then(|()| self.wire.pump_packets(cx));
             if let Err(error) = result {
                 self.failed = Some(error);
+                self.wakers.wake_by_ref();
                 return;
             }
             if !self.app.down.is_empty()
@@ -615,6 +683,13 @@ impl<S: Below> PacketStream<S> {
                 opening.report(Progress::Answered);
             }
             let moved = self.app.version() + self.wire.pipes.version() != before;
+            if !moved && let Some(error) = &self.wire.broken {
+                if self.app.down.room() > 0 {
+                    self.failed = Some(error.clone());
+                    self.wakers.wake_by_ref();
+                }
+                return;
+            }
             if !moved && !self.timer.poll(self.layer.wake_at(), cx) {
                 return;
             }
@@ -660,7 +735,8 @@ impl<S: Below + 'static> UdpSender for PacketHalf<S> {
             let stream = &mut *locked(&self.0);
             BothWakers::store(&stream.wakers.writer, cx.waker());
             stream.drive();
-            if let Some(error) = &stream.failed {
+            // The reader may have a queue to go through before it hears of the same.
+            if let Some(error) = stream.failed.as_ref().or(stream.wire.broken.as_ref()) {
                 return Poll::Ready(Err(error.clone()));
             }
             if size > stream.layer.max_payload() {
@@ -882,6 +958,7 @@ impl Shared {
                 state: self.state.clone(),
                 id,
                 wakers,
+                max_piece: state.machine.max_piece(),
             }
         };
         let opened = std::future::poll_fn(|cx| {
@@ -933,6 +1010,7 @@ pub struct SharedStream {
     state: Arc<Mutex<MuxState>>,
     id: StreamId,
     wakers: Arc<BothWakers>,
+    max_piece: usize,
 }
 
 impl Below for SharedStream {
@@ -954,6 +1032,10 @@ impl Below for SharedStream {
         let state = &mut *locked(&self.state);
         let entry = state.streams.get_mut(self.id);
         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
+
+    fn max_piece(&self) -> usize {
+        self.max_piece
     }
 }
 
@@ -1037,7 +1119,7 @@ impl AsyncWrite for SharedStream {
     ) -> Poll<io::Result<usize>> {
         self.poll_up(cx, |entry| {
             let up = &mut entry.pipes.up;
-            let count = up.room().min(data.len());
+            let count = accepted(up, data.len(), self.max_piece);
             if count == 0 && !data.is_empty() {
                 return Poll::Pending;
             }
@@ -1456,11 +1538,126 @@ mod tests {
         }
     }
 
+    /// Says all it has as fast as it is asked, then breaks. Takes no writes.
+    struct Torn(BytesMut);
+
+    impl AsyncRead for Torn {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.0.is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            let count = buf.remaining().min(self.0.len());
+            buf.put_slice(&self.0.split_to(count));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Torn {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl Below for Torn {}
+
+    /// The answer and the reset may come together, and the answer may be more than the pipes
+    /// hold: all of it is read, and only then the error.
+    #[tokio::test]
+    async fn what_came_before_a_reset_is_read_first() {
+        for size in [0, 1, 12, READ_SIZE, 1_000_000] {
+            let answer: Vec<u8> = (0..=250).cycle().take(size).collect();
+            let torn = Torn(BytesMut::from(&answer[..]));
+            let mut stream =
+                LayerStream::new(Box::new(Transparent), torn).parting(Parting::new(true, false));
+            let mut got = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got));
+            let end = end.await.expect("an end");
+            assert_eq!(got.len(), size);
+            assert!(got == answer, "{size}: other bytes");
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        }
+    }
+
+    /// Four bytes are a packet.
+    struct Fours;
+
+    impl PacketLayer for Fours {
+        fn advance(
+            &mut self,
+            _env: &mut Env<'_>,
+            app: &mut PacketDuplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            while app.down.room() > 0
+                && let Some(payload) = wire.down.take(4)
+            {
+                app.down.push(Packet {
+                    payload: payload.freeze(),
+                    peer: Target::from(std::net::SocketAddr::from(([127, 0, 0, 1], 9))),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// The same for packets, more of them than the queue holds. Half a packet is not waited for.
+    /// `is_told`: one who sends hears of the reset at once, with the queue still full.
+    #[tokio::test]
+    async fn packets_before_a_reset_are_read_first() {
+        for (size, whole, is_told) in [
+            (0, 0, false),
+            (4, 1, false),
+            (6, 1, false),
+            (4_000, 1_000, true),
+            (400_000, 100_000, false),
+        ] {
+            let torn = Torn(BytesMut::from(&vec![7; size][..]));
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(5), 1);
+            let mut session = packet_session(Box::new(Fours), torn, &opening);
+            if is_told {
+                let target = Target::from(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+                let sent = session.sender.send_to(Bytes::from_static(b"late"), &target);
+                assert_eq!(sent.await.unwrap_err().reason, Reason::Closed);
+            }
+            let mut got = 0;
+            let end = loop {
+                let next = session.receiver.recv_from();
+                match tokio::time::timeout(Duration::from_secs(5), next).await {
+                    Ok(Ok(Some(_))) => got += 1,
+                    end => break end.expect("an end"),
+                }
+            };
+            assert_eq!(got, whole);
+            assert_eq!(end.unwrap_err().reason, Reason::Closed);
+        }
+    }
+
     /// Opens a connection for every stream.
     #[derive(Default)]
     struct OneEach(BTreeMap<StreamId, LinkId>);
 
     impl Multiplexer for OneEach {
+        /// As gRPC has it.
+        fn max_piece(&self) -> usize {
+            16_367
+        }
+
         fn advance(&mut self, _env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
             for (id, entry) in streams.iter_mut() {
                 let link = *self.0.entry(id).or_insert_with(|| links.open());
@@ -1572,6 +1769,138 @@ mod tests {
         assert_eq!(opening.spent(), 0);
     }
 
+    /// A transport with frames that notes how much came at once.
+    struct Framed(Vec<usize>);
+
+    impl AsyncRead for Framed {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Framed {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(data.len());
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Framed {
+        fn max_piece(&self) -> usize {
+            1_000
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_write_becomes_full_frames() {
+        let mut stream = LayerStream::new(Box::new(Transparent), Framed(Vec::new()));
+        stream.write_all(&vec![1; 128 * 1024]).await.unwrap();
+        let mut expected = vec![1_000; 131];
+        expected.push(72);
+        assert_eq!(stream.wire.io.0, expected);
+        // Short ones go as they come, nothing waits for more.
+        for size in [5, 999, 1] {
+            stream.write_all(&vec![1; size]).await.unwrap();
+            assert_eq!(stream.wire.io.0.last(), Some(&size));
+        }
+    }
+
+    /// The server takes nothing, so everything on the way fills up.
+    #[tokio::test]
+    async fn no_pipe_ends_in_a_piece_of_a_frame() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(OneEach::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let connector = connector(&listener);
+        let stream = shared.open(&connector, Alpn::Default, &opening);
+        let mut stream = LayerStream::new(Box::new(Transparent), stream.await.unwrap());
+        let cx = &mut Context::from_waker(Waker::noop());
+        let data = vec![1; 20_000];
+        let mut count = 0;
+        while let Poll::Ready(taken) = Pin::new(&mut stream).poll_write(cx, &data) {
+            assert_eq!(taken.unwrap(), 16_367);
+            count += 1;
+        }
+        assert!(count >= 4);
+        let id = stream.wire.io.id;
+        let mut sizes = Vec::new();
+        {
+            let mut state = locked(&shared.state);
+            let entry = state.streams.get_mut(id).unwrap();
+            while let Some(chunk) = entry.pipes.up.pop() {
+                sizes.push(chunk.len());
+            }
+        }
+        assert_eq!(sizes, [16_367; 4]);
+        // There is room again.
+        let next = Pin::new(&mut stream).poll_write(cx, &data);
+        assert!(matches!(next, Poll::Ready(Ok(16_367))));
+    }
+
+    /// Takes a piece of every stream when told about the network.
+    #[derive(Default)]
+    struct TakesOnSignal {
+        inner: OneEach,
+        is_told: bool,
+    }
+
+    impl Multiplexer for TakesOnSignal {
+        fn max_piece(&self) -> usize {
+            self.inner.max_piece()
+        }
+
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            if std::mem::take(&mut self.is_told) {
+                for (_, entry) in streams.iter_mut() {
+                    entry.pipes.up.pop();
+                }
+            }
+        }
+
+        fn network_changed(&mut self, _now: Instant) {
+            self.is_told = true;
+        }
+    }
+
+    /// It sleeps though there is room for a few bytes, and wakes up by itself.
+    #[tokio::test]
+    async fn a_writer_wakes_up_when_a_piece_was_taken() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(TakesOnSignal::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let connector = connector(&listener);
+        let stream = shared.open(&connector, Alpn::Default, &opening);
+        let mut stream = stream.await.unwrap();
+        stream.write_all(&vec![1; 4 * 16_367]).await.unwrap();
+        let mut writer = tokio::spawn(async move {
+            stream.write_all(&vec![1; 16_367]).await.unwrap();
+            stream
+        });
+        let quiet = Duration::from_millis(50);
+        let written = tokio::time::timeout(quiet, &mut writer).await;
+        assert!(written.is_err(), "there was no room");
+        shared.network_changed();
+        let written = tokio::time::timeout(Duration::from_secs(5), writer).await;
+        written.expect("the writer woke up").unwrap();
+    }
+
     /// What is kept to be sent again after an application wrote `parts`.
     async fn kept(parts: &[&[u8]], opening: Opening) -> Option<Vec<u8>> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1594,6 +1923,9 @@ mod tests {
         let opening = || Opening::silent(Instant::now() + Duration::from_secs(10), 1);
         let hello = &record(&hello(&[(0, b"name")]))[..];
         assert_eq!(kept(&[hello], opening()).await.as_deref(), Some(hello));
+        // One with a post-quantum key is far below a frame.
+        let large = &record(&super::super::harmless::tests::hello(&[(51, &[7; 1_250])]))[..];
+        assert_eq!(kept(&[large], opening()).await.as_deref(), Some(large));
         let nots: [&[&[u8]]; 6] = [
             &[&hello[..10], &hello[10..]],
             &[hello, hello],
