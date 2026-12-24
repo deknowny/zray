@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
 use zray_machine::{
-    Env, LinkId, LinkState, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams,
+    Env, LinkId, LinkState, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams, Upload,
 };
 use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
@@ -61,7 +61,7 @@ struct State {
 struct Caller {
     reader: Option<Waker>,
     writer: Option<Waker>,
-    seen: Option<(u64, Discriminant<StreamState>)>,
+    seen: Option<(u64, Discriminant<StreamState>, Upload)>,
     /// New connections are at the expense of one of these.
     opening: Opening,
 }
@@ -208,6 +208,17 @@ impl SharedStream {
         let mut state = self.core.lock();
         let entry = state.streams.get_mut(self.id);
         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
+
+    /// What became of the upload if the server has ended the stream. Waits while the server may still
+    /// say so, see [`Upload`].
+    pub fn poll_upload(&self, cx: &Context<'_>) -> Poll<Upload> {
+        let mut state = self.core.lock();
+        state.wait(self.id, |caller| &mut caller.writer, cx);
+        let entry = state.streams.get(self.id);
+        entry
+            .map_or(Some(Upload::Untold), StreamEntry::known_upload)
+            .map_or(Poll::Pending, Poll::Ready)
     }
 
     fn poll_open(&self, cx: &Context<'_>) -> Poll<Result<(), DialError>> {
@@ -367,7 +378,10 @@ impl State {
     fn wake_callers(&mut self) {
         for (id, caller) in &mut self.callers {
             let entry = self.streams.get_mut(*id);
-            let now = entry.map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
+            let now = entry.map(|entry| {
+                let state = discriminant(&entry.state);
+                (entry.pipes.version(), state, entry.upload)
+            });
             if now != caller.seen {
                 caller.seen = now;
                 let wakers = [caller.reader.take(), caller.writer.take()];

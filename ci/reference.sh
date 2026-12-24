@@ -9,6 +9,17 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
+    REQUESTS=1000 AT_ONCE=20 run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || touch failed
+    sudo tc qdisc add dev lo root netem delay 150ms loss 1% limit 100000
+    echo "SLOW line:"
+    REQUESTS=1000 AT_ONCE=100 ROWS=xhttp run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || true
+    sudo tc qdisc del dev lo root
+    run --test transports -- --ignored --nocapture --test-threads=1 a_minute_after || touch failed
+    git apply -R ci/cut.patch
+    echo "BEFORE the change:"
+    REQUESTS=200 run --test transports -- --ignored --nocapture --test-threads=1 a_cut_upload || true
+    git apply ci/cut.patch
+    test ! -e failed
     run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
     run --test protocols -- --ignored --nocapture --test-threads=1 xray
     ;;

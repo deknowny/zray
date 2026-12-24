@@ -578,3 +578,25 @@ fn direct_bytes_pass_unsealed() {
         }
     }
 }
+
+/// Over WebSocket and gRPC, whose frames are limited.
+#[test]
+fn a_sealed_piece_fills_the_frame_below() {
+    for look in LOOKS {
+        let (shared, client) = server(look, "x", ".100-50-50", 0);
+        let mut layer = client.layer();
+        assert_eq!(layer.max_piece(usize::MAX), usize::MAX);
+        let mut server = Server::new(shared, Arc::default());
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        with_env(3, |env| {
+            for _ in 0..3 {
+                layer.advance(env, &mut app, &mut wire).unwrap();
+                server.receive(env, &mut wire).unwrap();
+            }
+            wire.up.skip(wire.up.len());
+            app.up.push_slice(&vec![1; layer.max_piece(16_376)]);
+            layer.advance(env, &mut app, &mut wire).unwrap();
+        });
+        assert_eq!(wire.up.len(), 16_376, "{look}");
+    }
+}

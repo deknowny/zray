@@ -1053,6 +1053,15 @@ impl<C: Carrier> Pool<C> {
         }
     }
 
+    /// See [`Carrier::is_refused`]. Holds after the connection broke, too.
+    pub(crate) fn is_refused(&self, id: LinkId, request: u64) -> bool {
+        let connection = self
+            .members
+            .get(&id)
+            .and_then(|one| one.connection.as_ref());
+        connection.is_some_and(|connection| connection.is_refused(request))
+    }
+
     /// Why the connection broke, if it did.
     pub(crate) fn failure(&self, id: LinkId) -> Option<DialError> {
         match self.members.get(&id) {

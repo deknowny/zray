@@ -32,6 +32,18 @@ a word and reads on, some servers end the tunnel after a second without a whole 
 longer for one, a loss included, such an upload is cut, and the application gets an error. `stream-up` and
 `stream-one` have no such pauses.
 
+When the server ends the download, the session is over and takes no more `POST`s. The application reads the whole
+answer and an ordinary end. If some of its own data had not left by then, or the server refuses the last `POST`s or
+does not answer them within 2 s, `flush`, `shutdown` and the next write return an error. So `shutdown` may take 2 s
+longer than the answer. An application that ends first waits in `shutdown` until all of its data has left, and up to
+2 s more until the server says that it took it. What turns out to be lost after that is an error for the reader, in
+place of the ordinary end and after the whole answer; that end may come up to 2 s later, only then. The local proxy
+hands on the whole answer and drops the rest of the upload without a word. An application that drops the stream
+without `flush` or `shutdown` hears of no loss, as with TCP.
+
+`stream-up`, `stream-one`, gRPC, WebSocket and HTTPUpgrade have no such word from the server: an upload cut by the end
+of the session looks like a whole one there.
+
 ### Over HTTP/3
 
 XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `mode=auto` is `packet-up` then.
@@ -99,6 +111,15 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   the server takes no more over the old one, an upload waits up to 90 s for the new one, and then the application gets
   the error. Over HTTP/3 the opening still pays for a replacement. An upload that needs one when the opening's time is
   over stays on the old connection in the same way.
+- Over HTTP/2 a `POST` of `packet-up` goes out a second time only if the server has said that it did nothing with the
+  first (RFC 9113, 8.7): its stream is above the last one that `GOAWAY` names, or was reset with `REFUSED_STREAM`, and no
+  part of an answer has come. It keeps its number and goes before anything new. In any doubt, when the connection
+  breaks without `GOAWAY` or the stream is reset for another reason, the server may have taken it: it is not repeated,
+  and the application gets the error. So it does when the same `POST` is refused twice. For this up to 200 KiB of an
+  upload are kept until they are answered, the newest, because those are what a server refuses. Nothing waits for
+  that: when the copy of a `POST` had to make room, or it is larger than all of it, its refusal is an error.
+  So an upload still breaks off, with an error, when more than 200 KiB of it are on their way as the server's
+  `GOAWAY` comes: with 300 ms there and back from about 0.7 MB/s on, with 100 ms from about 2 MB/s on.
 
 ## Several uploads at once (HTTP/2)
 
@@ -184,6 +205,30 @@ answer with an alert. This client sends it because the link asks for it.
 The hello itself stays the same, so REALITY works with it. Silence of the server counts from the last piece. The
 pauses are part of the time an opening has: a link with long ones ends with a timeout.
 
+## A hello without ALPN (AnyTLS)
+
+Some AnyTLS servers have an ALPN list of their own and refuse a browser's `h2` and `http/1.1` with the TLS alert
+120. Then the connection is made once more without ALPN, and only if that succeeds, the certificate checked as
+always, the next connections to this server start so, until the program ends. After a failure the next one offers
+the browser's list again.
+
+The price: no browser sends such a hello, so it can be told from one. And nothing protects the refusal: anyone on
+the way can forge it and see one hello without ALPN for every connection he refuses. So only AnyTLS does it, where
+such servers do not work otherwise, and never when the link names its own `alpn`.
+
+## Names in links
+
+Besides the names of their formats, links of these protocols are understood with others that people use:
+
+- Hysteria 1: the password before the `@`, or as `auth_str` or `password`; speeds such as `20 Mbps`.
+- TUIC: `congestion_controller`; `version`, which must be 5.
+- Both, and Hysteria 2: `servername` for `sni`; `fingerprint` and `tls_fingerprint` for `pinSHA256`: the SHA-256 of
+  the certificate, which is checked.
+- AnyTLS: `security=none` still means TLS, without which the password's hash would be there to read.
+
+Two names with different values are an error. `sub_tag` and names that begin with `x_` are notes of converters and
+change nothing.
+
 ## What the application must tell
 
 The library does not watch the device. An application on a phone calls two functions of `Outbound`:
@@ -229,9 +274,12 @@ rules for silent connections below are all there is.
   has just become slow. Until something is measured it counts with 12 KB/s.
 - `Limits::resend`, off by default, sends the start of TLS a second time, before any data of the application: a
   whole first write that is a `ClientHello` without 0-RTT, and only while nothing came back. Requests are never repeated,
-  a `GET` neither: some links work only once. Everything else is sent once, and is lost with its connection,
+  a `GET` neither: some links work only once. A piece of an XHTTP upload that the server refused is the one exception,
+  see `packet-up` above. Everything else is sent once, and is lost with its connection,
   unless the application said with `Opening::with_replayable_start` that its first write may come twice (off
-  by default). VLESS without encryption and Trojan can do it.
+  by default). VLESS without encryption and Trojan can do it. Over gRPC such a first write has to fit a frame,
+  16,367 bytes: a longer one is taken in parts, and then nothing is repeated. A `ClientHello` with a
+  post-quantum key has about 1,800. WebSocket shares no connection and repeats nothing.
   Nothing of this happens without `Limits::resend`. It costs connections on networks that lose packets: 60
   runs in the simulator with 2 % loss took 82 to 89 instead of 60 to 62, with 5 % 79 to 93 instead of 64 to 68.
   Without loss, also at 12 KB/s, it took none more.

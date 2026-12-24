@@ -36,6 +36,12 @@ pub trait Multiplexer: Send {
     /// The process was suspended and runs again: the present connections may be dead. `advance`
     /// follows.
     fn revive(&mut self, _now: Instant) {}
+
+    /// The most bytes of a stream that one frame carries, see
+    /// [`Layer::max_piece`](crate::Layer::max_piece). The same for all streams at all times.
+    fn max_piece(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// How a stream is doing, set by the multiplexer.
@@ -45,6 +51,22 @@ pub enum StreamState {
     Opening,
     Open,
     Failed(DialError),
+}
+
+/// What a protocol knows of an upload once the server or the application has ended its side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Upload {
+    /// The protocol cannot tell, or not yet, and the reader will hear of a loss.
+    #[default]
+    Untold,
+    /// Nobody has ended anything. Once the application does, this is soon one of the others.
+    Open,
+    /// The server took everything.
+    Taken,
+    /// The server may still say whether it took the last of it. Soon this is one of the others.
+    Asked,
+    /// Some of it did not arrive, or nobody knows. The reader still gets the whole answer.
+    Cut,
 }
 
 /// The most that [`StreamEntry::replay`] keeps.
@@ -64,6 +86,8 @@ pub struct StreamEntry {
     pub is_sending: bool,
     /// Grows whenever something moves of what `is_sending` is about.
     pub moves: u64,
+    /// Only a protocol that loses an upload in silence sets this.
+    pub upload: Upload,
 }
 
 impl fmt::Debug for StreamEntry {
@@ -75,6 +99,7 @@ impl fmt::Debug for StreamEntry {
             .field("abandoned", &self.abandoned)
             .field("replay", &self.replay.as_ref().map(BytesMut::len))
             .field("is_sending", &self.is_sending)
+            .field("upload", &self.upload)
             .finish()
     }
 }
@@ -88,6 +113,24 @@ impl Default for StreamEntry {
             replay: None,
             is_sending: false,
             moves: 0,
+            upload: Upload::Untold,
+        }
+    }
+}
+
+impl StreamEntry {
+    /// [`StreamEntry::upload`], for the driver. `None`: ask again after the machine's next turn.
+    #[must_use]
+    pub fn known_upload(&self) -> Option<Upload> {
+        match self.upload {
+            Upload::Open | Upload::Asked if matches!(self.state, StreamState::Failed(_)) => {
+                Some(Upload::Cut)
+            }
+            Upload::Open if self.pipes.up.is_ended() => None,
+            Upload::Asked => None,
+            // Written after the end, and the machine has not seen it yet.
+            Upload::Taken if !self.pipes.up.is_empty() => None,
+            known => Some(known),
         }
     }
 }

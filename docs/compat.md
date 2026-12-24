@@ -94,6 +94,10 @@ All steps pass, with these remarks:
   connection itself: after 7 s of silence in an answer that went on after our end, after 30 s if all of it
   came before, counted from when our last bytes have arrived. An answer with longer pauses is cut there, and
   the application sees an ordinary end. Without any answer 30 s of silence are an error, `proxy: timeout`.
+  So over these transports the server keeps a connection for up to 30 s after the application has left. Behind an
+  nginx with 512 `worker_connections` 20 new short ones a second, for a minute, over XHTTP brought HTTP 500 for 226 and
+  228 of 1200; 5 a second brought none. More `worker_connections` on the server help: count
+  30 for every new connection a second.
 - Everywhere else the server ends the connection after our end, unless the path to it has died, with a change of
   network for one: then nothing comes any more. This client gives such a connection up with `proxy: timeout`
   after 30 s of silence, with an answer or without. An application that closed its connection altogether looks
@@ -125,7 +129,8 @@ All steps pass, with these remarks:
   slowly; when the server takes nothing of it for 300 s, the error is `proxy: timeout`.
 - Some servers pass on only a part of such an upload, or nothing, once the target has ended its side. Whatever is
   lost, the application gets an error for it; if it closes the connection at once then, the last of what it sent may
-  not arrive. A target that answers and ends in the middle of an upload is an ordinary end. Checked with Xray 26.11.9,
+  not arrive. A target that answers and ends in the middle of an upload is an ordinary end for the reader. The writer
+  gets an error for what was lost over XHTTP's `packet-up`, see [transports](transports.md). Checked with Xray 26.11.9,
   sing-box 1.14.10, shoes 0.3.8 and the official TUIC server.
 - A first answer 1, 3, 10 and 29 s after our end arrives, one after 31 or 60 s does not: with sing-box 1.14.10 over
   WebSocket, HTTPUpgrade, HTTP/2, gRPC, Vision, Trojan and VMess, and with Xray 26.11.9 over WebSocket, HTTPUpgrade and

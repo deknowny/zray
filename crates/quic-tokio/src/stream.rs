@@ -92,6 +92,8 @@ impl AsyncRead for ProxiedStream {
     }
 }
 
+impl zray_outbound::Stream for ProxiedStream {}
+
 impl AsyncWrite for ProxiedStream {
     fn poll_write(
         self: Pin<&mut Self>,

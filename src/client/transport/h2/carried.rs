@@ -115,6 +115,10 @@ impl Carrier for Connection {
         })
     }
 
+    fn is_refused(&self, id: u64) -> bool {
+        Self::is_refused(self, number(id))
+    }
+
     fn take_changed(&mut self, changed: &mut Vec<u64>) -> bool {
         changed.extend(Self::take_changed(self).into_iter().map(u64::from));
         true
@@ -200,6 +204,10 @@ impl Multiplexer for Tunnels<Connection> {
 
     fn revive(&mut self, _now: Instant) {
         self.wake_up();
+    }
+
+    fn max_piece(&self) -> usize {
+        self.max_piece
     }
 
     fn wake_at(&self) -> Option<Instant> {

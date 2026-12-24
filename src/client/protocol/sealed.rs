@@ -9,6 +9,14 @@ pub const TAG_LEN: usize = 16;
 pub const NONCE_LEN: usize = 12;
 pub const LONG_NONCE_LEN: usize = xchacha20poly1305::NONCE_LEN;
 
+/// How much to seal at once, so that with `added` bytes around it it fits a frame of `below`.
+pub fn within(below: usize, added: usize) -> usize {
+    if below == usize::MAX {
+        return below;
+    }
+    below.saturating_sub(added).max(1)
+}
+
 /// The only error of sealing is a length far above any buffer here.
 const FITS: &str = "a unit is shorter than the cipher's limit";
 
@@ -228,5 +236,15 @@ mod tests {
         opener.open(&mut second).unwrap();
         assert_eq!((&first[..], &second[..]), (&b"first"[..], &b"second"[..]));
         assert_eq!(opener.open(&mut BytesMut::from(&b"short"[..])), Err(Forged));
+    }
+
+    #[test]
+    fn a_limit_stays_a_limit_and_none_stays_none() {
+        assert_eq!(within(usize::MAX, 34), usize::MAX);
+        assert_eq!(within(16_376, 34), 16_342);
+        // Never nothing: a write would wait for ever.
+        for below in [0, 1, 33, 34, 35] {
+            assert_eq!(within(below, 34), 1, "{below}");
+        }
     }
 }
