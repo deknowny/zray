@@ -50,6 +50,9 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   after, with 50 ms on the way 6.2 and 6.3 s. In the simulator with 5 % loss and 600 ms there and back uploads
   take 3 % longer.
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
+- When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
+  about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client
+  up after 10 s. The same goes for Hysteria 1 and 2 and TUIC.
 - An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
   comes together with it, as when an application sends a few bytes and closes.
 - A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a

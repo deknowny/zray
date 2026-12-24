@@ -281,6 +281,8 @@ impl Quic {
         client.transport_config(config.transport);
         let first_id: [u8; 20] = env.bytes();
         let first_id_len = config.first_id_len.clamp(8, 20);
+        // No part of what is sent with the usual length of 8.
+        let chance = u64::from(u16::from_le_bytes([first_id[18], first_id[19]]));
         client.initial_dst_cid_provider(Arc::new(move || {
             quinn_proto::ConnectionId::new(&first_id[..first_id_len])
         }));
@@ -293,7 +295,7 @@ impl Quic {
         Ok(Self {
             endpoint,
             handle,
-            recovery: Recovery::new(&connection),
+            recovery: Recovery::new(&connection, chance),
             connection,
             mask: config.mask,
             ports: config.ports,
@@ -430,6 +432,10 @@ impl Quic {
         if self.connected && self.hop_at.is_some_and(|at| at <= env.now) {
             self.move_to_new_socket(env);
         }
+        if self.remind_at().is_some_and(|at| at <= env.now) {
+            self.recovery.remind();
+            self.connection.ping();
+        }
         self.nudge(env.now);
     }
 
@@ -461,6 +467,11 @@ impl Quic {
         }
     }
 
+    fn remind_at(&self) -> Option<Instant> {
+        let at = self.recovery.remind_at(self.heard_at);
+        at.filter(|_| self.connected && !self.closed)
+    }
+
     fn most_nudges(&self) -> i32 {
         if self.connected && self.unanswered.is_subset(&self.warm) {
             self.nudges.min(WARM_NUDGES)
@@ -486,10 +497,12 @@ impl Quic {
             let deadline = self.deadline().map(|deadline| deadline.0);
             let hop = self.hop_at.filter(|_| self.connected);
             let doubt = self.check_until;
+            let reminder = self.remind_at();
             let more = deadline
                 .into_iter()
                 .chain(hop)
                 .chain(doubt)
+                .chain(reminder)
                 .chain(self.nudge_at);
             at = at.into_iter().chain(more).min();
         }
@@ -651,6 +664,17 @@ impl Quic {
     #[cfg(test)]
     pub(crate) fn resets(&self) -> (u64, u64) {
         self.recovery.resets
+    }
+
+    /// Only quinn's own probes leave in a silence.
+    #[cfg(test)]
+    pub(crate) const fn never_remind(&mut self) {
+        self.recovery.never_reminds = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn reminders(&self) -> u64 {
+        self.recovery.reminders
     }
 
     /// The usual round trip, which tells how long a silence is a pause.

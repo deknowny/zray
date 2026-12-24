@@ -10,6 +10,11 @@
 //! leave above the window. An answer to one of them tells what was lost and how long a round trip
 //! really is.
 //!
+//! The probes themselves come ever more rarely, each after twice the time of the last. Some servers
+//! give a client up after ten seconds of silence, and that may be over before the first probe that
+//! would reach them. So one more packet leaves shortly before (RFC 9000, section 10.1.2). More of them,
+//! every two seconds, brought nothing sooner: the server waits for a probe of its own.
+//!
 //! The limit: a silence counts from ten usual round trips on. Where a full queue has stretched them
 //! to a second, a pause of less than ten seconds is not noticed and all goes as without this. That
 //! is on purpose: to miss a short pause costs less than to start a living, slow connection afresh.
@@ -28,6 +33,14 @@ const SILENCE: Duration = Duration::from_secs(1);
 const SILENCE_RTTS: u32 = 10;
 /// What may leave above the window then, once for a silence: four packets of the largest size.
 const ROOM: u64 = 4 * 1500;
+/// A server that owes an acknowledgement is reminded once, so many milliseconds after its last word.
+/// The shortest idle timeout servers are known to have is 10 s, and a full queue may take one of them.
+/// By chance, so that connections that broke off together do not come back together.
+const REMIND: (u64, u64) = (7500, 8500);
+/// But not before it had this time for the acknowledgement.
+const REMIND_LEAST: Duration = Duration::from_secs(2);
+/// What may leave above the window for it: two packets, as for a probe (RFC 9002, section 6.2.4).
+const REMINDER: u64 = 2 * 1500;
 /// A round trip nobody has measured yet (RFC 9002, section 6.2.2).
 const UNKNOWN: Duration = Duration::from_millis(333);
 /// Smaller packets are acknowledgements and do not count as in flight.
@@ -196,19 +209,59 @@ pub(crate) struct Recovery {
     afresh: Option<(Instant, Duration)>,
     /// The usual round trip before the last silence.
     usual: Duration,
+    /// Since the server was heard.
+    is_reminded: bool,
+    /// One of [`REMIND`].
+    remind_after: Duration,
+    /// To see what the reminders are worth.
+    #[cfg(test)]
+    pub(crate) never_reminds: bool,
+    #[cfg(test)]
+    pub(crate) reminders: u64,
     /// How often the path was started afresh, and forgotten again because of an old packet.
     #[cfg(test)]
     pub(crate) resets: (u64, u64),
 }
 
 impl Recovery {
-    pub(crate) fn new(connection: &Connection) -> Self {
+    pub(crate) fn new(connection: &Connection, chance: u64) -> Self {
         Self {
             flight: flight_of(connection),
             afresh: None,
             usual: UNKNOWN,
+            is_reminded: false,
+            remind_after: Duration::from_millis(REMIND.0 + chance % (REMIND.1 - REMIND.0)),
+            #[cfg(test)]
+            never_reminds: false,
+            #[cfg(test)]
+            reminders: 0,
             #[cfg(test)]
             resets: (0, 0),
+        }
+    }
+
+    /// When to call [`Recovery::remind`] and send a ping, unless the server, `heard_at` last, is
+    /// heard before.
+    pub(crate) fn remind_at(&self, heard_at: Option<Instant>) -> Option<Instant> {
+        #[cfg(test)]
+        if self.never_reminds {
+            return None;
+        }
+        let flight = with(self.flight.as_ref()?, |flight| *flight);
+        let least = flight.unanswered_since? + REMIND_LEAST;
+        let at = heard_at? + self.remind_after;
+        (!self.is_reminded).then(|| at.max(least))
+    }
+
+    /// Lets a reminder leave whatever is in flight.
+    pub(crate) fn remind(&mut self) {
+        self.is_reminded = true;
+        #[cfg(test)]
+        {
+            self.reminders += 1;
+        }
+        if let Some(flight) = &self.flight {
+            with(flight, |flight| flight.room = flight.room.max(REMINDER));
         }
     }
 
@@ -228,6 +281,7 @@ impl Recovery {
 
     /// After a packet of the server.
     pub(crate) fn heard(&mut self, now: Instant, was_silent: bool, connection: &mut Connection) {
+        self.is_reminded = false;
         if was_silent {
             self.start_afresh(now, connection);
             self.keep_usual();

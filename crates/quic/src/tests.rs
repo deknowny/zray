@@ -952,19 +952,24 @@ fn heard_after_a_pause(
     seed: u64,
     pause: Duration,
     congestion: Congestion,
+    (patience, reminds, delay): (Duration, bool, u64),
 ) -> Result<(Duration, Duration), String> {
     let mut world = World::new(Setup {
         seed,
         conditions: Conditions {
-            delay: Duration::from_millis(40),
+            delay: Duration::from_millis(delay),
             jitter: Duration::from_millis(5),
             narrow: Some((400_000, SECOND)),
             ..Conditions::default()
         },
         congestion: Some(congestion),
+        patience,
         ..Setup::default()
     });
     world.connect();
+    if !reminds {
+        world.client.never_remind();
+    }
     assert_eq!(world.echo(b"warm", SECOND, |_, _| {}), b"warm");
     world.run_for(5 * SECOND);
     let data = pattern(40_000);
@@ -1046,7 +1051,12 @@ fn after_pauses(
     let mut stories = Vec::new();
     let mut times = Vec::new();
     for seed in 0..seeds {
-        match heard_after_a_pause(seed, pause * SECOND, congestion.clone()) {
+        match heard_after_a_pause(
+            seed,
+            pause * SECOND,
+            congestion.clone(),
+            (30 * SECOND, true, 40),
+        ) {
             Ok(time) => times.push(time),
             Err(story) => stories.push(format!("{pause} s, seed {seed}\n{story}")),
         }
@@ -1091,6 +1101,86 @@ fn bbr_survives_a_pause_of_the_network() {
     let [_, _, bbr] = controllers(true);
     tell("bbr");
     pauses_are_survived(bbr.0, &bbr.1);
+}
+
+/// Some servers give a client up after 10 s of silence. quinn's own probes may miss all of the time
+/// between the return of the network and that moment.
+#[test]
+fn an_impatient_server_is_reminded_in_time() {
+    for (name, congestion) in controllers(true) {
+        let lost = [false, true].map(|reminds| {
+            let (mut stories, mut times) = (Vec::new(), Vec::new());
+            for delay in (40..90).step_by(2) {
+                for pause in [5, 6, 7].map(|pause| pause * SECOND) {
+                    let (seed, how) = (delay, (10 * SECOND, reminds, delay));
+                    match heard_after_a_pause(seed, pause, congestion.clone(), how) {
+                        Ok(time) => times.push(time),
+                        Err(story) => stories.push(format!("{pause:?}, {delay} ms\n{story}")),
+                    }
+                }
+            }
+            let count = u32::try_from(times.len()).unwrap().max(1);
+            let heard = times.iter().map(|time| time.0).sum::<Duration>() / count;
+            let back = times.iter().map(|time| time.1).sum::<Duration>() / count;
+            tell(&format!(
+                "{name}, reminders {reminds}: heard again {heard:.2?} after the last word, all back after {back:.2?}, on average"
+            ));
+            stories
+        });
+        let [before, now] = lost.each_ref().map(Vec::len);
+        tell(&format!(
+            "{name}, a server that waits 10 s: lost {before} of 75 without reminders, {now} with them"
+        ));
+        assert!(before > 0, "{name}: this shows nothing");
+        // BBR sends more into the pause, and then the server has heard us but says nothing before a probe of
+        // its own, which comes after the shorter idle timeout.
+        let is_bbr = name == "bbr";
+        assert!(
+            now == 0 || is_bbr && now <= before,
+            "{name}: {}",
+            lost[1].join("\n\n")
+        );
+    }
+}
+
+/// The price where the network does not come back: packets in 60 s, and none after our own timeout.
+#[test]
+fn reminders_are_few_and_have_an_end() {
+    for (name, congestion) in controllers(true) {
+        for is_waiting in [false, true] {
+            let [before, now] = [false, true].map(|reminds| {
+                let mut world = World::new(Setup {
+                    congestion: Some(congestion.clone()),
+                    ..Setup::default()
+                });
+                world.connect();
+                if !reminds {
+                    world.client.never_remind();
+                }
+                world.run_for(SECOND);
+                if is_waiting {
+                    let stream = world.client.open_bi().unwrap();
+                    let data = pattern(300_000);
+                    assert!(matches!(
+                        world.client.write(stream, &data),
+                        Write::Accepted(_)
+                    ));
+                }
+                world.conditions.blocked = true;
+                world.run_for(SECOND);
+                let early = world.sent.0;
+                world.run_for(39 * SECOND);
+                let middle = world.sent.0;
+                world.run_for(20 * SECOND);
+                assert_eq!(world.sent.0, middle, "{name}: it goes on after the end");
+                middle - early
+            });
+            tell(&format!(
+                "{name}, 60 s without the network, data under way: {is_waiting}: {before} packets without reminders, {now} with them"
+            ));
+            assert!(now <= before + if is_waiting { 2 } else { 0 }, "{name}");
+        }
+    }
 }
 
 /// What the machine does after a pause is worth something: without it some get stuck.
@@ -1147,7 +1237,7 @@ fn every_pause_costs_a_few_packets_at_most() {
         tell(&format!(
             "{name}: {PAUSES} pauses, {received} bytes, {above} above the window"
         ));
-        assert!(above > 0 && above <= PAUSES * 4 * 1500, "{name}: {above}");
+        assert!(above > 0 && above <= PAUSES * 8 * 1500, "{name}: {above}");
         let (starts, olds) = world.client.resets();
         tell(&format!(
             "{name}: {starts} fresh starts, {olds} old answers, the usual round trip after them {slowest:?} at most"
@@ -1173,7 +1263,7 @@ fn way(
     congestion: &Congestion,
     (round_trip, later, loss): (u64, u64, u32),
     len: usize,
-) -> Option<(Duration, u64, (u64, u64))> {
+) -> Option<(Duration, u64, (u64, u64), u64)> {
     let one_way = |round_trip| Duration::from_millis(round_trip / 2);
     let mut world = World::new(Setup {
         seed,
@@ -1197,6 +1287,7 @@ fn way(
             world.now - start,
             world.sent.0 - before,
             world.client.resets(),
+            world.client.reminders(),
         )
     });
     std::panic::catch_unwind(run).ok()
@@ -1217,13 +1308,14 @@ fn no_pause(place: usize) {
             all.collect::<Vec<_>>()
         });
         let (mut times, mut sent) = ([Duration::ZERO; 2], [0; 2]);
-        let (mut starts, mut olds, mut dead) = (0, 0, [0; 2]);
+        let (mut starts, mut olds, mut dead, mut reminders) = (0, 0, [0; 2], 0);
         for (old, new) in old.iter().zip(&new) {
             dead[0] += u32::from(old.is_none());
             dead[1] += u32::from(new.is_none());
             if let Some(new) = new {
                 starts = starts.max(new.2.0);
                 olds = olds.max(new.2.1);
+                reminders += new.3;
             }
             // Only what got through both ways can be compared.
             if let (Some(old), Some(new)) = (old, new) {
@@ -1233,7 +1325,7 @@ fn no_pause(place: usize) {
         }
         let (round_trip, later, loss) = path;
         let line = format!(
-            "{name}, {round_trip} ms, then {later}, loss {} %: {:.2?}, {} sent, {} dead; with recovery {:.2?}, {} sent, {} dead, at most {starts} starts, {olds} old",
+            "{name}, {round_trip} ms, then {later}, loss {} %: {:.2?}, {} sent, {} dead; with recovery {:.2?}, {} sent, {} dead, at most {starts} starts, {olds} old, {reminders} reminders",
             loss / 10,
             times[0],
             sent[0],
@@ -1244,11 +1336,15 @@ fn no_pause(place: usize) {
         );
         tell(&line);
         let is_jump = round_trip != later;
+        // Many losses in a row look like a pause. With 200 seeds for each controller that was so in up to 32
+        // runs of 200 from 1 s there and back with 5 % loss on, never twice in one run, and in none of
+        // the 1800 runs with 300 ms or 1 % loss.
+        let is_rough = round_trip >= 1000 && loss >= 50;
         if times[1] > times[0].mul_f64(1.1)
             || sent[1] * 100 > sent[0] * 105
             || dead[1] > dead[0]
             || olds > starts
-            || starts > u64::from(is_jump) && (is_jump || round_trip >= 300)
+            || starts > u64::from(is_jump || is_rough)
         {
             worse.push(line);
         }
@@ -1275,7 +1371,7 @@ fn bbr_without_a_pause_is_as_before() {
 #[test]
 fn a_slow_path_with_losses_is_not_started_afresh() {
     let [(_, cubic), ..] = controllers(true);
-    let (time, _, resets) = way(0, &cubic, (1000, 1000, 10), 200_000).unwrap();
+    let (time, _, resets, _) = way(0, &cubic, (1000, 1000, 10), 200_000).unwrap();
     assert!(time < 20 * SECOND, "{time:?}");
     assert_eq!(resets, (0, 0));
 }

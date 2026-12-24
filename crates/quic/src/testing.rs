@@ -341,9 +341,11 @@ fn transport() -> TransportConfig {
 }
 
 impl EchoServer {
-    fn new(retry: bool, seed: [u8; 32]) -> Self {
+    fn new(retry: bool, seed: [u8; 32], patience: Duration) -> Self {
         let mut config = ServerConfig::new(Arc::new(ServerTls { retry }), Arc::new(NoTokens));
-        config.transport_config(Arc::new(transport()));
+        let mut transport = transport();
+        transport.max_idle_timeout(Some(patience.try_into().unwrap()));
+        config.transport_config(Arc::new(transport));
         let mut endpoint = EndpointConfig::new(Arc::new(ResetKey([1; 32])));
         endpoint.rng_seed(Some(seed));
         Self {
@@ -509,6 +511,8 @@ pub(crate) struct Setup {
     pub alpn: &'static str,
     pub pace: u64,
     pub keep_alive: bool,
+    /// The silence after which the server gives the client up.
+    pub patience: Duration,
     /// From the start.
     pub deadline: Option<Duration>,
     /// A hello of two packets and a mask that lets the first go only with the second.
@@ -556,6 +560,7 @@ impl Default for Setup {
             alpn: ALPN,
             pace: 0,
             keep_alive: true,
+            patience: Duration::from_secs(30),
             deadline: None,
             held: false,
             congestion: None,
@@ -620,7 +625,7 @@ impl World {
             events: Vec::new(),
             sent: (0, 0),
             random,
-            server: EchoServer::new(setup.retry, seed),
+            server: EchoServer::new(setup.retry, seed, setup.patience),
             flights: BTreeMap::new(),
             count: 0,
             reversed: false,
