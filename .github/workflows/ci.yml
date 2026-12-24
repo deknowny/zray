@@ -85,6 +85,8 @@ jobs:
 
   test:
     needs: plan
+    # This branch only compares one test with Xray.
+    if: false
     name: test ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -101,6 +103,7 @@ jobs:
 
   clippy:
     needs: plan
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

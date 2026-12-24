@@ -961,7 +961,9 @@ async fn a_slow_upload_is_not_cut() {
 }
 
 /// A fast line gets slow in the middle of an upload, and the target has ended its side at once:
-/// everything arrives. With 1 MB in each `POST`, 5 of 12 such uploads broke off.
+/// everything arrives. With 1 MB in each `POST`, 5 of 12 such uploads broke off. Over HTTP/3 the queue
+/// that builds up loses datagrams, and one may keep a `POST` back for longer than the server waits. Then
+/// the application gets an error.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires openssl and XRAY_BIN"]
 async fn an_upload_survives_a_line_that_gets_slow() {
@@ -969,52 +971,107 @@ async fn an_upload_survives_a_line_that_gets_slow() {
     let Some(stand) = Stand::start("slower").await else {
         return;
     };
-    let mut rows = stand.rows.iter();
-    let Some(row) = rows.find(|row| row.name == "xray, xhttp packet-up tls") else {
-        println!("skipped: only Xray's row is tried");
+    let names = ["xray, xhttp packet-up tls", "xray, xhttp packet-up h3"];
+    let rows = stand.rows.iter().filter(|row| names.contains(&&*row.name));
+    let turns: Vec<_> = rows
+        .flat_map(|row| (0..5).map(move |turn| (row, turn)))
+        .collect();
+    if turns.is_empty() {
+        println!("skipped: only Xray's rows are tried");
         return;
-    };
-    let (user, after) = row.link.split_once("@127.0.0.1:").unwrap();
-    let (server, after) = after.split_once('?').unwrap();
-    let server = server.trim_end_matches('/').parse().unwrap();
+    }
+    assert_eq!(turns.len(), 10, "a row is missing");
     let mut all = JoinSet::new();
-    for turn in 0..5 {
-        let port = narrow_after(server, 700_000, 20_000_000 + turn * 200_000).await;
+    for (row, turn) in turns {
+        let (user, after) = row.link.split_once("@127.0.0.1:").unwrap();
+        let (server, after) = after.split_once('?').unwrap();
+        let server = server.trim_end_matches('/').parse().unwrap();
+        let before = 20_000_000 + turn * 200_000;
+        let (port, losses) = if row.link.contains("alpn=h3") {
+            let way = over_udp_after(server, 700_000, before).await;
+            (way.port, Some(way.losses))
+        } else {
+            (narrow_after(server, 700_000, before).await, None)
+        };
         let link = format!("{user}@127.0.0.1:{port}?{after}");
+        let name = row.name.clone();
         all.spawn(async move {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let target = listener.local_addr().unwrap();
+            let began = Instant::now();
+            let got = Mutex::new((0, began));
             let hearing = async {
                 let (mut arrival, _) = listener.accept().await.unwrap();
                 arrival.shutdown().await.unwrap();
-                let (mut buffer, mut got) = (vec![0; 65_536], 0);
-                while got < SIZE
+                let mut buffer = vec![0; 65_536];
+                while got.lock().unwrap().0 < SIZE
                     && let Ok(more @ 1..) = arrival.read(&mut buffer).await
                 {
-                    got += more;
+                    let mut got = got.lock().unwrap();
+                    *got = (got.0 + more, Instant::now());
                 }
-                got
+                Instant::now()
+            };
+            let said = Mutex::new(Vec::new());
+            let say = |step: &str, error: Option<std::io::Error>| {
+                said.lock()
+                    .unwrap()
+                    .push((step.to_owned(), error, began.elapsed()));
             };
             let sending = async {
                 let outbound = client(&link);
-                let mut stream = outbound.connect_tcp(&target.into(), &opening()).await?;
-                stream.write_all(&vec![7; SIZE]).await.map_err(failed)?;
-                stream.flush().await.map_err(failed)?;
-                // Open until the target has everything.
-                let _ = stream.read(&mut [0; 1]).await;
-                Ok::<_, DialError>(())
+                let stream = outbound.connect_tcp(&target.into(), &opening()).await;
+                let mut stream = stream.unwrap();
+                let written = async {
+                    stream.write_all(&vec![7; SIZE]).await?;
+                    stream.flush().await
+                };
+                say("write", written.await.err());
+                say("read", stream.read(&mut [0; 1]).await.err());
+                say("shutdown", stream.shutdown().await.err());
+                // Open until the target has everything: letting go gives up what is on its way.
+                (outbound, stream)
             };
-            let work = async { tokio::join!(hearing, sending) };
-            let result = tokio::time::timeout(Duration::from_secs(60), work).await;
-            (turn, result)
+            let minute = Duration::from_secs(60);
+            let (end, _open) = tokio::join!(
+                tokio::time::timeout(minute, hearing),
+                tokio::time::timeout(minute, sending)
+            );
+            let (got, last) = *got.lock().unwrap();
+            let end = end.ok().map(|end| (last, end));
+            let said = std::mem::take(&mut *said.lock().unwrap());
+            let losses = losses.map(|losses| losses.lock().unwrap().clone());
+            (
+                name,
+                turn,
+                began,
+                got,
+                end,
+                said,
+                losses.unwrap_or_default(),
+            )
         });
     }
     let mut wrong = String::new();
     while let Some(row) = all.join_next().await {
-        let (turn, result) = row.unwrap();
-        println!("{turn}: {result:?}");
-        if !matches!(result, Ok((SIZE, _))) {
-            writeln!(wrong, "{turn}: {result:?}").unwrap();
+        let (name, turn, began, got, end, said, losses) = row.unwrap();
+        let after = |at: Instant| at.saturating_duration_since(began);
+        let lost: u64 = losses.iter().map(|(_, count)| count).sum();
+        let is_explained = end.is_some_and(|pause| is_by_loss(pause, &losses));
+        let line = format!(
+            "SLOWER {name}, {turn}: {got} bytes, last data and end after {:?}; lost {lost}, first and last \
+             after {:?}, in the pause: {is_explained}; {said:?}",
+            end.map(|(last, end)| (after(last), after(end))),
+            losses
+                .first()
+                .zip(losses.last())
+                .map(|(one, two)| (after(one.0), after(two.0))),
+        );
+        println!("{line}");
+        // The server waits no longer. But the application has to hear of it.
+        let is_told = is_explained && said.iter().any(|(_, error, _)| error.is_some());
+        if got != SIZE && !is_told {
+            writeln!(wrong, "{line}").unwrap();
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
@@ -1359,6 +1416,93 @@ async fn every_transport_tells_a_cut_upload_from_a_whole_one() {
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
 }
 
+/// How much came over every connection, and whether that ended in order.
+type Seen = Arc<Mutex<Vec<(usize, bool)>>>;
+
+/// Reads `rate` bytes a second and answers with a stream that does not end. How much it got of every
+/// connection, and whether that ended in order.
+async fn slow_and_talkative(rate: usize) -> (SocketAddr, Seen) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let results = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let results = results.clone();
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.into_split();
+                let talks = tokio::spawn(async move {
+                    while writer.write_all(&[1; 16 * 1024]).await.is_ok() {}
+                });
+                let (mut got, mut part) = (0, vec![0; rate / 20]);
+                let is_whole = loop {
+                    match reader.read(&mut part).await {
+                        Ok(0) => break true,
+                        Ok(count) => got += count,
+                        Err(_) => break false,
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                talks.abort();
+                results.lock().unwrap().push((got, is_whole));
+            });
+        }
+    });
+    (address, seen)
+}
+
+/// Somebody cancels a download 3 s after a megabyte went up, and the target needs 10 s for that. Shows
+/// how much of it arrives: see "A cut upload" in `docs/transports.md`. Only with `ROWS`, for
+/// the transports with that in their names.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires openssl and XRAY_BIN, SING_BOX_BIN or SHOES_BIN"]
+async fn what_a_slow_target_gets_of_a_cancelled_exchange() {
+    const SIZE: usize = 1_000_000;
+    // Some 15 s for a transport, and nothing to fail.
+    let Ok(chosen) = std::env::var("ROWS") else {
+        return;
+    };
+    let Some(stand) = Stand::start("slow").await else {
+        return;
+    };
+    for row in stand.rows.iter().filter(|row| row.name.contains(&chosen)) {
+        let (target, seen) = slow_and_talkative(100_000).await;
+        let outbound = client(&row.link);
+        let exchange = async {
+            let stream = outbound.connect_tcp(&target.into(), &opening()).await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let mut part = vec![0; 64 * 1024];
+            let began = Instant::now();
+            let up = async {
+                let sent = writer.write_all(&vec![7; SIZE]).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                sent
+            };
+            let down = async { while reader.read(&mut part).await.is_ok_and(|count| count > 0) {} };
+            tokio::select! {
+                sent = up => sent.map_err(failed)?,
+                () = down => {}
+            }
+            let took = began.elapsed();
+            let _ = tokio::time::timeout(Duration::from_millis(10), writer.shutdown()).await;
+            Ok::<_, DialError>(took)
+        };
+        let took = exchange.await;
+        // The target's own system may still hold much when the server has let go.
+        for _ in 0..300 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let seen = seen.lock().unwrap().clone();
+        println!(
+            "SLOW {}: left after {took:?}; of {SIZE} bytes the target got {seen:?}",
+            row.name
+        );
+    }
+}
+
 /// An application that ends a minute after the answer, to a target that waits for it, hears of no
 /// error.
 #[tokio::test(flavor = "multi_thread")]
@@ -1413,8 +1557,37 @@ fn carries(name: &str) -> Carries {
     }
 }
 
+/// How long a server waits for the next `POST` after the target's end, a little less for the clocks
+/// of the test.
+const SERVER_WAITS: Duration = Duration::from_millis(900);
+/// What would wait for longer than this on the slow way is lost.
+const LONGEST_QUEUE: Duration = Duration::from_secs(2);
+/// A loss may seem to come a little before the pause it makes: the clocks of the test are not exact.
+const NEAR: Duration = Duration::from_millis(300);
+
+/// Whether the way lost something that may have made this pause. A pause with nothing lost is the
+/// client's own.
+fn is_by_loss((from, to): receiver::Pause, losses: &[(Instant, u64)]) -> bool {
+    to - from >= SERVER_WAITS && losses.iter().any(|(at, _)| *at + NEAR >= from && *at <= to)
+}
+
+#[test]
+fn only_a_loss_near_a_long_pause_explains_it() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let pause = (at(5_000), at(6_000));
+    assert!(is_by_loss(pause, &[(at(4_800), 1)]));
+    assert!(is_by_loss(pause, &[(at(1_000), 1), (at(5_900), 1)]));
+    assert!(!is_by_loss(pause, &[]));
+    assert!(!is_by_loss(pause, &[(at(4_600), 1), (at(6_001), 1)]));
+    assert!(!is_by_loss((at(5_000), at(5_800)), &[(at(5_000), 1)]));
+}
+
 /// A target may end its side at once without a word and read on. The upload goes on, also after a
 /// long pause; a target that is not there is seen at once.
+///
+/// With `packet-up` a lost datagram may keep a `POST` back for longer than the server waits, see
+/// `docs/transports.md`. One such row is no failure if the way did lose something then.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires openssl and XRAY_BIN, SING_BOX_BIN or SHOES_BIN"]
 async fn every_transport_uploads_to_a_silent_target() {
@@ -1427,20 +1600,42 @@ async fn every_transport_uploads_to_a_silent_target() {
             let (before, after) = row.link.split_once("@127.0.0.1:").unwrap();
             let (port, after) = after.split_once('?').unwrap();
             let server = port.trim_end_matches('/').parse().unwrap();
-            let port = if row.link.contains("alpn=h3") {
-                over_udp(server, 2_000_000).await.0
+            let (port, losses) = if row.link.contains("alpn=h3") {
+                let way = over_udp(server, 2_000_000).await;
+                (way.port, Some(way.losses))
             } else {
-                narrow(server, 2_000_000).await
+                (narrow(server, 2_000_000).await, None)
             };
             let slow = client(&format!("{before}@127.0.0.1:{port}?{after}"));
             let carries = carries(&row.name);
-            receiver::check(&row.name, &*client(&row.link), &*slow, opening, carries).await
+            let checked =
+                receiver::check(&row.name, &*client(&row.link), &*slow, opening, carries).await;
+            let losses = losses.map(|losses| losses.lock().unwrap().clone());
+            (row.name, checked, losses)
         });
     }
-    let mut wrong = String::new();
+    let (mut wrong, mut explained) = (String::new(), 0);
     while let Some(row) = all.join_next().await {
-        if let Err(error) = row.unwrap() {
-            writeln!(wrong, "{error}").unwrap();
+        let (name, checked, losses) = row.unwrap();
+        if let Some(losses) = &losses {
+            let lost: u64 = losses.iter().map(|(_, count)| count).sum();
+            println!("{name}: the slow way lost {lost} datagrams");
+        }
+        let Err(error) = checked else {
+            continue;
+        };
+        // The others send the upload in one request.
+        let is_in_parts = !name.contains("stream-");
+        let is_by_loss = is_in_parts
+            && error
+                .cut
+                .zip(losses)
+                .is_some_and(|(pause, losses)| is_by_loss(pause, &losses));
+        explained += usize::from(is_by_loss);
+        if is_by_loss && explained == 1 {
+            println!("{name}: cut after a loss on the way");
+        } else {
+            writeln!(wrong, "{error:?}").unwrap();
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
@@ -1464,13 +1659,58 @@ async fn counted(server: u16) -> (u16, Arc<Mutex<usize>>) {
     (port, count)
 }
 
+/// A way for QUIC.
+struct Way {
+    port: u16,
+    /// Of connections.
+    count: Arc<Mutex<usize>>,
+    /// How many datagrams of the client it lost, and when the server misses them: once the queue
+    /// before them has gone by.
+    losses: Arc<Mutex<Vec<(Instant, u64)>>>,
+}
+
+/// How many datagrams the system has dropped because the socket on this port did not read them in
+/// time. Nobody tells where there is no `/proc`.
+fn dropped_unread(port: u16) -> Option<u64> {
+    let table = std::fs::read_to_string("/proc/net/udp").ok()?;
+    let port = format!(":{port:04X}");
+    let row = table.lines().map(str::split_whitespace).find(|row| {
+        row.clone()
+            .nth(1)
+            .is_some_and(|address| address.ends_with(&port))
+    })?;
+    row.last()?.parse().ok()
+}
+
 /// The same for QUIC, where each connection has a socket of its own. Carries `rate` bytes a second
-/// up, in their order, and any number down. What would wait for longer than 2 s is lost.
-async fn over_udp(server: u16, rate: u32) -> (u16, Arc<Mutex<usize>>) {
+/// up, in their order, and any number down. What would wait for longer than [`LONGEST_QUEUE`] is lost.
+async fn over_udp(server: u16, rate: u32) -> Way {
+    over_udp_after(server, rate, 0).await
+}
+
+/// The same, but all connections together carry so much at full speed first.
+async fn over_udp_after(server: u16, rate: u32, fast: usize) -> Way {
     let near = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
     let port = near.local_addr().unwrap().port();
     let count = Arc::new(Mutex::new(0));
     let counter = count.clone();
+    let losses = Arc::new(Mutex::new(Vec::new()));
+    let (unread, too_late) = (losses.clone(), losses.clone());
+    // When the line has sent what waits.
+    let free_at = Arc::new(Mutex::new(tokio::time::Instant::now()));
+    let queue_end = free_at.clone();
+    tokio::spawn(async move {
+        let mut before = 0;
+        while let Some(now) = dropped_unread(port) {
+            if now > before {
+                let missed = (*queue_end.lock().unwrap()).max(tokio::time::Instant::now());
+                let loss = (missed.into_std(), now - before);
+                unread.lock().unwrap().push(loss);
+                before = now;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
     let (sender, mut queue) =
         tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Arc<UdpSocket>, Vec<u8>)>();
     tokio::spawn(async move {
@@ -1481,7 +1721,7 @@ async fn over_udp(server: u16, rate: u32) -> (u16, Arc<Mutex<usize>>) {
     });
     tokio::spawn(async move {
         let mut clients: Vec<(SocketAddr, Arc<UdpSocket>)> = Vec::new();
-        let mut free_at = tokio::time::Instant::now();
+        let mut carried = 0;
         let mut buffer = vec![0; 65_536];
         loop {
             let Ok((size, from)) = near.recv_from(&mut buffer).await else {
@@ -1505,14 +1745,24 @@ async fn over_udp(server: u16, rate: u32) -> (u16, Arc<Mutex<usize>>) {
                 far
             };
             let now = tokio::time::Instant::now();
-            let at = free_at.max(now);
-            if at <= now + Duration::from_secs(2) {
-                free_at = at + Duration::from_secs(1) * u32::try_from(size).unwrap() / rate;
+            let at = (*free_at.lock().unwrap()).max(now);
+            if at <= now + LONGEST_QUEUE {
+                carried += size;
+                if carried > fast {
+                    *free_at.lock().unwrap() =
+                        at + Duration::from_secs(1) * u32::try_from(size).unwrap() / rate;
+                }
                 let _ = sender.send((at, far, buffer[..size].to_vec()));
+            } else {
+                too_late.lock().unwrap().push((at.into_std(), 1));
             }
         }
     });
-    (port, count)
+    Way {
+        port,
+        count,
+        losses,
+    }
 }
 
 /// Where streams share a connection, one to a missing target harms neither its neighbour nor the
@@ -1537,7 +1787,8 @@ async fn every_transport_that_shares_goes_on_after_a_missing_target() {
         let (port, after) = after.split_once('?').unwrap();
         let server = port.trim_end_matches('/').parse().unwrap();
         let (port, count) = if row.link.contains("alpn=h3") {
-            over_udp(server, u32::MAX).await
+            let way = over_udp(server, u32::MAX).await;
+            (way.port, way.count)
         } else {
             counted(server).await
         };

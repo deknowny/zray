@@ -9,8 +9,11 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    red=0
+    for _ in 1 2 3 4; do
+      run --test transports -- --ignored --nocapture --test-threads=1 an_upload_survives_a_line_that_gets_slow || red=1
+    done
+    exit "$red"
     ;;
   sing-box)
     need SING_BOX_BIN

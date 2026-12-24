@@ -21,18 +21,36 @@ pub enum Carries {
     Everything,
 }
 
+/// The target got no more from `.0` on, and its end at `.1`.
+pub type Pause = (Instant, Instant);
+
+/// What is not as expected.
+pub struct Wrong {
+    pub row: String,
+    /// Only that the upload over the slow way was cut, that the application heard of it, and the last
+    /// pause before.
+    #[allow(dead_code)]
+    pub cut: Option<Pause>,
+}
+
+impl std::fmt::Debug for Wrong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.row)
+    }
+}
+
 fn failed(error: std::io::Error) -> DialError {
     DialError::from_io(Stage::Proxy, &error)
 }
 
-/// Two parts with `pause` between them. How much of both the target got, and whether the
-/// application heard of an error.
+/// Two parts with `pause` between them. How much of both the target got, whether the application
+/// heard of an error, and the target's last pause, if it saw the end.
 async fn upload(
     outbound: &dyn Outbound,
     opening: fn() -> Opening,
     part: usize,
     pause: Duration,
-) -> (usize, Result<(), DialError>) {
+) -> (usize, Result<(), DialError>, Option<Pause>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = listener.local_addr().unwrap();
     println!("PORT {} | a silent target", target.port());
@@ -40,11 +58,13 @@ async fn upload(
         let (mut arrival, _) = listener.accept().await.unwrap();
         arrival.shutdown().await.unwrap();
         let (mut buffer, mut got) = (vec![0; 65_536], 0);
+        let mut last = Instant::now();
         while let Ok(more @ 1..) = arrival.read(&mut buffer).await {
             assert!(buffer[..more].iter().all(|byte| *byte == 7));
             got += more;
+            last = Instant::now();
         }
-        got
+        (got, Some((last, Instant::now())))
     });
     let step = Mutex::new("opening");
     // Both ways at the same time, as a local proxy does.
@@ -79,12 +99,12 @@ async fn upload(
             tokio::time::timeout(Duration::from_secs(10), hearing).await
         }
     };
-    let got = got.map_or(0, Result::unwrap);
+    let (got, last) = got.map_or((0, None), Result::unwrap);
     let hangs = || {
         let detail = format!("the upload hangs in {}", step.lock().unwrap());
         Err(DialError::new(Stage::Proxy, Reason::Timeout, detail))
     };
-    (got, end.unwrap_or_else(|_| hangs()))
+    (got, end.unwrap_or_else(|_| hangs()), last)
 }
 
 /// An address that refuses connections for as long as the socket is kept. A port that was only free
@@ -179,7 +199,7 @@ pub async fn check(
     narrow: &dyn Outbound,
     opening: fn() -> Opening,
     carries: Carries,
-) -> Result<(), String> {
+) -> Result<(), Wrong> {
     let minute = Duration::from_secs(60);
     let (slow, paused, (opened, heard, refused), enough) = tokio::join!(
         upload(narrow, opening, 2 * PART, Duration::ZERO),
@@ -187,8 +207,11 @@ pub async fn check(
         request(outbound, opening),
         enough(outbound, opening),
     );
+    let pause = slow.2.map(|(from, to)| to - from);
+    let (slow, cut) = ((slow.0, slow.1), slow.2);
+    let paused = (paused.0, paused.1);
     let row = format!(
-        "{name}: slow {slow:?}; paused {paused:?}; missing: open {opened:?}, end {heard:?}, {refused:?}; enough {enough:?}"
+        "{name}: slow {slow:?}, the last pause {pause:?}; paused {paused:?}; missing: open {opened:?}, end {heard:?}, {refused:?}; enough {enough:?}"
     );
     println!("{row}");
     let ends = [&slow.1, &paused.1, &refused];
@@ -197,10 +220,12 @@ pub async fn check(
         .all(|end| matches!(end, Err(error) if error.reason != Reason::Timeout));
     let whole = 2 * PART;
     // One that cuts the upload may still have taken all of it before: that is a matter of time.
-    let is_expected = slow.0 == 2 * whole || carries == Carries::Nothing;
-    let is_expected = is_expected && (paused.0 == whole) == (carries == Carries::Everything);
-    if is_told && is_expected && enough.is_ok() && heard < Duration::from_secs(3) {
+    let is_whole = slow.0 == 2 * whole || carries == Carries::Nothing;
+    let is_expected = (paused.0 == whole) == (carries == Carries::Everything);
+    let is_right = is_told && is_expected && enough.is_ok() && heard < Duration::from_secs(3);
+    if is_right && is_whole {
         return Ok(());
     }
-    Err(row)
+    let cut = cut.filter(|_| is_right);
+    Err(Wrong { row, cut })
 }
