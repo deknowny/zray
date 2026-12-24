@@ -8,18 +8,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::mem::{Discriminant, discriminant};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use bytes::{BufMut, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
-    Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
+    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
     StreamId, StreamState, Streams, Target,
 };
 use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
@@ -50,15 +50,15 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
     }
 }
 
-/// How much of a write of `size` bytes a pipe takes now. With frames it counts as full when it has no
-/// room for a whole piece, not only for the last byte: the few that still fit would travel as a tiny
-/// frame.
-fn accepted(up: &Pipe, size: usize, piece: usize) -> usize {
+/// How much of a write of `size` bytes is taken now, with `room` left beside the `held` bytes. With
+/// frames there is none when there is none for a whole piece, not only for the last byte: the few
+/// that still fit would travel as a tiny frame.
+fn accepted(room: usize, held: usize, size: usize, piece: usize) -> usize {
     let count = size.min(piece);
-    if piece != usize::MAX && up.room() < count && !up.is_empty() {
+    if piece != usize::MAX && room < count && held > 0 {
         return 0;
     }
-    count.min(up.room())
+    count.min(room)
 }
 
 /// What a machine's wire can be put on.
@@ -82,6 +82,12 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn max_piece(&self) -> usize {
         usize::MAX
     }
+    /// The most that one read brings.
+    fn most_at_once(&self) -> usize {
+        SMALL_READ_SIZE
+    }
+    /// Nothing has come for a while: gives back the read buffers that are empty.
+    fn release(&mut self) {}
 }
 
 impl Below for zray_quic_tokio::SharedStream {
@@ -106,6 +112,18 @@ impl Below for SecureStream {
     fn read_raw(&mut self) {
         Self::read_raw(self);
     }
+
+    fn most_at_once(&self) -> usize {
+        if self.is_tls() {
+            SMALL_READ_SIZE
+        } else {
+            READ_SIZE
+        }
+    }
+
+    fn release(&mut self) {
+        Self::release(self);
+    }
 }
 
 impl Below for tokio::io::DuplexStream {}
@@ -128,10 +146,25 @@ impl<S: Below> Below for LayerStream<S> {
     fn moves(&self) -> u64 {
         self.app.up.version() + self.wire.moves()
     }
+
+    fn release(&mut self) {
+        self.wire.release();
+    }
 }
 
-/// What one read asks the socket for.
-const READ_SIZE: usize = 16 * 1024;
+/// What one read asks the socket for. Mostly it brings less; but a download through a kernel that
+/// sees only small reads may crawl, its receive window never growing.
+const READ_SIZE: usize = 64 * 1024;
+
+/// The same where a read brings no more than a TLS record, or the pipe has little room.
+const SMALL_READ_SIZE: usize = 16 * 1024;
+
+/// After so long without a byte a connection gives its read buffers back. Not at once: a download
+/// waits for the next bytes all the time, and new buffers for each of them cost speed.
+const SILENCE: Duration = Duration::from_secs(1);
+
+/// How much of an upload one connection holds, above the layers and below them together.
+const MOST_HELD: usize = 64 * 1024;
 
 /// How long the end of a connection that refuses our writes may take to show itself to the reader.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
@@ -147,6 +180,10 @@ struct Wire<S> {
     needs_flush: bool,
     is_shut: bool,
     read_buffer: BytesMut,
+    read_size: usize,
+    /// Something came since `silence` began.
+    has_read: bool,
+    silence: Option<Pin<Box<Sleep>>>,
     stage: Stage,
     /// The other side takes no more of ours. What it said before is still to be read.
     refusal: Option<DialError>,
@@ -157,6 +194,7 @@ struct Wire<S> {
 impl<S: Below> Wire<S> {
     fn new(io: S) -> Self {
         Self {
+            read_size: io.most_at_once(),
             io,
             pipes: Duplex::default(),
             writing: BytesMut::new(),
@@ -164,10 +202,40 @@ impl<S: Below> Wire<S> {
             needs_flush: false,
             is_shut: false,
             read_buffer: BytesMut::new(),
+            has_read: false,
+            silence: None,
             stage: Stage::Proxy,
             refusal: None,
             broken: None,
         }
+    }
+
+    /// Nothing to read now. Whoever holds buffers for a flow gives them back when it has ended;
+    /// without one there is nothing to hold them for.
+    fn wait(&mut self, cx: &mut Context<'_>) {
+        if self.silence.is_none() && !self.has_read {
+            self.release();
+            return;
+        }
+        loop {
+            let silence = self.silence.get_or_insert_with(|| {
+                self.has_read = false;
+                Box::pin(tokio::time::sleep(SILENCE))
+            });
+            if silence.as_mut().poll(cx).is_pending() {
+                return;
+            }
+            self.silence = None;
+            if !self.has_read {
+                self.release();
+                return;
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.read_buffer = BytesMut::new();
+        self.io.release();
     }
 
     /// Moves what can be moved both ways.
@@ -179,8 +247,13 @@ impl<S: Below> Wire<S> {
     }
 
     /// The same, but a refused write is only noted: a whole answer may have come before it. So is
-    /// a failed read while something read before it waits for the layer.
-    fn pump_past_refusal(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+    /// a failed read while something read before it waits for the layer. Without `is_wanted` it
+    /// does not read.
+    fn pump_past_refusal(
+        &mut self,
+        cx: &mut Context<'_>,
+        is_wanted: bool,
+    ) -> Result<(), DialError> {
         if self.broken.is_some() {
             return Ok(());
         }
@@ -192,6 +265,9 @@ impl<S: Below> Wire<S> {
         }
         if self.refusal.is_some() {
             self.pipes.up.skip(self.pipes.up.len());
+        }
+        if !is_wanted {
+            return Ok(());
         }
         let result = self.read(cx).map_err(|error| {
             let refusal = self.refusal.clone();
@@ -235,6 +311,10 @@ impl<S: Below> Wire<S> {
                 Poll::Ready(Ok(count)) => {
                     let _ = self.writing.split_to(count);
                     self.written += count as u64;
+                    if self.writing.is_empty() {
+                        // Even an empty rest would keep the whole chunk in memory.
+                        self.writing = BytesMut::new();
+                    }
                     self.needs_flush = true;
                 }
                 Poll::Ready(Err(error)) => return Err(error),
@@ -254,29 +334,45 @@ impl<S: Below> Wire<S> {
         while self.pipes.down.room() > 0 {
             if self.pipes.down.is_direct() {
                 self.io.read_raw();
+                self.read_size = READ_SIZE;
             }
-            if self.read_buffer.len() < READ_SIZE {
-                self.read_buffer.resize(READ_SIZE, 0);
+            // No more than there is room for, so that a pipe holds no more than it did.
+            let size = if self.read_size > self.pipes.down.room() {
+                SMALL_READ_SIZE
+            } else {
+                self.read_size
+            };
+            if self.read_buffer.capacity() < size {
+                self.read_buffer = BytesMut::with_capacity(size);
             }
-            let mut chunk = ReadBuf::new(&mut self.read_buffer);
-            match Pin::new(&mut self.io).poll_read(cx, &mut chunk) {
-                Poll::Pending => return Ok(()),
+            // The buffer may be a large one, left from a small read.
+            let mut space = (&mut self.read_buffer).limit(size);
+            let reading = pin!(self.io.read_buf(&mut space)).poll(cx);
+            let count = match reading {
+                Poll::Pending => {
+                    self.wait(cx);
+                    return Ok(());
+                }
                 Poll::Ready(result) => result?,
-            }
-            let count = chunk.filled().len();
+            };
             if count == 0 {
                 self.pipes.down.finish();
                 self.read_buffer = BytesMut::new();
                 return Ok(());
             }
+            self.has_read = true;
             // A full read is handed over as it is, a small one copied: a pipe full of tiny
-            // chunks must not pin 16 KiB each.
-            if count * 4 >= READ_SIZE {
-                let mut full = std::mem::take(&mut self.read_buffer);
-                full.truncate(count);
-                self.pipes.down.push(full);
+            // chunks must not pin a whole buffer each.
+            let parts = if self.read_buffer.capacity() > SMALL_READ_SIZE {
+                2
             } else {
-                self.pipes.down.push_slice(&self.read_buffer[..count]);
+                4
+            };
+            if count * parts >= self.read_buffer.capacity() {
+                self.pipes.down.push(std::mem::take(&mut self.read_buffer));
+            } else {
+                self.pipes.down.push_slice(&self.read_buffer);
+                self.read_buffer.clear();
             }
         }
         Ok(())
@@ -450,8 +546,11 @@ impl<S: Below> LayerStream<S> {
                 {
                     parting.hear();
                 }
+                // With a full pipe before it the layer takes nothing: what is read now would only
+                // lie in memory. The application's next read comes back here.
+                let is_wanted = self.app.down.is_ended() || self.app.down.room() > 0;
                 result
-                    .and_then(|()| self.wire.pump_past_refusal(cx))
+                    .and_then(|()| self.wire.pump_past_refusal(cx, is_wanted))
                     .and_then(|()| self.part(now, unread))
             };
             if let Err(error) = result {
@@ -530,6 +629,13 @@ impl<S: Below> LayerStream<S> {
         self.parting.as_ref().is_some_and(Parting::is_withheld)
     }
 
+    /// How much of a write of `size` bytes is taken now.
+    fn accepts(&self, size: usize) -> usize {
+        let held = self.app.up.len() + self.wire.pipes.up.len() + self.wire.writing.len();
+        let room = self.app.up.room().min(MOST_HELD.saturating_sub(held));
+        accepted(room, held, size, self.piece())
+    }
+
     fn failure(&self) -> Option<io::Error> {
         self.failed.clone().map(DialError::into_io)
     }
@@ -595,13 +701,13 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if this.app.up.is_ended() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if accepted(&this.app.up, data.len(), this.piece()) == 0 {
+        if this.accepts(data.len()) == 0 {
             this.drive();
         }
         if let Some(error) = this.refusal() {
             return Poll::Ready(Err(error));
         }
-        let count = accepted(&this.app.up, data.len(), this.piece());
+        let count = this.accepts(data.len());
         if count == 0 && !data.is_empty() {
             return Poll::Pending;
         }
@@ -1119,7 +1225,7 @@ impl AsyncWrite for SharedStream {
     ) -> Poll<io::Result<usize>> {
         self.poll_up(cx, |entry| {
             let up = &mut entry.pipes.up;
-            let count = accepted(up, data.len(), self.max_piece);
+            let count = accepted(up.room(), up.len(), data.len(), self.max_piece);
             if count == 0 && !data.is_empty() {
                 return Poll::Pending;
             }
@@ -1646,6 +1752,116 @@ mod tests {
             assert_eq!(got, whole);
             assert_eq!(end.unwrap_err().reason, Reason::Closed);
         }
+    }
+
+    /// Brings so much at a time, or as much as is asked for.
+    struct Brings(VecDeque<usize>);
+
+    impl AsyncRead for Brings {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some(size) = self.0.pop_front() else {
+                return Poll::Pending;
+            };
+            let size = size.min(buf.remaining());
+            buf.put_slice(&vec![7; size]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Brings {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Brings {}
+
+    /// A small read leaves a large buffer. Without room for as much the next ones must not fill it.
+    #[test]
+    fn a_large_buffer_does_not_overfill_a_pipe() {
+        let steps = [20_000, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
+        let mut wire = Wire::new(Brings(steps.into()));
+        wire.read_size = READ_SIZE;
+        let mut cx = Context::from_waker(Waker::noop());
+        wire.read(&mut cx).unwrap();
+        // The last of them starts with room for 12,768 bytes.
+        assert_eq!(wire.pipes.down.len(), 20_000 + 3 * SMALL_READ_SIZE);
+    }
+
+    /// Bursts both ways with silence between them: every byte comes, and a connection that has been
+    /// silent for a while holds neither a buffer, however large they were, nor a timer.
+    #[tokio::test(start_paused = true)]
+    async fn buffers_are_given_back_in_every_silence() {
+        const BURST: usize = 1_000_000;
+        let (near, mut far) = tokio::io::duplex(256 * 1024);
+        let mut stream = LayerStream::new(Box::new(Transparent), near);
+        stream.wire.read_size = READ_SIZE;
+        for round in 0..5 {
+            let sent: Vec<u8> = (0..BURST).map(|place| (place / 7 + round) as u8).collect();
+            let (mut down, mut up) = (vec![0; BURST], vec![0; BURST]);
+            let (mut far_reader, mut far_writer) = tokio::io::split(&mut far);
+            let near = async {
+                let mut got = 0;
+                while got < BURST {
+                    got += stream.read(&mut down[got..]).await.unwrap();
+                }
+                stream.write_all(&sent).await.unwrap();
+                stream.flush().await.unwrap();
+            };
+            let (_, written, read) = tokio::join!(
+                near,
+                far_writer.write_all(&sent),
+                far_reader.read_exact(&mut up)
+            );
+            written.unwrap();
+            read.unwrap();
+            assert!(down == sent && up == sent, "round {round}");
+            for (silence, waits) in [(SILENCE / 10, true), (SILENCE * 2, false)] {
+                let end = tokio::time::timeout(silence, stream.read(&mut [0; 9])).await;
+                assert!(end.is_err(), "round {round}: something came");
+                assert_eq!(stream.wire.silence.is_some(), waits, "round {round}");
+            }
+            let wire = &stream.wire;
+            assert_eq!(
+                (wire.read_buffer.capacity(), wire.writing.capacity()),
+                (0, 0),
+                "round {round}"
+            );
+        }
+    }
+
+    /// While the application does not read, no more is read than its pipe holds. Later all of it
+    /// arrives, and the end.
+    #[tokio::test]
+    async fn nothing_is_read_ahead_of_a_full_pipe() {
+        const SIZE: usize = 1_000_000;
+        let (near, mut far) = tokio::io::duplex(2 * SIZE);
+        let mut stream = LayerStream::new(Box::new(Transparent), near);
+        let sent: Vec<u8> = (0..SIZE).map(|place| (place / 7) as u8).collect();
+        far.write_all(&sent).await.unwrap();
+        far.shutdown().await.unwrap();
+        let mut got = vec![0; 1];
+        stream.read_exact(&mut got).await.unwrap();
+        let ahead = &stream.wire.pipes.down;
+        assert_eq!((stream.app.down.len(), ahead.len()), (READ_SIZE - 1, 0));
+        stream.read_to_end(&mut got).await.unwrap();
+        assert!(got == sent);
     }
 
     /// Opens a connection for every stream.
