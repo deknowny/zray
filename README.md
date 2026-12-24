@@ -19,6 +19,8 @@ of other programs run as black boxes in tests. [NOTICE](NOTICE) has the history.
 Rust 1.88 or newer.
 
 ```sh
+git clone https://github.com/deknowny/zray
+cd zray
 cargo build --release
 target/release/zray check links.txt        # which links work, one JSON line per link
 target/release/zray run -links links.txt   # SOCKS5 and HTTP on 127.0.0.1:1080 through the first that answers
