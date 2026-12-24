@@ -1509,3 +1509,137 @@ async fn transport_sni_host_and_certificate_have_their_own_names() {
     let error = error.unwrap_err();
     assert_eq!(error.stage, Stage::Transport, "{error}");
 }
+
+/// Not for merging: what the program holds.
+struct Counting;
+static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[allow(unsafe_code)]
+// SAFETY: everything is passed on to the system's allocator as it came.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        HELD.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, place: *mut u8, layout: std::alloc::Layout) {
+        HELD.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.dealloc(place, layout) }
+    }
+}
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+fn held() -> usize {
+    HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Writes for ever, and reads nothing or everything.
+async fn fountain(writes: bool) -> SocketAddr {
+    static DATA: [u8; 65_536] = [7; 65_536];
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if writes {
+                    while stream.write_all(&DATA).await.is_ok() {}
+                } else {
+                    let _ = stream.write_all(b"x").await;
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+/// The largest of what is held within some seconds, and what is held then.
+async fn watch(seconds: u64) -> (usize, usize) {
+    let mut most = 0;
+    for _ in 0..seconds * 20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        most = most.max(held());
+    }
+    (most, held())
+}
+
+/// Not for merging: transfers that nobody reads, how much memory they take, whether a small request
+/// gets through beside them, and what is left afterwards.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn what_nobody_reads() {
+    let Some(stand) = Stand::start("unread").await else {
+        return;
+    };
+    let [down, up] = [fountain(true).await, fountain(false).await];
+    let kb = |now: usize, base: usize| now.saturating_sub(base) / 1024;
+    for row in &stand.rows {
+        for (what, target) in [("down", down), ("slow", down), ("up", up)] {
+            for count in [1, 10, 50] {
+                let outbound = client(&row.link);
+                if there_and_back(&*outbound, stand.tcp_echo, 1_000)
+                    .await
+                    .is_err()
+                {
+                    println!("UNREAD {}: does not work", row.name);
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let base = held();
+                let mut all = JoinSet::new();
+                for _ in 0..count {
+                    let outbound = outbound.clone();
+                    all.spawn(async move {
+                        let stream = outbound.connect_tcp(&target.into(), &opening()).await;
+                        let mut stream = stream.map_err(|error| error.to_string())?;
+                        if what == "slow" {
+                            // 100 KB/s, for as long as it lives.
+                            let mut some = vec![0; 10_000];
+                            loop {
+                                let read = stream.read_exact(&mut some).await;
+                                read.map_err(|error| error.to_string())?;
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        } else if what == "down" {
+                            let first = stream.read_u8().await;
+                            first.map_err(|error| error.to_string())?;
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        } else {
+                            loop {
+                                let written = stream.write_all(&[7; 16_384]).await;
+                                written.map_err(|error| error.to_string())?;
+                            }
+                        }
+                        Ok::<_, String>(())
+                    });
+                }
+                let (most, now) = watch(4).await;
+                let begun = Instant::now();
+                let beside = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    there_and_back(&*outbound, stand.tcp_echo, 1_000),
+                );
+                let beside = match beside.await {
+                    Ok(Ok(())) => format!("{} ms", begun.elapsed().as_millis()),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "no answer in 5 s".to_owned(),
+                };
+                let mut broken = Vec::new();
+                while let Some(end) = all.try_join_next() {
+                    broken.push(end.unwrap());
+                }
+                all.shutdown().await;
+                let (_, after) = watch(2).await;
+                println!(
+                    "UNREAD {}, {what} x{count}: {} KB at most, {} KB now, {} KB each; beside: {beside}; after: {} KB; ended {}: {:?}",
+                    row.name,
+                    kb(most, base),
+                    kb(now, base),
+                    kb(now, base) / count,
+                    kb(after, base),
+                    broken.len(),
+                    broken.first()
+                );
+            }
+        }
+    }
+}
