@@ -10,7 +10,7 @@
 //! path may also have died, with a change of network for one, and then the server's end never
 //! comes. And an application that left altogether looks to us like one that only finished
 //! sending. So such a connection is given up as well, and as a failure: nobody can say that the
-//! answer was whole. The same goes for a server that has not said a word.
+//! answer was whole. The same goes for a server that has not said a word, or none since our end.
 //!
 //! And a server may end in order without a byte from the target, also when it could not reach it.
 //! Where the protocol does not tell which it was, that end is an error, or an upload into nowhere
@@ -28,8 +28,14 @@ use super::transport::xhttp;
 /// Silence after an answer that went on after our end.
 const AFTER_ANSWER: Duration = Duration::from_secs(7);
 
-/// Silence when nothing came, or all of it before our end. That may have been about something else
-/// (`100 Continue`), and the target may still be working on what it was sent.
+/// The same after an answer that came before our end. It may have been about something else
+/// (`100 Continue`), and the target may still be working on what it was sent. But most applications
+/// that end then have all they wanted, and the server keeps a connection for each: with 30 s a web
+/// server with the 512 of nginx ran out of them at 20 short ones a second. The rest of a slower answer is
+/// lost then, so this end is an error, also for an answer that was whole: nobody can tell.
+const AFTER_EARLY_ANSWER: Duration = Duration::from_secs(10);
+
+/// Silence when nothing came: the target may still be working.
 const BEFORE_ANSWER: Duration = Duration::from_secs(30);
 
 /// Silence while something of ours is still on its way and nothing of it moves. Slow uploads take
@@ -120,8 +126,12 @@ impl Parting {
         let has_arrived = ours.has_arrived;
         if is_answer {
             self.has_answer = true;
-            if app.up.is_ended() && !self.is_end_answered {
-                self.patience = AFTER_ANSWER;
+            if !self.is_end_answered {
+                self.patience = if app.up.is_ended() {
+                    AFTER_ANSWER
+                } else {
+                    AFTER_EARLY_ANSWER
+                };
             }
         }
         if self.is_withheld() && app.down.is_ended() {
@@ -150,7 +160,8 @@ impl Parting {
             self.looks_at = Some(looks_at);
             return Ok(());
         }
-        if self.is_end_answered || !self.has_answer || !has_arrived {
+        // Only what went on after our end says that the target has heard all of it.
+        if self.patience != AFTER_ANSWER || !has_arrived {
             return Err(given_up());
         }
         self.is_over = true;
@@ -300,16 +311,24 @@ mod tests {
     }
 
     #[test]
-    fn a_target_that_has_not_answered_the_end_gets_longer() {
+    fn a_target_that_has_answered_before_the_end_gets_longer() {
         let mut bed = Bed::new();
         bed.answer_at(0);
         // The application is not done.
         assert_eq!(bed.at(1_000), Ok((false, None)));
         bed.app.up.finish();
-        assert_eq!(bed.at(1_001), Ok((false, Some(1_031))));
-        bed.answer_at(1_030);
-        assert_eq!(bed.at(1_030), Ok((false, Some(1_037))));
-        assert_eq!(bed.at(1_037), Ok((true, None)));
+        assert_eq!(bed.at(1_001), Ok((false, Some(1_011))));
+        bed.answer_at(1_010);
+        assert_eq!(bed.at(1_010), Ok((false, Some(1_017))));
+        assert_eq!(bed.at(1_017), Ok((true, None)));
+        // What it says no more may be missing.
+        let mut bed = Bed::new();
+        bed.answer_at(0);
+        bed.app.up.finish();
+        assert_eq!(bed.at(1), Ok((false, Some(11))));
+        assert_eq!(bed.at(10), Ok((false, Some(11))));
+        assert_eq!(bed.at(11), Err(Reason::Timeout));
+        assert!(!bed.app.down.is_ended());
     }
 
     /// The upload takes longer than any patience, and the answer comes after it.
@@ -323,11 +342,11 @@ mod tests {
             assert_eq!(bed.at(second), Ok((false, Some(second + 1))));
         }
         bed.has_arrived = true;
-        assert_eq!(bed.at(100), Ok((false, Some(130))));
-        assert_eq!(bed.at(129), Ok((false, Some(130))));
-        bed.answer_at(129);
-        assert_eq!(bed.at(136), Ok((false, Some(143))));
-        assert_eq!(bed.at(143), Ok((true, None)));
+        assert_eq!(bed.at(100), Ok((false, Some(110))));
+        assert_eq!(bed.at(109), Ok((false, Some(110))));
+        bed.answer_at(109);
+        assert_eq!(bed.at(114), Ok((false, Some(116))));
+        assert_eq!(bed.at(116), Ok((true, None)));
     }
 
     #[test]

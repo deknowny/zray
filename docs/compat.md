@@ -91,9 +91,16 @@ All steps pass, with these remarks:
 - WebSocket, HTTPUpgrade and XHTTP over TLS cannot tell the server that our end closed: all bytes return
   and the connection stays open. With VMess over WebSocket sing-box and mihomo do the same, while Xray,
   v2ray-core and shoes end the stream. With these transports and with Shadowsocks 2022 this client ends the
-  connection itself: after 7 s of silence in an answer that went on after our end, after 30 s if all of it
-  came before, counted from when our last bytes have arrived. An answer with longer pauses is cut there, and
-  the application sees an ordinary end. Without any answer 30 s of silence are an error, `proxy: timeout`.
+  connection itself, counted from when our last bytes have arrived. The server does not say whether the answer was
+  whole, so there are three cases:
+  - The answer went on after our end: 7 s of silence are an ordinary end. **An answer that pauses longer is cut
+    there and looks whole.**
+  - All of it came before our end: 10 s of silence are an error, `proxy: timeout`. **The rest of an answer that comes
+    later is lost, and the application knows.** One that has read a whole answer, ended its own side and waits for
+    the end gets the same error. Why not longer: every connection the application has left stays open at the
+    server that long, and an nginx with 512 connections refused 224 of 1200 at 20 short ones a second when it was
+    30 s, and none with 10 s.
+  - No answer at all: 30 s of silence are an error, `proxy: timeout`.
 - Everywhere else the server ends the connection after our end, unless the path to it has died, with a change of
   network for one: then nothing comes any more. This client gives such a connection up with `proxy: timeout`
   after 30 s of silence, with an answer or without. An application that closed its connection altogether looks

@@ -18,6 +18,10 @@ pub(crate) trait Lines {
 
     /// Asks for a connection.
     fn open(&mut self) -> LinkId;
+    /// See [`zray_machine::Links::renew`].
+    fn renew(&mut self) -> LinkId {
+        self.open()
+    }
     /// `code`: see [`Carrier::close_code`].
     fn close(&mut self, id: LinkId, code: u32);
     /// The wire may be missing until the connection is open.

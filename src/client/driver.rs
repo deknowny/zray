@@ -1179,9 +1179,20 @@ impl MuxTask {
             .map(|(_, id)| id)
     }
 
-    fn connect(&self, streams: &Streams, waiting: &BTreeMap<StreamId, Waiting>) -> LinkProgress {
-        let payer = self.payer(streams, waiting);
-        let opening = payer.and_then(|id| Some(waiting.get(&id)?.opening.clone()));
+    fn connect(
+        &self,
+        streams: &Streams,
+        waiting: &BTreeMap<StreamId, Waiting>,
+        is_renewal: bool,
+    ) -> LinkProgress {
+        let (payer, opening) = if is_renewal {
+            let deadline = Instant::now() + Links::RENEWAL_LIMIT;
+            (None, Some(Opening::silent(deadline, 1)))
+        } else {
+            let payer = self.payer(streams, waiting);
+            let opening = payer.and_then(|id| Some(waiting.get(&id)?.opening.clone()));
+            (payer, opening)
+        };
         let (connector, alpn) = (self.connector.clone(), self.alpn);
         let step = Box::pin(async move {
             match &opening {
@@ -1211,7 +1222,7 @@ impl MuxTask {
         for id in ready {
             let turn = links.drive(id, |entry| {
                 let io = self.links.remove(&id).unwrap_or_else(|| LinkIo {
-                    progress: self.connect(streams, waiting),
+                    progress: self.connect(streams, waiting, entry.is_renewal),
                     waker: Arc::new(LinkWaker {
                         id,
                         woken: self.woken.clone(),
@@ -1445,6 +1456,54 @@ mod tests {
         }
     }
 
+    /// The server is not told of our end, and the target has answered before it. What comes 9 s later is
+    /// the rest of the answer; 12 s later it is lost, and the application gets an error, also when nothing
+    /// was missing. The server has worked: nobody who chooses among servers hears of a failure.
+    #[tokio::test]
+    async fn an_answer_that_pauses_after_our_end_is_not_cut_in_silence() {
+        async fn ends(rest_after: Option<u64>) -> (Vec<u8>, io::Result<usize>, u64, Vec<String>) {
+            let (near, mut far) = tokio::io::duplex(1_000);
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let ears = Arc::clone(&heard);
+            let observer = move |step: Progress| ears.lock().unwrap().push(format!("{step:?}"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let opening = Opening::new(deadline, 1, Arc::new(observer));
+            let mut stream = LayerStream::new(Box::new(zray_machine::Transparent), near)
+                .parting(Parting::new(false, false))
+                .reporting(&opening);
+            stream.write_all(b"question").await.unwrap();
+            far.write_all(b"first").await.unwrap();
+            let mut got = vec![0; 5];
+            stream.read_exact(&mut got).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let start = Instant::now();
+            let server = async {
+                tokio::time::sleep(Duration::from_secs(rest_after.unwrap_or(15))).await;
+                let _ = far.write_all(b" and rest").await;
+                drop(far);
+            };
+            let reading = async {
+                let end = stream.read_to_end(&mut got).await;
+                (end, start.elapsed().as_secs())
+            };
+            let ((end, seconds), ()) = tokio::join!(reading, server);
+            let heard = heard.lock().unwrap().clone();
+            (got, end, seconds, heard)
+        }
+        let (soon, late, never) = tokio::join!(ends(Some(9)), ends(Some(12)), ends(None));
+        assert_eq!(
+            (&soon.0[..], soon.1.is_ok()),
+            (&b"first and rest"[..], true)
+        );
+        for (got, end, seconds, heard) in [&late, &never] {
+            assert_eq!(&got[..], b"first");
+            let end = end.as_ref().unwrap_err();
+            assert_eq!(end.kind(), io::ErrorKind::TimedOut, "{end:?}");
+            assert_eq!(*seconds, 10);
+            assert_eq!(heard, &["Answered"]);
+        }
+    }
+
     /// Opens a connection for every stream.
     #[derive(Default)]
     struct OneEach(BTreeMap<StreamId, LinkId>);
@@ -1535,6 +1594,30 @@ mod tests {
         // The budgets are gone, and nobody else pays.
         let third = shared.open(&connector, Alpn::Default, &nothing).await;
         assert_eq!(third.err().unwrap().reason, Reason::BudgetSpent);
+    }
+
+    /// Its first connection is one in place of a worn-out one.
+    #[derive(Default)]
+    struct Renews(OneEach);
+
+    impl Multiplexer for Renews {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            for (id, _) in streams.iter_mut() {
+                self.0.0.entry(id).or_insert_with(|| links.renew());
+            }
+            self.0.advance(env, streams, links);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_opening_pays_for_a_renewal() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let connector = connector(&listener);
+        let shared = Shared::new(Box::new(Renews::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 0);
+        let stream = shared.open(&connector, Alpn::Default, &opening).await;
+        assert!(stream.is_ok());
+        assert_eq!(opening.spent(), 0);
     }
 
     /// What is kept to be sent again after an application wrote `parts`.

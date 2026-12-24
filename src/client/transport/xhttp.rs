@@ -30,13 +30,21 @@ use crate::client::security::{Alpn, Limits, Second};
 use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
 
-/// What is kept while the next `POST` may not go out yet.
+/// What is kept while the next `POST` may not go out yet, so no `POST` is much larger. Servers hand
+/// one on only when all of it is there: on a slow line a larger one is a silence that ends the
+/// session.
 const MAX_WAITING: usize = 512 * 1024;
 /// A tunnel that has sent everything counts as finished once nothing has come for so long. Until then
 /// it may be a large download.
 const QUIET_DOWNLOAD: Duration = Duration::from_millis(500);
-/// `POST`s without an answer. A server keeps 30 that came out of order, then hangs up.
-const MAX_UNANSWERED: usize = 16;
+/// So many `POST`s follow the oldest one without an answer, whether they have theirs or not: over
+/// another connection they may overtake it. A server keeps 30 that came out of order, then hangs up.
+const MAX_AHEAD: u64 = 16;
+/// How long an upload waits for a new connection after the server has said that the old one takes no
+/// more. Long enough for the try that comes a minute after two that failed.
+const MAX_STUCK: Duration = Duration::from_secs(90);
+/// How soon uploads that send one after another look again.
+const NEXT_IN_LINE: Duration = Duration::from_millis(5);
 /// Upload data in one request's headers. In base64 and with everything else it stays under the
 /// 8 KiB of headers that servers take by default.
 const MAX_IN_HEADERS: usize = 3 * 1024;
@@ -125,7 +133,7 @@ fn tunnels<C: Carrier>(
                 download: None,
                 upload_place: None,
                 former_places: Vec::new(),
-                is_alone: false,
+                stuck_since: None,
                 is_resting: false,
                 received_at: None,
                 waiting: Pipe::new(MAX_WAITING),
@@ -560,10 +568,11 @@ struct PacketUp {
     download: Option<Request>,
     /// Where the `POST`s go once the first connection has carried enough requests.
     upload_place: Option<LinkId>,
-    /// Worn out ones that still owe answers to `POST`s: given back, they would be closed.
+    /// Worn out ones that still owe answers to `POST`s, and the newest until there is another: given
+    /// back, they would be closed.
     former_places: Vec<LinkId>,
-    /// There was no other connection to be had.
-    is_alone: bool,
+    /// Since when no connection takes a `POST`.
+    stuck_since: Option<Instant>,
     /// See [`Pool::rest`](super::h2::pool::Pool::rest).
     is_resting: bool,
     /// When the last data came.
@@ -571,7 +580,8 @@ struct PacketUp {
     waiting: Pipe,
     /// A `POST` on its way out: the next one must not overtake it.
     sending: Option<(Request, Pipe)>,
-    unanswered: VecDeque<Request>,
+    /// With their numbers, the oldest first.
+    unanswered: VecDeque<(Request, u64)>,
     number: u64,
     next_at: Option<Instant>,
     wake_at: Option<Instant>,
@@ -601,7 +611,11 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
             // The session is over: servers refuse further requests of it. Nothing is on its way.
             entry.is_sending = false;
             self.waiting.skip(self.waiting.len());
-            if let Some((request, _)) = self.sending.take() {
+            // Others may wait for its turn or for the answer to its last `POST`.
+            scene.pool.leave_line(scene.stream);
+            let sending = self.sending.take().map(|(request, _)| request);
+            let posts = self.unanswered.drain(..).map(|(request, _)| request);
+            for request in posts.chain(sending) {
                 scene.forget(request);
             }
             let up = &mut entry.pipes.up;
@@ -637,10 +651,12 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
 
     fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         let sending = self.sending.take().map(|(request, _)| request);
-        let requests = self.unanswered.drain(..).chain(sending);
+        let posts = self.unanswered.drain(..).map(|(request, _)| request);
+        let requests = posts.chain(sending);
         for request in requests.chain(self.download.take()) {
             scene.forget(request);
         }
+        scene.pool.leave_line(scene.stream);
         for place in self.former_places.drain(..) {
             scene.pool.leave(scene.env.now, &mut Some(place));
         }
@@ -665,43 +681,57 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
 }
 
 impl PacketUp {
+    /// How many are out since the oldest one without an answer, with that one.
+    fn ahead(&self) -> u64 {
+        let oldest = self.unanswered.front();
+        oldest.map_or(0, |(_, number)| self.number - number)
+    }
+
     fn upload<C: Carrier>(
         &mut self,
         scene: &mut Scene<'_, '_, C>,
         first: LinkId,
     ) -> Result<bool, DialError> {
         for _ in 0..self.unanswered.len() {
-            let Some(request) = self.unanswered.pop_front() else {
+            let Some((request, number)) = self.unanswered.pop_front() else {
                 break;
             };
             // Back in the queue first: whatever happens next, it is not lost.
-            self.unanswered.push_back(request);
+            self.unanswered.push_back((request, number));
             while scene.receive(request)?.is_some() {}
             if scene.is_received(request) {
                 scene.forget(request);
                 self.unanswered.pop_back();
             }
         }
+        let now = scene.env.now;
+        let has_next = self
+            .upload_place
+            .is_some_and(|link| scene.pool.takes(now, link));
+        // The newest one carries on until there is another.
+        let kept = self.former_places.last().copied().filter(|_| !has_next);
+        let sending = self.sending.as_ref().map(|(request, _)| request.link);
         let unanswered = &self.unanswered;
         self.former_places.retain(|place| {
-            let is_owed = unanswered.iter().any(|request| request.link == *place);
-            if !is_owed {
-                scene.pool.leave(scene.env.now, &mut Some(*place));
+            let is_needed = [kept, sending].contains(&Some(*place))
+                || unanswered.iter().any(|(request, _)| request.link == *place);
+            if !is_needed {
+                scene.pool.leave(now, &mut Some(*place));
             }
-            is_owed
+            is_needed
         });
         if let Some((request, body)) = &mut self.sending {
             let moved = scene.send_from(*request, body);
             if scene.is_sent(*request) {
-                self.unanswered.push_back(*request);
+                // `number` is already that of the next one.
+                self.unanswered.push_back((*request, self.number - 1));
                 self.sending = None;
             }
             return Ok(moved);
         }
-        if self.waiting.is_empty() || self.unanswered.len() >= MAX_UNANSWERED {
+        if self.waiting.is_empty() || self.ahead() >= MAX_AHEAD {
             return Ok(false);
         }
-        let now = scene.env.now;
         if let Some(next) = self.next_at.filter(|next| *next > now) {
             self.wake_at = Some(next);
             return Ok(false);
@@ -714,6 +744,7 @@ impl PacketUp {
         if is_in_headers {
             size = size.min(MAX_IN_HEADERS);
         }
+        let is_full = size > MAX_WAITING && self.waiting.len() >= MAX_WAITING;
         let mut body = Pipe::new(MAX_WAITING);
         while let Some(part) = self.waiting.pop_up_to(size - body.len()) {
             body.push(part);
@@ -737,20 +768,28 @@ impl PacketUp {
         );
         self.number += 1;
         let request = scene.request(link, &fields, is_in_headers);
+        scene.pool.note_post(link, request.id, scene.stream);
         if is_in_headers {
-            self.unanswered.push_back(request);
+            self.unanswered.push_back((request, self.number - 1));
         } else {
             body.finish();
             self.sending = Some((request, body));
         }
-        let pause = self.interval.roll(scene.env);
-        self.next_at = Some(now + Duration::from_millis(u64::from(pause)));
+        let mut pause = u64::from(self.interval.roll(scene.env)) * 1_000;
+        // It belongs to a `POST` of the size the link allows. After one that is full and still
+        // smaller it is shorter by as much, or it would limit the speed.
+        let is_usual = self.interval == Options::default().post_interval;
+        if is_full && is_usual && !scene.pool.is_short() {
+            pause = pause * MAX_WAITING as u64 / size as u64;
+        }
+        self.next_at = Some(now + Duration::from_micros(pause));
         Ok(true)
     }
 
     /// The download's connection while it takes requests, then others. How many requests a
-    /// connection carries is only our wish: an upload does not end because nobody pays for one
-    /// more handshake, and does not wait for it, unless the first connection fell silent.
+    /// connection carries is only our wish: an upload does not wait for the next one as long as a
+    /// usual server takes more over the old one, unless the first connection fell silent. Then it
+    /// waits, but not for ever.
     fn upload_link<C: Carrier>(
         &mut self,
         scene: &mut Scene<'_, '_, C>,
@@ -767,20 +806,57 @@ impl PacketUp {
         }) {
             self.former_places.extend(self.upload_place.take());
         }
-        let has_room = scene.pool.has_room(first);
-        if self.is_alone && has_room {
-            return Ok(Some(first));
-        }
-        let other = scene
-            .pool
-            .ready(scene.env, scene.links, &mut self.upload_place);
-        match other {
-            Ok(None) if has_room && !scene.pool.is_doubtful(first) => Ok(Some(first)),
-            Err(_) if has_room => {
-                self.is_alone = true;
-                Ok(Some(first))
+        // Until there is another one, worn-out connections carry on.
+        let pool = &mut *scene.pool;
+        let mut former = self.former_places.iter().rev().copied().chain([first]);
+        let mut old = former
+            .find(|link| pool.has_spare(*link) && !pool.is_doubtful(*link))
+            .or_else(|| pool.has_spare(first).then_some(first));
+        // Close to what servers usually take, one `POST` at a time.
+        let mut is_open = old.is_some();
+        for link in self.former_places.iter().rev().copied().chain([first]) {
+            is_open |= pool.has_room(link);
+            if old.is_none() && pool.may_follow(link, scene.stream) {
+                old = Some(link);
             }
-            other => other,
+        }
+        if is_open {
+            self.stuck_since = None;
+            if old.is_none() && pool.is_next(scene.stream) {
+                // It may have had its look in this round before the last answer was taken.
+                self.wake_at = Some(now + NEXT_IN_LINE);
+            }
+        }
+        let stuck_until = self.stuck_since.unwrap_or(now) + MAX_STUCK;
+        let failed = self
+            .upload_place
+            .filter(|link| pool.failure(*link).is_some());
+        if self.upload_place == failed
+            && let Some(at) = pool.renews_at(now)
+            && (is_open || now < stuck_until)
+        {
+            pool.leave(now, &mut self.upload_place);
+            if !is_open {
+                self.stuck_since.get_or_insert(now);
+                self.wake_at = Some(at.min(stuck_until));
+            }
+            return Ok(old);
+        }
+        let other = pool.renewed(scene.env, scene.links, first, &mut self.upload_place);
+        match other {
+            Ok(None) => Ok(old.filter(|link| !scene.pool.is_doubtful(*link))),
+            Ok(found) => {
+                self.stuck_since = None;
+                Ok(found)
+            }
+            Err(_) if is_open => Ok(old),
+            Err(_) if now < stuck_until => {
+                self.stuck_since.get_or_insert(now);
+                let next = scene.pool.renews_at(now);
+                self.wake_at = Some(next.map_or(stuck_until, |at| at.min(stuck_until)));
+                Ok(None)
+            }
+            error => error,
         }
     }
 }

@@ -84,6 +84,18 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   With early data (`ed`) the first bytes are gone with the refused request, and nothing is sent again: the application
   gets the status as the error of that connection.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
+- A `POST` of `packet-up` carries about 512 KiB at most, also where the link allows more: a server hands one on only
+  when all of it is there, and with 1 MB in each, 5 of 12 uploads broke off when the line fell to 700 KB/s, with
+  512 KiB none. After a full one the usual pause of 30 ms is shorter in the same proportion. A link that sets
+  another pause keeps it as it is.
+- Over HTTP/2 a long upload in `packet-up` replaces a connection that has carried its share of requests at any time,
+  not only while the opening still has time and handshakes. Each replacement is one handshake of its own with 10 s of
+  time, and uploads on the same connection share it. Until it is open they go on over the old one: after 980 requests
+  one `POST` at a time, the uploads by turns, because nginx takes 1000 and drops those that are on their way then. If
+  it fails, all together try again after 2 s, then every 60 s, and the pause between two `POST`s is the usual one. When
+  the server takes no more over the old one, an upload waits up to 90 s for the new one, and then the application gets
+  the error. Over HTTP/3 the opening still pays for a replacement. An upload that needs one when the opening's time is
+  over stays on the old connection in the same way.
 
 ## Several uploads at once (HTTP/2)
 

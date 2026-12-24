@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 
@@ -185,6 +185,8 @@ pub enum LinkState {
 pub struct LinkEntry {
     pub pipes: Duplex,
     pub state: LinkState,
+    /// See [`Links::renew`].
+    pub is_renewal: bool,
 }
 
 /// The connections of a multiplexer. As with [`Streams`], each side can learn which ones the other
@@ -198,8 +200,21 @@ pub struct Links {
 }
 
 impl Links {
+    /// The time a connection begun by [`Links::renew`] has to open.
+    pub const RENEWAL_LIMIT: Duration = Duration::from_secs(10);
+
     /// Asks for a connection (the multiplexer does).
     pub fn open(&mut self) -> LinkId {
+        self.add(false)
+    }
+
+    /// Asks for a connection in place of one that works but has carried its share. An open stream
+    /// needs it long after its opening is over, so no opening pays for it: it is one handshake.
+    pub fn renew(&mut self) -> LinkId {
+        self.add(true)
+    }
+
+    fn add(&mut self, is_renewal: bool) -> LinkId {
         let id = LinkId(self.next);
         self.next += 1;
         self.entries.insert(
@@ -207,6 +222,7 @@ impl Links {
             LinkEntry {
                 pipes: Duplex::default(),
                 state: LinkState::Connecting,
+                is_renewal,
             },
         );
         self.served.insert(id);
