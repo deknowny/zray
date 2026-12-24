@@ -176,6 +176,10 @@ impl Tunnel<Connection> for Call {
         self.end.wake_at().filter(|_| !self.framed.is_ended())
     }
 
+    fn is_restless(&self) -> bool {
+        !self.framed.is_empty()
+    }
+
     fn request(&self) -> Option<Request> {
         self.request
     }

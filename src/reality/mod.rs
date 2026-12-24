@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use zray_browser_tls::{ClientConfig, Error, Profile, TlsStream};
 
 pub use browser_choice::{BrowserChoice, UnknownBrowser};
-pub use keys::{BadParameter, PrivateKey, PublicKeyBytes, ShortId};
+pub use keys::{BadParameter, PrivateKey, PublicKeyBytes, ShortId, SignatureKey};
 
 /// How to reach one REALITY server.
 #[derive(Clone, Debug)]
@@ -30,14 +30,17 @@ pub struct Client {
 }
 
 impl Client {
+    /// With `signature` the server must also have signed the handshake with that key: then
+    /// nobody who learns to break X25519 can pose as the server.
     #[must_use]
     pub fn new(
         server_name: String,
         server: PublicKeyBytes,
         short_id: ShortId,
         browser: Profile,
+        signature: Option<SignatureKey>,
     ) -> Self {
-        let mut tls = ClientConfig::new(browser, Arc::new(proof::Verifier { server }));
+        let mut tls = ClientConfig::new(browser, Arc::new(proof::Verifier { server, signature }));
         // A resumed session comes without a certificate, and with it goes the server's proof.
         tls.sessions = None;
         tls.hello_mutator = Some(Arc::new(mark::Marker { server, short_id }));

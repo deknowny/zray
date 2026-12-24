@@ -315,9 +315,6 @@ impl Connector {
                 (layer, hellos)
             }
             Security::Reality(settings) => {
-                if settings.mldsa65_verify.is_some() {
-                    return Err(super::unsupported("reality pqv (ML-DSA-65 verification)"));
-                }
                 let browser = BrowserChoice::from_setting("fp", Some(&settings.fingerprint))
                     .map_err(|_| unknown_fingerprint(&settings.fingerprint))?;
                 if browser.stand_in {
@@ -331,6 +328,7 @@ impl Connector {
                     settings.public_key,
                     settings.short_id.clone(),
                     browser.profile,
+                    settings.mldsa65_verify.clone(),
                 );
                 let hellos = hellos(browser.profile, settings.post_quantum);
                 (Layer::Reality(client), hellos)

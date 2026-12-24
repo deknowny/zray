@@ -394,6 +394,7 @@ impl Session {
             chain: &certificate.chain,
             ocsp: certificate.ocsp.as_deref(),
             client_hello: &self.first_hello,
+            server_hello: &[],
             x25519_private: None,
             unix_time: self.config.unix_time,
         })?);

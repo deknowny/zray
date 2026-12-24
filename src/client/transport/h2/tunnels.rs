@@ -1,6 +1,6 @@
 //! Proxied connections as HTTP requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use bytes::BytesMut;
@@ -30,6 +30,13 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
         None
     }
 
+    /// Waits for more than the application, an answer to its own requests and
+    /// [`Tunnel::wake_at`]: for the server's window or for a connection. Then it gets its turn every
+    /// time. A tunnel without a [`Tunnel::request`], or whose upward pipe is not empty, does anyway.
+    fn is_restless(&self) -> bool {
+        false
+    }
+
     /// The request whose response carries the download, once it is sent.
     fn request(&self) -> Option<Request>;
 }
@@ -39,7 +46,13 @@ pub(crate) struct Scene<'a, 'e, C: Carrier> {
     pub env: &'a mut Env<'e>,
     pub pool: &'a mut Pool<C>,
     pub links: &'a mut C::Lines,
+    /// Whose turn it is.
+    stream: StreamId,
+    owners: &'a mut Owners,
 }
+
+/// Whose requests they are.
+type Owners = BTreeMap<(LinkId, u64), StreamId>;
 
 /// A request in progress.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +71,7 @@ impl<C: Carrier> Scene<'_, '_, C> {
             .map_or(0, |(connection, wire)| {
                 connection.request(fields, is_last, wire)
             });
+        self.owners.insert((link, id), self.stream);
         Request { link, id }
     }
 
@@ -167,6 +181,7 @@ impl<C: Carrier> Scene<'_, '_, C> {
 
     /// Ends the request, whatever state it is in.
     pub(crate) fn forget(&mut self, request: Request) {
+        self.owners.remove(&(request.link, request.id));
         if let Some((connection, wire)) = self.pool.get(self.links, request.link) {
             connection.forget(request.id, wire);
         }
@@ -176,14 +191,37 @@ impl<C: Carrier> Scene<'_, '_, C> {
 /// Makes a tunnel for a new proxied connection.
 pub(crate) type NewTunnel<C> = Box<dyn Fn(&mut Env<'_>) -> Box<dyn Tunnel<C>> + Send>;
 
+/// A tunnel and what is known about its next turn.
+struct Slot<C: Carrier> {
+    /// `None`: failed, and the application did not notice yet.
+    tunnel: Option<Rescued<C>>,
+    /// As it stands in [`Tunnels::wakes`].
+    wake_at: Option<Instant>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many turns tunnels got on this thread.
+    pub(super) static TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The multiplexer. What the driver calls is where the kind of connection is.
+///
+/// Most tunnels are silent most of the time, so only those get a turn that have a reason: the
+/// application or the server did something, their time has come, or they are restless.
 pub(crate) struct Tunnels<C: Carrier> {
     pool: Pool<C>,
     new: NewTunnel<C>,
-    /// `None`: failed, and the application did not notice yet.
-    tunnels: BTreeMap<StreamId, Option<Rescued<C>>>,
+    tunnels: BTreeMap<StreamId, Slot<C>>,
     /// Who was served first the last time.
     turn: StreamId,
+    owners: Owners,
+    /// See [`Tunnel::is_restless`].
+    restless: BTreeSet<StreamId>,
+    /// When tunnels want their turn even if nothing happens.
+    wakes: BTreeSet<(Instant, StreamId)>,
+    /// Something happened to the whole device.
+    is_stirred: bool,
 }
 
 impl<C: Carrier> Tunnels<C> {
@@ -193,33 +231,31 @@ impl<C: Carrier> Tunnels<C> {
             new,
             tunnels: BTreeMap::new(),
             turn: StreamId(0),
+            owners: BTreeMap::new(),
+            restless: BTreeSet::new(),
+            wakes: BTreeSet::new(),
+            is_stirred: false,
         }
     }
 
-    /// One round over everything.
+    /// One round over everything that has something to do.
     pub(crate) fn run(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
         self.pool.receive(env.now, links);
-        let mut gone = Vec::new();
-        for (id, entry) in streams.iter_mut() {
-            let tunnel = self
-                .tunnels
-                .entry(id)
-                .or_insert_with(|| Some(Rescued::new((self.new)(env))));
-            if entry.abandoned {
-                if let Some(tunnel) = tunnel {
-                    tunnel.close(&mut Scene {
-                        env,
-                        pool: &mut self.pool,
-                        links,
-                    });
-                }
-                gone.push(id);
+        let mut ready = streams.take_touched();
+        for id in &ready {
+            let Some(is_abandoned) = streams.get(*id).map(|entry| entry.abandoned) else {
+                continue;
+            };
+            self.tunnels.entry(*id).or_insert_with(|| Slot {
+                tunnel: Some(Rescued::new((self.new)(env))),
+                wake_at: None,
+            });
+            if is_abandoned {
+                self.remove(*id, env, links);
+                streams.remove(*id);
             }
         }
-        for id in gone {
-            self.tunnels.remove(&id);
-            streams.remove(id);
-        }
+        self.gather(env.now, &mut ready);
 
         // The room below is short when many upload: another one begins every time.
         let next = self
@@ -228,57 +264,129 @@ impl<C: Carrier> Tunnels<C> {
             .chain(&self.tunnels)
             .next();
         self.turn = next.map_or(StreamId(0), |(id, _)| *id);
-        let order: Vec<StreamId> = self
-            .tunnels
+        let order: Vec<StreamId> = ready
             .range(self.turn..)
-            .chain(self.tunnels.range(..self.turn))
-            .map(|(id, _)| *id)
+            .chain(ready.range(..self.turn))
+            .copied()
             .collect();
         let mut moved = true;
         while moved {
             moved = false;
             for id in &order {
-                let (Some(slot), Some(entry)) = (self.tunnels.get_mut(id), streams.get_mut(*id))
-                else {
-                    continue;
-                };
-                let Some(tunnel) = slot else {
-                    continue;
-                };
-                let scene = &mut Scene {
-                    env,
-                    pool: &mut self.pool,
-                    links,
-                };
-                match tunnel.advance(scene, entry, &self.new) {
-                    Ok(progress) => moved |= progress,
-                    Err(error) => {
-                        tunnel.close(scene);
-                        entry.state = StreamState::Failed(error);
-                        *slot = None;
-                    }
-                }
+                moved |= self.serve(*id, env, streams, links);
             }
+        }
+        for id in &order {
+            self.plan(*id, streams);
         }
         self.pool.relieve(env, links);
         self.pool.settle(env.now, links);
     }
 
+    /// Adds those who have a reason besides the application.
+    fn gather(&mut self, now: Instant, ready: &mut BTreeSet<StreamId>) {
+        for (link, request) in self.pool.take_changed() {
+            let requests =
+                request.map_or((link, 0)..=(link, u64::MAX), |id| (link, id)..=(link, id));
+            ready.extend(self.owners.range(requests).map(|(_, stream)| *stream));
+        }
+        ready.extend(&self.restless);
+        let due = self.wakes.iter().take_while(|(at, _)| *at <= now);
+        ready.extend(due.map(|(_, id)| *id));
+        if std::mem::take(&mut self.is_stirred) {
+            ready.extend(self.tunnels.keys());
+        }
+    }
+
+    /// Gives a tunnel its turn. `true`: something moved.
+    fn serve(
+        &mut self,
+        id: StreamId,
+        env: &mut Env<'_>,
+        streams: &mut Streams,
+        links: &mut C::Lines,
+    ) -> bool {
+        let Some(slot) = self.tunnels.get_mut(&id) else {
+            return false;
+        };
+        let (Some(tunnel), Some(entry)) = (&mut slot.tunnel, streams.serve(id)) else {
+            return false;
+        };
+        #[cfg(test)]
+        TURNS.with(|turns| turns.set(turns.get() + 1));
+        let scene = &mut Scene {
+            env,
+            pool: &mut self.pool,
+            links,
+            stream: id,
+            owners: &mut self.owners,
+        };
+        match tunnel.advance(scene, entry, &self.new) {
+            Ok(progress) => progress,
+            Err(error) => {
+                tunnel.close(scene);
+                entry.state = StreamState::Failed(error);
+                slot.tunnel = None;
+                false
+            }
+        }
+    }
+
+    /// Notes when the tunnel wants its next turn.
+    fn plan(&mut self, id: StreamId, streams: &Streams) {
+        let (Some(slot), Some(entry)) = (self.tunnels.get_mut(&id), streams.get(id)) else {
+            return;
+        };
+        let tunnel = slot.tunnel.as_ref();
+        if tunnel.is_some_and(|tunnel| tunnel.is_restless(entry)) {
+            self.restless.insert(id);
+        } else {
+            self.restless.remove(&id);
+        }
+        let wake_at = tunnel.and_then(Rescued::wake_at);
+        if wake_at != slot.wake_at {
+            if let Some(at) = slot.wake_at {
+                self.wakes.remove(&(at, id));
+            }
+            self.wakes.extend(wake_at.map(|at| (at, id)));
+            slot.wake_at = wake_at;
+        }
+    }
+
+    /// Nobody needs the tunnel any more.
+    fn remove(&mut self, id: StreamId, env: &mut Env<'_>, links: &mut C::Lines) {
+        let Some(slot) = self.tunnels.remove(&id) else {
+            return;
+        };
+        self.restless.remove(&id);
+        if let Some(at) = slot.wake_at {
+            self.wakes.remove(&(at, id));
+        }
+        if let Some(mut tunnel) = slot.tunnel {
+            tunnel.close(&mut Scene {
+                env,
+                pool: &mut self.pool,
+                links,
+                stream: id,
+                owners: &mut self.owners,
+            });
+        }
+    }
+
     /// The device moved to another network.
     pub(crate) fn leave_network(&mut self, now: Instant) {
         self.pool.network_changed(now);
+        self.is_stirred = true;
     }
 
     /// The process slept.
     pub(crate) fn wake_up(&mut self) {
         self.pool.revive();
+        self.is_stirred = true;
     }
 
     pub(crate) fn next_wake(&self) -> Option<Instant> {
-        let tunnels = self.tunnels.values().flatten();
-        tunnels
-            .filter_map(|tunnel| tunnel.wake_at())
-            .chain(self.pool.wake_at())
-            .min()
+        let tunnel = self.wakes.first().map(|(at, _)| *at);
+        tunnel.into_iter().chain(self.pool.wake_at()).min()
     }
 }

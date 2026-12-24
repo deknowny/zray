@@ -4,7 +4,7 @@
 //! and writes. A multiplexer is shared by many callers, so it has one task ([`Shared`]).
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::mem::{Discriminant, discriminant};
@@ -18,9 +18,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 use zray_machine::{
-    DatagramCodec, DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Opening,
-    Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry, StreamId,
-    StreamState, Streams, Target,
+    DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
+    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
+    StreamId, StreamState, Streams, Target,
 };
 use zray_outbound::{BoxFuture, UdpReceiver, UdpSender, UdpSession};
 
@@ -709,10 +709,13 @@ struct Waiting {
 impl MuxState {
     /// Wakes the callers whose streams changed.
     fn wake_callers(&mut self) {
-        for (id, waiting) in &mut self.waiting {
+        for id in self.streams.take_changed() {
+            let Some(waiting) = self.waiting.get_mut(&id) else {
+                continue;
+            };
             let now = self
                 .streams
-                .get_mut(*id)
+                .get(id)
                 .map(|entry| (entry.pipes.version(), discriminant(&entry.state)));
             if now != waiting.seen {
                 waiting.seen = now;
@@ -770,6 +773,10 @@ impl Shared {
                     connector: connector.clone(),
                     alpn,
                     links: BTreeMap::new(),
+                    woken: Arc::new(Woken {
+                        links: Mutex::default(),
+                        task: Mutex::new(Waker::noop().clone()),
+                    }),
                     timer: Timer::default(),
                 });
             }
@@ -955,9 +962,15 @@ impl AsyncWrite for SharedStream {
     }
 }
 
-/// A connection of the multiplexer on the driver's side. The pipes live in [`Links`], where the
-/// machine sees them, and visit [`Wire`] for the pump.
-enum LinkIo {
+/// A connection of the multiplexer on the driver's side. Only those get a turn that have a reason:
+/// most are silent, and asking a socket costs.
+struct LinkIo {
+    progress: LinkProgress,
+    waker: Arc<LinkWaker>,
+}
+
+/// The pipes live in [`Links`], where the machine sees them, and visit [`Wire`] for the pump.
+enum LinkProgress {
     Connecting {
         /// Whose opening pays for it.
         payer: Option<StreamId>,
@@ -967,11 +980,75 @@ enum LinkIo {
     Dead,
 }
 
+/// Which connections the task is woken for.
+struct Woken {
+    links: Mutex<BTreeSet<LinkId>>,
+    task: Mutex<Waker>,
+}
+
+struct LinkWaker {
+    id: LinkId,
+    woken: Arc<Woken>,
+}
+
+impl Wake for LinkWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        locked(&self.woken.links).insert(self.id);
+        locked(&self.woken.task).wake_by_ref();
+    }
+}
+
+impl LinkIo {
+    /// One turn; `true`: something changed.
+    fn pump(&mut self, entry: &mut LinkEntry) -> bool {
+        let waker = Waker::from(self.waker.clone());
+        let cx = &mut Context::from_waker(&waker);
+        let mut changed = false;
+        if let LinkProgress::Connecting { step, .. } = &mut self.progress
+            && let Poll::Ready(result) = step.as_mut().poll(cx)
+        {
+            changed = true;
+            match result {
+                Ok(connection) => {
+                    entry.state = LinkState::Open {
+                        alpn: connection.alpn,
+                    };
+                    let mut wire = Wire::new(connection.stream);
+                    wire.stage = Stage::Transport;
+                    self.progress = LinkProgress::Open(Box::new(wire));
+                }
+                Err(error) => {
+                    entry.state = LinkState::Failed(error);
+                    self.progress = LinkProgress::Dead;
+                }
+            }
+        }
+        if let LinkProgress::Open(wire) = &mut self.progress {
+            let before = entry.pipes.version();
+            std::mem::swap(&mut wire.pipes, &mut entry.pipes);
+            let result = wire.pump(cx);
+            std::mem::swap(&mut wire.pipes, &mut entry.pipes);
+            changed |= entry.pipes.version() != before;
+            if let Err(error) = result {
+                changed = true;
+                entry.state = LinkState::Failed(error);
+                self.progress = LinkProgress::Dead;
+            }
+        }
+        changed
+    }
+}
+
 struct MuxTask {
     state: Arc<Mutex<MuxState>>,
     connector: Arc<Connector>,
     alpn: Alpn,
     links: BTreeMap<LinkId, LinkIo>,
+    woken: Arc<Woken>,
     timer: Timer,
 }
 
@@ -980,22 +1057,18 @@ impl MuxTask {
     /// before one that is open, then the one that pays for the fewest, then the one with the
     /// most time. An opening is charged only when the connection begins, so what it already pays
     /// for is set aside.
-    fn payer(
-        &self,
-        streams: &mut Streams,
-        waiting: &BTreeMap<StreamId, Waiting>,
-    ) -> Option<StreamId> {
+    fn payer(&self, streams: &Streams, waiting: &BTreeMap<StreamId, Waiting>) -> Option<StreamId> {
         let now = Instant::now();
         waiting
             .iter()
             .filter_map(|(&id, Waiting { opening, .. })| {
-                let pays = |io: &&LinkIo| matches!(io, LinkIo::Connecting { payer, .. } if *payer == Some(id));
+                let pays = |io: &&LinkIo| matches!(&io.progress, LinkProgress::Connecting { payer, .. } if *payer == Some(id));
                 let paid = self.links.values().filter(pays).count();
                 if opening.left() as usize <= paid || opening.deadline <= now {
                     return None;
                 }
                 let is_opening = streams
-                    .get_mut(id)
+                    .get(id)
                     .is_some_and(|entry| entry.state == StreamState::Opening);
                 Some(((is_opening, Reverse(paid), opening.deadline), id))
             })
@@ -1003,7 +1076,7 @@ impl MuxTask {
             .map(|(_, id)| id)
     }
 
-    fn connect(&self, streams: &mut Streams, waiting: &BTreeMap<StreamId, Waiting>) -> LinkIo {
+    fn connect(&self, streams: &Streams, waiting: &BTreeMap<StreamId, Waiting>) -> LinkProgress {
         let payer = self.payer(streams, waiting);
         let opening = payer.and_then(|id| Some(waiting.get(&id)?.opening.clone()));
         let (connector, alpn) = (self.connector.clone(), self.alpn);
@@ -1017,57 +1090,35 @@ impl MuxTask {
                 )),
             }
         });
-        LinkIo::Connecting { payer, step }
+        LinkProgress::Connecting { payer, step }
     }
 
-    /// One round over every connection; `true` when something changed.
+    /// One round over the connections the machine or the network did something to; `true`: something
+    /// changed.
     fn pump_links(
         &mut self,
         links: &mut Links,
-        streams: &mut Streams,
+        streams: &Streams,
         waiting: &BTreeMap<StreamId, Waiting>,
-        cx: &mut Context<'_>,
     ) -> bool {
-        self.links.retain(|id, _| links.get_mut(*id).is_some());
+        // Forgotten before the sockets are asked: whatever comes from now on is for the next round.
+        let mut ready = std::mem::take(&mut *locked(&self.woken.links));
+        ready.append(&mut links.take_changed());
         let mut changed = false;
-        for (id, entry) in links.iter_mut() {
-            if !self.links.contains_key(&id) {
-                let io = self.connect(streams, waiting);
-                self.links.insert(id, io);
-            }
-            let Some(io) = self.links.get_mut(&id) else {
-                continue;
-            };
-            if let LinkIo::Connecting { step, .. } = io
-                && let Poll::Ready(result) = step.as_mut().poll(cx)
-            {
-                changed = true;
-                match result {
-                    Ok(connection) => {
-                        entry.state = LinkState::Open {
-                            alpn: connection.alpn,
-                        };
-                        let mut wire = Wire::new(connection.stream);
-                        wire.stage = Stage::Transport;
-                        *io = LinkIo::Open(Box::new(wire));
-                    }
-                    Err(error) => {
-                        entry.state = LinkState::Failed(error);
-                        *io = LinkIo::Dead;
-                    }
-                }
-            }
-            if let LinkIo::Open(wire) = io {
-                let before = entry.pipes.version();
-                std::mem::swap(&mut wire.pipes, &mut entry.pipes);
-                let result = wire.pump(cx);
-                std::mem::swap(&mut wire.pipes, &mut entry.pipes);
-                changed |= entry.pipes.version() != before;
-                if let Err(error) = result {
-                    changed = true;
-                    entry.state = LinkState::Failed(error);
-                    *io = LinkIo::Dead;
-                }
+        for id in ready {
+            let turn = links.drive(id, |entry| {
+                let io = self.links.remove(&id).unwrap_or_else(|| LinkIo {
+                    progress: self.connect(streams, waiting),
+                    waker: Arc::new(LinkWaker {
+                        id,
+                        woken: self.woken.clone(),
+                    }),
+                });
+                self.links.entry(id).or_insert(io).pump(entry)
+            });
+            match turn {
+                Some(turn) => changed |= turn,
+                None => drop(self.links.remove(&id)),
             }
         }
         changed
@@ -1083,13 +1134,14 @@ impl Future for MuxTask {
         let mut guard = locked(&shared);
         let state = &mut *guard;
         state.task = Some(cx.waker().clone());
+        locked(&this.woken.task).clone_from(cx.waker());
         loop {
             let mut random = SystemRandom;
             let env = &mut env_now(&mut random);
             state
                 .machine
                 .advance(env, &mut state.streams, &mut state.links);
-            if !this.pump_links(&mut state.links, &mut state.streams, &state.waiting, cx)
+            if !this.pump_links(&mut state.links, &state.streams, &state.waiting)
                 && !this.timer.poll(state.machine.wake_at(), cx)
             {
                 break;

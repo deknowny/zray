@@ -26,7 +26,7 @@ zray-browser-tls = { path = "../browser-tls", default-features = false, features
 # no ring; src/tls.rs and src/keys.rs implement its crypto traits on rock.
 quinn-proto = { version = "0.11.19", default-features = false }
 # The same rock as zray-browser-tls: AES and ChaCha20 for packet and header protection.
-rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "8900ac56", default-features = false, features = ["asm", "std"] }
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
 bytes = { version = "1.11.1", default-features = false, features = ["std"] }
 
 tokio = { version = "1.52.3", default-features = false, features = ["net", "rt", "time"], optional = true }

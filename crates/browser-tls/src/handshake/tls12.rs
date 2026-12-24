@@ -361,6 +361,7 @@ impl Handshake {
             chain: &certificate.chain,
             ocsp: certificate.ocsp.as_deref(),
             client_hello: &self.first_hello,
+            server_hello: &[],
             x25519_private: self.x25519_private,
             unix_time: at.unix_time,
         })?;
