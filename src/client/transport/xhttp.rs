@@ -25,13 +25,16 @@ use super::h2::connection::Connection;
 use super::h2::pool::{Sharing, Span};
 use super::h2::tunnels::{Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
-use super::{Plan, browser};
+use super::{Plan, browser, h3};
 use crate::client::security::{Alpn, Limits, Second};
 use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
 
 /// What is kept while the next `POST` may not go out yet.
 const MAX_WAITING: usize = 512 * 1024;
+/// A tunnel that has sent everything counts as finished once nothing has come for so long. Until then
+/// it may be a large download.
+const QUIET_DOWNLOAD: Duration = Duration::from_millis(500);
 /// `POST`s without an answer. A server keeps 30 that came out of order, then hangs up.
 const MAX_UNANSWERED: usize = 16;
 /// Upload data in one request's headers. In base64 and with everything else it stays under the
@@ -72,13 +75,16 @@ pub(super) fn plan(
     let mut sharing = options.sharing;
     sharing.second = sharing.second.min(limits.second);
     sharing.tries = limits.tries;
+    sharing.knock = limits.knock;
     sharing.silence = limits.silence;
-    let tunnels: Tunnels<Connection> = tunnels(
-        mode,
-        shape,
-        (options.post_size, options.post_interval),
-        sharing,
-    );
+    let posts = (options.post_size, options.post_interval);
+    if matches!(&server.security, Security::Tls(tls) if tls.alpn == ["h3"]) {
+        let tunnels: Tunnels<h3::Connection> = tunnels(mode, shape, posts, sharing);
+        return Ok(Plan::Quic {
+            machine: Box::new(tunnels),
+        });
+    }
+    let tunnels: Tunnels<Connection> = tunnels(mode, shape, posts, sharing);
     Ok(Plan::Multiplexer {
         alpn: Alpn::Only(&["h2", "http/1.1"]),
         machine: Box::new(tunnels),
@@ -120,6 +126,8 @@ fn tunnels<C: Carrier>(
                 upload_place: None,
                 former_places: Vec::new(),
                 is_alone: false,
+                is_resting: false,
+                received_at: None,
                 waiting: Pipe::new(MAX_WAITING),
                 sending: None,
                 unanswered: VecDeque::new(),
@@ -140,9 +148,6 @@ pub(in crate::client) fn mode(
 ) -> Result<XhttpMode, DialError> {
     let auto = match security {
         Security::Reality(_) => XhttpMode::StreamOne,
-        Security::Tls(tls) if tls.alpn == ["h3"] => {
-            return Err(unsupported("xhttp over HTTP/3 (alpn=h3)"));
-        }
         Security::Tls(_) => XhttpMode::PacketUp,
         Security::None => return Err(unsupported("xhttp without TLS (HTTP/1.1)")),
     };
@@ -559,6 +564,10 @@ struct PacketUp {
     former_places: Vec<LinkId>,
     /// There was no other connection to be had.
     is_alone: bool,
+    /// See [`Pool::rest`](super::h2::pool::Pool::rest).
+    is_resting: bool,
+    /// When the last data came.
+    received_at: Option<Instant>,
     waiting: Pipe,
     /// A `POST` on its way out: the next one must not overtake it.
     sending: Option<(Request, Pipe)>,
@@ -604,6 +613,25 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         entry.moves += u64::from(sent || self.unanswered.len() != owed);
         entry.is_sending =
             !self.waiting.is_empty() || self.sending.is_some() || !self.unanswered.is_empty();
+        // The server does not learn of the application's end, so this may last for seconds.
+        if let Some(place) = self.place {
+            let now = scene.env.now;
+            if received {
+                self.received_at = Some(now);
+            }
+            let quiet_at = self.received_at.map_or(now, |at| at + QUIET_DOWNLOAD);
+            // An application that reads slowly still downloads.
+            let is_over =
+                !entry.is_sending && entry.pipes.up.is_finished() && entry.pipes.down.is_empty();
+            if is_over && now < quiet_at {
+                self.wake_at = Some(quiet_at);
+            }
+            let is_resting = is_over && now >= quiet_at;
+            if is_resting != self.is_resting {
+                scene.pool.rest(place, is_resting);
+                self.is_resting = is_resting;
+            }
+        }
         Ok(sent || received)
     }
 
@@ -617,6 +645,9 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
             scene.pool.leave(scene.env.now, &mut Some(place));
         }
         scene.pool.leave(scene.env.now, &mut self.upload_place);
+        if let Some(place) = self.place.filter(|_| self.is_resting) {
+            scene.pool.rest(place, false);
+        }
         scene.pool.leave(scene.env.now, &mut self.place);
     }
 

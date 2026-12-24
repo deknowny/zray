@@ -1,4 +1,4 @@
-//! `zray run -links`: a local proxy in front of one link. SOCKS5 (TCP and UDP) and HTTP share a
+//! `zray run -links`: a local proxy in front of the links of a file. SOCKS5 (TCP and UDP) and HTTP share a
 //! port, the first byte tells them apart.
 
 use std::io;
@@ -20,14 +20,20 @@ use zray_outbound::{
 };
 
 use super::network::WatchingDialer;
-use crate::client::{HANDSHAKES, Platform, outbound};
+use super::servers::{Server, Servers};
+use crate::client::{HANDSHAKES, Platform, Protocol, ServerSettings, outbound};
 use crate::error::{Result, ZrayError};
 use crate::link::parse_subscription;
 
 /// How long a client may take to say what it wants.
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
-/// How long opening a connection through the link may take.
-const OPENING_LIMIT: Duration = Duration::from_secs(15);
+/// How long opening a connection through the link may take. Applications wait about this long, and
+/// on a phone the network is often away for 15 to 20 s.
+const OPENING_LIMIT: Duration = Duration::from_secs(30);
+/// When a TCP connection without an answer is replaced by a new one. The system repeats its first
+/// packet after 1, 3, 7 and 15 s: later the wait would be longer than that of a new one. A shorter
+/// limit opens more connections and saves almost nothing.
+const CONNECT_LIMIT: Duration = Duration::from_secs(15);
 /// How often the network is looked at while there are clients.
 const NETWORK_INTERVAL: Duration = Duration::from_secs(1);
 /// The longest HTTP request head.
@@ -37,7 +43,8 @@ const MAX_HEAD: usize = 64 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LocalOptions {
     file: String,
-    index: usize,
+    /// The only link to use; without it all of the file, beginning with the first.
+    index: Option<usize>,
     listen: SocketAddr,
     user: Option<String>,
     password: Option<String>,
@@ -55,7 +62,7 @@ impl LocalOptions {
     pub fn parse(args: Vec<String>) -> Result<Self> {
         let mut options = Self {
             file: String::new(),
-            index: 0,
+            index: None,
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)),
             user: None,
             password: None,
@@ -71,7 +78,8 @@ impl LocalOptions {
             match arg.trim_start_matches('-') {
                 "links" => options.file = value,
                 "index" => {
-                    options.index = value.parse().map_err(|_| usage("-index needs a number"))?;
+                    let index = value.parse().map_err(|_| usage("-index needs a number"))?;
+                    options.index = Some(index);
                 }
                 "listen" => {
                     options.listen = value.parse().map_err(|_| usage("-listen needs ip:port"))?;
@@ -110,17 +118,13 @@ struct Local {
 pub(super) async fn run(options: LocalOptions) -> Result<()> {
     let text = std::fs::read_to_string(&options.file)
         .map_err(|source| ZrayError::io("links read", source))?;
-    let (_, link) = parse_subscription(&text)
-        .into_iter()
-        .nth(options.index)
-        .ok_or(usage("no link with this index"))?;
-    let failed = |error: String| ZrayError::io("link", io::Error::other(error));
-    let link = link.map_err(|error| failed(error.to_string()))?;
     let dialer = WatchingDialer::new();
     let mut platform = Platform::new(Arc::new(dialer.clone()));
+    // When the others do not answer either, there is nothing better to do than to wait.
+    platform.limits.connect = CONNECT_LIMIT;
+    platform.limits.knock = true;
     platform.allow_unverified = options.allow_unverified;
-    let outbound =
-        outbound(&link.settings, &platform).map_err(|error| failed(error.to_string()))?;
+    let outbound = Arc::new(Servers::new(servers(&text, options.index, &platform)?));
     let listener = TcpListener::bind(options.listen)
         .await
         .map_err(|source| ZrayError::io("listen", source))?;
@@ -139,6 +143,40 @@ pub(super) async fn run(options: LocalOptions) -> Result<()> {
             signal.map_err(|source| ZrayError::io("signal", source))
         }
     }
+}
+
+/// The outbounds of the links to use. The first must be good: it is the one people expect. Of the
+/// others the good ones are enough.
+fn servers(text: &str, index: Option<usize>, platform: &Platform) -> Result<Vec<Server>> {
+    let first = index.unwrap_or(0);
+    let mut servers = Vec::new();
+    for (number, (_, link)) in parse_subscription(text).into_iter().enumerate().skip(first) {
+        let made = link.map_err(|error| error.to_string()).and_then(|link| {
+            let made = outbound(&link.settings, platform);
+            let outbound = made.map_err(|error| error.to_string())?;
+            let is_shadowsocks = matches!(&link.settings, ServerSettings::Stream(server)
+                    if matches!(server.protocol, Protocol::Shadowsocks(_)));
+            Ok(Server {
+                number,
+                outbound,
+                answers_udp: !is_shadowsocks,
+            })
+        });
+        match made {
+            Ok(server) => servers.push(server),
+            Err(error) if number == first => {
+                return Err(ZrayError::io("link", io::Error::other(error)));
+            }
+            Err(error) => eprintln!("zray: link {number} is left out: {error}"),
+        }
+        if index.is_some() {
+            break;
+        }
+    }
+    if servers.is_empty() {
+        return Err(usage("no link with this index"));
+    }
+    Ok(servers)
 }
 
 async fn serve(listener: TcpListener, local: Arc<Local>, dialer: WatchingDialer) {

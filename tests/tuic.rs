@@ -257,9 +257,8 @@ async fn half_close(client: &dyn Outbound, echo: SocketAddr) -> Result<(), DialE
 
 /// An upload to a target that is not there never looks delivered.
 async fn no_target(client: &dyn Outbound) -> Result<(), DialError> {
-    let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target = Target::from(gone.local_addr().unwrap());
-    drop(gone);
+    let (_kept, target) = receiver::nobody();
+    let target = Target::from(target);
     for size in [100, 300_000] {
         let work = async {
             let mut stream = client.connect_tcp(&target, &opening()).await?;

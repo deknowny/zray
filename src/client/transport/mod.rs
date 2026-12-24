@@ -9,13 +9,16 @@ mod deflate;
 pub mod grpc;
 mod h1;
 mod h2;
+pub(super) mod h3;
 pub mod http2;
 pub mod httpupgrade;
 pub mod raw_http;
 pub mod websocket;
 pub mod xhttp;
 
+use zray_machine::quic::QuicMultiplexer;
 use zray_machine::{DialError, Layer, Multiplexer};
+use zray_quic::Quic;
 
 use super::protocol::anytls;
 use super::security::{Alpn, Limits};
@@ -40,6 +43,10 @@ pub enum Plan {
     Multiplexer {
         alpn: Alpn,
         machine: Box<dyn Multiplexer>,
+    },
+    /// The same over QUIC, with Chrome's first flight.
+    Quic {
+        machine: Box<dyn QuicMultiplexer<Quic>>,
     },
 }
 

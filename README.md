@@ -21,7 +21,7 @@ Rust 1.88 or newer.
 ```sh
 cargo build --release
 target/release/zray check links.txt        # which links work, one JSON line per link
-target/release/zray run -links links.txt   # SOCKS5 and HTTP on 127.0.0.1:1080 through the first one
+target/release/zray run -links links.txt   # SOCKS5 and HTTP on 127.0.0.1:1080 through the first that answers
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
@@ -43,7 +43,7 @@ As a client, from a share link:
 | Hysteria 2 | TCP and UDP, port hopping, Salamander, Brutal; its own QUIC client on quinn-proto |
 | Hysteria 1 | TCP and UDP, port hopping, XPlus, Brutal; not `faketcp` and `wechat-video` |
 | TUIC v5 | TCP; UDP as datagrams or streams; Cubic, NewReno or BBR |
-| Transports | raw, WebSocket, HTTPUpgrade, gRPC, HTTP/2, XHTTP over HTTP/2 |
+| Transports | raw, WebSocket, HTTPUpgrade, gRPC, HTTP/2, XHTTP over HTTP/2 and HTTP/3 |
 | TLS and REALITY | with a browser's ClientHello, see [`crates/browser-tls`](crates/browser-tls) |
 
 ## What it does not do
@@ -51,7 +51,7 @@ As a client, from a share link:
 - No VPN: no TUN device, no system proxy, no graphical client.
 - No routing by site or country, no GeoIP, no FakeDNS.
 - Not a server.
-- Not supported, and refused by name: XHTTP over HTTP/1.1 and HTTP/3.
+- Not supported, and refused by name: XHTTP over HTTP/1.1.
 - No JSON configuration files.
 - It does not repeat requests: one that was lost with its connection is the application's to send again.
 - No ordinary end without an answer where the server does not say if the target was reached: over VLESS,

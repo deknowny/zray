@@ -60,6 +60,7 @@ pub(super) fn plan(
         keep_alive: Some(KEEP_ALIVE),
         counts_pings: true,
         tries: limits.tries,
+        knock: limits.knock,
         silence: limits.silence,
         ..Sharing::default()
     };

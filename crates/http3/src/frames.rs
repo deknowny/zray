@@ -36,6 +36,11 @@ impl Frames {
         }
     }
 
+    /// All that has come, on a stream without frames.
+    pub(crate) fn rest(&mut self) -> Bytes {
+        std::mem::take(&mut self.input)
+    }
+
     /// Type and length of the next frame. The present one must have been taken.
     pub(crate) fn header(&mut self) -> Option<(u64, u64)> {
         debug_assert_eq!(self.left, 0, "a frame nobody took");

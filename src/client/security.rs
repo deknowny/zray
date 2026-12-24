@@ -55,14 +55,24 @@ pub struct Limits {
     /// How many more times in a row HTTP/2 and gRPC try to connect for the requests that wait,
     /// after a server that has answered before does not even answer to TCP. With one a request
     /// lives through about 12 s without a network, with two about 20 s, and with none through less
-    /// than eight. All who wait share a try, and an answer of the server gives them back.
+    /// than eight. All who wait share a try, and an answer of the server gives them back. Over
+    /// HTTP/3 it is QUIC that gets no answer, and one attempt takes 5 s, not 8.
     pub tries: u32,
+    /// Whether a TCP connection without an answer within `connect` is followed by a new one, until
+    /// the opening's time is over. A phone without a network for 15 s gets its connection soon
+    /// after the network is back: the first packet of an old connection is repeated less and less
+    /// often. Costs a silent server one packet more every few seconds, and no handshake. Without it
+    /// a dead server is reported after `connect`, which is what a choice between servers wants.
+    /// With it `tries` has no say: who shares a connection knocks together, and each until its own
+    /// time is over.
+    pub knock: bool,
     /// How long an HTTP/2 or gRPC connection may be silent while requests wait on it and nothing
     /// says that the network works. Then it is closed, and they fail. Longer than the default,
     /// they live through longer pauses of the network, but on a connection that is dead for good
     /// they learn it that much later. Once another connection hears the server, or the application
     /// says that the network changed, it is 15 s, and never less than that after a question. More
-    /// than a day counts as a day.
+    /// than a day counts as a day. Over HTTP/3 it is always 30 s, after which QUIC itself ends a
+    /// connection.
     pub silence: Duration,
 }
 
@@ -75,6 +85,7 @@ impl Default for Limits {
             second: Second::default(),
             resend: false,
             tries: 1,
+            knock: false,
             silence: Duration::from_secs(20),
         }
     }
@@ -386,7 +397,12 @@ impl Connector {
     /// After silence only one connection at a time tries the other size ([`Probing`]).
     pub async fn connect(&self, alpn: Alpn, opening: &Opening) -> Result<Connection, DialError> {
         let policy = Policy {
-            connect: self.limits.connect,
+            // Every connection has its own limit in `dial`.
+            connect: if self.limits.knock {
+                opening.deadline.saturating_duration_since(Instant::now())
+            } else {
+                self.limits.connect
+            },
             silence_max: self.limits.handshake,
             ..Policy::default()
         };
@@ -575,10 +591,20 @@ impl Connector {
     }
 
     async fn dial(&self, opening: &Opening) -> Result<Step<'_>, DialError> {
-        let limit = opening.remaining(Instant::now(), self.limits.connect);
-        connect_tcp(&*self.dialer, &self.server, limit)
-            .await
-            .map(Step::Connected)
+        loop {
+            let start = Instant::now();
+            let limit = opening.remaining(start, self.limits.connect);
+            let result = connect_tcp(&*self.dialer, &self.server, limit).await;
+            let now = Instant::now();
+            // The one without an answer is closed by now. An answer, even a refusal, ends it, and
+            // so does the system's own timeout: it may come at once.
+            let is_unanswered = result.as_ref().is_err_and(|error| {
+                error.stage == Stage::Connect && error.reason == Reason::Timeout
+            }) && now >= start + limit;
+            if !self.limits.knock || !is_unanswered || now >= opening.deadline {
+                return result.map(Step::Connected);
+            }
+        }
     }
 
     fn learn(&self, lesson: &Lesson) {
@@ -658,7 +684,7 @@ fn unknown_fingerprint(name: &str) -> DialError {
 
 /// The browser for a TLS link's `fp`. Xray's `unsafe` is Go's own hello, recognisable as Go,
 /// so it gets the default browser too.
-fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
+pub(super) fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
     if fingerprint == "unsafe" {
         return Ok(Profile::Chrome);
     }
@@ -726,6 +752,136 @@ mod tests {
             assert!(result.unwrap().is_err());
         }
         (count.load(Ordering::Relaxed), start.elapsed())
+    }
+
+    /// Silent for some connections, then the system's own.
+    #[derive(Debug, Default)]
+    struct SilentAtFirst {
+        silent: usize,
+        refuses: bool,
+        begun: AtomicUsize,
+        open: Arc<AtomicUsize>,
+    }
+
+    impl Dialer for SilentAtFirst {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> BoxFuture<'a, std::io::Result<Vec<std::net::IpAddr>>> {
+            SystemDialer.resolve(host)
+        }
+
+        fn connect(
+            &self,
+            address: std::net::SocketAddr,
+        ) -> BoxFuture<'_, std::io::Result<tokio::net::TcpStream>> {
+            struct Open(Arc<AtomicUsize>);
+            impl Drop for Open {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+
+            let number = self.begun.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                assert_eq!(self.open.fetch_add(1, Ordering::Relaxed), 0, "two at once");
+                let _open = Open(self.open.clone());
+                if self.refuses {
+                    return Err(std::io::ErrorKind::ConnectionRefused.into());
+                }
+                if number < self.silent {
+                    std::future::pending::<()>().await;
+                }
+                SystemDialer.connect(address).await
+            })
+        }
+
+        fn bind_udp(&self, peer: std::net::IpAddr) -> std::io::Result<std::net::UdpSocket> {
+            SystemDialer.bind_udp(peer)
+        }
+    }
+
+    /// TCP connections begun, whether one opened, and how long it took. One gets 200 ms.
+    async fn knocked(silent: usize, refuses: bool, knock: bool) -> (usize, bool, Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let link = ShareLink::parse(&format!(
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:{port}?security=none&type=tcp"
+        ))
+        .unwrap();
+        let ServerSettings::Stream(server) = link.settings else {
+            panic!("a stream server");
+        };
+        let dialer = Arc::new(SilentAtFirst {
+            silent,
+            refuses,
+            ..SilentAtFirst::default()
+        });
+        let mut platform = Platform::new(dialer.clone());
+        platform.limits.connect = Duration::from_millis(200);
+        platform.limits.knock = knock;
+        let connector = Connector::new(server.server, &server.security, &platform).unwrap();
+        let start = Instant::now();
+        // One handshake: knocking costs none.
+        let opening = Opening::silent(start + Duration::from_secs(1), 1);
+        let result = connector.connect(Alpn::Default, &opening).await;
+        let begun = dialer.begun.load(Ordering::Relaxed);
+        (begun, result.is_ok(), start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_is_knocked_at_until_the_time_is_over() {
+        let (begun, opened, _) = knocked(2, false, true).await;
+        assert_eq!((begun, opened), (3, true));
+        let (begun, opened, took) = knocked(100, false, true).await;
+        assert!(!opened && (4..=6).contains(&begun), "{begun}");
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(3));
+        let (begun, opened, _) = knocked(2, false, false).await;
+        assert_eq!((begun, opened), (1, false));
+    }
+
+    /// Only TCP is repeated: a server that opens it and then says nothing sees the same number of
+    /// connections with knocking as without.
+    #[tokio::test]
+    async fn a_silent_handshake_is_not_knocked_at() {
+        let mut seen = Vec::new();
+        for knock in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let count = Arc::new(AtomicUsize::new(0));
+            let counted = count.clone();
+            tokio::spawn(async move {
+                let mut open = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    open.push(stream);
+                }
+            });
+            let link = ShareLink::parse(&format!(
+                "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:{port}?security=tls&sni=a.example"
+            ))
+            .unwrap();
+            let ServerSettings::Stream(server) = link.settings else {
+                panic!("a stream server");
+            };
+            let mut platform = Platform::new(Arc::new(SystemDialer));
+            platform.limits.connect = Duration::from_millis(200);
+            platform.limits.handshake = Duration::from_secs(2);
+            platform.limits.knock = knock;
+            let connector = Connector::new(server.server, &server.security, &platform).unwrap();
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(6), 3);
+            assert!(connector.connect(Alpn::Default, &opening).await.is_err());
+            seen.push(count.load(Ordering::Relaxed));
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert!(seen[1] <= 3, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_told_at_once() {
+        let (begun, opened, took) = knocked(0, true, true).await;
+        assert_eq!((begun, opened), (1, false));
+        assert!(took < Duration::from_millis(150), "{took:?}");
     }
 
     #[tokio::test]

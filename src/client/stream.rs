@@ -17,7 +17,7 @@ use super::parting::{Parting, is_end_answered, is_reach_told};
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
 use super::settings::StreamServer;
-use super::transport::{NewLayer, Plan, plan};
+use super::transport::{NewLayer, Plan, h3, plan};
 
 /// VLESS, Trojan, VMess or Shadowsocks over any transport.
 pub struct StreamOutbound {
@@ -41,6 +41,8 @@ enum Transport {
         alpn: Alpn,
         shared: Shared,
     },
+    /// The connector is not used.
+    Quic(zray_quic_tokio::Shared),
 }
 
 impl fmt::Debug for StreamOutbound {
@@ -72,6 +74,7 @@ impl StreamOutbound {
                     alpn,
                     shared: Shared::new(machine),
                 },
+                Plan::Quic { machine } => Transport::Quic(h3::shared(machine, server, platform)?),
             },
             connector: Arc::new(
                 Connector::new(server.server.clone(), &server.security, platform)?
@@ -124,6 +127,17 @@ impl StreamOutbound {
                         .parting(self.parting()),
                 ))
             }
+            Transport::Quic(shared) => {
+                let mut stream = self.shared_step(opening, shared.open(opening)).await?;
+                if self.may_resend(layer.as_ref()) {
+                    stream = stream.replayable();
+                }
+                Ok(Box::new(
+                    LayerStream::new(layer, stream)
+                        .reporting(opening)
+                        .parting(self.parting()),
+                ))
+            }
         }
     }
 
@@ -152,6 +166,10 @@ impl StreamOutbound {
                 let stream = self
                     .shared_step(opening, shared.open(&self.connector, *alpn, opening))
                     .await?;
+                Ok(packet_session(layer, stream, opening))
+            }
+            Transport::Quic(shared) => {
+                let stream = self.shared_step(opening, shared.open(opening)).await?;
                 Ok(packet_session(layer, stream, opening))
             }
         }
@@ -275,14 +293,18 @@ impl Outbound for StreamOutbound {
     }
 
     fn network_changed(&self) {
-        if let Transport::Shared { shared, .. } = &self.transport {
-            shared.network_changed();
+        match &self.transport {
+            Transport::Shared { shared, .. } => shared.network_changed(),
+            Transport::Quic(shared) => shared.network_changed(),
+            Transport::Direct | Transport::Layer { .. } => {}
         }
     }
 
     fn revive(&self) {
-        if let Transport::Shared { shared, .. } = &self.transport {
-            shared.revive();
+        match &self.transport {
+            Transport::Shared { shared, .. } => shared.revive(),
+            Transport::Quic(shared) => shared.revive(),
+            Transport::Direct | Transport::Layer { .. } => {}
         }
     }
 }

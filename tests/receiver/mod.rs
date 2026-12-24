@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use zray_outbound::{DialError, Opening, Outbound, Reason, Stage};
 
 const PART: usize = 1_000_000;
@@ -34,6 +34,7 @@ async fn upload(
 ) -> (usize, Result<(), DialError>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = listener.local_addr().unwrap();
+    println!("PORT {} | a silent target", target.port());
     let mut hearing = tokio::spawn(async move {
         let (mut arrival, _) = listener.accept().await.unwrap();
         arrival.shutdown().await.unwrap();
@@ -85,15 +86,23 @@ async fn upload(
     (got, end.unwrap_or_else(|_| hangs()))
 }
 
+/// An address that refuses connections for as long as the socket is kept. A port that was only free
+/// a moment ago may already belong to the target of another test.
+pub fn nobody() -> (TcpSocket, SocketAddr) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
+}
+
 /// A request to a target that is not there, our side left open: how long the opening took, how
 /// soon after it the end is seen, and what our own end brings then.
 async fn request(
     outbound: &dyn Outbound,
     opening: fn() -> Opening,
 ) -> (Duration, Duration, Result<(), DialError>) {
-    let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let target: SocketAddr = gone.local_addr().unwrap();
-    drop(gone);
+    let (_kept, target) = nobody();
+    println!("PORT {} | nobody", target.port());
     let began = Instant::now();
     let (mut opened, mut heard) = (None, None);
     let work = async {
@@ -119,6 +128,7 @@ async fn enough(outbound: &dyn Outbound, opening: fn() -> Opening) -> Result<(),
     const ANSWER: &[u8] = b"that will do";
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = listener.local_addr().unwrap();
+    println!("PORT {} | an early answer", target.port());
     let serving = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         stream.read_exact(&mut [0; 1_000]).await.unwrap();

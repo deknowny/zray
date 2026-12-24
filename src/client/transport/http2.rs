@@ -41,6 +41,7 @@ pub(super) fn plan(
         machine: Box::new(Tunnels::new(
             Sharing {
                 tries: limits.tries,
+                knock: limits.knock,
                 silence: limits.silence,
                 ..Sharing::default()
             },

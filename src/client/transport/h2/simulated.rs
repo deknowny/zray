@@ -66,6 +66,8 @@ struct Echo {
     greeted: bool,
     decoder: Decoder,
     encoder: Encoder,
+    /// Every download begins with so much more.
+    gives: usize,
     /// Where a request's body goes: the stream of the download.
     uploads: BTreeMap<u32, u32>,
     /// Streams of downloads by session.
@@ -106,6 +108,7 @@ impl Echo {
             awake_at: None,
             held: Vec::new(),
             heard: Heard::default(),
+            gives: 0,
             greeted: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
@@ -163,6 +166,9 @@ impl Echo {
         if value(":method") == "GET" {
             self.sessions.insert(session, id);
             self.answer(id, false);
+            for _ in 0..self.gives / 10_000 {
+                frame(&mut self.out, 0, 0, id, &[0; 10_000]);
+            }
         } else {
             // The download may be on another connection, which this server does not see.
             let to = self.sessions.get(&session).copied();
@@ -275,6 +281,8 @@ struct Phone {
     is_full: bool,
     /// A failed request is only counted.
     endures: bool,
+    /// Applications only say that they have sent everything, and the server does not hear it.
+    lingers: bool,
     /// Every tunnel gets its turn every time, whether it has something to do or not.
     is_thorough: bool,
     /// How long TCP may take to connect, as with the real connector.
@@ -311,6 +319,7 @@ impl Phone {
             replays: false,
             is_full: false,
             endures: false,
+            lingers: false,
             is_thorough: false,
             dial_limit: Duration::from_secs(8),
             dialed: BTreeMap::new(),
@@ -329,7 +338,7 @@ impl Phone {
     /// Applications read and write what they can.
     fn work(&mut self, now: Duration) {
         for (number, task) in self.tasks.iter_mut().enumerate() {
-            if now < task.at || task.done.is_some() {
+            if now < task.at || (task.done.is_some() && !self.lingers) {
                 continue;
             }
             let id = *task.stream.get_or_insert_with(|| self.streams.add());
@@ -356,6 +365,9 @@ impl Phone {
                 entry.pipes.up.push(part);
                 task.sent += size;
             }
+            if self.lingers && task.sent == task.size {
+                entry.pipes.up.finish();
+            }
             while let Some(part) = entry.pipes.down.pop() {
                 for got in part {
                     if task.is_echoed {
@@ -366,7 +378,7 @@ impl Phone {
             }
             if task.received == task.size {
                 task.done = Some(now);
-                entry.abandoned = true;
+                entry.abandoned = !self.lingers;
             }
         }
     }
@@ -920,6 +932,45 @@ fn an_upload_moves_on_without_losing_answers() {
     assert!(arrived == sent, "{} bytes arrived", arrived.len());
     // The third one opens when the second has carried its share.
     assert!(world.usage().connections > 2);
+}
+
+/// Uploads that are over but still have their place do not send the next ones all to the other
+/// connection.
+#[test]
+fn finished_uploads_do_not_count() {
+    const LATER: usize = 200_000;
+    // Four on the first connection, the fifth opens the second. `gives`: what the first four still
+    // download when the others come.
+    for (gives, wanted) in [(0, [4, 4]), (3_000_000, [2, 6])] {
+        let mut tasks = vec![(0, 1_000); 5];
+        tasks.extend([(2_000, LATER); 8]);
+        let phone = Phone::new("type=xhttp&path=/p&mode=packet-up", &tasks);
+        let mut world = World::new(1, phone);
+        let server = world.add_server(Path {
+            rate: Some(1_000_000),
+            ..Path::default()
+        });
+        let taken = Rc::new(RefCell::new(Vec::<Posts>::new()));
+        let connections = taken.clone();
+        world.listen(server, move || {
+            let mut echo = Echo::new();
+            if connections.borrow().is_empty() {
+                echo.gives = gives;
+            }
+            connections.borrow_mut().push(echo.posts.clone());
+            Box::new(echo)
+        });
+        world.client.lingers = true;
+        for task in &mut world.client.tasks {
+            task.is_echoed = gives == 0;
+        }
+        world.run(Duration::from_secs(60));
+        let total = |posts: &Posts| posts.borrow().values().map(Vec::len).sum::<usize>();
+        let shares: Vec<usize> = taken.borrow().iter().map(total).collect();
+        assert_eq!(shares.iter().sum::<usize>(), 5_000 + 8 * LATER);
+        let later: Vec<usize> = shares.iter().map(|bytes| bytes / LATER).collect();
+        assert_eq!(later, wanted, "{gives}: {shares:?}");
+    }
 }
 
 /// One stream of a multiplexer on one connection, as a [`Layer`].
@@ -1839,6 +1890,40 @@ fn a_network_that_goes_away_costs_few_connections() {
                             path.loss
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A server that is gone for good is knocked at while requests keep coming: by one connection at a
+/// time for all of them, so their number does not follow that of the requests.
+#[test]
+fn knocking_at_a_server_that_is_gone_has_a_rate() {
+    let knock = Limits {
+        knock: true,
+        ..Limits::default()
+    };
+    for each_second in [1, 4] {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend((0..180 * each_second).map(|n| (10_500 + n * 1_000 / each_second, 500)));
+        for transport in MODES {
+            for seed in 0..4 {
+                let mut world = world(seed, transport, Path::default(), &tasks);
+                world.client.machine = machine_with(transport, &knock);
+                world.client.endures = true;
+                world.run(Duration::from_secs(10));
+                world.net().set_offline(true);
+                let mut before = world.usage().connections;
+                for minute in 1..=3 {
+                    world.run(Duration::from_secs(10 + 60 * minute));
+                    let now = world.usage().connections;
+                    assert!(
+                        now - before <= 7,
+                        "{transport}, seed {seed}, minute {minute}: {}",
+                        now - before
+                    );
+                    before = now;
                 }
             }
         }

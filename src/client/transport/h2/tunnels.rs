@@ -240,7 +240,7 @@ impl<C: Carrier> Tunnels<C> {
 
     /// One round over everything that has something to do.
     pub(crate) fn run(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
-        self.pool.receive(env.now, links);
+        self.pool.receive(env, links);
         let mut ready = streams.take_touched();
         for id in &ready {
             let Some(is_abandoned) = streams.get(*id).map(|entry| entry.abandoned) else {

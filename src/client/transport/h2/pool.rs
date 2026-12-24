@@ -84,6 +84,8 @@ pub(crate) struct Sharing {
     pub counts_pings: bool,
     /// See [`crate::client::Limits::tries`].
     pub tries: u32,
+    /// See [`crate::client::Limits::knock`].
+    pub knock: bool,
     /// See [`crate::client::Limits::silence`].
     pub silence: Duration,
 }
@@ -101,6 +103,7 @@ impl Default for Sharing {
             second: Second::Never,
             counts_pings: false,
             tries: 1,
+            knock: false,
             silence: Duration::from_secs(20),
         }
     }
@@ -122,6 +125,8 @@ struct Member<C> {
     begun: Instant,
     opened: Option<Instant>,
     users: u32,
+    /// Users that have sent everything, get nothing and only wait for the server's end.
+    resting: u32,
     max_users: u32,
     reuses: u32,
     /// How many wait for it beyond `reuses`, see [`Pool::enter`].
@@ -167,6 +172,11 @@ impl<C: Carrier> Member<C> {
 
     fn is_doubtful(&self) -> bool {
         self.connection.as_ref().is_some_and(C::is_doubtful)
+    }
+
+    /// Users that new ones would share the connection with.
+    const fn busy(&self) -> u32 {
+        self.users.saturating_sub(self.resting)
     }
 
     /// Takes a request, as far as anybody knows.
@@ -217,6 +227,11 @@ pub(crate) struct Pool<C> {
     first_wake: Option<Option<Instant>>,
 }
 
+/// Nobody answered an attempt to connect; over QUIC that is said of UDP.
+fn is_unanswered(error: &DialError) -> bool {
+    error.stage == Stage::Connect && matches!(error.reason, Reason::Timeout | Reason::UdpBlocked)
+}
+
 impl<C: Carrier> Pool<C> {
     pub(crate) const fn new(sharing: Sharing) -> Self {
         Self {
@@ -237,9 +252,10 @@ impl<C: Carrier> Pool<C> {
     }
 
     /// Reads what came on every connection.
-    pub(super) fn receive(&mut self, now: Instant, links: &mut C::Lines) {
+    pub(super) fn receive(&mut self, env: &mut Env<'_>, links: &mut C::Lines) {
+        let now = env.now;
         self.first_wake = None;
-        let is_calm = self.receive_all(now, links);
+        let is_calm = self.receive_all(env, links);
         self.try_at = self.try_at.filter(|at| self.is_away && now < *at);
         // The usual case, and with many connections every walk over them costs.
         if is_calm {
@@ -285,7 +301,8 @@ impl<C: Carrier> Pool<C> {
     }
 
     /// `true`: every member is calm.
-    fn receive_all(&mut self, now: Instant, links: &mut C::Lines) -> bool {
+    fn receive_all(&mut self, env: &mut Env<'_>, links: &mut C::Lines) -> bool {
+        let now = env.now;
         // Most connections are silent, and to look one up for every frame costs.
         let touched = links.take_touched();
         let mut is_calm = true;
@@ -316,7 +333,7 @@ impl<C: Carrier> Pool<C> {
                         format!("the server chose {other}, the transport needs {}", C::ALPN),
                     ));
                 } else {
-                    member.connection = Some(C::new(now, &self.sharing, wire));
+                    member.connection = Some(C::new(env, &self.sharing, wire));
                     member.opened = Some(now);
                     self.is_away = false;
                 }
@@ -408,18 +425,16 @@ impl<C: Carrier> Pool<C> {
                         // The network may be away. Who came late has not waited long, and a new
                         // try is answered sooner than an old one that is repeated less and less
                         // often. The openings' own deadlines and budgets end this.
-                        let is_unanswered =
-                            error.stage == Stage::Connect && error.reason == Reason::Timeout;
-                        if is_unanswered && self.has_worked {
+                        if is_unanswered(&error) && (self.has_worked || self.sharing.knock) {
                             self.is_away = true;
                             // All who waited for the same one share the next.
                             if self.try_at.is_some() || self.opening().is_some() {
                                 continue;
                             }
-                            if self.tries < self.sharing.tries {
+                            if self.sharing.knock || self.tries < self.sharing.tries {
                                 let (first, later) = AWAY_PAUSES;
                                 let pause = if self.tries == 0 { first } else { later };
-                                self.tries += 1;
+                                self.tries = self.tries.saturating_add(1);
                                 let pause = Duration::from_millis(u64::from(pause.roll(env)));
                                 self.try_at = Some(env.now + pause);
                                 continue;
@@ -645,7 +660,7 @@ impl<C: Carrier> Pool<C> {
             .iter_mut()
             .filter(|(_, member)| member.accepts(now))
             // Nobody waits for one that opens while another is open.
-            .min_by_key(|(_, member)| (member.connection.is_none(), member.users));
+            .min_by_key(|(_, member)| (member.connection.is_none(), member.busy()));
         if alive >= connections as usize
             && let Some((id, member)) = shared
         {
@@ -799,7 +814,7 @@ impl<C: Carrier> Pool<C> {
         let good = self.members.iter_mut().filter(|(_, member)| {
             member.accepts(now) && member.connection.as_ref().is_some_and(C::is_good)
         });
-        if let Some((id, member)) = good.min_by_key(|(_, member)| member.users) {
+        if let Some((id, member)) = good.min_by_key(|(_, member)| member.busy()) {
             member.users += 1;
             member.reuses -= 1;
             *place = Some(*id);
@@ -825,6 +840,7 @@ impl<C: Carrier> Pool<C> {
                 begun: now,
                 opened: None,
                 users: 0,
+                resting: 0,
                 max_users: self.sharing.concurrency.limit(env),
                 reuses: self.sharing.reuses.limit(env),
                 excess: 0,
@@ -834,6 +850,17 @@ impl<C: Carrier> Pool<C> {
             },
         );
         id
+    }
+
+    /// Whether the one who has this place is finished with it, though it cannot leave yet.
+    pub(crate) fn rest(&mut self, id: LinkId, is_resting: bool) {
+        if let Some(member) = self.members.get_mut(&id) {
+            member.resting = if is_resting {
+                member.resting + 1
+            } else {
+                member.resting.saturating_sub(1)
+            };
+        }
     }
 
     /// Gives the place back.
@@ -947,5 +974,19 @@ impl<C: Carrier> Pool<C> {
         debug_assert_eq!(first, members(), "changed since it was settled");
         let members = first.into_iter();
         members.chain(self.head_start).chain(self.try_at).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_no_answer_over_tcp_and_over_udp() {
+        let is_silence = |stage, reason| is_unanswered(&DialError::new(stage, reason, "a test"));
+        assert!(is_silence(Stage::Connect, Reason::Timeout));
+        assert!(is_silence(Stage::Connect, Reason::UdpBlocked));
+        assert!(!is_silence(Stage::Security, Reason::Timeout));
+        assert!(!is_silence(Stage::Connect, Reason::BudgetSpent));
     }
 }

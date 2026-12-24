@@ -288,12 +288,14 @@ async fn socks_datagrams_pass_as_through_xray() {
         reference,
     )
     .await;
+    // Nobody listens at the first one: the second takes its place.
     let link =
-        format!("vless://{USER}@127.0.0.1:{server}?encryption=none&type=tcp&security=none#x");
+        |port| format!("vless://{USER}@127.0.0.1:{port}?encryption=none&type=tcp&security=none#x");
+    let links = [link(free_port()), link(server)].join("\n");
     let _own = start(
         Command::new(env!("CARGO_BIN_EXE_zray"))
             .args(["run", "-links"])
-            .arg(folder.write("links.txt", &link))
+            .arg(folder.write("links.txt", &links))
             .args(["-listen", &format!("127.0.0.1:{own}")]),
         own,
     )

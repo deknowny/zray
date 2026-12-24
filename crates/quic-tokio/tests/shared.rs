@@ -9,12 +9,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zray_browser_tls::verify::AcceptAnyChain;
 use zray_http3::connection::{Connection, RequestId};
 use zray_hysteria2::chrome::{self, ChromeHello};
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
-use zray_machine::{Env, LinkId, LinkState, PortRange, StreamId, StreamState, Streams};
+use zray_machine::{Env, LinkId, LinkState, MAX_REPLAY, PortRange, StreamId, StreamState, Streams};
 use zray_outbound::{DialError, Host, Opening, Reason, SystemDialer};
 use zray_quic::{Config, Quic, Sockets};
 use zray_quic_tokio::{Shared, with_env};
@@ -306,4 +306,111 @@ async fn a_silent_server_and_an_empty_budget_are_told() {
     let error = shared.open(&opening(LIMIT, 0)).await.unwrap_err();
     assert_eq!(error.reason, Reason::BudgetSpent);
     assert_eq!(seen.lock().unwrap().links, 2);
+}
+
+/// What a stream keeps to be sent again, as the machine sees it.
+type Kept = Arc<Mutex<Option<Vec<u8>>>>;
+
+/// Opens every stream without a connection and takes what is written only when told to.
+struct Idle {
+    kept: Kept,
+    takes: Arc<Mutex<bool>>,
+    is_sending: Arc<Mutex<bool>>,
+    moves: Arc<Mutex<u64>>,
+}
+
+impl QuicMultiplexer<Quic> for Idle {
+    fn advance(&mut self, _: &mut Env<'_>, streams: &mut Streams, _: &mut QuicLinks<Quic>) {
+        let mut gone = Vec::new();
+        for (id, entry) in streams.iter_mut() {
+            entry.state = StreamState::Open;
+            entry.is_sending = *self.is_sending.lock().unwrap();
+            entry.moves = *self.moves.lock().unwrap();
+            if *self.takes.lock().unwrap() {
+                entry.pipes.up.skip(entry.pipes.up.len());
+            }
+            *self.kept.lock().unwrap() = entry.replay.as_ref().map(|kept| kept.to_vec());
+            if entry.abandoned {
+                gone.push(id);
+            }
+        }
+        for id in gone {
+            streams.remove(id);
+        }
+    }
+
+    fn close_code(&self) -> u32 {
+        0
+    }
+}
+
+#[tokio::test]
+async fn a_stream_keeps_its_start_and_tells_what_has_arrived() {
+    let (kept, takes, is_sending) = (Kept::default(), Arc::default(), Arc::default());
+    let moves = Arc::<Mutex<u64>>::default();
+    let machine = Idle {
+        kept: kept.clone(),
+        takes: Arc::clone(&takes),
+        is_sending: Arc::clone(&is_sending),
+        moves: Arc::clone(&moves),
+    };
+    let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+        unreachable!("the machine asks for none")
+    };
+    let shared = Shared::new(
+        Box::new(machine),
+        host,
+        Arc::new(SystemDialer),
+        no_connections,
+    );
+    let is_kept = |what: Option<Vec<u8>>| {
+        let kept = kept.clone();
+        move || *kept.lock().unwrap() == what
+    };
+
+    let mut stream = shared.open(&opening(LIMIT, 1)).await.unwrap().replayable();
+    assert!(stream.has_arrived());
+    stream.write_all(b"first ").await.unwrap();
+    assert!(!stream.has_arrived());
+    stream.write_all(b"words").await.unwrap();
+    eventually("both writes", is_kept(Some(b"first words".to_vec()))).await;
+    // The machine has them, but the server has not said that it does.
+    *takes.lock().unwrap() = true;
+    *is_sending.lock().unwrap() = true;
+    shared.revive();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stream.has_arrived());
+    // Nothing moves, and then the server confirms a part.
+    let before = stream.moves();
+    shared.revive();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stream.moves(), before);
+    *moves.lock().unwrap() += 1;
+    shared.revive();
+    eventually("a part has arrived", || stream.moves() != before).await;
+    assert!(!stream.has_arrived());
+    *is_sending.lock().unwrap() = false;
+    shared.revive();
+    eventually("the server's word", || stream.has_arrived()).await;
+    // Allowing changes nothing, forbidding is final.
+    stream.set_replayable(true);
+    assert!(is_kept(Some(b"first words".to_vec()))());
+    stream.set_replayable(false);
+    stream.set_replayable(true);
+    stream.write_all(b"more").await.unwrap();
+    eventually("nothing kept", is_kept(None)).await;
+    drop(stream);
+
+    // Too much to keep, and a stream that was never asked to.
+    let mut stream = shared.open(&opening(LIMIT, 1)).await.unwrap().replayable();
+    stream.write_all(&[1; MAX_REPLAY]).await.unwrap();
+    eventually("the most", is_kept(Some(vec![1; MAX_REPLAY]))).await;
+    stream.write_all(&[1]).await.unwrap();
+    eventually("too much", is_kept(None)).await;
+    drop(stream);
+    let mut stream = shared.open(&opening(LIMIT, 1)).await.unwrap();
+    stream.write_all(b"plain").await.unwrap();
+    eventually("all taken", || stream.has_arrived()).await;
+    assert!(is_kept(None)());
 }

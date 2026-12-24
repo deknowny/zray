@@ -21,6 +21,12 @@ zray-browser-tls = { path = "crates/browser-tls", default-features = false, feat
 rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
 # The sans-IO building blocks every protocol is written with.
 zray-machine = { path = "crates/machine" }
+# Requests over QUIC, for XHTTP.
+zray-http3 = { path = "crates/http3" }
+# QUIC under them: the machine, Chrome's first flight, sockets and attempts on tokio.
+zray-quic = { path = "crates/quic", features = ["tokio"] }
+zray-quic-chrome = { path = "crates/quic-chrome" }
+zray-quic-tokio = { path = "crates/quic-tokio" }
 # The contract every outbound protocol implements (targets, dial errors, sockets); shared with
 # the QUIC protocols' crate, which cannot depend on this one.
 zray-outbound = { path = "crates/outbound" }
@@ -74,6 +80,8 @@ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# Tests of long waits run on a paused clock.
+tokio = { version = "1.52.3", default-features = false, features = ["test-util"] }
 # Protocol machines over a network that repeats from a seed.
 zray-simnet = { path = "crates/simnet" }
 # Fixtures.

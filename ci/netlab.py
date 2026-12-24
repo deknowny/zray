@@ -36,14 +36,17 @@ SMALL, LIST, PHOTO, VIDEO = 200, 60_000, 400_000, 2_000_000
 
 # server: address the client dials; nft: rules of the operator's forward chain; name_list: drop TLS
 # hellos without the listed name; netem: qdisc arguments, both directions; fails: steps that cannot work;
-# either: steps that are printed but not judged. The limit of 16 KB counts what the server sends: for
-# a photo, which goes up, that is the handshake and the ACKs, and how many of those there are varies.
+# either: steps that are printed but not judged; limit: seconds for one step instead of LIMIT, because
+# `zray run` waits 30 s for a server that does not answer at all, and then has to say so.
+# The limit of 16 KB counts what the server sends: for a photo, which goes up, that is the handshake
+# and the ACKs, and how many of those there are varies.
 # A call lasts 2 s and its packets are waited for 4 s: at 200 kbit it shares the queue with a video,
 # and in the outage half of it falls into the 4 s without a network.
 CASES = {
     "open": {},
     "ip-list, server listed": {"nft": [f"ip daddr {OTHER} drop"]},
-    "ip-list, server not listed": {"server": OTHER, "nft": [f"ip daddr {OTHER} drop"], "fails": STEPS},
+    "ip-list, server not listed": {"server": OTHER, "nft": [f"ip daddr {OTHER} drop"], "fails": STEPS,
+                                "limit": 40},
     "name-list, name listed": {"name_list": SITE},
     "name-list, name not listed": {"name_list": "another.example.com", "fails": STEPS},
     "udp closed": {"nft": ["meta l4proto udp drop"]},
@@ -242,12 +245,12 @@ def call():
             raise ConnectionError(f"{len(back)} of 100 packets came back")
 
 
-def step(name, scale):
+def step(name, scale, limit=LIMIT):
     actions = {
-        "message": lambda: exchange(SMALL, SMALL),
-        "list": lambda: exchange(SMALL, int(LIST * scale)),
-        "photo": lambda: exchange(int(PHOTO * scale), SMALL),
-        "video": lambda: exchange(SMALL, int(VIDEO * scale)),
+        "message": lambda: exchange(SMALL, SMALL, limit),
+        "list": lambda: exchange(SMALL, int(LIST * scale), limit),
+        "photo": lambda: exchange(int(PHOTO * scale), SMALL, limit),
+        "video": lambda: exchange(SMALL, int(VIDEO * scale), limit),
         "call": call,
     }
     result = {}
@@ -266,8 +269,8 @@ def step(name, scale):
 
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
-    thread.join(LIMIT + 10)
-    return result or {"state": "stuck", "seconds": LIMIT + 10}
+    thread.join(limit + 10)
+    return result or {"state": "stuck", "seconds": limit + 10}
 
 
 # ---- programs under test
@@ -503,7 +506,7 @@ def main():
                 with program("phone", "zray", [options.zray, "run", "-links", str(links)], folder, 1080):
                     # Steps are independent: run them together, as a messenger does.
                     results = {}
-                    workers = [threading.Thread(target=lambda s=s: results.update({s: step(s, case.get("sizes", 1))}))
+                    workers = [threading.Thread(target=lambda s=s: results.update({s: step(s, case.get("sizes", 1), case.get("limit", LIMIT))}))
                                for s in STEPS]
                     if "outage" in case:
                         workers.append(threading.Thread(target=outage, args=(case,)))
