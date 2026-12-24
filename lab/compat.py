@@ -4,8 +4,7 @@
 
 ZRAY and XRAY name the two clients. Clients and servers are black boxes: SOCKS5 in, the link out.
 Releases are downloaded into --cache and checked against lab/servers.json; `--local ID=PATH` runs a
-program at hand instead. The exit code is 1 when zray fails where the reference works. What the reference
-did is printed only with --reference: public logs, summaries and artifacts carry our side alone.
+program at hand instead. The exit code is 1 when zray fails where the reference works.
 """
 import argparse
 import asyncio
@@ -69,7 +68,10 @@ TRANSPORTS = {
     "grpc": ("grpc", "grpcSettings", {"serviceName": "name"}, {"type": "grpc", "serviceName": "name"}),
     "upgrade": ("httpupgrade", "httpupgradeSettings", {"path": "/u"}, {"type": "httpupgrade", "path": "/u"}),
     "xhttp": ("xhttp", "xhttpSettings", {"path": "/x"}, {"type": "xhttp", "path": "/x", "mode": "auto"}),
+    "h2": ("http", "httpSettings", {"path": "/h"}, {"type": "http", "path": "/h"}),  # Xray has it no more
 }
+# These cannot say that our end closed while the answer goes on (docs/transports.md).
+NO_HALF_CLOSE = {"ws-tls", "upgrade-tls", "xhttp-tls"}
 PORTS = iter(range(20000, 32000))  # below the ports the system gives to outgoing connections
 
 
@@ -86,7 +88,7 @@ def free_port():
 
 def install(servers):
     """Packages of the system, all at once: the mirrors can be slow."""
-    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["family"])})
+    names = sorted({x["apt"] for x in servers if "apt" in x and not shutil.which(x["apt"])})
     if not names or "GITHUB_ACTIONS" not in os.environ:
         return
     for _ in range(2):
@@ -103,7 +105,7 @@ def install(servers):
 def fetch(server, cache):
     """The program of a release, checked against its sum, or a package of the system."""
     if "apt" in server:
-        return shutil.which(server["family"])
+        return shutil.which(server["apt"])
     path = cache / server["id"]
     if path.exists():
         return path
@@ -141,6 +143,11 @@ def fetch(server, cache):
 
 def is_hy2(kind):
     return kind.startswith("hy2")
+
+
+def is_only_sing_box(kind):
+    """Kinds the reference Xray does not speak: sing-box is the reference, and the server."""
+    return is_hy2(kind) or kind in ("tuic", "anytls")
 
 
 def is_vision(kind):
@@ -194,7 +201,12 @@ def sing_box_mask(kind):
 
 
 def sing_box_client(kind, port, listen, stand, user=USER):
-    """The reference for Hysteria2."""
+    """The reference for Hysteria2, TUIC and AnyTLS."""
+    if not is_hy2(kind):
+        tls = {"enabled": True, "server_name": NAME, "certificate_path": stand.cert} | ({"alpn": ["h3"]} if kind == "tuic" else {})
+        out = {"type": kind, "server": "127.0.0.1", "server_port": port, "password": user, "tls": tls}
+        return {"log": {"level": "info"}, "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": listen}],
+                "outbounds": [out | ({"uuid": user, "congestion_control": "bbr"} if kind == "tuic" else {})]}
     return {"log": {"level": "info"},
             "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": listen}],
             "outbounds": [{"type": "hysteria2", "server": "127.0.0.1", "server_port": port, "password": user,
@@ -209,6 +221,12 @@ def hysteria_server(ports, stand):
             "auth": {"type": "password", "password": USER}} | mask
 
 
+def tuic_server(ports, stand):
+    (_, port), = ports.items()
+    return {"server": f"127.0.0.1:{port}", "users": {USER: USER}, "certificate": stand.cert, "private_key": stand.key,
+            "alpn": ["h3"], "udp_relay_ipv6": False}
+
+
 def sing_box_server(ports, stand):
     def inbound(kind, port):
         out = {"tag": kind, "listen": "127.0.0.1", "listen_port": port}
@@ -217,6 +235,10 @@ def sing_box_server(ports, stand):
         if is_hy2(kind):
             return out | {"type": "hysteria2", "users": [{"password": USER}], "tls": {
                 "enabled": True, "alpn": ["h3"], "certificate_path": stand.cert, "key_path": stand.key}} | sing_box_mask(kind)
+        if kind in ("tuic", "anytls"):
+            user = {"uuid": USER} if kind == "tuic" else {}
+            tls = {"enabled": True, "certificate_path": stand.cert, "key_path": stand.key} | ({"alpn": ["h3"]} if kind == "tuic" else {})
+            return out | {"type": kind, "users": [user | {"password": USER}], "tls": tls} | ({"congestion_control": "bbr"} if user else {})
         if found := transport(kind):
             name, _, settings, _ = found
             out["transport"] = {"type": name} | ({"service_name": "name"} if name == "grpc" else settings)
@@ -322,6 +344,20 @@ def nginx_front(ports, stand):
             + "".join(server(kind, *pair) for kind, pair in ports.items()) + "}\n")
 
 
+def cdn_front(ports, stand):
+    """nginx set up the way a CDN treats a site: every request is taken whole before the origin sees it, the
+    origin is asked over HTTP/1.1 except for gRPC, and 100 s without an answer end the request."""
+    text = nginx_front(ports, stand)
+    for kind, (port, behind) in ports.items():
+        if kind == "xhttp-tls":
+            text = text.replace(
+                f"grpc_pass grpc://127.0.0.1:{behind}; grpc_read_timeout 300s; grpc_send_timeout 300s;",
+                f"proxy_pass http://127.0.0.1:{behind}; proxy_http_version 1.1; proxy_set_header Connection \"\"; "
+                "proxy_set_header Host $host; proxy_request_buffering on;")
+    return text.replace("_read_timeout 300s", "_read_timeout 100s").replace(
+        "proxy_request_buffering on;", "proxy_request_buffering on; proxy_read_timeout 100s;")
+
+
 def haproxy_front(ports, stand):
     both = pathlib.Path(stand.cert).with_name("both.pem")
     both.write_text(pathlib.Path(stand.cert).read_text() + pathlib.Path(stand.key).read_text())
@@ -345,7 +381,9 @@ def caddy_front(ports, stand):
 
 FAMILIES = {
     "hysteria": (hysteria_server, lambda program, config, home: [program, "server", "-c", config, "--disable-update-check"]),
+    "tuic": (tuic_server, lambda program, config, home: [program, "-c", config]),
     "nginx": (nginx_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
+    "cdn": (cdn_front, lambda program, config, home: [program, "-p", home, "-e", "stderr", "-c", config]),
     "haproxy": (haproxy_front, lambda program, config, home: [program, "-db", "-f", config]),
     "caddy": (caddy_front, lambda program, config, home: [program, "run", "--adapter", "caddyfile", "--config", config]),
     "xray": (xray_server, lambda program, config, home: [program, "run", "-c", config]),
@@ -364,9 +402,9 @@ FAMILIES = {
 EVERYWHERE = [link[0] for name, links in GROUPS.items()
               if name not in ("streams", "xhttp", "hy2", "hy2-obfs") for link in links]
 KINDS = {
-    **dict.fromkeys(("nginx", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
+    **dict.fromkeys(("nginx", "cdn", "haproxy", "caddy"), ["ws-tls", "grpc-tls", "upgrade-tls", "xhttp-tls"]),
     "xray": EVERYWHERE + [link[0] for name in ("streams", "xhttp") for link in GROUPS[name]],
-    "hysteria": ["hy2", "hy2-obfs"],
+    "hysteria": ["hy2", "hy2-obfs"], "tuic": ["tuic"],
     "sing-box": EVERYWHERE + ["hy2", "hy2-obfs", "ws-tls", "grpc-tls", "upgrade-tls", "grpc-reality", "vmess-ws"],
     "mihomo": EVERYWHERE + ["hy2", "hy2-obfs", "ws-tls", "grpc-tls", "grpc-reality", "vmess-ws"],
     "shoes": EVERYWHERE + ["hy2", "ws-tls", "vmess-ws", "xhttp-tls", "xhttp-reality"],
@@ -390,6 +428,10 @@ def share_link(kind, port, fp, stand, user=USER, key=PUBLIC):
     if is_hy2(kind):
         mask = f"&obfs=salamander&obfs-password={MASK}" if kind == "hy2-obfs" else ""
         return f"hysteria2://{user}@{at}/?sni={NAME}&pinSHA256={stand.pin}{mask}#x"
+    if kind == "tuic":
+        return f"tuic://{user}:{user}@{at}?sni={NAME}&alpn=h3&congestion_control=bbr&insecure=1#x"
+    if kind == "anytls":
+        return f"anytls://{user}@{at}/?sni={NAME}&insecure=1#x"
     if kind in METHODS:
         return f"ss://{METHODS[kind]}:{urllib.parse.quote(password(kind, user), safe='')}@{at}#x"
     if "vmess" in kind:
@@ -601,8 +643,7 @@ async def half_close(port, stand):
     writer.write_eof()
     count = 0
     try:
-        # Where the server cannot hear of our end or keeps the connection, the client ends it after 7 s of silence.
-        while data := await asyncio.wait_for(reader.read(65536), 12):
+        while data := await asyncio.wait_for(reader.read(65536), 8):
             count += len(data)
     except TimeoutError:
         raise Failed(f"{count} of 100000 bytes after our end, and no end from the server") from None
@@ -657,6 +698,18 @@ async def verdict(step, limit=WAIT):
         return str(error) or type(error).__name__
 
 
+def check_connections(config):
+    """The reference, told to check its shared connections every 10 s."""
+    stream = config["outbounds"][0]["streamSettings"]
+    if "grpcSettings" in stream:
+        stream["grpcSettings"] = stream["grpcSettings"] | {"idle_timeout": 10, "health_check_timeout": 10}
+    if "xhttpSettings" in stream:
+        stream["xhttpSettings"] = stream["xhttpSettings"] | {"extra": {"xmux": {
+            # One value given, the others lose their defaults, so here they are, as its documentation has them.
+            "maxConcurrency": "16-32", "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 10}}}
+    return config
+
+
 class Cell:
     """One client against one listener of one server."""
 
@@ -673,13 +726,16 @@ class Cell:
         if self.core == "zray":
             path.write_text(share_link(self.kind, self.port, self.fp, self.lab.stand, **changes) + "\n")
             command = [self.lab.zray, "run", "-links", path, "-listen", f"127.0.0.1:{listen}"]
-        elif is_hy2(self.kind):
+            if "insecure=1" in path.read_text():
+                command.append("-allow-unverified")
+        elif is_only_sing_box(self.kind):
             path = path.with_suffix(".json")
             path.write_text(json.dumps(sing_box_client(self.kind, self.port, listen, self.lab.stand, **changes)))
             command = [self.lab.sing_box, "run", "-c", path, "-D", self.folder]
         else:
             path = path.with_suffix(".json")
-            path.write_text(json.dumps(xray_client(self.kind, self.port, self.fp, listen, self.lab.stand, **changes)))
+            config = xray_client(self.kind, self.port, self.fp, listen, self.lab.stand, **changes)
+            path.write_text(json.dumps(check_connections(config) if self.core == "xray-alive" else config))
             command = [self.lab.xray, "run", "-c", path]
         return await Process(name, command, listen, self.folder).start()
 
@@ -712,7 +768,10 @@ class Cell:
                 idle.cancel()
             self.full = False
         if self.full:
-            self.result["half-close"] = await verdict(half_close(port, stand))
+            got = await verdict(half_close(port, stand))
+            if got == ALL_BUT_THE_END and self.kind in NO_HALF_CLOSE:
+                got = "ok (all bytes; the transport cannot tell our end)"
+            self.result["half-close"] = got
             self.result["udp"] = await verdict(datagrams(port, stand), 30)
             self.result["wrong user"] = await self.refusal("user", user=STRANGER)
             if self.kind in ("vision", "plain") or self.kind.endswith("-reality"):
@@ -819,20 +878,32 @@ class Lab:
         return {"server": server, "error": error, "log": process.tail(4000), "cells": cells}
 
 
+ALL_BUT_THE_END = "100000 of 100000 bytes after our end, and no end from the server"
+# These keep a Shadowsocks 2022 connection for 300 s after our end (lab/closing.py). Every byte has
+# come by then, and the reference only looks better: it ends the connection itself after 2 s.
+KEEP_OPEN = {"xray-1.8.10", "xray-25.1.1", "xray-25.3.6", "xray-25.8.3", "xray-26.2.6", "xray-26.7.28"}
+
+
 def is_the_servers(server, kind, step, verdict):
     """A difference that belongs to the server: shown in the table, not ours to mend."""
     # It loses the first byte that comes right after its 101 (lab/first_byte.py). 1.14.10 does not,
     # and goes the same way through this client, so a loss of ours would still be seen there.
-    return (server["id"], kind, step, verdict) == ("sing-box-1.12.12", "upgrade-tls", "udp", "no answer to 1 bytes")
+    if (server["id"], kind, step, verdict) == ("sing-box-1.12.12", "upgrade-tls", "udp", "no answer to 1 bytes"):
+        return True
+    if step != "half-close" or verdict != ALL_BUT_THE_END:
+        return False
+    # The same bytes make Xray, v2ray-core and shoes end a VMess stream over WebSocket.
+    return (kind == "ss-2022" and server["id"] in KEEP_OPEN
+            or kind == "vmess-ws" and server["family"] in ("sing-box", "mihomo"))
 
 
 def is_ok(verdict):
     return verdict.startswith("ok")
 
 
-def report(results, with_reference=False):
+def report(results):
     """A row per server and link, and what is ours to mend."""
-    lines, ours = ["A cell other than ok in a green run is a known case, see docs/compat.md.", ""], []
+    lines, ours = [], []
     lines += ["| server | used by | link | fp | " + " | ".join(STEPS) + " |", "|---" * (4 + len(STEPS)) + "|"]
     for result in results:
         server = result["server"]
@@ -846,10 +917,11 @@ def report(results, with_reference=False):
             row = []
             for step in STEPS:
                 a, b = (zray or {}).get(step), (xray or {}).get(step)
-                note = a or ""
-                if with_reference and b is not None and not (a and is_ok(b)):
-                    note = f"{note}; reference: {b}" if note else f"reference: {b}"
-                row.append(re.sub(r"[|\n]", " ", note)[:160])
+                if a is None and b is None:
+                    row.append("")
+                    continue
+                note = a if b is None or (b and is_ok(b)) else f"{a}; reference: {b}"
+                row.append(re.sub(r"[|\n]", " ", note or f"reference: {b}")[:160])
                 if (a and not is_ok(a) and (b is None or is_ok(b))
                         and not is_the_servers(server, kind, step, a)):
                     ours.append(f"{server['id']} {kind} {fp}, {step}: {a}")
@@ -880,7 +952,6 @@ async def main():
     parser.add_argument("--idle", type=int, default=30, help="seconds of silence on an open connection")
     parser.add_argument("--part", help="K/N: every N-th process from the K-th, for runs side by side")
     parser.add_argument("--report", help="also write the table here")
-    parser.add_argument("--reference", action="store_true", help="show the reference's side too; not for public runs")
     options = parser.parse_args()
     local = dict(item.split("=", 1) for item in options.local)
     if local:
@@ -915,15 +986,14 @@ async def main():
 
         results = await asyncio.gather(*(
             one(server, programs[server["id"]], links) for server, links in jobs if programs[server["id"]]))
-    table, ours = report(results, options.reference)
+    table, ours = report(results)
     if "GITHUB_ACTIONS" in os.environ:  # there every program can be had: a missing one is a hole in the table
         ours += [f"{server['id']}: no program" for server in servers if not programs[server["id"]]]
     print(table)
-    if options.reference:  # both clients are in the server's log
-        for result in results:
-            if any(line.startswith(result["server"]["id"] + " ") for line in ours):
-                print(f"\n--- {result['server']['id']}\n{result['log']}")
-        print("\n".join(lab.notes[:12]))
+    for result in results:
+        if any(line.startswith(result["server"]["id"] + " ") for line in ours):
+            print(f"\n--- {result['server']['id']}\n{result['log']}")
+    print("\n".join(lab.notes[:12]))
     if options.report:
         pathlib.Path(options.report).write_text(table + "\n")
     print(f"\n{len(ours)} to mend, {time.monotonic() - started:.0f} s\n" + "\n".join(ours))

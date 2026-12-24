@@ -1,6 +1,5 @@
 # This client and a reference one against releases of every server in lab/servers.json.
-# A link that fails here and works in the reference client makes the run red. The log, the summary and the
-# artifact show our side only.
+# A link that fails here and works in the reference client makes the run red.
 name: Servers
 
 on:
@@ -96,7 +95,7 @@ jobs:
           path: clients
       - run: chmod +x clients/*
       - run: |
-          export ZRAY="$PWD/clients/zray"  # ours alone: this log is public
+          export ZRAY="$PWD/clients/zray" XRAY="$PWD/clients/xray"
           python3 -I lab/closing.py ss-2022:xray-26.2.6 ss-2022:xray-26.9.30 \
             trojan:xray-26.11.9 ss-aes256:ss-rust-1.25.0
           python3 -I lab/closing.py --times 5 --limit 30 \
