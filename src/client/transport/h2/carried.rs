@@ -115,6 +115,10 @@ impl Carrier for Connection {
         })
     }
 
+    fn is_refused(&self, id: u64) -> bool {
+        Self::is_refused(self, number(id))
+    }
+
     fn take_changed(&mut self, changed: &mut Vec<u64>) -> bool {
         changed.extend(Self::take_changed(self).into_iter().map(u64::from));
         true
