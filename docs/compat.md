@@ -10,6 +10,31 @@ Steps: 3 MB both ways; our end closed first; UDP of 1 to 7000 bytes; 30 s of sil
 restarted under a running client; a wrong user; a wrong key. Other fingerprints go through the
 first step only.
 
+Apart from these, `compat.py --beside`: XHTTP and gRPC over TLS behind nginx, haproxy and Caddy, 15 new
+clients one after another, each with a download of 21 MB and short connections in bursts of 8 beside it.
+It needs a loopback with an MTU of 1500. nginx may end a response twice, with its headers and with an empty
+DATA frame; an earlier version of this client closed the whole connection over it and failed 43 times of
+75 with that MTU and 3 of 75 with the usual 65536. The other steps keep 65536: with 1500 some servers drop UDP of 7000 bytes.
+
+## Hours of work (24.12.2026)
+
+`lab/soak.py`: one client for five hours over a network that every minute or two moves, breaks, loses packets or
+swallows them, or whose server restarts; talks, downloads, short and torn connections, UDP. Every 15 minutes
+everything is closed and what the client still holds is measured. WebSocket, HTTPUpgrade, XHTTP and gRPC, all over TLS, and
+Hysteria 2, plain and with Salamander, against Xray 26.11.9 and Hysteria 2.14.1:
+
+- Descriptors 10 to 13 in every silence. No failure away from an event. After an event a message was through in 0.1 to
+  0.2 s (median), 4.3 s at worst.
+- Memory the program itself uses: WebSocket and HTTPUpgrade 79 to 80 KB from the first hour to the last, but for one
+  measurement of 241; gRPC and XHTTP 101 to 391 KB without a direction, 101 or 102 once their connections were closed.
+- Hysteria 2 keeps its connection open and uses 148 to 244 KB, the last two hours as the first. **One point is not explained:**
+  in one of three clients the very last measurement was 314 KB, and still was after 5 minutes of silence on the same
+  connection. Not measured further yet.
+- A closed connection of Hysteria 2 gives little back: 185 KB with it, 182 KB 90 s after the server had gone and the
+  socket with it; with Salamander 178 and 175. gRPC and XHTTP go down to 102. Nothing added up in five hours, so it looks like
+  the state of one connection; since then the stand ends with 30 minutes of silence and four closings to tell that from a leak.
+- The whole process had 7 to 12 MB in the silences.
+
 ## VLESS, raw, REALITY (23.12.2026)
 
 With and without Vision, fingerprints chrome, firefox, safari, android, edge, qq, random.

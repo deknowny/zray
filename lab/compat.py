@@ -41,7 +41,11 @@ SHORT_ID = "c0de"
 FLOW = "xtls-rprx-vision"
 BIG, SMALL = 3 * 1024 * 1024, 300_000  # `tcp` of a full row and of a fingerprint alone
 WAIT = 20  # seconds one step may take
-STEPS = ("tcp", "half-close", "udp", "idle", "restart", "wrong user", "wrong key")
+# `beside`: bytes of the download, short connections at a time, new clients one after another. It is nearly blind
+# without an MTU of 1500 on the loopback: an earlier version of this client broke on a response ended twice, 43
+# times of 75 with it and 3 of 75 with 65536. The other steps keep 65536: some servers drop UDP of 7000 bytes that does not fit.
+LONG, BURST, ROUNDS = 21_000_000, 8, 15
+STEPS = ("tcp", "half-close", "udp", "idle", "beside", "restart", "wrong user", "wrong key")
 # Kind of listener, fingerprint, and whether all steps run (otherwise only `tcp`). `-pq`: the
 # borrowed site prefers X25519MLKEM768; servers older than that group fail with such a site.
 LINKS = [("vision", "chrome", True), ("plain", "chrome", True)] + [
@@ -317,7 +321,8 @@ def nginx_front(ports, stand):
                 f"ssl_certificate_key {stand.key}; client_max_body_size 0; client_body_timeout 300s; "
                 f"location / {{ {body} }} }}\n")
     places = " ".join(f"{name}_temp_path {name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
-    return ("daemon off; pid nginx.pid; error_log stderr info;\nevents {}\n"
+    return ("daemon off; pid nginx.pid; error_log stderr info;\n"
+            "events { worker_connections 4096; }\n"  # `beside` needs more than the usual 512
             f"http {{ access_log off; {places}\n"
             + "".join(server(kind, *pair) for kind, pair in ports.items()) + "}\n")
 
@@ -487,8 +492,10 @@ class Stand:
             context.set_alpn_protocols(["h2", "http/1.1"])
         contexts[0].set_ecdh_curve("X25519")  # and no other group
         self.servers = [await asyncio.start_server(*args, "127.0.0.1", 0, **more) for args, more in (
-            ((self.front,), {"ssl": contexts[0]}), ((self.front,), {"ssl": contexts[1]}), ((self.echo,), {}), ((self.http,), {}), ((self.fallback,), {}))]
-        self.old_site, self.new_site, self.echo_port, self.http_port, self.fallback_port = (s.sockets[0].getsockname()[1] for s in self.servers)
+            ((self.front,), {"ssl": contexts[0]}), ((self.front,), {"ssl": contexts[1]}), ((self.echo,), {}), ((self.http,), {}), ((self.fallback,), {}),
+            ((self.source,), {}))]
+        self.old_site, self.new_site, self.echo_port, self.http_port, self.fallback_port, self.source_port = (
+            s.sockets[0].getsockname()[1] for s in self.servers)
         transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
             UdpEcho, local_addr=("127.0.0.1", 0))
         self.udp_port = transport.get_extra_info("sockname")[1]
@@ -515,6 +522,22 @@ class Stand:
                 writer.write(data)
                 await writer.drain()
         except OSError:
+            pass
+        writer.close()
+
+    @staticmethod
+    async def source(reader, writer):
+        """`D`: LONG bytes. Anything else: that byte back."""
+        try:
+            word = await reader.readexactly(1)
+            if word == b"D":
+                for _ in range(0, LONG, 60_000):
+                    writer.write(bytes(60_000))
+                    await writer.drain()
+            else:
+                writer.write(word)
+            await reader.read()
+        except (OSError, asyncio.IncompleteReadError):
             pass
         writer.close()
 
@@ -632,6 +655,48 @@ async def datagrams(port, stand):
         control.close()
 
 
+async def beside(port, stand):
+    """A long download while short connections come and go in bursts, all over the same connection to the server."""
+    came, good, wrong = 0, 0, []
+    reader, writer, _ = await socks(port, 1, stand.source_port)
+
+    async def short():
+        one, other, _ = await socks(port, 1, stand.source_port)
+        try:
+            other.write(b"S")
+            if await asyncio.wait_for(one.readexactly(1), WAIT) != b"S":
+                raise Failed("other bytes came back")
+        finally:
+            other.close()
+
+    async def bursts():
+        nonlocal good
+        while came < LONG and not wrong:
+            for result in await asyncio.gather(*(short() for _ in range(BURST)), return_exceptions=True):
+                if result is None:
+                    good += 1
+                else:
+                    wrong.append(str(result) or type(result).__name__)
+
+    writer.write(b"D")
+    others = asyncio.create_task(bursts())
+    try:
+        while came < LONG and (data := await asyncio.wait_for(reader.read(1 << 18), WAIT)):
+            came += len(data)
+        if came >= LONG:
+            await others
+    except (OSError, TimeoutError) as error:
+        wrong.append(str(error) or type(error).__name__)
+    finally:
+        others.cancel()
+        await asyncio.gather(others, return_exceptions=True)
+        writer.close()
+    if came < LONG or wrong:
+        raise Failed(f"{came} of {LONG} bytes, {good} short ones answered, {len(wrong)} not")
+    if not good:
+        raise Failed("no short connection fitted beside the download")
+
+
 async def ping(port, stand, silence=0):
     reader, writer, _ = await socks(port, 1, stand.echo_port)
     try:
@@ -655,6 +720,18 @@ async def verdict(step, limit=WAIT):
         return f"closed after {len(error.partial)} bytes"
     except (OSError, Failed) as error:
         return str(error) or type(error).__name__
+
+
+def check_connections(config):
+    """The reference, told to check its shared connections every 10 s."""
+    stream = config["outbounds"][0]["streamSettings"]
+    if "grpcSettings" in stream:
+        stream["grpcSettings"] = stream["grpcSettings"] | {"idle_timeout": 10, "health_check_timeout": 10}
+    if "xhttpSettings" in stream:
+        stream["xhttpSettings"] = stream["xhttpSettings"] | {"extra": {"xmux": {
+            # One value given, the others lose their defaults, so here they are, as its documentation has them.
+            "maxConcurrency": "16-32", "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 10}}}
+    return config
 
 
 class Cell:
@@ -711,13 +788,32 @@ class Cell:
             if idle:
                 idle.cancel()
             self.full = False
-        if self.full:
+        if self.full and self.lab.only_beside:
+            idle.cancel()
+        elif self.full:
             self.result["half-close"] = await verdict(half_close(port, stand))
             self.result["udp"] = await verdict(datagrams(port, stand), 30)
             self.result["wrong user"] = await self.refusal("user", user=STRANGER)
             if self.kind in ("vision", "plain") or self.kind.endswith("-reality"):
                 self.result["wrong key"] = await self.refusal("key", key=WRONG_PUBLIC)
             self.result["idle"] = await idle
+
+    async def beside(self):
+        """Behind a web server of its own, where every connection is a stream of a shared one."""
+        if self.full and self.client:
+            async with self.lab.alone:
+                for number in range(1, ROUNDS + 1):
+                    try:
+                        client = await self.run_client(f"{self.name}-beside-{number}")
+                    except RuntimeError as error:
+                        self.result["beside"] = str(error)
+                        return
+                    got = await verdict(beside(client.port, self.lab.stand), 60)
+                    client.stop()
+                    if not is_ok(got):
+                        self.result["beside"] = f"client {number} of {ROUNDS}: {got}"
+                        return
+                self.result["beside"] = "ok"
 
     async def check(self, **changes):
         """`zray check`: whether a request got through, and why not."""
@@ -759,14 +855,17 @@ class Lab:
         self.zray, self.xray = os.environ.get("ZRAY"), os.environ.get("XRAY") or shutil.which("xray")
         self.sing_box = shutil.which("sing-box")
         self.idle = options.idle
+        self.only_beside = getattr(options, "beside", False)
         self.notes = []  # why the reference failed
         self.busy, self.short = asyncio.Semaphore(3), asyncio.Semaphore(6)
+        self.alone = asyncio.Semaphore(1)
 
     def parts(self, server):
         """The links of each process a server needs."""
         kinds = KINDS.get(server["family"])
         for links in GROUPS.values():
             links = [x for x in links if (kinds is None or x[0] in kinds)
+                     and (not self.only_beside or "behind" in server and x[0] in ("xhttp-tls", "grpc-tls"))
                      and x[0].split("-")[0] not in server.get("lacks", [])
                      and (not self.options.link or any(t in f"{x[0]}-{x[1]}" for t in self.options.link))]
             if links:
@@ -803,6 +902,8 @@ class Lab:
                 await behind.start()
             await process.start()
             await asyncio.gather(*(cell.work() for cell in cells))
+            if self.only_beside:
+                await asyncio.gather(*(cell.beside() for cell in cells))
             process.stop()
             await process.start()
             await asyncio.gather(*(cell.after_restart() for cell in cells))
@@ -878,6 +979,9 @@ async def main():
     parser.add_argument("--local", action="append", default=[], metavar="ID=PATH")
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/zray-compat"))
     parser.add_argument("--idle", type=int, default=30, help="seconds of silence on an open connection")
+    parser.add_argument("--beside", action="store_true",
+                        help="only short connections beside a long download, behind nginx, haproxy and Caddy; "
+                             "wants `ip link set lo mtu 1500`")
     parser.add_argument("--part", help="K/N: every N-th process from the K-th, for runs side by side")
     parser.add_argument("--report", help="also write the table here")
     parser.add_argument("--reference", action="store_true", help="show the reference's side too; not for public runs")
