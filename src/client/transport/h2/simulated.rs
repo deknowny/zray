@@ -14,8 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use zray_machine::{
-    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, Pipe,
-    Progress, Reason, SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
+    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, Progress,
+    Reason, SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
 };
 use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
@@ -1493,59 +1493,6 @@ fn a_silent_upload_keeps_no_worn_out_connection() {
     assert!(wrong.is_empty(), "pieces, connections, requests: {wrong:?}");
 }
 
-/// An application that says a little every 3 to 5 s for two hours, longer than an upload keeps what is worn
-/// out: new connections come with their shares, not with the pauses.
-#[test]
-fn an_upload_with_pauses_opens_few_connections() {
-    const PIECES: usize = 1_800;
-    let count = |share: Option<usize>| {
-        let xmux = share.map_or_else(String::new, |share| {
-            format!(",%22xmux%22:%7B%22hMaxRequestTimes%22:{share}%7D")
-        });
-        let extra = format!("%7B%22scMaxEachPostBytes%22:1000{xmux}%7D");
-        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
-        let mut world = World::new(1, Phone::new(&transport, &[(0, PIECES * 1_000)]));
-        let server = world.add_server(Path::default());
-        // What comes over another connection than the download is not sent back.
-        world.client.tasks[0].is_echoed = false;
-        let posts = Posts::default();
-        let taken = posts.clone();
-        world.listen(server, move || {
-            let mut echo = Echo::new();
-            echo.posts = taken.clone();
-            Box::new(echo)
-        });
-        let mut at = Duration::ZERO;
-        for one in 0..PIECES {
-            world.client.speech.push((at, (one + 1) * 1_000));
-            at += Duration::from_millis(3_000 + (one as u64 * 7_919) % 2_001);
-        }
-        let (mut opened, mut now) = (Vec::new(), Duration::ZERO);
-        while now < at {
-            now += Duration::from_secs(1);
-            world.run(now);
-            opened.resize(world.usage().connections as usize, now.as_secs());
-        }
-        assert!(!has_failed(&world));
-        assert_eq!(posts.borrow().len(), PIECES, "each is a request of its own");
-        let nearest = opened.windows(2).map(|two| two[1] - two[0]).min();
-        println!(
-            "share {share:?}: {} connections in {} s, the nearest two {nearest:?} s apart: {opened:?}",
-            opened.len(),
-            at.as_secs()
-        );
-        (opened.len(), nearest)
-    };
-    // As a link without `xmux` has it: 600 to 900 requests, half an hour to 50 minutes.
-    let (opened, nearest) = count(None);
-    assert!(opened <= 6, "{opened}");
-    assert!(nearest.is_none_or(|nearest| nearest >= 10), "{nearest:?}");
-    for share in [100, 20] {
-        let (opened, _) = count(Some(share));
-        assert!(opened <= PIECES / share + 2, "{share}: {opened}");
-    }
-}
-
 /// Not where that one is the only way on: the first connection's server takes no more, and new ones do not
 /// open. What the application says after a long silence still arrives.
 #[test]
@@ -2417,24 +2364,16 @@ fn the_pause_follows_the_size_of_the_post() {
 /// When `POST`s go out, in milliseconds, if the application writes `size` bytes as soon as the last ones
 /// have left. The server takes and answers everything at once.
 fn post_times(size: usize, extra: &str, until: u64) -> Vec<u64> {
-    let mut written = 0;
-    posts_of(extra, until, |_, count, up| {
-        if written == count {
-            written += 1;
-            up.push_slice(&vec![7; size]);
-        }
-    })
-}
-
-/// The same for an application that writes as `write` says, which gets the time and the number of `POST`s so far.
-fn posts_of(extra: &str, until: u64, mut write: impl FnMut(u64, usize, &mut Pipe)) -> Vec<u64> {
     let mut layer = Alone::new(&format!("type=xhttp&path=/p&mode=packet-up{extra}"));
     let start = Instant::now();
     let status = Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
-    let mut times = Vec::new();
+    let (mut times, mut written) = (Vec::new(), 0);
     for millis in 0..until {
-        let entry = layer.streams.get_mut(layer.stream).unwrap();
-        write(millis, times.len(), &mut entry.pipes.up);
+        if written == times.len() {
+            written += 1;
+            let entry = layer.streams.get_mut(layer.stream).unwrap();
+            entry.pipes.up.push_slice(&vec![7; size]);
+        }
         loop {
             let env = &mut Env {
                 now: start + Duration::from_millis(millis),
@@ -2484,19 +2423,15 @@ fn posts_of(extra: &str, until: u64, mut write: impl FnMut(u64, usize, &mut Pipe
 
 /// Where many uploads share a processor, the application is a little late, and a `POST` is not full. That
 /// does not cost the whole pause, but there is one: for each byte as much as after 1 MB, the most that a
-/// link allows as a rule. One that could still grow goes 20 ms after a large one, and small ones wait for all of
-/// the pause.
+/// link allows as a rule. Small ones wait for all of it.
 #[test]
 fn the_pause_after_a_smaller_post_is_shorter() {
     const KB: usize = 1024;
     for (size, wanted) in [
         (352 * KB, 11),
         (300 * KB, 10),
-        (289 * KB, 9),
-        // The next one could still grow, and waits for that.
-        (288 * KB, 20),
-        (130 * KB, 20),
-        (128 * KB, 20),
+        (130 * KB, 4),
+        (128 * KB, 4),
         (128 * KB - 1, 30),
         (64 * KB, 30),
         (1_000, 30),
@@ -2513,81 +2448,6 @@ fn the_pause_after_a_smaller_post_is_shorter() {
         // Never faster than 1 MB in 30 ms.
         assert!(gaps.iter().all(|gap| gap * 1_000_000 >= 30 * size as u64));
     }
-}
-
-/// Requests wear a connection out, large and small alike. So after a large one the next waits up to 20 ms for the
-/// rest of what the application is writing, but for nothing that cannot come any more.
-#[test]
-fn after_a_large_post_the_next_one_waits_for_the_rest() {
-    const KB: usize = 1024;
-    /// What the application writes and when, when it ends, and when requests go.
-    type Case = (&'static str, &'static [(u64, usize)], u64, &'static [u64]);
-    let cases: [Case; 8] = [
-        (
-            "a small one behind it",
-            &[(100, 200 * KB), (101, 100)],
-            900,
-            &[100, 120],
-        ),
-        (
-            "later than that",
-            &[(100, 200 * KB), (125, 100)],
-            900,
-            &[100, 125],
-        ),
-        (
-            "after a silence",
-            &[(100, 200 * KB), (400, 100)],
-            900,
-            &[100, 400],
-        ),
-        (
-            "it gets as large as it can",
-            &[(100, 200 * KB), (101, 200 * KB), (112, 100 * KB)],
-            900,
-            &[100, 112],
-        ),
-        (
-            "the end with it",
-            &[(100, 200 * KB), (101, 100)],
-            101,
-            &[100, 107],
-        ),
-        (
-            "the end behind it",
-            &[(100, 200 * KB), (101, 100)],
-            111,
-            &[100, 111],
-        ),
-        // As before: the whole pause of 30 ms, and none without another request.
-        (
-            "two small ones",
-            &[(100, 100), (101, 100)],
-            900,
-            &[100, 130],
-        ),
-        (
-            "a large one behind a small one",
-            &[(100, 100), (101, 200 * KB)],
-            900,
-            &[100, 130],
-        ),
-    ];
-    let mut wrong = Vec::new();
-    for (what, writes, end, wanted) in cases {
-        let times = posts_of("", 600, |millis, _, up| {
-            for (_, size) in writes.iter().filter(|(at, _)| *at == millis) {
-                up.push_slice(&vec![7; *size]);
-            }
-            if millis == end {
-                up.finish();
-            }
-        });
-        if times != wanted {
-            wrong.push(format!("{what}: {times:?}, not {wanted:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A pause that the link names stays as it is. But 30 ms are the default, and links often spell out the
@@ -3008,6 +2868,54 @@ fn the_last_answer_tells_what_became_of_an_upload() {
             if is_taken { Upload::Taken } else { Upload::Cut },
             "{what}"
         );
+    }
+}
+
+/// The target has read all, answered and left, and the server says no to the `POST` that brought the last
+/// of it. For us that is a loss, whichever of the two comes first and however reads cut them.
+#[test]
+fn a_post_refused_around_the_end_of_the_answer_is_a_loss() {
+    let mut reset = BytesMut::new();
+    frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
+    for (what, answer, expected) in [
+        ("taken", whole_status(3, "200"), Upload::Taken),
+        ("refused", whole_status(3, "500"), Upload::Cut),
+        ("reset", reset, Upload::Cut),
+    ] {
+        for is_first in [false, true] {
+            let whole = whole_answer(b"word");
+            let says = if is_first {
+                // After the server's settings.
+                let (settings, rest) = whole.split_at(first_frames(&whole, 1));
+                [settings, &answer[..], rest].concat()
+            } else {
+                [&whole[..], &answer[..]].concat()
+            };
+            for cut in 0..=says.len() {
+                let what = format!("{what}, before the answer: {is_first}, cut at {cut}");
+                let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+                let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+                let start = Instant::now();
+                app.up.push_slice(&[7; 300]);
+                let mut turn = |millis, says: &[u8]| {
+                    wire.down.push_slice(says);
+                    let env = &mut Env {
+                        now: start + Duration::from_millis(millis),
+                        unix_time: Duration::ZERO,
+                        random: &mut SeededRandom(1),
+                    };
+                    layer.advance(env, &mut app, &mut wire).unwrap();
+                    wire.up.skip(usize::MAX);
+                    layer.streams.get(layer.stream).unwrap().upload
+                };
+                turn(0, &[]);
+                turn(10, &says[..cut]);
+                assert_eq!(turn(20, &says[cut..]), expected, "{what}");
+                assert_eq!(turn(30, &[]), expected, "{what}");
+                assert_eq!(&app.down.take(4).expect(&what)[..], b"word", "{what}");
+                assert!(app.down.is_finished(), "{what}");
+            }
+        }
     }
 }
 
@@ -6371,4 +6279,256 @@ fn knocking_at_a_server_that_is_gone_has_a_rate() {
             }
         }
     }
+}
+
+/// What the racing server did with the `POST`s that brought the last of an upload.
+#[derive(Default)]
+struct Raced {
+    taken: std::sync::atomic::AtomicUsize,
+    reset: std::sync::atomic::AtomicUsize,
+}
+
+/// One connection of a server whose session ends with the answer. Who ends it and who answers the `POST`
+/// are two tasks, so either may be first; if it is over, the `POST` is reset.
+async fn races(
+    stream: tokio::net::TcpStream,
+    tls: tokio_rustls::TlsAcceptor,
+    whole: usize,
+    raced: Arc<Raced>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut reader, mut writer) = tokio::io::split(tls.accept(stream).await.unwrap());
+    let (say, mut said) = tokio::sync::mpsc::channel::<BytesMut>(1);
+    tokio::spawn(async move {
+        while let Some(part) = said.recv().await {
+            if writer.write_all(&part).await.is_err() || writer.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let answer = |id: u32, is_last: bool| {
+        let mut out = BytesMut::new();
+        let block = Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
+        frame(&mut out, 1, 4 | u8::from(is_last), id, &block);
+        out
+    };
+    let mut hello = BytesMut::new();
+    frame(&mut hello, 4, 0, 0, &[]);
+    say.send(hello).await.unwrap();
+    let mut decoder = Decoder::new(4096);
+    let (mut downloads, mut posts) = (BTreeMap::new(), BTreeMap::new());
+    let mut got = BTreeMap::<String, usize>::new();
+    let mut unread = BytesMut::new();
+    let mut has_begun = false;
+    let mut number = 0_u64;
+    while reader
+        .read_buf(&mut unread)
+        .await
+        .is_ok_and(|count| count > 0)
+    {
+        if !has_begun {
+            if unread.len() < 24 {
+                continue;
+            }
+            let _ = unread.split_to(24);
+            has_begun = true;
+        }
+        while unread.len() >= 9 {
+            let length = usize::from(unread[1]) << 8 | usize::from(unread[2]);
+            if unread.len() < 9 + length {
+                break;
+            }
+            let whole_frame = unread.split_to(9 + length);
+            let (kind, flags) = (whole_frame[3], whole_frame[4]);
+            let id = u32::from_be_bytes([
+                whole_frame[5],
+                whole_frame[6],
+                whole_frame[7],
+                whole_frame[8],
+            ]);
+            let payload = &whole_frame[9..];
+            let mut out = BytesMut::new();
+            match kind {
+                1 => {
+                    let fields = decoder.decode(&payload[5..]).unwrap();
+                    let value = |name| super::connection::value(&fields, name).unwrap();
+                    let path = value(":path").strip_prefix("/p/").unwrap().to_owned();
+                    let session = path.split(['/', '?']).next().unwrap().to_owned();
+                    if value(":method") == "GET" {
+                        downloads.insert(session, id);
+                        out = answer(id, false);
+                    } else {
+                        posts.insert(id, session);
+                    }
+                }
+                0 => {
+                    if length > 0 {
+                        frame(&mut out, 8, 0, 0, &(length as u32).to_be_bytes());
+                    }
+                    let session = &posts[&id];
+                    let so_far = got.entry(session.clone()).or_default();
+                    *so_far += length;
+                    assert!(*so_far <= whole, "more than was written");
+                    if flags & 1 != 0 && *so_far < whole {
+                        out.extend_from_slice(&answer(id, true));
+                    } else if flags & 1 != 0 {
+                        let is_over = Arc::new(AtomicBool::new(false));
+                        let (over, download, tell) =
+                            (is_over.clone(), downloads[session], say.clone());
+                        tokio::spawn(async move {
+                            // The protocol's own two bytes first.
+                            let mut left = 2 + 50_000;
+                            let mut is_first = true;
+                            while left > 0 {
+                                let size = left.min(16_000);
+                                left -= size;
+                                let mut data = vec![9; size];
+                                if std::mem::take(&mut is_first) {
+                                    data[..2].fill(0);
+                                }
+                                let mut part = BytesMut::new();
+                                frame(&mut part, 0, u8::from(left == 0), download, &data);
+                                if tell.send(part).await.is_err() {
+                                    return;
+                                }
+                            }
+                            over.store(true, Ordering::SeqCst);
+                        });
+                        number += 1;
+                        let (tell, raced) = (say.clone(), raced.clone());
+                        let patience = Duration::from_micros(number * 7_919 % 1_200);
+                        let done = answer(id, true);
+                        tokio::spawn(async move {
+                            let begun = Instant::now();
+                            while begun.elapsed() < patience {
+                                tokio::task::yield_now().await;
+                            }
+                            let mut part = done;
+                            if is_over.load(Ordering::SeqCst) {
+                                raced.reset.fetch_add(1, Ordering::SeqCst);
+                                part = BytesMut::new();
+                                frame(&mut part, 3, 0, id, &8_u32.to_be_bytes());
+                            } else {
+                                raced.taken.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = tell.send(part).await;
+                        });
+                    }
+                }
+                4 if flags & 1 == 0 => frame(&mut out, 4, 1, 0, &[]),
+                6 if flags & 1 == 0 => frame(&mut out, 6, 1, 0, payload),
+                _ => {}
+            }
+            if !out.is_empty() && say.send(out).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// How often a short upload that was read whole is told as cut, ten at a time. For the stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn short_uploads_race_the_end_of_their_session() {
+    const SIZE: usize = 300;
+    const ANSWER: usize = 50_000;
+    let count: usize = std::env::var("REQUESTS").unwrap().parse().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let link = format!(
+        "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@127.0.0.1:{port}\
+         ?encryption=none&security=tls&sni=front.test&insecure=1&{}#x",
+        MODES[2]
+    );
+    let ServerSettings::Stream(server) = Link::parse(&link).unwrap().settings else {
+        panic!("not a stream server");
+    };
+    let platform = Platform::new(Arc::new(SystemDialer));
+    let connector = Connector::new(server.server.clone(), &server.security, &platform);
+    let connector = Arc::new(connector.unwrap());
+    let Plan::Multiplexer { alpn, machine } = plan(&server, &platform.limits).unwrap() else {
+        panic!("it does not share connections");
+    };
+    let target = Target::new(zray_machine::Host::parse("chat.example"), 443);
+    let new_layer = {
+        let server = server.clone();
+        move || {
+            let layer = crate::client::protocol::protocol(&server).unwrap();
+            layer.tcp(&target).unwrap()
+        }
+    };
+    // What goes to the server for one request.
+    let whole = {
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(&[5; SIZE]);
+        let env = &mut Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        new_layer().advance(env, &mut app, &mut wire).unwrap();
+        wire.up.len()
+    };
+    let raced = Arc::new(Raced::default());
+    let tls = chooses("h2");
+    let seen = raced.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(races(stream, tls.clone(), whole, seen.clone()));
+        }
+    });
+    let shared = Arc::new(Shared::new(machine));
+    let turns = Arc::new(tokio::sync::Semaphore::new(10));
+    let mut all = tokio::task::JoinSet::new();
+    for number in 0..count {
+        let (shared, connector, turns) = (shared.clone(), connector.clone(), turns.clone());
+        let layer = new_layer();
+        let parting = Parting::new(is_end_answered(&server), is_reach_told(&server));
+        all.spawn(async move {
+            let _turn = turns.acquire_owned().await.unwrap();
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(20), 1);
+            let stream = shared.open(&connector, alpn, &opening).await.unwrap();
+            let stream = LayerStream::new(layer, stream).parting(parting);
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let is_early = number % 2 == 0;
+            let writing = async {
+                writer.write_all(&[5; SIZE]).await?;
+                writer.flush().await?;
+                if is_early {
+                    writer.shutdown().await?;
+                }
+                std::io::Result::Ok(())
+            };
+            let mut got = Vec::new();
+            let limit = Duration::from_secs(30);
+            let both = async { tokio::join!(reader.read_to_end(&mut got), writing) };
+            let (read, written) = tokio::time::timeout(limit, both).await.expect("it hangs");
+            let shut = if is_early {
+                Ok(())
+            } else {
+                writer.shutdown().await
+            };
+            assert_eq!(got.len(), ANSWER);
+            let errors = [read.map(drop), written, shut]
+                .into_iter()
+                .filter_map(Result::err);
+            let errors: Vec<_> = errors.map(|error| error.to_string()).collect();
+            assert!(
+                errors.iter().all(|error| error.contains("whole upload")),
+                "{errors:?}"
+            );
+            usize::from(!errors.is_empty())
+        });
+    }
+    let mut errors = 0;
+    while let Some(one) = all.join_next().await {
+        errors += one.unwrap();
+    }
+    let load =
+        |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::SeqCst);
+    println!(
+        "RACE errors {errors} of {count}, the server took {} and reset {}",
+        load(&raced.taken),
+        load(&raced.reset)
+    );
 }

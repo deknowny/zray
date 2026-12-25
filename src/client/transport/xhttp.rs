@@ -168,7 +168,6 @@ fn tunnels<C: Carrier>(
                 has_made_room: false,
                 number: 0,
                 next_at: None,
-                part_at: None,
                 wake_at: None,
             })
         }
@@ -649,10 +648,6 @@ struct Post {
     kept: Option<Bytes>,
 }
 
-/// After a large `POST` one that could still grow goes no sooner than this: 15 s for the usual share of a
-/// connection, which is 750 requests.
-const PART: Duration = Duration::from_millis(20);
-
 /// How much more may be kept.
 fn room_to_keep(unanswered: &BTreeMap<u64, Post>) -> usize {
     let kept = unanswered.values().filter_map(|post| post.kept.as_ref());
@@ -717,8 +712,6 @@ struct PacketUp {
     has_made_room: bool,
     number: u64,
     next_at: Option<Instant>,
-    /// One that could still grow waits until then, see [`PART`].
-    part_at: Option<Instant>,
     wake_at: Option<Instant>,
 }
 
@@ -782,7 +775,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         let has_new = !self.waiting.is_empty() && self.ahead() < MAX_AHEAD;
         let has_next = !self.refused.is_empty() || has_new;
         let is_free = self.lost.is_none() && self.sending.is_none();
-        let is_time = self.starts_at().is_none_or(|at| at <= now);
+        let is_time = self.next_at.is_none_or(|at| at <= now);
         self.upload_place.filter(|_| is_free && has_next && is_time)
     }
 
@@ -1129,7 +1122,7 @@ impl PacketUp {
         if self.refused.is_empty() && !has_new {
             return Ok(false);
         }
-        if let Some(next) = self.starts_at().filter(|next| *next > now) {
+        if let Some(next) = self.next_at.filter(|next| *next > now) {
             self.wake_at = Some(next);
             return Ok(false);
         }
@@ -1196,18 +1189,9 @@ impl PacketUp {
         let is_large = is_new && (LARGE..size).contains(&length);
         if is_large && is_usual && !scene.pool.is_short() {
             pause = pause * length as u64 / size as u64;
-            self.part_at = Some(now + PART);
         }
         self.next_at = Some(now + Duration::from_micros(pause));
         Ok(true)
-    }
-
-    /// When the next `POST` may go. Each costs a part of its connection, however small it is, so one that could
-    /// still grow waits a little longer. What was refused does not grow, nor does the end of the upload: there is no
-    /// room behind it.
-    fn starts_at(&self) -> Option<Instant> {
-        let is_part = self.refused.is_empty() && self.waiting.room() >= STEP;
-        self.next_at.max(self.part_at.filter(|_| is_part))
     }
 
     /// The download's connection while it takes requests, then others. How many requests a

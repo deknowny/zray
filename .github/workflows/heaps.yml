@@ -1,0 +1,53 @@
+name: Heaps
+
+on:
+  push:
+    branches: ["run/heaps*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  red:
+    name: Refused posts and the end of an answer, half ${{ matrix.half }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: Refused around the end, in main and with larger reads
+        run: |
+          for side in main larger; do
+            git checkout -- .
+            git apply ci/says.patch
+            test $side = main || git apply ci/larger.patch
+            cargo test --locked --lib -- a_post_refused_around the_last_answer_tells > "$RUNNER_TEMP/out" 2>&1 || { tail -60 "$RUNNER_TEMP/out"; exit 1; }
+            grep -E "^test " "$RUNNER_TEMP/out" | sed "s/^/$side: /"
+            grep -q "test result: ok. 2 passed" "$RUNNER_TEMP/out"
+            cp "$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1)" "$RUNNER_TEMP/$side-bin"
+          done
+          cmp -s "$RUNNER_TEMP/main-bin" "$RUNNER_TEMP/larger-bin" && exit 1 || true
+      - name: How often the race ends in an error, by turns
+        env:
+          REQUESTS: 250
+        run: |
+          trap 'kill $(jobs -p)' EXIT
+          for one in $(seq 12); do yes > /dev/null & done
+          for turn in $(seq 10); do
+            case $((turn % 2)) in 0) sides="main larger";; *) sides="larger main";; esac
+            for side in $sides; do
+              "$RUNNER_TEMP/$side-bin" --ignored --nocapture --exact client::transport::h2::simulated::short_uploads_race_the_end_of_their_session > "$RUNNER_TEMP/one" 2>&1 || { tail -40 "$RUNNER_TEMP/one"; exit 1; }
+              python3 ci/turn.py "busy $side $turn" "$RUNNER_TEMP/one"
+            done
+          done
+          test "$(pgrep -cx yes)" = 12

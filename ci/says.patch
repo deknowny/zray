@@ -1,0 +1,29 @@
+diff --git a/src/client/transport/xhttp.rs b/src/client/transport/xhttp.rs
+index e6e3ac59..1db78650 100644
+--- a/src/client/transport/xhttp.rs
++++ b/src/client/transport/xhttp.rs
+@@ -974,12 +974,18 @@ impl PacketUp {
+         if entry.upload == Upload::Cut {
+             return skipped;
+         }
+-        let is_lost = self.lost.is_some()
+-            || skipped
+-            || is_left
+-            || self.take_answers(scene).is_err()
+-            || self.has_unsent()
+-            || !self.unanswered.is_empty() && now >= until;
++        let refusal = self.take_answers(scene).err();
++        let is_late = !self.unanswered.is_empty() && now >= until;
++        let has_unsent = self.has_unsent();
++        let is_lost =
++            self.lost.is_some() || skipped || is_left || refusal.is_some() || has_unsent || is_late;
++        if is_lost {
++            let lost = self.lost.as_ref().map(|(_, error)| error.to_string());
++            let refusal = refusal.map(|error| error.to_string());
++            eprintln!(
++                "LOST after the end: before {lost:?}, skipped {skipped}, left {is_left}, refusal {refusal:?}, unsent {has_unsent}, late {is_late}"
++            );
++        }
+         entry.upload = if is_lost {
+             self.forget_posts(scene);
+             Upload::Cut
