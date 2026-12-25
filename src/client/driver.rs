@@ -26,7 +26,7 @@ use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
 
 use super::harmless::{MAX_START, is_harmless};
 use super::parting::{Ours, Parting};
-use super::security::{Alpn, Connector, SecureStream};
+use super::security::{Alpn, Connector, SecureStream, wrong_protocol};
 
 /// The operating system's randomness.
 #[derive(Clone, Copy, Debug, Default)]
@@ -82,6 +82,15 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn max_piece(&self) -> usize {
         usize::MAX
     }
+    /// The application's end waits no longer: from now on writes are taken whatever room there is. So the
+    /// little that is left goes down with the end, and whoever leaves then does not take it along. No
+    /// limit of a queue holds here, nor [`Below::max_piece`]: nobody comes back to write what a limit
+    /// would leave over, and nothing follows, so it stays with what the pipes above could hold.
+    fn take_all(&mut self) {}
+    /// Nothing written waits here for room further down.
+    fn is_drained(&self) -> bool {
+        true
+    }
     /// What became of the upload if the server has ended the stream. Waits while the server may
     /// still say so, see [`Upload`].
     fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
@@ -100,6 +109,14 @@ impl Below for zray_quic_tokio::SharedStream {
 
     fn moves(&self) -> u64 {
         Self::moves(self)
+    }
+
+    fn take_all(&mut self) {
+        Self::take_all(self);
+    }
+
+    fn is_drained(&self) -> bool {
+        Self::is_drained(self)
     }
 
     fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
@@ -141,6 +158,8 @@ impl<S: Below> Below for LayerStream<S> {
     fn moves(&self) -> u64 {
         self.app.up.version() + self.wire.moves()
     }
+
+    // No `take_all`: only a UDP session stands on one of these, and its end is never let through.
 
     fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
         self.wire.io.poll_upload(cx)
@@ -332,6 +351,10 @@ impl<S: Below> Wire<S> {
         self.writing.is_empty() && self.pipes.up.is_empty() && !self.needs_flush
     }
 
+    fn is_drained(&self) -> bool {
+        self.is_flushed() && self.io.is_drained()
+    }
+
     fn has_arrived(&self) -> bool {
         self.refusal.is_none() && self.is_flushed() && self.io.has_arrived()
     }
@@ -449,6 +472,8 @@ pub struct LayerStream<S> {
     patience: Option<Pin<Box<Sleep>>>,
     /// The application's end waits for this.
     ending: Stillness,
+    /// It has waited long enough.
+    is_let_through: bool,
     /// The end of the answer does, if some of the application's data is still here.
     leaving: Stillness,
     /// An error does, while the reader may still hold a part of the answer.
@@ -490,6 +515,7 @@ impl<S: Below> LayerStream<S> {
             reads: 0,
             patience: None,
             ending: Stillness::default(),
+            is_let_through: false,
             leaving: Stillness::default(),
             holding: Stillness::default(),
         }
@@ -721,7 +747,7 @@ impl<S: Below> LayerStream<S> {
         match self.poll_told() {
             Poll::Ready(Upload::Awaited) => Poll::Pending,
             Poll::Ready(Upload::Cut) | Poll::Pending => self.poll_taken(),
-            Poll::Ready(_) if self.has_passed() => Poll::Ready(Ok(())),
+            Poll::Ready(_) if self.has_passed() && self.wire.is_drained() => Poll::Ready(Ok(())),
             Poll::Ready(_) => {
                 let waker = Waker::from(self.wakers.clone());
                 let moves = Below::moves(self);
@@ -927,12 +953,19 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
             }
             // Nobody could tell the reader of a loss.
             Poll::Ready(Upload::Untold) => Poll::Pending,
+            _ if this.is_let_through => Poll::Ready(Ok(())),
             _ => {
                 let waker = Waker::from(this.wakers.clone());
                 let moves = Below::moves(this);
-                let still = this.ending.poll(moves, &mut Context::from_waker(&waker));
-                this.is_in_doubt |= still.is_ready();
-                still.map(Ok)
+                ready!(this.ending.poll(moves, &mut Context::from_waker(&waker)));
+                this.is_let_through = true;
+                this.is_in_doubt = true;
+                // The application may leave at once, and only what is below stays. That is without the end
+                // if the layer tells it late, as Trojan and Shadowsocks do: over HTTP/2 and HTTP/3 a
+                // stream dropped before that counts as given up, and the rest is lost.
+                this.wire.io.take_all();
+                this.drive();
+                Poll::Ready(Ok(()))
             }
         }
     }
@@ -1259,6 +1292,7 @@ impl Shared {
                 id,
                 wakers,
                 max_piece: state.machine.max_piece(),
+                takes_all: false,
             }
         };
         let opened = std::future::poll_fn(|cx| {
@@ -1321,6 +1355,8 @@ pub struct SharedStream {
     id: StreamId,
     wakers: Arc<BothWakers>,
     max_piece: usize,
+    /// See [`Below::take_all`].
+    takes_all: bool,
 }
 
 impl Below for SharedStream {
@@ -1342,6 +1378,16 @@ impl Below for SharedStream {
         let state = &mut *locked(&self.state);
         let entry = state.streams.get_mut(self.id);
         entry.map_or(0, |entry| entry.pipes.up.version() + entry.moves)
+    }
+
+    fn take_all(&mut self) {
+        self.takes_all = true;
+    }
+
+    fn is_drained(&self) -> bool {
+        let state = locked(&self.state);
+        let entry = state.streams.get(self.id);
+        entry.is_none_or(|entry| entry.pipes.up.is_empty())
     }
 
     fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
@@ -1438,7 +1484,11 @@ impl AsyncWrite for SharedStream {
     ) -> Poll<io::Result<usize>> {
         self.poll_up(cx, |entry| {
             let up = &mut entry.pipes.up;
-            let count = accepted(up, data.len(), self.max_piece);
+            let count = if self.takes_all {
+                data.len()
+            } else {
+                accepted(up, data.len(), self.max_piece)
+            };
             if count == 0 && !data.is_empty() {
                 return Poll::Pending;
             }
@@ -1597,7 +1647,17 @@ impl MuxTask {
         let (connector, alpn) = (self.connector.clone(), self.alpn);
         let step = Box::pin(async move {
             match &opening {
-                Some(opening) => connector.connect(alpn, opening).await,
+                Some(opening) => {
+                    let connection = connector.connect(alpn, opening).await?;
+                    // The machine finds the same and gives the connection up, but cannot tell the
+                    // opening. One that can do without a protocol takes any, the others are HTTP/2.
+                    if alpn != Alpn::DefaultOrNone
+                        && let Some(error) = wrong_protocol(connection.alpn.as_deref(), "h2")
+                    {
+                        opening.report(Progress::AttemptFailed(error));
+                    }
+                    Ok(connection)
+                }
                 None => Err(DialError::new(
                     Stage::Connect,
                     Reason::BudgetSpent,
@@ -1692,11 +1752,14 @@ pub(crate) async fn within<T>(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::net::{IpAddr, Ipv4Addr};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use zray_machine::Transparent;
+    use zray_machine::quic::{QuicLinks, QuicMultiplexer};
+    use zray_machine::{Host, Transparent};
     use zray_outbound::SystemDialer;
+    use zray_quic::{Quic, Sockets};
 
     use super::super::harmless::tests::{hello, record};
     use super::*;
@@ -1959,6 +2022,165 @@ mod tests {
         assert!(is_cut(&end.unwrap_err()));
         let took = start.elapsed();
         assert!((2_000..2_100).contains(&took.as_millis()), "{took:?}");
+    }
+
+    /// Takes a byte every 1.5 s. What it loses the reader would hear of.
+    struct Slow {
+        pause: Pin<Box<Sleep>>,
+        taken: usize,
+    }
+
+    impl Slow {
+        const PAUSE: Duration = Duration::from_millis(1_500);
+    }
+
+    impl AsyncRead for Slow {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Slow {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            ready!(self.pause.as_mut().poll(cx));
+            self.pause = Box::pin(tokio::time::sleep(Self::PAUSE));
+            self.taken += 1;
+            Poll::Ready(Ok(1))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Slow {
+        fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+            Poll::Ready(Upload::Awaited)
+        }
+    }
+
+    /// Only a standstill lets the end through before the data.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_waits_for_an_upload_that_moves_slowly() {
+        let slow = Slow {
+            pause: Box::pin(tokio::time::sleep(Slow::PAUSE)),
+            taken: 0,
+        };
+        let mut stream = LayerStream::new(Box::new(Transparent), slow);
+        stream.write_all(&[7; 20]).await.unwrap();
+        let ending = tokio::time::timeout(Duration::from_secs(60), stream.shutdown()).await;
+        ending.expect("the end waits for ever").unwrap();
+        assert_eq!(stream.wire.io.taken, 20);
+    }
+
+    /// Has the whole answer at once, and no room before it has to [take all](Below::take_all).
+    struct Full {
+        answer: &'static [u8],
+        says: Upload,
+        takes_all: bool,
+        taken: usize,
+        is_shut: bool,
+    }
+
+    impl AsyncRead for Full {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buf.put_slice(std::mem::take(&mut self.answer));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Full {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.takes_all {
+                return Poll::Pending;
+            }
+            self.taken += data.len();
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.is_shut = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Full {
+        fn take_all(&mut self) {
+            self.takes_all = true;
+        }
+
+        /// It does not leave from there either.
+        fn is_drained(&self) -> bool {
+            self.taken == 0
+        }
+
+        fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+            match self.says {
+                // See `StreamEntry::known_upload`.
+                Upload::Asked if self.is_shut => Poll::Pending,
+                known => Poll::Ready(known),
+            }
+        }
+    }
+
+    /// The application may leave after its end, so nothing stays with it: the stream below has the rest and
+    /// the end. If the rest stays there after the answer, that is a loss as well.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_is_let_through_leaves_nothing_behind() {
+        for says in [Upload::Awaited, Upload::Asked] {
+            let full = Full {
+                answer: b"answer",
+                says,
+                takes_all: false,
+                taken: 0,
+                is_shut: false,
+            };
+            let mut stream = LayerStream::new(Box::new(Transparent), full);
+            stream.write_all(&[7; 100_000]).await.unwrap();
+            // Once is enough.
+            for expected in [2_000, 0] {
+                let started = tokio::time::Instant::now();
+                stream.shutdown().await.unwrap();
+                let took = started.elapsed().as_millis();
+                assert!(
+                    (expected..expected + 100).contains(&took),
+                    "{says:?}: {took} ms"
+                );
+                let below = &stream.wire.io;
+                assert_eq!((below.taken, below.is_shut), (100_000, true), "{says:?}");
+            }
+            stream.wire.io.says = Upload::Untold;
+            let mut got = Vec::new();
+            let limit = Duration::from_secs(10);
+            let reading = tokio::time::timeout(limit, stream.read_to_end(&mut got));
+            let end = reading.await.expect("the reader waits for ever");
+            assert_eq!(got, b"answer");
+            assert!(is_cut(&end.unwrap_err()), "{says:?}");
+        }
     }
 
     /// The server has answered and ended. What is written after that is lost.
@@ -2539,6 +2761,45 @@ mod tests {
         assert_eq!(opening.spent(), 0);
     }
 
+    /// Begins one more connection when told that the process slept.
+    #[derive(Default)]
+    struct RenewsOnSignal {
+        inner: OneEach,
+        is_told: bool,
+    }
+
+    impl Multiplexer for RenewsOnSignal {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            if std::mem::take(&mut self.is_told) {
+                links.renew();
+            }
+        }
+
+        fn revive(&mut self, _now: Instant) {
+            self.is_told = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_begun_after_waking_up_needs_nobody_to_pay() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(RenewsOnSignal::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let _stream = shared
+            .open(&connector(&listener), Alpn::Default, &opening)
+            .await
+            .unwrap();
+        let _first = listener.accept().await.unwrap();
+        // The only opening has nothing left.
+        assert_eq!(opening.spent(), 1);
+        shared.revive();
+        let limit = Duration::from_secs(5);
+        let second = tokio::time::timeout(limit, listener.accept()).await;
+        assert!(second.expect("one more connection").is_ok());
+        assert_eq!(opening.spent(), 1);
+    }
+
     /// A transport with frames that notes how much came at once.
     struct Framed(Vec<usize>);
 
@@ -2669,6 +2930,61 @@ mod tests {
         shared.network_changed();
         let written = tokio::time::timeout(Duration::from_secs(5), writer).await;
         written.expect("the writer woke up").unwrap();
+    }
+
+    /// What the stream has, the machine may still leave there.
+    #[tokio::test]
+    async fn a_stream_is_drained_when_the_machine_has_taken_everything() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(TakesOnSignal::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let connector = connector(&listener);
+        let stream = shared.open(&connector, Alpn::Default, &opening);
+        let mut stream = stream.await.unwrap();
+        stream.write_all(&[1; 1_000]).await.unwrap();
+        assert!(!stream.is_drained());
+        shared.network_changed();
+        let taking = async {
+            while !stream.is_drained() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let taken = tokio::time::timeout(Duration::from_secs(5), taking).await;
+        taken.expect("the machine has taken it");
+    }
+
+    /// Opens streams over QUIC and takes nothing from them.
+    struct TakesNothing;
+
+    impl QuicMultiplexer<Quic> for TakesNothing {
+        fn advance(&mut self, _: &mut Env<'_>, streams: &mut Streams, _: &mut QuicLinks<Quic>) {
+            for (_, entry) in streams.iter_mut() {
+                entry.state = StreamState::Open;
+            }
+        }
+
+        fn close_code(&self) -> u32 {
+            0
+        }
+    }
+
+    /// Over HTTP/3 the end of an application leaves nothing behind either.
+    #[tokio::test]
+    async fn a_stream_over_quic_takes_the_rest_too() {
+        let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+            unreachable!("the machine asks for none")
+        };
+        let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let dialer = Arc::new(SystemDialer);
+        let machine = Box::new(TakesNothing);
+        let shared = zray_quic_tokio::Shared::new(machine, host, dialer, no_connections);
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let mut stream = shared.open(&opening).await.unwrap();
+        Below::take_all(&mut stream);
+        let rest = vec![7; 1_000_000];
+        let writing = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&rest)).await;
+        writing.expect("it waits for room").unwrap();
+        assert!(!Below::is_drained(&stream));
     }
 
     /// What is kept to be sent again after an application wrote `parts`.

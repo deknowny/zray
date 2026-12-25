@@ -158,6 +158,8 @@ pub(crate) struct Exchange {
     is_sent: bool,
     /// Where the last piece of its body ends among all that was put in the wire.
     sent_to: u64,
+    /// The same, and headers that end the request count, too: they may carry the data.
+    out_to: u64,
     /// See [`Connection::is_cut`].
     is_cut: bool,
     /// Body bytes the server was not yet given new window for.
@@ -517,6 +519,12 @@ impl Connection {
         self.queued > CONNECTION_WINDOW - STREAM_WINDOW
     }
 
+    /// As if answers that nobody reads held the whole window.
+    #[cfg(test)]
+    pub(super) const fn clog(&mut self) {
+        self.queued = CONNECTION_WINDOW;
+    }
+
     /// See [`Carrier::wants_relief`](crate::client::transport::carrier::Carrier::wants_relief).
     /// It may well be quiet: the server has sent all it could.
     pub(crate) fn wants_relief(&self) -> bool {
@@ -567,8 +575,12 @@ impl Connection {
     /// See [`Carrier::is_unsure`](crate::client::transport::carrier::Carrier::is_unsure). One in use
     /// is asked by its keep-alive.
     pub(crate) fn is_unsure(&self) -> bool {
-        self.running == 0
-            && self.question.is_none()
+        self.running == 0 && self.is_forgotten()
+    }
+
+    /// See [`Carrier::is_forgotten`](crate::client::transport::carrier::Carrier::is_forgotten).
+    pub(crate) fn is_forgotten(&self) -> bool {
+        self.question.is_none()
             && self.asks >= MAX_ASKS
             && self.now.saturating_duration_since(self.last_heard) >= FORGOTTEN_AFTER
     }
@@ -780,6 +792,7 @@ impl Connection {
                 window: self.peer_stream_window,
                 is_sent: is_last,
                 sent_to: 0,
+                out_to: if is_last { wire.up.added() } else { 0 },
                 is_cut: false,
                 owed: 0,
                 queued: 0,
@@ -840,6 +853,16 @@ impl Connection {
         }
     }
 
+    /// Some of the request's body, or the headers of one without a body, waits in the wire, whatever stands
+    /// behind it. Or the server lets more of the body out, and the wire has no room for it.
+    pub(super) fn is_in_line(&self, id: u32, wire: &Duplex) -> bool {
+        self.exchanges.get(&id).is_some_and(|one| {
+            let is_let_out = one.window > 0 && self.window > 0;
+            let has_more = !one.is_sent && one.broken.is_none();
+            one.out_to > wire.up.removed() || has_more && is_let_out && wire.up.room() == 0
+        })
+    }
+
     /// Some of the request's body was in the wire when the connection broke. What the system held is
     /// not known.
     pub(super) fn is_cut(&self, id: u32) -> bool {
@@ -875,6 +898,7 @@ impl Connection {
         push_frame(wire, kind::DATA, flags, id, data);
         if !data.is_empty() {
             one.sent_to = wire.up.added();
+            one.out_to = one.sent_to;
         }
         if is_last {
             self.note(id);

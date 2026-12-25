@@ -43,6 +43,7 @@ fn number(id: u64) -> u32 {
 
 impl Carrier for Connection {
     const ALPN: &'static str = "h2";
+    const IS_LAST_RESORT: bool = true;
     type Lines = Links;
 
     fn new(env: &mut Env<'_>, sharing: &Sharing, wire: &mut Duplex) -> Self {
@@ -50,6 +51,10 @@ impl Carrier for Connection {
         connection.silence = sharing.silence;
         connection.counts_pings = sharing.counts_pings;
         connection
+    }
+
+    fn is_in_line(&self, id: u64, wire: &Duplex) -> bool {
+        Self::is_in_line(self, number(id), wire)
     }
 
     fn line(wire: &Duplex) -> (u64, usize) {
@@ -158,6 +163,10 @@ impl Carrier for Connection {
         Self::ask_beside(self, wire);
     }
 
+    fn is_forgotten(&self) -> bool {
+        Self::is_forgotten(self)
+    }
+
     fn is_unsure(&self) -> bool {
         Self::is_unsure(self)
     }
@@ -240,8 +249,8 @@ impl Multiplexer for Tunnels<Connection> {
         self.leave_network(now);
     }
 
-    fn revive(&mut self, _now: Instant) {
-        self.wake_up();
+    fn revive(&mut self, now: Instant) {
+        self.wake_up(now);
     }
 
     fn max_piece(&self) -> usize {

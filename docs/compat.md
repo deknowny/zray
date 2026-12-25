@@ -130,14 +130,52 @@ All steps pass, with these remarks:
   the same to a local proxy as one that only finished sending, so it is waited for just as long; an answer that
   begins later is lost. What HTTP/2 flow control still holds back of an upload goes on for as long as it moves, and
   is given up after 300 s in which none of it does; what waits in the system's send buffer is not seen and counts as sent.
-- The end of our side closes an AnyTLS stream altogether, the answer included. So it is told only after 7 s of
-  silence in the answer, or after 30 s without any. A longer pause cuts the answer, and the application sees an
-  ordinary end; without any answer it sees `proxy: timeout`. A target that waits for our end hears of it that late.
-  An upload that the target takes and leaves unanswered until our end arrives whole but ends with `proxy: timeout`
-  too: after our end neither the official server nor sing-box tells whether the target closed or is still silent.
-  If the server ends the stream in the middle of an upload, the answer is whole and the writer gets an error after
-  it; the reader does if the application had ended before. See [a cut upload](transports.md#a-cut-upload). How much
-  of what had left the target read, nobody tells: such an upload looks like a whole one.
+- The end of our side closes an AnyTLS stream altogether, the answer included. So it is told only after 7 s of silence
+  in the answer, or after 30 s without any, and both begin anew whenever some of the upload goes out. A longer pause
+  cuts the answer, and the application sees an ordinary end; without any answer it sees `proxy: timeout`. A target that
+  waits for our end hears of it that late. What counts as gone out may still be here: up to 32 KiB in the last two TLS
+  records, and what the system's send buffer holds. So on a slow line our end may follow right behind the data all the
+  same. If the answer had begun before, as with a handshake, the answer to the upload is then lost without an error. The
+  records alone need those 7 s below some 4.7 KB/s; with the system's buffer, which we do not limit, a faster line does,
+  too. Without any answer the application sees the timeout, and if the line needs more than those 30 s, it may be false.
+  With a server of the second version it may also be true and come sooner: after 45 s without a word from the server, or
+  10 s if it has not said yet that it reached the target, we ask whether it is there. Without an answer within 20 s
+  after the queue with the question last moved the connection is closed, also when the question itself is still here,
+  and what was left of the upload is lost. Rarely a timeout is false after a whole answer: when our end left at once,
+  and the server, busy with frames that carry no data, confirms it more than 30 s after the last of the upload had gone
+  out. An upload that the target takes and leaves unanswered until our end arrives whole but ends with `proxy: timeout`
+  too: after our end neither the official server nor sing-box tells whether the target closed or is still silent. If the
+  server ends the stream in the middle of an upload, the answer is whole and the writer gets an error after it; the
+  reader does if the application had ended before. See [a cut upload](transports.md#a-cut-upload). How much of what had
+  left the target read, nobody tells: such an upload looks like a whole one.
+- Over AnyTLS `shutdown` waits until the data is in the queue of its stream, 64 KiB, and no longer than 2 s without any
+  of it moving, there or further on: the target may take no more until somebody reads its answer. From there it has yet
+  to pass the queue of the connection, 64 KiB more, before it goes out to the network. While this second queue moves,
+  `shutdown` waits for room in the first. It looks at the second only every 2 s, so it may return almost 4 s after the
+  last movement there. But the network takes whole frames of up to 16 KiB from there, so a line that needs longer than 2
+  s for one, below some 8 KB/s, looks as if it stood still. Our answers to the server's questions behind the data do not
+  count. The rest goes out while the application reads, and if the server ends the stream before that, the reader gets
+  the error, after the answer. Only the last two TLS records, up to 32 KiB, that wait behind that queue for the system
+  to take them are not seen: if just those are still here when the server ends the stream, nobody hears of it. An
+  application that leaves after its `shutdown` does not take the rest along: that still goes out, then the end, and what
+  the target answers is thrown away. The connection serves nobody else meanwhile. Only with a server of the first
+  version of the protocol, which does not confirm an end, it may then go to the next stream as soon as the end is in its
+  queue: their bytes do not mix, but the new stream waits behind the rest of the old one. An application that stays sees
+  the end of its answer from such a server only when our end has left that queue. If the queue stands still for 20 s
+  after our end has joined it, with nothing from the server either, if the server ends the stream or if the connection
+  breaks before that, it gets an error, except that the end is an ordinary one if only our end was still in the queue
+  and the connection did not break. Our end joins the queue only after the 7 s or 30 s above, so the application hears
+  of a queue that stands still after some 27 s, or 50 s without any answer. With such a server, and with any until its
+  settings have come, the last two records, up to 32 KiB, may be lost if the connection breaks or the client itself is
+  closed right after that, or after `network_changed()` or `revive()`, when this client closes such a connection as soon
+  as our end has left the queue, though the network may still be alive. Nobody hears of it. If the network takes nothing
+  for 10 s, or not everything within 30 s, the rest is lost, and nobody here hears of it. Then the stream gets no end,
+  which would say that this was all; its connection is closed instead. AnyTLS has no other sign of a cut upload, and
+  what the target sees of this one depends on the server. If only the end and its confirmation are missing by then, the
+  connection stays. At most 256 such streams stay, with at most 8 MiB that have not reached a queue; beyond 256 those go
+  first whose end is told already, beyond 8 MiB the oldest that have some. An application that leaves without `shutdown`
+  gives its stream up at once. Right over TCP or TLS and over WebSocket nobody would tell even the reader, so there
+  `shutdown` waits for as long as it takes.
 - Over Shadowsocks, Trojan, gRPC and XHTTP's `stream-one` and `stream-up` our end is told after 2 s of silence. Xray's
   server ends the connection a second after it hears the end, so an answer that begins 3 s after the question or later
   is lost there, and so is the rest of one that pauses that long. With sing-box and mihomo it arrives. The price of the
@@ -189,10 +227,15 @@ Remarks:
 - hysteria 2.8.0 crashed under the first connections. Its notes to 2.8.1, a day later, name that crash, so
   2.8.2 is tried instead.
 - A server that stops reading and ends without a byte of an answer has thrown the rest of the upload away. That is
-  an error for whoever writes or ends after it. A reader gets it too, unless the server's end came first: then the
-  end looks ordinary, and an application that had already ended its side does not hear of the loss. After any
-  answer the end is ordinary. What QUIC had taken before the server stopped is not known to be lost, and nothing
-  is said about it. The same holds for Hysteria 1.
+  an error for whoever writes or ends after it. But a target may also end its side without a word and read on. So
+  while our side is open such an end is an ordinary one, seen at once, and the upload goes on for as long as the
+  server takes it, whatever the pauses. If something is lost then, the next write or `shutdown` returns the error, and
+  `shutdown` waits until QUIC has taken the rest. An application that ended its side first sees the server's
+  end only when QUIC has taken all, and an error if something was lost before that. Either wait ends with
+  `proxy: timeout` when QUIC has taken nothing for 300 s. One that leaves does not hear of a loss. If it had ended its
+  side before, the rest still goes out, unless QUIC takes nothing for 10 s. If not, all is given up at once.
+  After any answer the end is ordinary. What QUIC had taken before the server stopped is not known to be lost, and
+  nothing is said about it. The same holds for Hysteria 1.
 
 ## Hysteria 1 (23.12.2026)
 

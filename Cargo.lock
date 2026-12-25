@@ -1205,6 +1205,7 @@ dependencies = [
 name = "zray-hysteria2-tokio"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "zray-browser-tls",
  "zray-hysteria2",
  "zray-machine",

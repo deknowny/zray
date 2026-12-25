@@ -314,6 +314,7 @@ async fn a_silent_server_and_an_empty_budget_are_told() {
 type Kept = Arc<Mutex<Option<Vec<u8>>>>;
 
 /// Opens every stream without a connection and takes what is written only when told to.
+#[derive(Default)]
 struct Idle {
     kept: Kept,
     takes: Arc<Mutex<bool>>,
@@ -348,6 +349,49 @@ impl QuicMultiplexer<Quic> for Idle {
     }
 }
 
+/// Streams of a machine that needs no connection.
+fn unconnected(machine: Idle) -> Shared {
+    let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+        unreachable!("the machine asks for none")
+    };
+    Shared::new(
+        Box::new(machine),
+        host,
+        Arc::new(SystemDialer),
+        no_connections,
+    )
+}
+
+/// The application's end waits for room no longer: the rest goes down whatever the queue holds, then the
+/// end, and the stream tells when the machine has taken it.
+#[tokio::test]
+async fn a_stream_takes_the_rest_when_it_has_to() {
+    let machine = Idle::default();
+    let takes = machine.takes.clone();
+    let shared = unconnected(machine);
+    let mut stream = shared.open(&opening(LIMIT, 1)).await.unwrap();
+    assert!(stream.is_drained());
+    let rest = vec![7; 100_000];
+    let mut sent = 0;
+    let pause = Duration::from_millis(200);
+    while let Ok(count) = tokio::time::timeout(pause, stream.write(&rest)).await {
+        sent += count.unwrap();
+        assert!(sent < 1_000_000, "everything finds room");
+    }
+    assert!(sent > 0 && !stream.is_drained());
+    stream.take_all();
+    let writing = tokio::time::timeout(LIMIT, stream.write(&rest)).await;
+    assert_eq!(writing.expect("it waits for room").unwrap(), rest.len());
+    stream.shutdown().await.unwrap();
+    assert!(!stream.is_drained());
+    *takes.lock().unwrap() = true;
+    shared.revive();
+    eventually("the machine has it all", || stream.is_drained()).await;
+    // It was the end.
+    assert!(stream.write(b"more").await.is_err());
+}
+
 #[tokio::test]
 async fn a_stream_keeps_its_start_and_tells_what_has_arrived() {
     let (kept, takes, is_sending) = (Kept::default(), Arc::default(), Arc::default());
@@ -360,16 +404,7 @@ async fn a_stream_keeps_its_start_and_tells_what_has_arrived() {
         moves: Arc::clone(&moves),
         upload: Arc::clone(&upload),
     };
-    let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
-        unreachable!("the machine asks for none")
-    };
-    let shared = Shared::new(
-        Box::new(machine),
-        host,
-        Arc::new(SystemDialer),
-        no_connections,
-    );
+    let shared = unconnected(machine);
     let is_kept = |what: Option<Vec<u8>>| {
         let kept = kept.clone();
         move || *kept.lock().unwrap() == what

@@ -791,6 +791,7 @@ impl Connection {
         let state = &mut *state;
         if let Some(entry) = state.streams.get_mut(id)
             && !entry.pipes.up.is_ended()
+            && !state.endings.contains_key(&id)
         {
             let now = Instant::now();
             let ending = if state.protocol.answers_after_the_end() {
@@ -798,7 +799,11 @@ impl Connection {
             } else {
                 Ending::new(now)
             };
-            state.endings.entry(id).or_insert(ending);
+            state.endings.insert(id, ending);
+            // Afterwards nothing leaves any more, and what was lost is known.
+            if state.error.is_none() {
+                state.protocol.finish(id, now);
+            }
         }
         self.shared.work.notify_one();
     }
@@ -945,7 +950,15 @@ impl Member for Connection {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zray_hysteria2::client::{Client, Credentials};
+    use zray_hysteria2::http3;
+    use zray_hysteria2::qpack::NeverIndex;
+    use zray_machine::quic::{self, QuicStreams, Stopped};
     use zray_machine::{Host, PacketDuplex};
     use zray_quic::testing::Server;
     use zray_quic::{Read, Write};
@@ -968,6 +981,8 @@ mod tests {
         looks: usize,
         /// What it says about sessions.
         session_end: Option<DialError>,
+        /// Whose applications have ended.
+        finished: Arc<Mutex<Vec<StreamId>>>,
     }
 
     impl Protocol for Plain {
@@ -979,6 +994,9 @@ mod tests {
         }
         fn doubts_end(&self, _: StreamId) -> bool {
             self.doubts
+        }
+        fn finish(&mut self, id: StreamId, _: Instant) {
+            self.finished.lock().unwrap().push(id);
         }
         fn open_udp(&mut self) -> SessionId {
             SessionId(0)
@@ -1064,7 +1082,7 @@ mod tests {
 
     impl Bench {
         /// Connected, with one stream.
-        fn new(protocol: Plain) -> Self {
+        fn new(protocol: impl Protocol) -> Self {
             let mut bench = Self::unconnected(protocol);
             bench.until(|bench| bench.connection.shared.lock().settled);
             let target = Target::new(Host::parse("target.invalid"), 80);
@@ -1072,11 +1090,11 @@ mod tests {
             bench
         }
 
-        fn unconnected(protocol: Plain) -> Self {
+        fn unconnected(protocol: impl Protocol) -> Self {
             Self::aged(protocol, Duration::ZERO)
         }
 
-        fn aged(protocol: Plain, age: Duration) -> Self {
+        fn aged(protocol: impl Protocol, age: Duration) -> Self {
             let quic = with_env(|env| {
                 env.now -= age;
                 Server::client(env)
@@ -1640,6 +1658,381 @@ mod tests {
         bench.answer_and_close(b"question", true);
         let error = bench.connection.shared.lock().error.clone();
         assert_eq!(error.unwrap().reason, Reason::Auth);
+    }
+
+    /// The streams of a server that lets the client in, reaches the target and has nothing else to say.
+    struct Line {
+        opened: u32,
+        answers: BTreeMap<u32, VecDeque<quic::Read>>,
+        /// It has no room for more.
+        is_stuck: bool,
+        /// It does not read any more.
+        is_stopped: bool,
+        /// Streams that the client has ended.
+        finished: Vec<u32>,
+    }
+
+    impl Line {
+        /// After the control stream and the login.
+        const TARGET: u32 = 3;
+
+        fn new() -> Self {
+            let login = http3::request(&[(":status", b"233", NeverIndex(false))]);
+            // Connected, no message, no padding.
+            let answers = [(2, login), (Self::TARGET, vec![0; 3])];
+            let first = |data: Vec<u8>| VecDeque::from([quic::Read::Data(data.into())]);
+            Self {
+                opened: 0,
+                answers: answers.map(|(id, data)| (id, first(data))).into(),
+                is_stuck: false,
+                is_stopped: false,
+                finished: Vec::new(),
+            }
+        }
+
+        /// The server ends its side.
+        fn end(&mut self) {
+            let answers = self.answers.entry(Self::TARGET).or_default();
+            answers.push_back(quic::Read::End);
+        }
+    }
+
+    impl QuicStreams for Line {
+        type Stream = u32;
+
+        fn open_bi(&mut self) -> Option<u32> {
+            self.opened += 1;
+            Some(self.opened)
+        }
+        fn open_uni(&mut self) -> Option<u32> {
+            self.open_bi()
+        }
+        fn accept_uni(&mut self) -> Option<u32> {
+            None
+        }
+        fn read(&mut self, stream: u32, _: usize) -> quic::Read {
+            let answers = self.answers.get_mut(&stream);
+            let next = answers.and_then(VecDeque::pop_front);
+            next.unwrap_or(quic::Read::Blocked)
+        }
+        fn write(&mut self, _: u32, data: &[u8]) -> Result<usize, Stopped> {
+            if self.is_stopped {
+                return Err(Stopped);
+            }
+            Ok(if self.is_stuck { 0 } else { data.len() })
+        }
+        fn finish(&mut self, stream: u32) {
+            self.finished.push(stream);
+        }
+        fn reset(&mut self, _: u32, _: u32) {}
+        fn stop(&mut self, _: u32, _: u32) {}
+    }
+
+    impl quic::Quic for Line {
+        fn max_datagram_size(&mut self) -> Option<usize> {
+            None
+        }
+        fn send_datagram(&mut self, _: Bytes) {}
+        fn read_datagram(&mut self) -> Option<Bytes> {
+            None
+        }
+    }
+
+    /// Hysteria 2 on such a line, whatever the connection itself does.
+    struct Hysteria {
+        client: Client<u32>,
+        line: Arc<Mutex<Line>>,
+    }
+
+    impl Protocol for Hysteria {
+        fn open_tcp(&mut self, streams: &mut Streams, target: Target) -> StreamId {
+            self.client.open_tcp(streams, target)
+        }
+        fn unsent(&self, id: StreamId) -> usize {
+            self.client.unsent(id)
+        }
+        fn doubts_end(&self, id: StreamId) -> bool {
+            self.client.doubts_end(id)
+        }
+        fn finish(&mut self, id: StreamId, now: Instant) {
+            self.client.finish(id, now);
+        }
+        fn open_udp(&mut self) -> SessionId {
+            self.client.open_udp()
+        }
+        fn udp(&mut self, session: SessionId) -> Option<&mut PacketDuplex> {
+            self.client.udp(session)
+        }
+        fn close_udp(&mut self, session: SessionId) {
+            self.client.close_udp(session);
+        }
+        fn advance(
+            &mut self,
+            env: &mut Env<'_>,
+            _: &mut Quic,
+            streams: &mut Streams,
+        ) -> Result<(), DialError> {
+            let line = &mut *self.line.lock().unwrap();
+            self.client.advance(env, line, streams)
+        }
+        fn accepted(&self) -> Option<Accepted> {
+            let accepted = self.client.accepted()?;
+            Some(Accepted { udp: accepted.udp })
+        }
+        fn wake_at(&self) -> Option<Instant> {
+            self.client.wake_at()
+        }
+        fn close_code(&self) -> u32 {
+            0
+        }
+    }
+
+    /// An application's stream whose server takes nothing more of it.
+    struct Stuck {
+        bench: Bench,
+        line: Arc<Mutex<Line>>,
+        /// The stream is not the last user of the connection.
+        connection: Arc<Connection>,
+        stream: ProxiedStream,
+    }
+
+    impl Stuck {
+        fn new() -> Self {
+            let line = Arc::new(Mutex::new(Line::new()));
+            let credentials = Credentials {
+                auth: "a secret".to_owned(),
+                receive_rate: None,
+            };
+            let mut bench = Bench::new(Hysteria {
+                client: Client::new(credentials),
+                line: line.clone(),
+            });
+            bench.send();
+            assert!(!bench.connection.is_opening(bench.stream));
+            line.lock().unwrap().is_stuck = true;
+            let shared = bench.connection.shared.clone();
+            let connection = Arc::new(Connection { shared });
+            let stream = ProxiedStream::of(connection.clone(), bench.stream);
+            Self {
+                bench,
+                line,
+                connection,
+                stream,
+            }
+        }
+
+        /// The application writes and ends well, and only then the server ends without a word.
+        fn ended_first() -> Self {
+            let mut stuck = Self::new();
+            stuck.write();
+            assert!(matches!(stuck.shutdown(), Poll::Ready(Ok(()))));
+            stuck.after(Line::end);
+            assert!(stuck.read().is_pending(), "it may still be lost");
+            stuck
+        }
+
+        /// The connection's next turn after this happened to the line.
+        fn after(&mut self, what: impl FnOnce(&mut Line)) {
+            what(&mut self.line.lock().unwrap());
+            self.bench.send();
+        }
+
+        fn write(&mut self) {
+            let written = once(self.stream.write(b"more than there is room for"));
+            assert!(matches!(written, Poll::Ready(Ok(27))));
+        }
+
+        fn read(&mut self) -> Poll<std::io::Result<usize>> {
+            once(self.stream.read(&mut [0; 16]))
+        }
+
+        fn shutdown(&mut self) -> Poll<std::io::Result<()>> {
+            once(self.stream.shutdown())
+        }
+    }
+
+    fn once<T>(future: impl Future<Output = T>) -> Poll<T> {
+        std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// The target may only have nothing to say, and read on.
+    #[tokio::test]
+    async fn an_application_that_still_sends_sees_an_empty_end_at_once() {
+        let mut stuck = Stuck::new();
+        stuck.write();
+        stuck.after(Line::end);
+        assert!(matches!(stuck.read(), Poll::Ready(Ok(0))));
+        assert_eq!(stuck.connection.upload_error(stuck.bench.stream), None);
+        assert_eq!(
+            stuck.bench.connection.shared.lock().protocol.wake_at(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reader_hears_of_a_loss_after_a_shutdown_that_went_well() {
+        for is_lost in [true, false] {
+            let mut stuck = Stuck::ended_first();
+            stuck.after(|line| {
+                line.is_stopped = is_lost;
+                line.is_stuck = false;
+            });
+            let Poll::Ready(end) = stuck.read() else {
+                panic!("it is known now");
+            };
+            assert_eq!(end.is_err(), is_lost, "{end:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_breaks_before_the_upload_has_left_is_an_error() {
+        let mut stuck = Stuck::ended_first();
+        stuck.bench.server.close(Instant::now());
+        let bench = &mut stuck.bench;
+        bench.until(|bench| bench.connection.shared.lock().is_cut);
+        assert!(matches!(stuck.read(), Poll::Ready(Err(_))));
+        assert!(matches!(stuck.shutdown(), Poll::Ready(Err(_))));
+    }
+
+    /// The application goes while the end is kept back: the rest may still leave, and nothing stays.
+    #[tokio::test]
+    async fn a_stream_dropped_with_an_upload_in_doubt_is_forgotten_after_it() {
+        for is_lost in [true, false] {
+            let Stuck {
+                mut bench,
+                line,
+                connection: _connection,
+                stream,
+            } = Stuck::ended_first();
+            drop(stream);
+            bench.send();
+            let is_kept = |bench: &Bench| {
+                let state = bench.connection.shared.lock();
+                state.streams.get(bench.stream).is_some()
+            };
+            assert!(is_kept(&bench));
+            {
+                let mut line = line.lock().unwrap();
+                line.is_stopped = is_lost;
+                line.is_stuck = false;
+            }
+            bench.send();
+            assert!(!is_kept(&bench));
+            let state = bench.connection.shared.lock();
+            assert!(state.endings.is_empty() && !state.protocol.doubts_end(bench.stream));
+            assert_eq!(state.protocol.wake_at(), None);
+            let is_told = line.lock().unwrap().finished.contains(&Line::TARGET);
+            // Once the server has stopped reading, our end means nothing.
+            assert!(is_lost || is_told);
+        }
+    }
+
+    /// Nobody waits any more, so the rest has only as long as after any other stream, and not as long as
+    /// a shutdown would wait.
+    #[tokio::test]
+    async fn a_stream_dropped_before_a_server_that_takes_no_more_does_not_stay() {
+        let Stuck {
+            mut bench,
+            line: _line,
+            connection: _connection,
+            stream,
+        } = Stuck::ended_first();
+        drop(stream);
+        bench.send();
+        for (seconds, is_kept) in [(9, true), (11, false)] {
+            let state = &mut *bench.connection.shared.lock();
+            // Only the streams get older: the connection itself has nobody to talk to.
+            with_env(|env| {
+                env.now += Duration::from_secs(seconds);
+                state.advance_protocol(env).unwrap();
+                if state.advance_endings(env.now) {
+                    state.advance_protocol(env).unwrap();
+                }
+            });
+            let id = bench.stream;
+            assert_eq!(state.streams.get(id).is_some(), is_kept, "{seconds} s");
+            assert_eq!(state.endings.contains_key(&id), is_kept, "{seconds} s");
+            assert_eq!(state.protocol.doubts_end(id), is_kept, "{seconds} s");
+            assert_eq!(state.protocol.wake_at().is_some(), is_kept, "{seconds} s");
+        }
+    }
+
+    /// It has seen an ordinary end already, so only the shutdown can tell.
+    #[tokio::test]
+    async fn a_shutdown_after_an_empty_end_waits_for_the_rest() {
+        for is_lost in [true, false] {
+            let mut stuck = Stuck::new();
+            stuck.after(Line::end);
+            assert!(matches!(stuck.read(), Poll::Ready(Ok(0))));
+            stuck.write();
+            assert!(stuck.shutdown().is_pending(), "nobody has looked yet");
+            stuck.bench.send();
+            assert!(stuck.shutdown().is_pending(), "it waits for room");
+            stuck.after(|line| {
+                line.is_stopped = is_lost;
+                line.is_stuck = false;
+            });
+            let Poll::Ready(end) = stuck.shutdown() else {
+                panic!("it is known now");
+            };
+            assert_eq!(end.is_err(), is_lost, "{end:?}");
+        }
+    }
+
+    /// Remembers that it was woken.
+    #[derive(Default)]
+    struct Alarm(AtomicBool);
+
+    impl Wake for Alarm {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The doubt ends with the last byte that leaves. The server says nothing more, so nothing else would
+    /// wake the application.
+    #[tokio::test]
+    async fn a_waiting_shutdown_is_woken_when_the_rest_has_left() {
+        let mut stuck = Stuck::new();
+        stuck.after(Line::end);
+        stuck.write();
+        let alarm = Arc::new(Alarm::default());
+        let waker = Waker::from(alarm.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            std::pin::pin!(stuck.stream.shutdown())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        stuck.bench.send();
+        assert!(!alarm.0.load(Ordering::Relaxed), "it still waits for room");
+        // Turns of the connection only: no datagram comes in.
+        stuck.after(|line| line.is_stuck = false);
+        assert!(alarm.0.load(Ordering::Relaxed), "nobody wakes it");
+        assert!(matches!(stuck.shutdown(), Poll::Ready(Ok(()))));
+    }
+
+    /// Before the pipe shows it, and in time for the shutdown that asks next.
+    #[test]
+    fn a_protocol_hears_once_that_the_application_has_ended() {
+        for is_over in [false, true] {
+            let finished = Arc::<Mutex<Vec<StreamId>>>::default();
+            let mut bench = Bench::new(Plain {
+                finished: finished.clone(),
+                ..Plain::default()
+            });
+            let id = bench.stream;
+            if is_over {
+                bench.answer_and_close(b"question", false);
+            }
+            bench.connection.finish(id);
+            let state = bench.connection.shared.lock();
+            assert!(!state.streams.get(id).unwrap().pipes.up.is_ended());
+            drop(state);
+            bench.connection.finish(id);
+            let expected = if is_over { vec![] } else { vec![id] };
+            assert_eq!(*finished.lock().unwrap(), expected);
+        }
     }
 
     #[test]

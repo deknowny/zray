@@ -67,7 +67,8 @@ pub enum Upload {
     /// Some of it has yet to leave, or the server may still say whether it took the last. Whoever waits
     /// for one of the others should not do so for long while nothing moves.
     Asked,
-    /// The same, but the application's end has waited long enough. Only the end of the answer waits.
+    /// The same, but the application's end has waited long enough. Only the end of the answer waits. A
+    /// protocol that learns it only from the server's end says this all the time until then.
     Awaited,
     /// Some of it did not arrive, or nobody knows. The reader still gets the whole answer.
     Cut,
@@ -85,8 +86,8 @@ pub struct StreamEntry {
     /// All the stream has sent so far, while the target may get it twice; set by the driver.
     /// `None`: it may not, or the server has answered.
     pub replay: Option<BytesMut>,
-    /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
-    /// protocol that hears of it sets this.
+    /// The machine has taken bytes from `pipes.up` that the server has not confirmed, or, where it does
+    /// not say, that have not gone out. Only a protocol that knows of it sets this.
     pub is_sending: bool,
     /// Grows whenever something moves of what `is_sending` is about.
     pub moves: u64,

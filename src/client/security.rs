@@ -107,6 +107,17 @@ pub enum Alpn {
     Only(&'static [&'static str]),
 }
 
+/// Why a transport that needs `needed` cannot use a connection, if the server chose another protocol.
+/// Without any choice it may try.
+pub(super) fn wrong_protocol(chosen: Option<&str>, needed: &str) -> Option<DialError> {
+    let other = chosen.filter(|chosen| *chosen != needed)?;
+    Some(DialError::new(
+        Stage::Transport,
+        Reason::Unsupported,
+        format!("the server chose {other}, the transport needs {needed}"),
+    ))
+}
+
 /// The byte stream above the security layer.
 #[derive(Debug)]
 pub enum SecureStream {

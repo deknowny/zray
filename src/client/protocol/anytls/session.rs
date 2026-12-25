@@ -42,7 +42,7 @@ const FIRST_SILENCE: Duration = Duration::from_secs(10);
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The end of our side closes the stream for the server, the answer included. A target that has
-/// not said a word is given this long to begin.
+/// not said a word is given this long to begin once the upload has gone out.
 const THINKING: Duration = Duration::from_secs(30);
 
 /// And this long a pause in its answer. The price: a target that ends its answer only after our
@@ -59,11 +59,14 @@ struct Tenant {
     /// It has reached the target, or does not tell.
     is_accepted: bool,
     has_answer: bool,
-    /// The application's end was seen.
+    /// The application's end was seen, or, after it, some of its data still went out.
     ended_at: Option<Instant>,
     end: LateEnd,
-    /// The end was sent; the stream is over with the server's answer to the question behind it.
+    /// The end was sent; the stream is over with the server's answer to the question behind it, or, without
+    /// one, when the end has gone out.
     is_told: bool,
+    /// There is a question behind the end. Servers of the first version do not answer any.
+    is_asked: bool,
 }
 
 /// The rest of a data or padding frame.
@@ -95,7 +98,7 @@ pub struct Session {
     /// The server said something: it knows the password.
     pub is_heard: bool,
     heard_at: Instant,
-    /// Asked and not answered yet.
+    /// Asked and not answered yet, or the end was told without a question and has yet to go out.
     asked_at: Option<Instant>,
     /// Questions the server has not answered, also those that other bytes have made needless.
     /// Nothing in an answer surely says which question it is for, but they come in order.
@@ -103,14 +106,16 @@ pub struct Session {
     /// An answer came since the last end was told, but one to a question before it.
     is_answered: bool,
     /// Where in the upward pipe that end and its question stop.
-    told_to: u64,
+    pub told_to: u64,
+    /// Where in it the last data of a stream stops.
+    data_to: u64,
     /// The upward pipe when it was last looked at: it moves while the network takes data.
     sent: u64,
     /// How much of the upward pipe the network had taken then.
     taken: u64,
     /// What is left of the last stream may still be on the way: the answer to our question comes
     /// after it.
-    is_draining: bool,
+    pub is_draining: bool,
     idle_since: Instant,
     /// Gets no new streams.
     is_retired: bool,
@@ -132,9 +137,11 @@ fn words(data: &[u8]) -> String {
         .collect()
 }
 
-fn fail(entry: Option<&mut StreamEntry>, error: DialError) {
+/// What had left counts as sent. If something had not, [`refuse`] finds it.
+pub fn fail(entry: Option<&mut StreamEntry>, error: DialError) {
     if let Some(entry) = entry {
         entry.state = StreamState::Failed(error);
+        entry.upload = Upload::Untold;
     }
 }
 
@@ -161,6 +168,7 @@ impl Session {
             unanswered: 0,
             is_answered: false,
             told_to: 0,
+            data_to: 0,
             sent: wire.version(),
             taken: wire.removed(),
             is_draining: false,
@@ -193,6 +201,7 @@ impl Session {
             ended_at: None,
             end: LateEnd::after(PAUSE),
             is_told: false,
+            is_asked: false,
         });
     }
 
@@ -203,10 +212,14 @@ impl Session {
         self.is_questioned = true;
     }
 
-    /// Nobody needs the connection any more, or it does not answer.
-    pub fn is_over(&self, now: Instant) -> bool {
+    /// Nobody needs the connection any more, or it does not answer. `taken`: how much of the upward pipe
+    /// the driver has. Servers of the first version do not confirm an end, and it may still wait there
+    /// behind the last of an upload whose application has gone. The driver and TLS may hold two more records,
+    /// up to 32 KiB: with such a server a change of network can still lose those and the end.
+    pub fn is_over(&self, now: Instant, taken: u64) -> bool {
         if self.tenant.is_none() && !self.is_draining {
-            return self.is_retired || now >= self.idle_since + IDLE;
+            let is_out = taken >= self.told_to;
+            return self.is_retired && is_out || now >= self.idle_since + IDLE;
         }
         self.asked_at.is_some_and(|at| now >= at + PATIENCE)
     }
@@ -243,9 +256,11 @@ impl Session {
         }
     }
 
-    fn write(&mut self, env: &mut Env<'_>, data: BytesMut, wire: &mut Pipe) {
-        self.scheme.send(env, self.writes, data, wire);
+    /// Returns where in the pipe it stops.
+    fn write(&mut self, env: &mut Env<'_>, data: BytesMut, wire: &mut Pipe) -> u64 {
+        let end = self.scheme.send(env, self.writes, data, wire);
         self.writes = self.writes.saturating_add(1);
+        end
     }
 
     /// Reads everything that came, as far as the tenant takes it.
@@ -319,7 +334,7 @@ impl Session {
             };
             let data = &frame[HEADER..];
             match command {
-                FIN if is_ours => self.release(env.now, entry.take()),
+                FIN if is_ours => self.release(env.now, entry.take(), wire.up.removed()),
                 SYN_ANSWER if is_ours && data.is_empty() => {
                     if let Some(tenant) = &mut self.tenant {
                         tenant.is_accepted = true;
@@ -349,7 +364,7 @@ impl Session {
                     if self.tenant.as_ref().is_some_and(|tenant| tenant.is_told) {
                         is_progress = true;
                         if is_last {
-                            self.release(env.now, entry.take());
+                            self.release(env.now, entry.take(), wire.up.removed());
                         }
                     }
                 }
@@ -382,28 +397,37 @@ impl Session {
         if is_moving && let Some(at) = &mut self.asked_at {
             *at = env.now;
         }
-        // A server may answer several questions at once. Then no other answer comes.
         if !received.is_blocked
-            && self.is_answered
-            && self.tenant.as_ref().is_some_and(|one| one.is_told)
-            && self.asked_at.is_some_and(|at| env.now >= at + PATIENCE)
+            && let Some(tenant) = self.tenant.as_ref().filter(|one| one.is_told)
         {
-            // If one comes after all, it must not end another stream.
-            self.is_retired = true;
-            self.release(env.now, entry.take());
+            let taken = wire.up.removed();
+            let is_late = self.asked_at.is_some_and(|at| env.now >= at + PATIENCE);
+            if !tenant.is_asked && taken >= self.told_to {
+                self.release(env.now, entry.take(), taken);
+            } else if is_late && (self.is_answered || !tenant.is_asked) {
+                // A server may answer several questions at once, then no other answer comes. If one comes
+                // after all, it must not end another stream. And a queue that stands still is for nobody.
+                self.is_retired = true;
+                self.release(env.now, entry.take(), taken);
+            }
         }
         Ok(received)
     }
 
-    /// The stream is over on both sides. Nobody tells how much of the upload the target read.
-    fn release(&mut self, now: Instant, entry: Option<&mut StreamEntry>) {
+    /// The stream is over on both sides. `taken`: how much of the upward pipe the network has. Data behind
+    /// that is lost. How much of the other data the target read, nobody tells.
+    fn release(&mut self, now: Instant, entry: Option<&mut StreamEntry>, taken: u64) {
         let is_silent = |tenant: &Tenant| tenant.is_told && !tenant.has_answer;
         if self.tenant.as_ref().is_some_and(is_silent) {
             let detail = "the server went silent after our end";
             fail(entry, DialError::new(Stage::Proxy, Reason::Timeout, detail));
         } else if let Some(entry) = entry {
             entry.pipes.down.finish();
-            entry.upload = Upload::Taken;
+            entry.upload = if self.data_to > taken {
+                Upload::Cut
+            } else {
+                Upload::Taken
+            };
             refuse(entry);
         }
         self.tenant = None;
@@ -418,7 +442,7 @@ impl Session {
         self.idle_since = env.now;
         if tenant.is_begun {
             if tenant.is_told {
-                self.is_draining = self.asked_at.is_some();
+                self.is_draining = tenant.is_asked && self.asked_at.is_some();
             } else {
                 self.tell_end(env, tenant.number, wire);
                 self.is_draining = self.version >= 2;
@@ -432,9 +456,9 @@ impl Session {
         put_header(&mut out, FIN, number, 0);
         if self.version >= 2 {
             put_header(&mut out, PING, 0, 0);
-            self.asked_at = Some(env.now);
             self.unanswered += 1;
         }
+        self.asked_at = Some(env.now);
         self.write(env, out, wire);
         self.is_answered = false;
         self.told_to = wire.added();
@@ -452,8 +476,31 @@ impl Session {
         if let Some(entry) = entry
             && self.tenant.is_some()
         {
+            // Whatever went out was in front of the tenant's last byte.
+            let has_moved = entry.is_sending && wire.removed() > self.taken;
+            if has_moved {
+                entry.moves += 1;
+                if let Some(tenant) = &mut self.tenant {
+                    tenant.ended_at = tenant.ended_at.map(|_| env.now);
+                }
+            }
             self.send_data(env, wire, &mut entry.pipes.up);
-            self.send_end(env, wire, entry);
+            if !entry.abandoned {
+                self.send_end(env, wire, entry, has_moved);
+            } else if entry.pipes.up.is_finished() {
+                // Nobody waits for the answer.
+                self.leave(env, wire);
+            }
+            if let Some(tenant) = self.tenant.as_ref().filter(|one| one.is_begun) {
+                let to = if tenant.is_told {
+                    self.told_to
+                } else {
+                    self.data_to
+                };
+                let was_sending = std::mem::replace(&mut entry.is_sending, wire.removed() < to);
+                // Our end follows long after the data: whoever counts from there has to look again.
+                entry.moves += u64::from(entry.is_sending && !was_sending);
+            }
         }
         if self.version >= 2
             && self.asked_at.is_none()
@@ -505,11 +552,19 @@ impl Session {
             {
                 out.put_slice(&next);
             }
-            self.write(env, out, wire);
+            self.data_to = self.write(env, out, wire);
         }
     }
 
-    fn send_end(&mut self, env: &mut Env<'_>, wire: &mut Pipe, entry: &mut StreamEntry) {
+    /// `has_moved`: some of the upload has just gone out. The server hears our end right behind the last of
+    /// it, so the target's time to answer begins there.
+    fn send_end(
+        &mut self,
+        env: &mut Env<'_>,
+        wire: &mut Pipe,
+        entry: &mut StreamEntry,
+        has_moved: bool,
+    ) {
         let down = &entry.pipes.down;
         let Some(tenant) = &mut self.tenant else {
             return;
@@ -520,23 +575,25 @@ impl Session {
         let ended_at = *tenant.ended_at.get_or_insert(env.now);
         let is_quiet = tenant
             .end
-            .is_quiet(env.now, down.version(), !down.is_empty());
+            .is_quiet(env.now, down.version(), !down.is_empty() || has_moved);
         if !is_quiet || (!tenant.has_answer && env.now < ended_at + THINKING) {
             return;
         }
         tenant.is_told = true;
-        let (number, is_begun) = (tenant.number, tenant.is_begun);
-        if is_begun {
+        // Its settings may come only afterwards.
+        tenant.is_asked = self.version >= 2;
+        if tenant.is_begun {
+            let number = tenant.number;
             self.tell_end(env, number, wire);
-        }
-        if !is_begun || self.version < 2 {
-            self.release(env.now, Some(entry));
+        } else {
+            self.release(env.now, Some(entry), wire.removed());
         }
     }
 }
 
 /// The stream is over, but its answer may still be read: what the application sends now is lost.
 pub fn refuse(entry: &mut StreamEntry) {
+    entry.is_sending = false;
     if entry.pipes.up.skip(usize::MAX) > 0 {
         entry.upload = Upload::Cut;
     }

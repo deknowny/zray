@@ -19,6 +19,7 @@ pub mod websocket;
 pub mod xhttp;
 
 use bytes::BytesMut;
+pub(super) use h2::tunnels::{LINGER, LONGEST_LINGER, MOST_LEAVING, MOST_UNSENT};
 use zray_machine::quic::QuicMultiplexer;
 use zray_machine::{DialError, Layer, Multiplexer, Pipe};
 use zray_quic::Quic;
