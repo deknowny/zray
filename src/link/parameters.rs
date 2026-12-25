@@ -91,14 +91,27 @@ impl Parameters {
     }
 
     pub fn flag(&mut self, name: &str) -> Result<bool, LinkError> {
-        let Some(value) = self.take(name) else {
-            return Ok(false);
-        };
-        match value.to_ascii_lowercase().as_str() {
-            "1" | "true" => Ok(true),
-            "0" | "false" => Ok(false),
-            _ => Err(LinkError::bad(name, &value)),
+        self.same_flag(&[name])
+    }
+
+    /// Takes a flag that has several names: those that are there must agree.
+    pub fn same_flag(&mut self, names: &[&str]) -> Result<bool, LinkError> {
+        let mut known = None;
+        for name in names {
+            let Some(value) = self.take(name) else {
+                continue;
+            };
+            let is_on = match value.to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err(LinkError::bad(name, &value)),
+            };
+            if known.is_some_and(|known| known != is_on) {
+                return Err(LinkError::bad(name, &value));
+            }
+            known = Some(is_on);
         }
+        Ok(known.unwrap_or(false))
     }
 
     pub fn number<T: std::str::FromStr>(&mut self, name: &str) -> Result<Option<T>, LinkError> {

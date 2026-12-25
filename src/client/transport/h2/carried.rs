@@ -43,6 +43,7 @@ fn number(id: u64) -> u32 {
 
 impl Carrier for Connection {
     const ALPN: &'static str = "h2";
+    const IS_LAST_RESORT: bool = true;
     type Lines = Links;
 
     fn new(env: &mut Env<'_>, sharing: &Sharing, wire: &mut Duplex) -> Self {
@@ -52,8 +53,12 @@ impl Carrier for Connection {
         connection
     }
 
-    fn is_held(wire: &Duplex) -> bool {
-        !wire.up.is_empty()
+    fn is_in_line(&self, id: u64, wire: &Duplex) -> bool {
+        Self::is_in_line(self, number(id), wire)
+    }
+
+    fn line(wire: &Duplex) -> (u64, usize) {
+        (wire.up.removed(), wire.up.len())
     }
 
     fn has_news(&self) -> bool {
@@ -65,7 +70,12 @@ impl Carrier for Connection {
     }
 
     fn receive(&mut self, now: Instant, wire: &mut Duplex) -> Result<(), DialError> {
-        Self::receive(self, now, wire)
+        let result = Self::receive(self, now, wire);
+        if result.is_err() {
+            // Nothing goes out after this.
+            self.cut(wire);
+        }
+        result
     }
 
     fn rest(&mut self, now: Instant) -> bool {
@@ -78,6 +88,7 @@ impl Carrier for Connection {
 
     fn fail(&mut self, now: Instant, _error: &DialError, wire: Option<&mut Duplex>) {
         if let Some(wire) = wire {
+            self.cut(wire);
             // Its own complaint adds nothing.
             let _ = Self::receive(self, now, wire);
         }
@@ -109,6 +120,10 @@ impl Carrier for Connection {
 
     fn is_sent(&self, id: u64) -> bool {
         Self::is_sent(self, number(id))
+    }
+
+    fn is_cut(&self, id: u64) -> bool {
+        Self::is_cut(self, number(id))
     }
 
     fn reply(&mut self, id: u64) -> Option<Reply<'_>> {
@@ -144,8 +159,24 @@ impl Carrier for Connection {
         Self::check(self, wire)
     }
 
+    fn ask_beside(&mut self, wire: &mut Duplex) {
+        Self::ask_beside(self, wire);
+    }
+
+    fn is_forgotten(&self) -> bool {
+        Self::is_forgotten(self)
+    }
+
+    fn is_unsure(&self) -> bool {
+        Self::is_unsure(self)
+    }
+
     fn has_place(&self) -> bool {
         Self::has_place(self)
+    }
+
+    fn has_place_after_one(&self) -> bool {
+        Self::has_place_after_one(self)
     }
 
     fn is_clogged(&self) -> bool {
@@ -218,8 +249,8 @@ impl Multiplexer for Tunnels<Connection> {
         self.leave_network(now);
     }
 
-    fn revive(&mut self, _now: Instant) {
-        self.wake_up();
+    fn revive(&mut self, now: Instant) {
+        self.wake_up(now);
     }
 
     fn max_piece(&self) -> usize {

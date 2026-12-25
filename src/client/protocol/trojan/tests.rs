@@ -139,10 +139,13 @@ fn the_request_and_the_first_datagram_leave_together() {
         panic!("not a stream");
     };
     let (mut app, mut wire) = (PacketDuplex::default(), Duplex::default());
-    app.up.push(Packet {
-        payload: Bytes::from_static(b"hi"),
-        peer: target(),
-    });
+    // A name that does not fit costs only its own datagram.
+    for peer in [Target::new(Host::Domain("x".repeat(256)), 53), target()] {
+        app.up.push(Packet {
+            payload: Bytes::from_static(b"hi"),
+            peer,
+        });
+    }
     let env = &mut Env {
         now: Instant::now(),
         unix_time: Duration::ZERO,

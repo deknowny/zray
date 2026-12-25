@@ -107,10 +107,16 @@ impl PacketLayer for Datagrams {
             if packet.payload.len() > MAX_DATAGRAM {
                 continue;
             }
-            let mut out = self.request.take().unwrap_or_default();
+            let request = self.request.take();
+            let start = request.as_ref().map_or(0, Vec::len);
+            let mut out = request.unwrap_or_default();
             out.reserve(MAX_ADDRESS + 2 + packet.payload.len());
-            let start = out.len();
-            address::put(&mut out, &packet.peer)?;
+            // Only this datagram is lost, not those to other targets.
+            if address::put(&mut out, &packet.peer).is_err() {
+                // The request goes with the next one.
+                self.request = (start > 0).then_some(out);
+                continue;
+            }
             if let Some((ours, _)) = TYPES.iter().find(|(_, socks)| *socks == out[start]) {
                 out[start] = *ours;
             }

@@ -70,9 +70,10 @@ impl Protocol for Hysteria {
         Ok(())
     }
 
-    /// Whether it relays UDP a server says only when asked for a session.
+    /// Whether it has UDP turned off a server says only when asked for a session.
     fn accepted(&self) -> Option<Accepted> {
-        self.client.accepted().map(|_| Accepted { udp: true })
+        let udp = self.client.relays_udp();
+        self.client.accepted().map(|_| Accepted { udp })
     }
 
     fn explain(&self, error: DialError) -> DialError {

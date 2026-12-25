@@ -81,7 +81,15 @@ pub fn encode(text: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes [`decode`] was given on this thread.
+    pub static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn decode(input: &[u8]) -> Result<Vec<u8>, QpackError> {
+    #[cfg(test)]
+    DECODED.set(DECODED.get() + input.len());
     let mut out = Vec::with_capacity(input.len() * 8 / 5);
     let mut value = 0u32;
     let mut length = 0;

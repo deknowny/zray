@@ -337,6 +337,8 @@ struct EchoServer {
     mute: bool,
     /// Answers every stream with [`REFUSAL`] at its first bytes, and wants no more of it.
     refuses: bool,
+    /// What every stream gets at once instead of its echo; nothing of it is read.
+    answer: Option<Vec<u8>>,
     /// Streams whose echo the client has confirmed to the last byte.
     delivered: usize,
 }
@@ -351,6 +353,25 @@ impl Default for Server {
 }
 
 impl Server {
+    /// One that answers every stream with `answer` before it has read anything, and reads nothing:
+    /// `window` bytes of a stream get through, and nobody says so.
+    #[must_use]
+    pub fn answering(answer: Vec<u8>, window: u32) -> Self {
+        let mut transport = transport();
+        transport.stream_receive_window(VarInt::from_u32(window));
+        let mut server = EchoServer::with(false, SEED, transport);
+        server.answer = Some(answer);
+        Self(server)
+    }
+
+    /// Trusts it, for a client of the caller's own. It speaks only [`Server::ALPN`].
+    #[must_use]
+    pub fn verifier() -> Arc<dyn ServerCertVerifier> {
+        Arc::new(TestVerifier { accept: true })
+    }
+
+    pub const ALPN: &str = ALPN;
+
     /// A client that trusts it.
     pub fn client(env: &mut Env<'_>) -> Quic {
         Quic::new(config(&Setup::default(), env.now), env).unwrap()
@@ -396,9 +417,13 @@ fn transport() -> TransportConfig {
 
 impl EchoServer {
     fn new(retry: bool, seed: [u8; 32], patience: Duration) -> Self {
-        let mut config = ServerConfig::new(Arc::new(ServerTls { retry }), Arc::new(NoTokens));
         let mut transport = transport();
         transport.max_idle_timeout(Some(patience.try_into().unwrap()));
+        Self::with(retry, seed, transport)
+    }
+
+    fn with(retry: bool, seed: [u8; 32], transport: TransportConfig) -> Self {
+        let mut config = ServerConfig::new(Arc::new(ServerTls { retry }), Arc::new(NoTokens));
         config.transport_config(Arc::new(transport));
         let mut endpoint = EndpointConfig::new(Arc::new(ResetKey([1; 32])));
         endpoint.rng_seed(Some(seed));
@@ -409,6 +434,7 @@ impl EchoServer {
             peers: Vec::new(),
             mute: false,
             refuses: false,
+            answer: None,
             delivered: 0,
         }
     }
@@ -454,7 +480,9 @@ impl EchoServer {
                 }
                 if let ProtoEvent::Stream(StreamEvent::Opened { dir: Dir::Bi }) = event {
                     while let Some(id) = connection.streams().accept(Dir::Bi) {
-                        self.streams.insert(id, (Vec::new(), false));
+                        // As if it had read to the end.
+                        let answer = self.answer.clone().map(|answer| (answer, true));
+                        self.streams.insert(id, answer.unwrap_or_default());
                     }
                 }
             }
@@ -706,6 +734,15 @@ impl World {
             last_at: [now; 2],
             overflowed: 0,
         }
+    }
+
+    /// The server offers to take datagrams of up to `limit` bytes; `None`: it says nothing of them.
+    pub(crate) fn taking_datagrams(limit: Option<usize>) -> Self {
+        let mut transport = transport();
+        transport.datagram_receive_buffer_size(limit);
+        let mut world = Self::new(Setup::default());
+        world.server = EchoServer::with(false, SEED, transport);
+        world
     }
 
     pub(crate) fn elapsed(&self) -> Duration {

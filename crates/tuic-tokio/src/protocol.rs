@@ -70,7 +70,8 @@ impl Protocol for Tuic {
 
     /// The server never says it.
     fn accepted(&self) -> Option<Accepted> {
-        self.client.is_logged_in().then_some(Accepted { udp: true })
+        let udp = self.client.relays_udp();
+        self.client.is_logged_in().then_some(Accepted { udp })
     }
 
     fn wake_at(&self) -> Option<Instant> {

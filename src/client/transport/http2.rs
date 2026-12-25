@@ -82,7 +82,7 @@ impl<C: Carrier> Tunnel<C> for OneRequest {
         let request = match self.request {
             Some(request) => request,
             None => {
-                let Some(link) = scene.pool.ready(scene.env, scene.links, &mut self.place)? else {
+                let Some(link) = scene.ready(&mut self.place)? else {
                     return Ok(false);
                 };
                 // Some servers answer only after the first bytes of the body: do not wait.
@@ -119,6 +119,10 @@ impl<C: Carrier> Tunnel<C> for OneRequest {
 
     fn request(&self) -> Option<Request> {
         self.request
+    }
+
+    fn waits_for(&self, _now: Instant) -> Option<LinkId> {
+        self.place.filter(|_| self.request.is_none())
     }
 
     fn leave(&mut self) -> bool {

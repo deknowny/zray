@@ -127,7 +127,7 @@ impl Tunnel<Connection> for Call {
         let request = match self.request {
             Some(request) => request,
             None => {
-                let Some(link) = scene.pool.ready(scene.env, scene.links, &mut self.place)? else {
+                let Some(link) = scene.ready(&mut self.place)? else {
                     return Ok(false);
                 };
                 // The server's headers may wait for the first message, and that waits for us.
@@ -195,6 +195,10 @@ impl Tunnel<Connection> for Call {
 
     fn request(&self) -> Option<Request> {
         self.request
+    }
+
+    fn waits_for(&self, _now: Instant) -> Option<LinkId> {
+        self.place.filter(|_| self.request.is_none())
     }
 
     fn leave(&mut self) -> bool {
