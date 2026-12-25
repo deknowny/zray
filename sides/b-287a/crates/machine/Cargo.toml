@@ -1,0 +1,17 @@
+[package]
+name = "zray-machine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Sans-IO building blocks of zray: byte pipes, protocol layers, multiplexers, targets and typed errors"
+
+# A separate crate: every protocol crate (zray, zray-quic, browser TLS) and every IO driver
+# (tokio, the phone's loop) shares these types, and nothing here may pull in a runtime.
+
+[dependencies]
+# Chunks travel between layers without copying.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# Typed errors only (AGENTS.md).
+thiserror = { version = "2.0.18", default-features = false, features = ["std"] }

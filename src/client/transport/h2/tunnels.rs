@@ -42,6 +42,13 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
     /// The request whose response carries the download, once it is sent.
     fn request(&self) -> Option<Request>;
 
+    /// Its next turn looks for a connection for a request. An upload whose own connection still takes a
+    /// few beyond its share is one of them: somebody who left may then go for nothing, but no more until
+    /// the free place is taken.
+    fn wants_place(&self, _now: Instant) -> bool {
+        self.request().is_none()
+    }
+
     /// The application has ended and gone. `true`: this tunnel tells the end now and wants more turns,
     /// see [`Leaving`].
     fn leave(&mut self) -> bool {
@@ -52,6 +59,11 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
     /// in many requests: the one of the download, once all the others are answered.
     fn upload(&self) -> Option<Request> {
         None
+    }
+
+    /// Whether this is so for any request that carries a part of the upload and is not known to be over.
+    fn any_upload(&self, is_so: &mut dyn FnMut(Request) -> bool) -> bool {
+        self.upload().is_some_and(is_so)
     }
 
     /// How many bytes of the upload it keeps itself.
@@ -72,17 +84,34 @@ const PASSING_ON: Duration = Duration::from_secs(2);
 const MOST_LEAVING: usize = 256;
 const MOST_UNSENT: usize = 8 * 1024 * 1024;
 
+/// Of an answer that nobody reads this much is let in, if the upload was over long before the
+/// application went. It is a download that somebody cancelled, and it goes on at full speed.
+const MOST_WASTED: usize = 256 * 1024;
+/// If the upload still moved this long after the application went, it was not over: what was taken from
+/// the pipe had not left. The end itself takes a round trip to be confirmed.
+const LAST_MOVES: Duration = Duration::from_secs(1);
+
 /// A stream whose application has ended and gone. Giving up a request at once would take along what is
 /// still on its way.
 struct Leaving {
     /// When the application went.
     left_at: Instant,
-    /// When something of the upload moved last.
+    /// When something of the upload moved last, or was still on its way.
     since: Instant,
     /// The end went to the connection.
     told_at: Option<Instant>,
+    /// The line has the end once it has taken so many bytes. What others send after that is not ours.
+    out_at: Option<u64>,
+    /// Some of the upload waited for the line when it was looked at last.
+    is_held: bool,
+    /// But the server has not confirmed it.
+    is_unconfirmed: bool,
     /// The target has said something since then. What else it says would only be thrown away.
     is_answered: bool,
+    /// How much of it was.
+    wasted: usize,
+    /// All of the application's data was taken [`PASSING_ON`] before it went, or it had none.
+    is_quiet: bool,
     /// [`moves`] and the pipe down as they were left the last time.
     versions: (u64, u64),
     /// Enough if nothing happens until then.
@@ -258,12 +287,16 @@ impl<C: Carrier> Scene<'_, '_, C> {
     }
 
     /// Sends a frame of the request's body. What the server no longer takes is thrown away,
-    /// as after the other side of a TCP connection closed.
+    /// as after the other side of a TCP connection closed. So is everything once the connection
+    /// broke: who writes must not wait until somebody reads the rest of the answer and its error.
     pub(crate) fn send_from(&mut self, request: Request, from: &mut Pipe) -> bool {
         self.send_body(request, from, true)
     }
 
     fn send_body(&mut self, request: Request, from: &mut Pipe, tells_end: bool) -> bool {
+        if self.pool.failure(request.link).is_some() {
+            return from.skip(from.len()) > 0;
+        }
         let Some((connection, wire)) = self.pool.get(self.links, request.link) else {
             return false;
         };
@@ -285,9 +318,14 @@ impl<C: Carrier> Scene<'_, '_, C> {
     fn upload_body(&mut self, request: Request, from: &mut Pipe, tells_end: bool) -> (bool, bool) {
         let is_lost = !from.is_empty() && self.is_sent(request);
         let moved = self.send_body(request, from, tells_end);
-        let link = self.pool.get(self.links, request.link);
-        let is_cut = link.is_some_and(|(connection, _)| connection.is_cut(request.id));
-        (moved, is_lost || is_cut)
+        (moved, is_lost || self.is_cut(request))
+    }
+
+    /// Some of the body was taken from its pipe and will not go out any more.
+    pub(crate) fn is_cut(&mut self, request: Request) -> bool {
+        self.pool
+            .get(self.links, request.link)
+            .is_some_and(|(connection, _)| connection.is_cut(request.id))
     }
 
     /// Some of the body was taken from its pipe and waits.
@@ -297,8 +335,18 @@ impl<C: Carrier> Scene<'_, '_, C> {
             .is_some_and(|(connection, _)| connection.has_unsent(request.id))
     }
 
-    /// The whole body went out, or the server stopped taking it.
+    /// The whole body went out, and the server has not confirmed it yet.
+    pub(crate) fn is_unconfirmed(&mut self, request: Request) -> bool {
+        self.pool
+            .get(self.links, request.link)
+            .is_some_and(|(connection, _)| connection.is_unconfirmed(request.id))
+    }
+
+    /// The whole body went out, or nobody takes it any more.
     pub(crate) fn is_sent(&mut self, request: Request) -> bool {
+        if self.pool.failure(request.link).is_some() {
+            return true;
+        }
         self.pool
             .get(self.links, request.link)
             .is_none_or(|(connection, _)| connection.is_sent(request.id))
@@ -411,6 +459,8 @@ struct Slot<C: Carrier> {
     tunnel: Option<Rescued<C>>,
     /// As it stands in [`Tunnels::wakes`].
     wake_at: Option<Instant>,
+    /// When the application's data was last on its way to the connection.
+    sent_at: Option<Instant>,
     leaving: Option<Leaving>,
 }
 
@@ -481,14 +531,16 @@ impl<C: Carrier> Tunnels<C> {
             self.tunnels.entry(*id).or_insert_with(|| Slot {
                 tunnel: Some(Rescued::new((self.new)(env))),
                 wake_at: None,
+                sent_at: None,
                 leaving: None,
             });
-            if is_abandoned && !self.leave(*id, env.now, streams) {
+            if is_abandoned && !self.leave(*id, env.now, streams, links) {
                 self.remove(*id, env, links);
                 streams.remove(*id);
             }
         }
         self.gather(env.now, &mut ready);
+        self.make_way(env, streams, links);
 
         // The room below is short when many upload: another one begins every time.
         let next = self
@@ -532,6 +584,12 @@ impl<C: Carrier> Tunnels<C> {
             ready.extend(self.owners.range(requests).map(|(_, stream)| *stream));
         }
         ready.extend(&self.restless);
+        // The line does not say when it has taken what they wait for.
+        let is_held = |id: &&StreamId| {
+            let leaving = self.tunnels.get(*id).and_then(|one| one.leaving.as_ref());
+            leaving.is_some_and(|one| one.is_held)
+        };
+        ready.extend(self.leaving.iter().filter(is_held));
         let due = self.wakes.iter().take_while(|(at, _)| *at <= now);
         ready.extend(due.map(|(_, id)| *id));
         if std::mem::take(&mut self.is_stirred) {
@@ -555,6 +613,7 @@ impl<C: Carrier> Tunnels<C> {
         };
         #[cfg(test)]
         TURNS.with(|turns| turns.set(turns.get() + 1));
+        let now = env.now;
         let scene = &mut Scene {
             env,
             pool: &mut self.pool,
@@ -562,11 +621,21 @@ impl<C: Carrier> Tunnels<C> {
             stream: id,
             owners: &mut self.owners,
         };
-        match tunnel.advance(scene, entry, &self.new) {
+        // With `packet-up` it is on its way until every request is answered.
+        let is_on_its_way = tunnel.upload().is_none_or(|one| scene.has_unsent(one));
+        let had_data = !entry.pipes.up.is_empty() || is_on_its_way;
+        let result = tunnel.advance(scene, entry, &self.new);
+        match result {
             Ok(progress) => {
+                if had_data || tunnel.is_restless(entry) {
+                    slot.sent_at = Some(now);
+                }
                 // Nobody reads it, and a target may take no more until somebody does.
-                if slot.leaving.is_some() {
-                    entry.pipes.down.skip(entry.pipes.down.len());
+                if let Some(leaving) = &mut slot.leaving {
+                    let wasted = entry.pipes.down.skip(entry.pipes.down.len());
+                    if leaving.told_at.is_some() {
+                        leaving.wasted += wasted;
+                    }
                 }
                 progress
             }
@@ -581,7 +650,13 @@ impl<C: Carrier> Tunnels<C> {
 
     /// The application is gone. `true`: its tunnel stays for a while, see [`Leaving`]. Without an end
     /// before, the stream was given up, and so are its requests.
-    fn leave(&mut self, id: StreamId, now: Instant, streams: &mut Streams) -> bool {
+    fn leave(
+        &mut self,
+        id: StreamId,
+        now: Instant,
+        streams: &mut Streams,
+        links: &mut C::Lines,
+    ) -> bool {
         let (Some(slot), Some(entry)) = (self.tunnels.get_mut(&id), streams.serve(id)) else {
             return false;
         };
@@ -595,13 +670,25 @@ impl<C: Carrier> Tunnels<C> {
         if entry.pipes.down.is_ended() || !tunnel.leave() {
             return false;
         }
+        // Its last turn may be long ago, and what waited then still does.
+        let is_all_out = !tunnel.is_restless(entry)
+            && tunnel.upload().is_some_and(|one| {
+                let connection = self.pool.get(links, one.link);
+                connection.is_some_and(|(connection, _)| !connection.has_unsent(one.id))
+            });
+        let is_quiet = is_all_out && slot.sent_at.is_none_or(|at| now >= at + PASSING_ON);
         entry.replay = None;
         entry.pipes.down.skip(entry.pipes.down.len());
         slot.leaving = Some(Leaving {
             left_at: now,
             since: now,
             told_at: None,
+            out_at: None,
+            is_held: false,
+            is_unconfirmed: false,
             is_answered: false,
+            wasted: 0,
+            is_quiet,
             versions: (moves(entry), entry.pipes.down.version()),
             gone_at: now + LINGER,
         });
@@ -609,14 +696,52 @@ impl<C: Carrier> Tunnels<C> {
         true
     }
 
+    /// There is no other connection to be had, so those of [`Leaving`] whose end is told give their places
+    /// to those who wait, first the ones that lose nothing.
+    fn make_way(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
+        if self.leaving.is_empty() {
+            return;
+        }
+        let stranded = self.pool.stranded(env.now);
+        if stranded == 0 {
+            return;
+        }
+        let now = env.now;
+        let is_waiting = |id: &&StreamId| {
+            let slot = self.tunnels.get(*id).filter(|slot| slot.leaving.is_none());
+            let tunnel = slot.and_then(|slot| slot.tunnel.as_ref());
+            tunnel.is_some_and(|tunnel| tunnel.wants_place(now))
+        };
+        let waiting = self.restless.iter().filter(is_waiting).count();
+        for _ in 0..stranded.min(waiting) {
+            let rank = |id: &StreamId| {
+                let slot = self.tunnels.get(id)?;
+                let one = slot.leaving.as_ref()?;
+                let upload = slot.tunnel.as_ref()?.upload()?;
+                let rank = (one.is_unconfirmed, !one.is_answered, one.told_at?);
+                let is_enough = self.pool.is_only_full(env.now, upload.link);
+                is_enough.then_some((rank, *id))
+            };
+            let Some((_, id)) = self.leaving.iter().filter_map(rank).min() else {
+                return;
+            };
+            self.remove(id, env, links);
+            streams.remove(id);
+        }
+    }
+
     /// Who of [`Leaving`] has to go because there are too many. If they are too many streams, one that has
-    /// told its end loses least: the one that did it first. If they hold too many bytes, only one that
-    /// has some helps, and they are lost: the target sees a reset, not an end.
+    /// told its end loses least, and nothing if everything has arrived: the one that did it first. If they
+    /// hold too many bytes, only one that has some helps, and they are lost: the server gets a reset, not
+    /// an end.
     fn first_to_go(&self, streams: &Streams) -> Option<StreamId> {
         let left = |id: &StreamId| self.tunnels.get(id)?.leaving.as_ref();
         if self.leaving.len() > MOST_LEAVING {
             let rank = |id: &&StreamId| {
-                left(id).map(|one| (one.told_at.is_none(), one.told_at.unwrap_or(one.left_at)))
+                left(id).map(|one| {
+                    let since = one.told_at.unwrap_or(one.left_at);
+                    (one.told_at.is_none(), one.is_unconfirmed, since)
+                })
             };
             return self.leaving.iter().min_by_key(rank).copied();
         }
@@ -662,29 +787,50 @@ impl<C: Carrier> Tunnels<C> {
             stream: id,
             owners: &mut self.owners,
         };
+        // What had not arrived is lost, however little of it seems to wait here.
+        if upload.is_some_and(|one| scene.pool.failure(one.link).is_some()) {
+            return true;
+        }
         let versions = (moves(entry), entry.pipes.down.version());
         let is_heard = versions.1 != leaving.versions.1;
-        let is_moving = versions.0 != leaving.versions.0
-            || upload.is_some_and(|one| held.contains(&one.link) || scene.has_unsent(one));
+        leaving.is_unconfirmed = tunnel.any_upload(&mut |one| scene.is_unconfirmed(one));
+        let has_moved = versions.0 != leaving.versions.0;
+        let is_held = tunnel.any_upload(&mut |one| {
+            let is_held = leaving.out_at.map_or_else(
+                || held.contains(&one.link),
+                |all| Pool::<C>::line(scene.links, one.link).0 < all,
+            );
+            is_held || scene.has_unsent(one)
+        });
+        // Nobody knows when the line took the last of it, so the time begins now.
+        let was_held = std::mem::replace(&mut leaving.is_held, is_held);
+        let is_moving = has_moved || leaving.is_unconfirmed || is_held || was_held;
         leaving.versions = versions;
         if leaving.told_at.is_some() {
             leaving.is_answered |= is_heard;
-        } else if upload.is_some_and(|one| scene.is_sent(one)) {
+        } else if let Some(one) = upload.filter(|one| scene.is_sent(*one)) {
+            let (taken, waiting) = Pool::<C>::line(scene.links, one.link);
+            leaving.out_at = Some(taken + waiting as u64);
             leaving.told_at = Some(now);
             leaving.since = now;
+            leaving.is_held |= waiting > 0;
+        } else if has_moved {
+            leaving.is_held |=
+                tunnel.any_upload(&mut |one| Pool::<C>::line(scene.links, one.link).1 > 0);
         }
         if is_moving {
             leaving.since = now;
         }
         let last = (leaving.since + LINGER).min(leaving.left_at + LONGEST_LINGER);
         let passed_on = leaving.told_at.filter(|_| leaving.is_answered);
-        let passed_on = passed_on.map(|told_at| told_at + PASSING_ON);
-        leaving.gone_at = match passed_on {
-            Some(at) if is_moving => last.min(at.max(now + PASSING_ON)),
-            Some(at) => last.min(at),
-            None => last,
-        };
-        entry.pipes.down.is_ended() || now >= leaving.gone_at
+        // It cannot pass on what has not reached it.
+        let passed_on = passed_on.map(|told_at| told_at.max(leaving.since) + PASSING_ON);
+        leaving.gone_at = passed_on.map_or(last, |at| last.min(at));
+        let is_cancelled = leaving.is_quiet
+            && !is_moving
+            && leaving.since <= leaving.left_at + LAST_MOVES
+            && leaving.wasted >= MOST_WASTED;
+        entry.pipes.down.is_ended() || is_cancelled || now >= leaving.gone_at
     }
 
     /// Notes when the tunnel wants its next turn.

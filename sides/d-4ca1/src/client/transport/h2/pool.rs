@@ -1,0 +1,1225 @@
+//! Connections shared by proxied connections, renewed from time to time.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage, StreamId};
+
+use super::super::carrier::{Carrier, Health, Lines, Pulse, Wire};
+use crate::client::security::Second;
+
+/// A connection nobody uses is closed after this long.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Connections whose server never said a word: with this many a request waits for one of them
+/// instead of opening another.
+const MAX_UNHEARD: usize = 3;
+
+/// With so many requests waiting for the only connection, still opening, the next ones open the
+/// second. See [`Second::Crowded`].
+const CROWD: u32 = 4;
+/// A second connection nobody uses is closed after this long.
+const SECOND_IDLE: Duration = Duration::from_secs(60);
+/// No second connection for so long after the network or the server refused one or fell silent.
+const AFTER_TROUBLE: Duration = Duration::from_secs(600);
+/// The same when only nobody could pay for a handshake.
+const AFTER_BUDGET: Duration = Duration::from_secs(10);
+/// The same after any handshake. A network may punish the third one within a minute, and one may
+/// still be needed when it falls silent and takes both connections with it.
+const AFTER_HANDSHAKE: Duration = Duration::from_secs(60);
+/// How many requests a worn-out connection carries while there is no other, before they go one by one.
+/// nginx takes 1000 and drops those that are on their way when it says so.
+const SERVERS_SHARE: u32 = 980;
+/// After a connection in place of a worn-out one failed: the first time and later. The old one still
+/// takes some requests, but a server may allow few more than our share.
+const RENEWAL_PAUSES: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(60));
+/// A request waits for an opening connection no longer than this after another one, begun at the
+/// same time or later, is open.
+const HEAD_START: Duration = Duration::from_millis(50);
+
+/// How often a request that waits to be saved looks for a connection that can.
+const RESCUE_PAUSE: Duration = Duration::from_millis(300);
+
+/// Milliseconds before the first further try to connect for those who wait while the network is
+/// away, and before the later ones. Clients that lost it at one moment do not all come back at one
+/// moment. [`Sharing::tries`] says how many there are; later only a new request begins a connection.
+const AWAY_PAUSES: (Span, Span) = (Span::new(0, 1_000), Span::new(2_000, 4_000));
+
+/// A setting given as a number or as a range to roll in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub low: u32,
+    pub high: u32,
+}
+
+impl Span {
+    pub(crate) const fn new(low: u32, high: u32) -> Self {
+        Self { low, high }
+    }
+
+    pub(crate) fn roll(self, env: &mut Env<'_>) -> u32 {
+        env.range(self.low, self.high)
+    }
+
+    /// A limit: zero means there is none.
+    fn limit(self, env: &mut Env<'_>) -> u32 {
+        match self.roll(env) {
+            0 => u32::MAX,
+            limit => limit,
+        }
+    }
+}
+
+/// How connections are shared (XHTTP's `xmux`). Zero: no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sharing {
+    /// Proxied connections at a time on one connection.
+    pub concurrency: Span,
+    /// Connections opened before any is shared.
+    pub connections: Span,
+    /// Proxied connections one connection carries in its life.
+    pub reuses: Span,
+    /// Requests one connection carries in its life.
+    pub requests: Span,
+    /// Seconds after which a connection gets no new requests.
+    pub seconds: Span,
+    /// Silence before a `PING` while the connection is in use.
+    pub keep_alive: Option<Duration>,
+    pub second: Second,
+    /// The server may hang up on a client with too many `PING`s, as gRPC servers do.
+    pub counts_pings: bool,
+    /// See [`crate::client::Limits::tries`].
+    pub tries: u32,
+    /// See [`crate::client::Limits::knock`].
+    pub knock: bool,
+    /// See [`crate::client::Limits::silence`].
+    pub silence: Duration,
+}
+
+impl Default for Sharing {
+    /// A new connection now and then, so none lives long enough to stand out.
+    fn default() -> Self {
+        Self {
+            concurrency: Span::new(16, 32),
+            connections: Span::default(),
+            reuses: Span::default(),
+            requests: Span::new(600, 900),
+            seconds: Span::new(1800, 3000),
+            keep_alive: Some(Duration::from_secs(45)),
+            second: Second::Never,
+            counts_pings: false,
+            tries: 1,
+            knock: false,
+            silence: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Member<C> {
+    /// `None` while connecting.
+    connection: Option<C>,
+    failed: Option<DialError>,
+    /// When it was first seen that it had. It may stay long after that, until somebody has read what
+    /// came over it.
+    failed_at: Option<Instant>,
+    /// Still connecting when the device moved to another network. Nobody waits for it.
+    is_outdated: bool,
+    /// See [`Carrier::set_replacement`].
+    is_replacement: bool,
+    /// Opened beside another one for speed, so it is closed sooner when nobody uses it.
+    is_second: bool,
+    /// Its wire was used since the last [`Pool::settle`].
+    is_stirred: bool,
+    begun: Instant,
+    opened: Option<Instant>,
+    users: u32,
+    /// Users that have sent everything, get nothing and only wait for the server's end.
+    resting: u32,
+    max_users: u32,
+    reuses: u32,
+    /// How many wait for it beyond `reuses`, see [`Pool::enter`].
+    excess: u32,
+    requests: u32,
+    /// What `requests` was at first.
+    share: u32,
+    /// Requests beyond that share.
+    beyond: u32,
+    /// The last `POST` of an upload.
+    last_post: Option<u64>,
+    /// Uploads that send one after another, see [`Pool::may_follow`].
+    line: VecDeque<StreamId>,
+    /// No new requests from then on.
+    until: Option<Instant>,
+    idle_since: Instant,
+}
+
+impl<C: Carrier> Member<C> {
+    fn is_retired(&self, now: Instant) -> bool {
+        self.failed.is_some()
+            || self.reuses == 0
+            || self.requests == 0
+            || self.until.is_some_and(|until| now >= until)
+            || self.connection.as_ref().is_some_and(C::is_leaving)
+    }
+
+    /// Nothing the others do or hear matters to it, and it does not matter to them.
+    fn is_calm(&self) -> bool {
+        self.failed.is_none()
+            && !self.is_replacement
+            && self.connection.as_ref().is_none_or(C::is_calm)
+    }
+
+    /// When it wants its turn even if nothing happens.
+    fn wake_at(&self) -> Option<Instant> {
+        let connection = self.connection.as_ref();
+        let own = connection
+            .filter(|_| self.failed.is_none())
+            .and_then(C::wake_at);
+        let end = (self.users == 0).then(|| self.ends_at());
+        own.into_iter().chain(end).min()
+    }
+
+    fn accepts(&self, now: Instant) -> bool {
+        !self.is_retired(now)
+            && self.users < self.max_users
+            && self.connection.as_ref().is_none_or(C::has_place)
+            && !self.is_doubtful()
+    }
+
+    fn is_doubtful(&self) -> bool {
+        self.connection.as_ref().is_some_and(C::is_doubtful)
+    }
+
+    fn is_clogged(&self) -> bool {
+        self.connection.as_ref().is_some_and(C::is_clogged)
+    }
+
+    /// Users that new ones would share the connection with.
+    const fn busy(&self) -> u32 {
+        self.users.saturating_sub(self.resting)
+    }
+
+    /// Takes a request, as far as anybody knows.
+    fn has_place(&self) -> bool {
+        let connection = self.connection.as_ref();
+        self.failed.is_none() && connection.is_some_and(C::has_place)
+    }
+
+    /// Whether it takes one more though its share is used up.
+    fn has_spare(&self) -> bool {
+        let carried = (self.share - self.requests).saturating_add(self.beyond);
+        self.has_place() && carried < SERVERS_SHARE
+    }
+
+    /// When an unused connection is closed.
+    fn ends_at(&self) -> Instant {
+        let limit = if self.is_second {
+            SECOND_IDLE
+        } else {
+            IDLE_TIMEOUT
+        };
+        let idle = self.idle_since + limit;
+        self.until.map_or(idle, |until| until.min(idle))
+    }
+}
+
+/// The connections of one transport.
+#[derive(Debug)]
+pub(crate) struct Pool<C> {
+    sharing: Sharing,
+    /// Rolled at the first use.
+    connections: Option<u32>,
+    members: BTreeMap<LinkId, Member<C>>,
+    /// On this network the server's window held uploads back.
+    is_limited: bool,
+    /// No second connection until then.
+    alone_until: Option<Instant>,
+    last_handshake: Option<Instant>,
+    /// See [`Pool::head_start_ends`]; `None` when it is over.
+    head_start: Option<Instant>,
+    /// A connection was opened to save a request, and no server has said a word since: then it
+    /// is the network, and more connections would not help.
+    has_rescued: bool,
+    /// The server has said something on this network.
+    has_worked: bool,
+    /// The last try to connect got no answer: one at a time is enough to find out when that ends.
+    is_away: bool,
+    /// The next try begins no sooner.
+    try_at: Option<Instant>,
+    /// How many further tries have begun since the server was last heard. An open TCP connection
+    /// alone is no word from it.
+    tries: u32,
+    /// See [`Pool::renewed`].
+    is_renewing: bool,
+    /// In a row.
+    failed_renewals: u32,
+    renew_at: Option<Instant>,
+    /// The first of the members' wakes as [`Pool::settle`] left them; `None`: changed since.
+    first_wake: Option<Option<Instant>>,
+}
+
+/// Nobody answered an attempt to connect; over QUIC that is said of UDP.
+fn is_unanswered(error: &DialError) -> bool {
+    error.stage == Stage::Connect && matches!(error.reason, Reason::Timeout | Reason::UdpBlocked)
+}
+
+impl<C: Carrier> Pool<C> {
+    pub(crate) const fn new(sharing: Sharing) -> Self {
+        Self {
+            sharing,
+            connections: None,
+            members: BTreeMap::new(),
+            is_limited: false,
+            alone_until: None,
+            last_handshake: None,
+            head_start: None,
+            has_rescued: false,
+            has_worked: false,
+            is_away: false,
+            try_at: None,
+            tries: 0,
+            is_renewing: false,
+            failed_renewals: 0,
+            renew_at: None,
+            first_wake: None,
+        }
+    }
+
+    /// Reads what came on every connection.
+    pub(super) fn receive(&mut self, env: &mut Env<'_>, links: &mut C::Lines) {
+        let now = env.now;
+        self.first_wake = None;
+        let is_calm = self.receive_all(env, links);
+        self.try_at = self.try_at.filter(|at| self.is_away && now < *at);
+        // The usual case, and with many connections every walk over them costs.
+        if is_calm {
+            return;
+        }
+        self.compare(now);
+        self.watch_for_trouble(now);
+        let late: Vec<LinkId> = self.late().collect();
+        for (id, member) in &mut self.members {
+            member.is_replacement &= late.iter().any(|other| other != id);
+            if let Some(connection) = &mut member.connection {
+                connection.set_replacement(member.is_replacement);
+            }
+        }
+    }
+
+    /// Connections that owe an answer.
+    fn late(&self) -> impl Iterator<Item = LinkId> {
+        let is_late = |member: &Member<C>| {
+            let connection = member.connection.as_ref();
+            member.failed.is_none() && connection.is_some_and(C::is_late)
+        };
+        let late = self.members.iter().filter(move |(_, one)| is_late(one));
+        late.map(|(id, _)| *id)
+    }
+
+    /// Tells the silent connections that the network works for others.
+    fn compare(&mut self, now: Instant) {
+        let has_news = |one: &Member<C>| {
+            let connection = one.connection.as_ref();
+            one.failed.is_none() && (one.opened == Some(now) || connection.is_some_and(C::has_news))
+        };
+        if !self.members.values().any(has_news) {
+            return;
+        }
+        for member in self.members.values_mut() {
+            if !has_news(member)
+                && let Some(connection) = &mut member.connection
+            {
+                connection.heard_elsewhere();
+            }
+        }
+    }
+
+    /// `true`: every member is calm.
+    fn receive_all(&mut self, env: &mut Env<'_>, links: &mut C::Lines) -> bool {
+        let now = env.now;
+        // Most connections are silent, and to look one up for every frame costs.
+        let touched = links.take_touched();
+        let mut is_calm = true;
+        for (id, member) in &mut self.members {
+            if member.failed.is_some() {
+                is_calm = false;
+                continue;
+            }
+            if touched.as_ref().is_some_and(|ids| !ids.contains(id))
+                && member.connection.as_mut().is_none_or(|one| one.rest(now))
+            {
+                is_calm &= member.is_calm();
+                continue;
+            }
+            let Some((state, mut wire)) = links.get(*id) else {
+                is_calm = false;
+                continue;
+            };
+            member.is_stirred = true;
+            if member.connection.is_none()
+                && let LinkState::Open { alpn } = state
+                && let Some(wire) = &mut wire
+            {
+                if let Some(other) = alpn.as_deref().filter(|alpn| *alpn != C::ALPN) {
+                    member.failed = Some(DialError::new(
+                        Stage::Transport,
+                        Reason::Unsupported,
+                        format!("the server chose {other}, the transport needs {}", C::ALPN),
+                    ));
+                } else {
+                    member.connection = Some(C::new(env, &self.sharing, wire));
+                    member.opened = Some(now);
+                    self.is_away = false;
+                }
+            }
+            if let LinkState::Failed(error) = state {
+                if let Some(connection) = &mut member.connection {
+                    connection.fail(now, error, wire);
+                }
+                member.failed = Some(error.clone());
+            } else if let (Some(connection), Some(wire)) = (&mut member.connection, wire)
+                && let Err(error) = connection.receive(now, wire)
+            {
+                member.failed = Some(error);
+            }
+            if member.connection.as_ref().is_some_and(C::has_news) {
+                self.has_rescued = false;
+                self.has_worked = true;
+                self.tries = 0;
+            }
+            is_calm &= member.is_calm();
+        }
+        is_calm
+    }
+
+    /// The requests something happened to since the last time: `None` stands for all of the
+    /// connection's.
+    pub(super) fn take_changed(&mut self) -> Vec<(LinkId, Option<u64>)> {
+        let (mut changed, mut ids) = (Vec::new(), Vec::new());
+        for (link, member) in &mut self.members {
+            let Some(connection) = &mut member.connection else {
+                continue;
+            };
+            if connection.take_changed(&mut ids) && member.failed.is_none() {
+                changed.extend(ids.drain(..).map(|id| (*link, Some(id))));
+            } else {
+                ids.clear();
+                changed.push((*link, None));
+            }
+        }
+        changed
+    }
+
+    /// Finds a connection ready for a request; `place` remembers which one between the calls,
+    /// and holds a place on it. `None`: wait.
+    pub(crate) fn ready(
+        &mut self,
+        env: &mut Env<'_>,
+        links: &mut C::Lines,
+        place: &mut Option<LinkId>,
+    ) -> Result<Option<LinkId>, DialError> {
+        self.find(env, links, place)
+    }
+
+    /// The same for an open upload that needs another connection than `first`. If `first` works but
+    /// has carried its share and a new one is begun, no opening pays for it.
+    pub(crate) fn renewed(
+        &mut self,
+        env: &mut Env<'_>,
+        links: &mut C::Lines,
+        first: LinkId,
+        place: &mut Option<LinkId>,
+    ) -> Result<Option<LinkId>, DialError> {
+        self.is_renewing = self.is_retired(env.now, first)
+            && self.failure(first).is_none()
+            && !self.is_doubtful(first);
+        let found = self.find(env, links, place);
+        self.is_renewing = false;
+        match found {
+            Ok(Some(_)) => self.failed_renewals = 0,
+            Err(_) if self.renews_at(env.now).is_none() => {
+                let pause = if self.failed_renewals == 0 {
+                    RENEWAL_PAUSES.0
+                } else {
+                    RENEWAL_PAUSES.1
+                };
+                self.failed_renewals += 1;
+                self.renew_at = Some(env.now + pause);
+            }
+            _ => {}
+        }
+        found
+    }
+
+    /// When an upload that needs a new connection may ask for one; `None`: now. All uploads
+    /// together ask no more often.
+    pub(crate) fn renews_at(&self, now: Instant) -> Option<Instant> {
+        self.renew_at.filter(|at| now < *at)
+    }
+
+    /// The last connection in place of a worn-out one failed: the room on the old one is dear.
+    pub(crate) const fn is_short(&self) -> bool {
+        self.failed_renewals > 0
+    }
+
+    fn find(
+        &mut self,
+        env: &mut Env<'_>,
+        links: &mut C::Lines,
+        place: &mut Option<LinkId>,
+    ) -> Result<Option<LinkId>, DialError> {
+        loop {
+            let id = match *place {
+                Some(id) => id,
+                None => match self.enter(env, links) {
+                    Some(id) => *place.insert(id),
+                    None => return Ok(None),
+                },
+            };
+            let member = self.members.get_mut(&id);
+            let Some(member) = member.filter(|_| links.get(id).is_some()) else {
+                *place = None;
+                continue;
+            };
+            let Some(connection) = &mut member.connection else {
+                match &member.failed {
+                    None if member.is_outdated => {
+                        self.leave(env.now, place);
+                        continue;
+                    }
+                    None => {
+                        let mut other = None;
+                        let begun = member.begun;
+                        if self.head_start_ends(begun).is_some_and(|at| env.now >= at)
+                            && self.join(env.now, &mut other)
+                        {
+                            self.leave(env.now, place);
+                            *place = other;
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                    Some(error) => {
+                        let error = error.clone();
+                        self.leave(env.now, place);
+                        // There may be no second connection, but the first one works, or still may.
+                        if self.join(env.now, place) || self.wait_for_opening(env.now, place) {
+                            continue;
+                        }
+                        // The network may be away. Who came late has not waited long, and a new
+                        // try is answered sooner than an old one that is repeated less and less
+                        // often. The openings' own deadlines and budgets end this.
+                        if is_unanswered(&error) && (self.has_worked || self.sharing.knock) {
+                            self.is_away = true;
+                            // All who waited for the same one share the next.
+                            if self.try_at.is_some() || self.opening().is_some() {
+                                continue;
+                            }
+                            if self.sharing.knock || self.tries < self.sharing.tries {
+                                let (first, later) = AWAY_PAUSES;
+                                let pause = if self.tries == 0 { first } else { later };
+                                self.tries = self.tries.saturating_add(1);
+                                let pause = Duration::from_millis(u64::from(pause.roll(env)));
+                                self.try_at = Some(env.now + pause);
+                                continue;
+                            }
+                        }
+                        return Err(error);
+                    }
+                }
+            };
+            // More waited for it than it takes, see [`Pool::enter`].
+            if member.excess > 0 || member.users > member.max_users {
+                // Whoever goes has not used it.
+                if member.excess > 0 {
+                    member.excess -= 1;
+                } else {
+                    member.reuses = member.reuses.saturating_add(1);
+                }
+                self.leave(env.now, place);
+                continue;
+            }
+            // A connection that died or filled up before it saw the request costs nothing:
+            // take another.
+            if member.failed.is_none()
+                && connection.has_place()
+                && let Some(wire) = links.wire(id)
+            {
+                member.is_stirred = true;
+                match connection.check(wire) {
+                    Health::Good => return Ok(Some(id)),
+                    Health::Asked => {
+                        self.ask_all(links);
+                        return Ok(None);
+                    }
+                    // Another is opened beside it, and the request takes whichever is ready.
+                    Health::Late => {
+                        let wants_spare = connection.wants_spare();
+                        let mut other = None;
+                        if self.join(env.now, &mut other) {
+                            self.leave(env.now, place);
+                            *place = other;
+                            continue;
+                        }
+                        // While an earlier one is still in doubt, the network is rather slow than
+                        // dead: this one gets its whole patience.
+                        let is_enough = |one: &Member<C>| {
+                            one.failed.is_none() && (one.connection.is_none() || one.is_doubtful())
+                        };
+                        if wants_spare && !self.members.values().any(is_enough) {
+                            // One for all who wait, whichever connection they asked.
+                            let asked = self.members.values_mut();
+                            for one in asked.filter_map(|one| one.connection.as_mut()) {
+                                one.wants_spare();
+                            }
+                            self.open(env, links);
+                        }
+                        self.ask_all(links);
+                        return Ok(None);
+                    }
+                    // Nothing of the request was sent there: it goes to another.
+                    Health::Doubtful => {
+                        self.leave(env.now, place);
+                        continue;
+                    }
+                }
+            }
+            // One that never took a request at all is the server's answer, not bad luck: another
+            // would end the same way, and so on for ever.
+            if connection.is_fresh() {
+                let error = match &member.failed {
+                    Some(error) => error.clone(),
+                    None if connection.is_leaving() => DialError::new(
+                        Stage::Transport,
+                        Reason::Closed,
+                        "the server said goodbye before the first request",
+                    ),
+                    // No streams allowed so far; the server may still raise the limit.
+                    None => return Ok(None),
+                };
+                self.leave(env.now, place);
+                return Err(error);
+            }
+            self.leave(env.now, place);
+        }
+    }
+
+    /// Asks all quiet connections at once, not one after another.
+    fn ask_all(&mut self, links: &mut C::Lines) {
+        for (id, member) in &mut self.members {
+            if member.failed.is_none()
+                && let (Some(connection), Some(wire)) = (&mut member.connection, links.wire(*id))
+            {
+                member.is_stirred = true;
+                connection.check(wire);
+            }
+        }
+    }
+
+    /// The time as the connection knows it.
+    pub(super) fn clock(&self, id: LinkId) -> Option<Instant> {
+        let member = self.members.get(&id)?;
+        member.connection.as_ref().map(C::now)
+    }
+
+    /// A request went out on `id` at `since` and nothing came back. [`Pulse::Silent`]: it may be
+    /// sent again, and will find another connection.
+    pub(super) fn rescue(&mut self, id: LinkId, since: Instant, links: &mut C::Lines) -> Pulse {
+        let member = self.members.get_mut(&id);
+        let (Some(member), Some(wire)) = (member, links.wire(id)) else {
+            return Pulse::Alive;
+        };
+        let Some(connection) = member
+            .connection
+            .as_mut()
+            .filter(|_| member.failed.is_none())
+        else {
+            return Pulse::Alive;
+        };
+        member.is_stirred = true;
+        let pulse = connection.pulse(since, wire);
+        let now = connection.now();
+        // The others are asked at the same time: what killed this one may have killed them too,
+        // and a request is saved only once.
+        let mut undecided = Vec::new();
+        for (other, member) in &mut self.members {
+            if member.failed.is_none()
+                && let (Some(connection), Some(wire)) =
+                    (&mut member.connection, links.wire(*other))
+                // One just opened, for this or another lost request, has its time.
+                && !connection.is_unheard()
+            {
+                member.is_stirred = true;
+                match connection.pulse(since, wire) {
+                    Pulse::Alive => {}
+                    Pulse::Unknown(at) => undecided.push((*other, at)),
+                    Pulse::Silent => connection.shun(),
+                }
+            }
+        }
+        if pulse != Pulse::Silent {
+            return pulse;
+        }
+        let is_undecided = |id: &LinkId| undecided.iter().any(|(one, _)| one == id);
+        let is_sure = self
+            .members
+            .iter()
+            .any(|(id, one)| one.accepts(now) && !is_undecided(id));
+        if !is_sure {
+            // Rather a little later on one of them than on one more connection.
+            let soonest = undecided
+                .iter()
+                .filter(|(id, _)| self.members.get(id).is_some_and(|one| one.accepts(now)))
+                .map(|(_, at)| *at)
+                .min();
+            if let Some(at) = soonest {
+                return Pulse::Unknown(at);
+            }
+        }
+        for (id, _) in &undecided {
+            if let Some(connection) = self
+                .members
+                .get_mut(id)
+                .and_then(|one| one.connection.as_mut())
+            {
+                connection.shun();
+            }
+        }
+        // Whoever comes later shares the connection the first one asked for.
+        if self.members.values().any(|one| one.accepts(now)) {
+            return Pulse::Silent;
+        }
+        if std::mem::replace(&mut self.has_rescued, true) {
+            return Pulse::Unknown(now + RESCUE_PAUSE);
+        }
+        Pulse::Silent
+    }
+
+    /// The device moved to another network. New requests do not wait for what was open.
+    pub(super) fn network_changed(&mut self, now: Instant) {
+        self.is_limited = false;
+        self.alone_until = None;
+        self.last_handshake = None;
+        self.has_rescued = false;
+        self.has_worked = false;
+        self.is_away = false;
+        self.try_at = None;
+        self.tries = 0;
+        self.first_wake = None;
+        for member in self.members.values_mut() {
+            match &mut member.connection {
+                Some(connection) => connection.question(true),
+                None => {
+                    member.until = Some(now);
+                    member.is_outdated = true;
+                }
+            }
+        }
+    }
+
+    /// The process slept. New requests wait until the connections answer.
+    pub(super) fn revive(&mut self) {
+        self.first_wake = None;
+        for member in self.members.values_mut() {
+            if let Some(connection) = &mut member.connection {
+                connection.question(false);
+            }
+        }
+    }
+
+    /// `None`: the server is silent on every connection, and there are enough of them.
+    fn enter(&mut self, env: &mut Env<'_>, links: &mut C::Lines) -> Option<LinkId> {
+        let now = env.now;
+        let connections = match self.connections {
+            Some(rolled) => rolled,
+            None => *self.connections.insert(self.sharing.connections.roll(env)),
+        };
+        let alive = self
+            .members
+            .values()
+            .filter(|one| !one.is_retired(now) && !one.is_doubtful())
+            .count();
+        let shared = self
+            .members
+            .iter_mut()
+            .filter(|(_, member)| member.accepts(now))
+            // Nobody waits for one that opens while another is open.
+            .min_by_key(|(_, member)| {
+                (
+                    member.connection.is_none(),
+                    member.is_clogged(),
+                    member.busy(),
+                )
+            });
+        if alive >= connections as usize
+            && let Some((id, member)) = shared
+        {
+            let (mut id, users) = (*id, member.users);
+            let is_opening = member.connection.is_none();
+            let wants_relief = member.connection.as_ref().is_some_and(C::wants_relief);
+            let is_worth = self.sharing.second >= Second::Crowded
+                && users >= CROWD
+                && (is_opening || self.is_limited);
+            if is_worth && self.may_have_second(now) && (is_opening || self.has_reserve(now)) {
+                let second = self.open_second(env, links);
+                if is_opening {
+                    id = second;
+                }
+            } else if wants_relief && self.is_alone(now) && self.has_reserve(now) {
+                // For the next requests. This one gets through beside two unread answers; where three
+                // have taken the whole window, it waits until one of them is read. It is not marked as
+                // the second: closed after a minute, it would be gone before a rare request comes, and
+                // each of those would open one more.
+                self.open(env, links);
+            }
+            let member = self.members.get_mut(&id)?;
+            member.users += 1;
+            member.reuses -= 1;
+            return Some(id);
+        }
+        let is_unheard = |member: &&Member<C>| {
+            let connection = member.connection.as_ref();
+            member.failed.is_none()
+                && connection.is_some_and(|one| one.is_unheard() && one.is_doubtful())
+        };
+        if self.members.values().filter(is_unheard).count() >= MAX_UNHEARD {
+            return None;
+        }
+        if self.is_away {
+            if self.try_at.is_some_and(|at| now < at) {
+                return None;
+            }
+            // Also more than it takes: they learn with the others whether the network is back, and
+            // then some get another.
+            if let Some(id) = self.opening()
+                && let Some(member) = self.members.get_mut(&id)
+            {
+                member.users += 1;
+                if member.reuses > 0 {
+                    member.reuses -= 1;
+                } else {
+                    member.excess += 1;
+                }
+                return Some(id);
+            }
+        }
+        let id = self.open(env, links);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.users += 1;
+            member.reuses -= 1;
+        }
+        Some(id)
+    }
+
+    /// A connection that is still opening on this network.
+    fn opening(&self) -> Option<LinkId> {
+        let is_opening =
+            |one: &Member<C>| one.connection.is_none() && one.failed.is_none() && !one.is_outdated;
+        let mut opening = self.members.iter().filter(|(_, one)| is_opening(one));
+        opening.next().map(|(id, _)| *id)
+    }
+
+    /// Whether there is one connection, a good or an opening one, and room for another.
+    fn may_have_second(&self, now: Instant) -> bool {
+        let is_well = |one: &Member<C>| one.connection.as_ref().is_none_or(C::is_good);
+        let mut alive = self.members.values().filter(|one| !one.is_retired(now));
+        self.is_alone(now) && alive.next().is_some_and(is_well)
+    }
+
+    /// Whether there is one connection, whatever its state, and room for another.
+    fn is_alone(&self, now: Instant) -> bool {
+        self.sharing.second > Second::Never
+            && self.alone_until.is_none_or(|until| now >= until)
+            && self
+                .members
+                .values()
+                .filter(|one| !one.is_retired(now))
+                .count()
+                == 1
+    }
+
+    /// Whether a handshake now leaves one for a network that falls silent.
+    fn has_reserve(&self, now: Instant) -> bool {
+        self.last_handshake
+            .is_none_or(|at| now >= at + AFTER_HANDSHAKE)
+    }
+
+    fn open_second(&mut self, env: &mut Env<'_>, links: &mut C::Lines) -> LinkId {
+        let id = self.open(env, links);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.is_second = true;
+        }
+        id
+    }
+
+    /// Opens the second connection for the next requests if the window holds uploads back on the
+    /// only one. What runs stays where it is.
+    pub(super) fn relieve(&mut self, env: &mut Env<'_>, links: &mut C::Lines) {
+        if self.sharing.second == Second::Never {
+            return;
+        }
+        let mut is_new = false;
+        for connection in self
+            .members
+            .values_mut()
+            .filter_map(|one| one.connection.as_mut())
+        {
+            is_new |= connection.take_limited();
+        }
+        self.is_limited |= is_new;
+        if is_new && self.may_have_second(env.now) && self.has_reserve(env.now) {
+            self.open_second(env, links);
+        }
+    }
+
+    /// Where a handshake or an answer failed to come, one more handshake may do harm.
+    fn watch_for_trouble(&mut self, now: Instant) {
+        for member in self.members.values_mut() {
+            let connection = member.connection.as_ref();
+            // Closed by the server while nobody used it, or left behind on another network.
+            let is_harmless = connection.is_some_and(|one| member.users == 0 || one.is_suspect());
+            let pause = match &member.failed {
+                Some(error) if error.reason == Reason::BudgetSpent => AFTER_BUDGET,
+                Some(_) if !is_harmless => AFTER_TROUBLE,
+                None if connection.is_some_and(C::is_silent) => AFTER_TROUBLE,
+                _ => continue,
+            };
+            let since = match &member.failed {
+                Some(_) => *member.failed_at.get_or_insert(now),
+                None => now,
+            };
+            self.alone_until = self.alone_until.max(Some(since + pause));
+        }
+    }
+
+    /// Until then those who wait for a connection begun at `begun` leave alone what opened since.
+    /// They never go to one that was open before: it may be the reason why another was begun.
+    fn head_start_ends(&self, begun: Instant) -> Option<Instant> {
+        let good = self
+            .members
+            .values()
+            .filter(|one| one.failed.is_none() && one.connection.as_ref().is_some_and(C::is_good));
+        good.filter_map(|one| one.opened)
+            .filter(|at| *at >= begun)
+            .min()
+            .map(|at| at + HEAD_START)
+    }
+
+    /// Takes a place on a connection that is still opening, if there is one.
+    fn wait_for_opening(&mut self, now: Instant, place: &mut Option<LinkId>) -> bool {
+        let mut opening = self
+            .members
+            .iter_mut()
+            .filter(|(_, one)| one.connection.is_none() && one.accepts(now));
+        if let Some((id, member)) = opening.next() {
+            member.users += 1;
+            member.reuses -= 1;
+            *place = Some(*id);
+        }
+        place.is_some()
+    }
+
+    /// Takes a place on a connection that needs no questions, if there is one.
+    fn join(&mut self, now: Instant, place: &mut Option<LinkId>) -> bool {
+        let good = self.members.iter_mut().filter(|(_, member)| {
+            member.accepts(now) && member.connection.as_ref().is_some_and(C::is_good)
+        });
+        if let Some((id, member)) =
+            good.min_by_key(|(_, member)| (member.is_clogged(), member.busy()))
+        {
+            member.users += 1;
+            member.reuses -= 1;
+            *place = Some(*id);
+        }
+        place.is_some()
+    }
+
+    fn open(&mut self, env: &mut Env<'_>, links: &mut C::Lines) -> LinkId {
+        let now = env.now;
+        let is_replacement = self.late().next().is_some();
+        // Tries after silence are at the expense of the openings, whose budgets end them.
+        let id = if self.is_renewing && self.tries == 0 {
+            links.renew()
+        } else {
+            links.open()
+        };
+        self.last_handshake = Some(now);
+        let seconds = self.sharing.seconds.roll(env);
+        let max_users = self.sharing.concurrency.limit(env);
+        let reuses = self.sharing.reuses.limit(env);
+        let requests = self.sharing.requests.limit(env);
+        self.members.insert(
+            id,
+            Member {
+                connection: None,
+                failed: None,
+                failed_at: None,
+                is_outdated: false,
+                is_replacement,
+                is_second: false,
+                is_stirred: true,
+                begun: now,
+                opened: None,
+                users: 0,
+                resting: 0,
+                max_users,
+                reuses,
+                excess: 0,
+                requests,
+                share: requests,
+                beyond: 0,
+                last_post: None,
+                line: VecDeque::new(),
+                until: (seconds > 0).then(|| now + Duration::from_secs(u64::from(seconds))),
+                idle_since: now,
+            },
+        );
+        id
+    }
+
+    /// Whether the one who has this place is finished with it, though it cannot leave yet.
+    pub(crate) fn rest(&mut self, id: LinkId, is_resting: bool) {
+        if let Some(member) = self.members.get_mut(&id) {
+            member.resting = if is_resting {
+                member.resting + 1
+            } else {
+                member.resting.saturating_sub(1)
+            };
+        }
+    }
+
+    /// Gives the place back.
+    pub(crate) fn leave(&mut self, now: Instant, place: &mut Option<LinkId>) {
+        if let Some(id) = place.take()
+            && let Some(member) = self.members.get_mut(&id)
+        {
+            member.users -= 1;
+            member.idle_since = now;
+            // One less waits for what it does not take.
+            if member.connection.is_none() {
+                member.excess = member.excess.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Whether a request still gets through, although the connection has carried its share.
+    pub(crate) fn has_room(&self, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(Member::has_place)
+    }
+
+    /// The same for one that has carried its share, as long as a usual server still takes more.
+    pub(crate) fn has_spare(&self, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(Member::has_spare)
+    }
+
+    /// Whether the last `POST` there has its answer and it is the turn of `stream`, so that its next
+    /// one goes alone: a server that takes no more has said so by then. Who asks stands in line until
+    /// its `POST` is sent.
+    pub(crate) fn may_follow(&mut self, id: LinkId, stream: StreamId) -> bool {
+        let Some(member) = self.members.get_mut(&id).filter(|one| one.has_place()) else {
+            return false;
+        };
+        if !member.line.contains(&stream) {
+            member.line.push_back(stream);
+        }
+        let last = member.last_post;
+        let is_free = member
+            .connection
+            .as_mut()
+            .is_some_and(|connection| last.is_none_or(|post| connection.reply(post).is_none()));
+        is_free && member.line.front() == Some(&stream)
+    }
+
+    pub(crate) fn note_post(&mut self, id: LinkId, post: u64, stream: StreamId) {
+        self.leave_line(stream);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.last_post = Some(post);
+        }
+    }
+
+    /// Whether it is the first in a line, though the `POST` before may still have no answer.
+    pub(crate) fn is_next(&self, stream: StreamId) -> bool {
+        let mut lines = self.members.values().map(|member| &member.line);
+        lines.any(|line| line.front() == Some(&stream))
+    }
+
+    /// The upload does not wait for its turn any more, see [`Pool::may_follow`].
+    pub(crate) fn leave_line(&mut self, stream: StreamId) {
+        for member in self.members.values_mut() {
+            member.line.retain(|one| *one != stream);
+        }
+    }
+
+    /// The connection was asked and is silent.
+    pub(crate) fn is_doubtful(&self, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(Member::is_doubtful)
+    }
+
+    /// The connection should get no more requests: its life is over.
+    pub(crate) fn is_retired(&self, now: Instant, id: LinkId) -> bool {
+        self.members.get(&id).is_none_or(|one| one.is_retired(now))
+    }
+
+    /// The connection takes one more request.
+    pub(crate) fn takes(&self, now: Instant, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(|member| {
+            !member.is_retired(now) && member.has_place() && !member.is_doubtful()
+        })
+    }
+
+    /// The connection and its wire.
+    pub(crate) fn get<'a>(
+        &'a mut self,
+        links: &'a mut C::Lines,
+        id: LinkId,
+    ) -> Option<(&'a mut C, &'a mut Wire<C>)> {
+        let member = self.members.get_mut(&id)?;
+        member.is_stirred = true;
+        Some((member.connection.as_mut()?, links.wire(id)?))
+    }
+
+    /// The connections whose line has not taken everything yet.
+    pub(super) fn held(&self, links: &mut C::Lines) -> BTreeSet<LinkId> {
+        let is_held = |id: &&LinkId| links.wire(**id).is_some_and(|wire| C::is_held(wire));
+        self.members.keys().filter(is_held).copied().collect()
+    }
+
+    /// Counts a request.
+    pub(crate) fn count(&mut self, id: LinkId) {
+        if let Some(member) = self.members.get_mut(&id) {
+            if member.requests == 0 {
+                member.beyond = member.beyond.saturating_add(1);
+            }
+            member.requests = member.requests.saturating_sub(1);
+        }
+    }
+
+    /// See [`Carrier::is_refused`]. Holds after the connection broke, too.
+    pub(crate) fn is_refused(&self, id: LinkId, request: u64) -> bool {
+        let connection = self
+            .members
+            .get(&id)
+            .and_then(|one| one.connection.as_ref());
+        connection.is_some_and(|connection| connection.is_refused(request))
+    }
+
+    /// Why the connection broke, if it did.
+    pub(crate) fn failure(&self, id: LinkId) -> Option<DialError> {
+        match self.members.get(&id) {
+            Some(member) => member.failed.clone(),
+            None => Some(DialError::new(
+                Stage::Transport,
+                Reason::Closed,
+                "the connection is gone",
+            )),
+        }
+    }
+
+    /// Returns flow control windows and closes what nobody needs.
+    pub(super) fn settle(&mut self, now: Instant, links: &mut C::Lines) {
+        let awaited = self
+            .members
+            .values()
+            .filter(|one| one.failed.is_none() && one.connection.is_none() && one.users > 0);
+        self.head_start = awaited
+            .filter_map(|one| self.head_start_ends(one.begun))
+            .filter(|at| *at > now)
+            .min();
+        // The second one is the only one now.
+        if !self
+            .members
+            .values()
+            .any(|one| !one.is_second && !one.is_retired(now))
+        {
+            for member in self.members.values_mut() {
+                member.is_second = false;
+            }
+        }
+        let mut first_wake: Option<Instant> = None;
+        self.members.retain(|id, member| {
+            let is_needed = member.users > 0 || (!member.is_retired(now) && now < member.ends_at());
+            if !is_needed {
+                links.close(*id, member.connection.as_ref().map_or(0, C::close_code));
+            } else if std::mem::take(&mut member.is_stirred)
+                && member.failed.is_none()
+                && let (Some(connection), Some(wire)) = (&mut member.connection, links.wire(*id))
+            {
+                connection.credit(wire);
+            }
+            if is_needed {
+                first_wake = first_wake.into_iter().chain(member.wake_at()).min();
+            }
+            is_needed
+        });
+        self.first_wake = Some(first_wake);
+    }
+
+    pub(super) fn wake_at(&self) -> Option<Instant> {
+        let members = || self.members.values().filter_map(Member::wake_at).min();
+        let first = self.first_wake.unwrap_or_else(members);
+        debug_assert_eq!(first, members(), "changed since it was settled");
+        let members = first.into_iter();
+        members.chain(self.head_start).chain(self.try_at).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zray_machine::{Links, SeededRandom};
+
+    use super::super::connection::Connection;
+    use super::*;
+
+    fn env(now: Instant, random: &mut SeededRandom) -> Env<'_> {
+        Env {
+            now,
+            unix_time: Duration::ZERO,
+            random,
+        }
+    }
+
+    /// A connection that broke stays as long as somebody reads what came over it. The pause before a
+    /// second one begins with the failure, not with every look at it.
+    #[test]
+    fn a_failure_that_is_still_read_does_not_prolong_the_pause() {
+        let sharing = Sharing {
+            second: Second::Limited,
+            ..Sharing::default()
+        };
+        let mut pool: Pool<Connection> = Pool::new(sharing);
+        let mut links = Links::default();
+        let mut random = SeededRandom(1);
+        let start = Instant::now();
+        let begun = &mut env(start, &mut random);
+        let mut place = None;
+        assert_eq!(pool.ready(begun, &mut links, &mut place), Ok(None));
+        let broken = place.unwrap();
+        links.get_mut(broken).unwrap().state = LinkState::Open { alpn: None };
+        pool.receive(begun, &mut links);
+        let found = pool.ready(begun, &mut links, &mut place);
+        assert_eq!(found, Ok(Some(broken)));
+
+        let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
+        links.get_mut(broken).unwrap().state = LinkState::Failed(error);
+        let later = &mut env(start + Duration::from_secs(1), &mut random);
+        pool.receive(later, &mut links);
+        // Another one is there, and there would be room for a second.
+        let mut other = None;
+        assert_eq!(pool.ready(later, &mut links, &mut other), Ok(None));
+        for (seconds, is_alone) in [(200, false), (400, false), (600, false), (601, true)] {
+            let now = start + Duration::from_secs(seconds);
+            pool.receive(&mut env(now, &mut random), &mut links);
+            assert_eq!(pool.is_alone(now), is_alone, "{seconds} s");
+        }
+    }
+
+    #[test]
+    fn silence_is_no_answer_over_tcp_and_over_udp() {
+        let is_silence = |stage, reason| is_unanswered(&DialError::new(stage, reason, "a test"));
+        assert!(is_silence(Stage::Connect, Reason::Timeout));
+        assert!(is_silence(Stage::Connect, Reason::UdpBlocked));
+        assert!(!is_silence(Stage::Security, Reason::Timeout));
+        assert!(!is_silence(Stage::Connect, Reason::BudgetSpent));
+    }
+}

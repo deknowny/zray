@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use super::{Field, OVERHEAD, QpackError, static_entry, take_integer, take_string};
+use super::{Field, OVERHEAD, QpackError, static_entry, take_integer, take_packed, take_string};
 
 /// Reads the server's encoder stream and field sections, and writes our decoder stream.
 #[derive(Debug)]
@@ -47,18 +47,21 @@ impl Decoder {
     /// Bytes of the server's encoder stream. An error is the whole connection's.
     pub fn push(&mut self, data: &[u8]) -> Result<(), QpackError> {
         self.unread.extend_from_slice(data);
-        let unread = std::mem::take(&mut self.unread);
+        let mut unread = std::mem::take(&mut self.unread);
         let mut rest = &unread[..];
         while !rest.is_empty() {
-            let mut input = rest;
-            match self.instruction(&mut input) {
-                Ok(()) => rest = input,
+            if !is_whole(rest)? {
                 // Two strings and their lengths; more would not fit into the table.
-                Err(QpackError::Truncated) if rest.len() <= self.max_capacity + 32 => break,
-                Err(error) => return Err(error),
+                if rest.len() > self.max_capacity + 32 {
+                    return Err(QpackError::Truncated);
+                }
+                break;
             }
+            self.instruction(&mut rest)?;
         }
-        self.unread = rest.to_vec();
+        let done = unread.len() - rest.len();
+        unread.drain(..done);
+        self.unread = unread;
         if self.inserted > self.acknowledged {
             // Insert Count Increment.
             let more = self.inserted - self.acknowledged;
@@ -260,6 +263,32 @@ impl Decoder {
     }
 }
 
+/// Whether the instruction at the front of `input` is all there. Only the lengths are read: it may
+/// come in many pieces, and nothing is to be decoded more than once.
+fn is_whole(mut input: &[u8]) -> Result<bool, QpackError> {
+    let input = &mut input;
+    match skip_instruction(input) {
+        Ok(()) => Ok(true),
+        Err(QpackError::Truncated) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn skip_instruction(input: &mut &[u8]) -> Result<(), QpackError> {
+    let first = *input.first().ok_or(QpackError::Truncated)?;
+    if first & 0b1000_0000 != 0 {
+        take_integer(input, 6)?;
+        take_packed(input, 7)?;
+    } else if first & 0b0100_0000 != 0 {
+        take_packed(input, 5)?;
+        take_packed(input, 7)?;
+    } else {
+        // A capacity or a copy.
+        take_integer(input, 5)?;
+    }
+    Ok(())
+}
+
 fn cost((name, value): &Field) -> usize {
     name.len() + value.len() + OVERHEAD
 }
@@ -319,6 +348,25 @@ mod tests {
         assert_eq!(decoder.recent(0), Ok(&field("custom-key", "custom-value2")));
         // The first one had to go.
         assert_eq!(decoder.entry(0), Err(QpackError::DynamicIndex));
+    }
+
+    #[test]
+    fn an_insert_in_many_pieces_is_decoded_once() {
+        use super::super::{huffman, put_integer, put_string};
+        let mut decoder = Decoder::new(65_536, 1_000);
+        let (name, value) = ("n".repeat(30_000), vec![b'v'; 30_000]);
+        let mut inserts = Vec::new();
+        put_integer(&mut inserts, 0b0010_0000, 5, 65_536);
+        put_string(&mut inserts, 0b0100_0000, 5, name.as_bytes());
+        put_string(&mut inserts, 0, 7, &value);
+        let before = huffman::DECODED.get();
+        for byte in &inserts {
+            decoder.push(&[*byte]).unwrap();
+        }
+        let packed = huffman::encoded_len(name.as_bytes()) + huffman::encoded_len(&value);
+        assert_eq!(huffman::DECODED.get() - before, packed);
+        assert_eq!(decoder.recent(0), Ok(&(name, value)));
+        assert!(decoder.unread.is_empty());
     }
 
     #[test]

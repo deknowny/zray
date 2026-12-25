@@ -1,0 +1,16 @@
+[package]
+name = "zray-pilot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Picks a working way to the proxy servers, notices silence and moves on: a pure state machine"
+
+# A separate crate: the phone's engine drives it without the tokio parts of zray.
+
+[dependencies]
+# Randomness from outside, typed failures.
+zray-machine = { path = "../machine" }
+# What worked on a network outlives the process; the host keeps the bytes.
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }

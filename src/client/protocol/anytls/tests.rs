@@ -587,6 +587,48 @@ fn late_data_does_not_free_the_connection() {
     assert_eq!((bed.received(three), bed.servers.len()), (24, 2));
 }
 
+/// The network stood still, so the answer to a question about the silence comes after our end. What the
+/// server sent behind it still counts.
+#[test]
+fn an_answer_to_an_earlier_question_is_not_the_end() {
+    let told = || {
+        let mut bed = Bed::new(Server::default);
+        let id = bed.ask(10);
+        assert_eq!(bed.received(id), 14);
+        bed.is_cut = true;
+        bed.run(Duration::from_secs(46));
+        bed.streams.get_mut(id).unwrap().pipes.up.finish();
+        bed.run(PAUSE);
+        bed.deliver(&[frame(9, 0, b""), frame(2, 1, &[7; 100])].concat());
+        assert_eq!(bed.received(id), 100);
+        assert!(!bed.streams.get_mut(id).unwrap().pipes.down.is_ended());
+        (bed, id)
+    };
+    let (mut bed, id) = told();
+    bed.deliver(&frame(9, 0, b""));
+    assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+    assert_eq!(bed.error(id), None);
+
+    // This server has answered both at once.
+    let (mut bed, id) = told();
+    let take_all = |bed: &mut Bed| {
+        let up = &mut bed.links.iter_mut().next().unwrap().1.pipes.up;
+        let count = up.skip(usize::MAX);
+        bed.run(Duration::ZERO);
+        count
+    };
+    assert!(take_all(&mut bed) > 0);
+    bed.run(PATIENCE - Duration::from_secs(1));
+    assert!(!bed.streams.get_mut(id).unwrap().pipes.down.is_ended());
+    // Its own question is no answer, and our answer to that is no sign of one.
+    bed.deliver(&frame(8, 0, b""));
+    assert!(take_all(&mut bed) > 0);
+    bed.run(Duration::from_secs(1));
+    assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+    // An answer that comes after all must find no other stream here.
+    assert_eq!((bed.error(id), bed.links.iter_mut().count()), (None, 0));
+}
+
 #[test]
 fn an_unused_session_is_closed() {
     let mut bed = Bed::new(Server::default);
@@ -820,7 +862,9 @@ fn datagrams_carry_their_peers() {
         ["192.0.2.1", "2001:db8::1", "chat.example"].map(|host| Target::new(Host::parse(host), 53));
     let mut layer = datagrams(&peers[0]);
     let (mut app, mut wire) = (PacketDuplex::default(), Duplex::default());
-    for peer in &peers {
+    // A name that does not fit costs only its own datagram, also as the first and between others.
+    let endless = Target::new(Host::Domain("x".repeat(256)), 53);
+    for peer in [&endless, &peers[0], &endless, &peers[1], &peers[2]] {
         app.up.push(Packet {
             payload: b"hi".as_slice().into(),
             peer: peer.clone(),
