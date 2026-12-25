@@ -1493,6 +1493,59 @@ fn a_silent_upload_keeps_no_worn_out_connection() {
     assert!(wrong.is_empty(), "pieces, connections, requests: {wrong:?}");
 }
 
+/// An application that says a little every 3 to 5 s for two hours, longer than an upload keeps what is worn
+/// out: new connections come with their shares, not with the pauses.
+#[test]
+fn an_upload_with_pauses_opens_few_connections() {
+    const PIECES: usize = 1_800;
+    let count = |share: Option<usize>| {
+        let xmux = share.map_or_else(String::new, |share| {
+            format!(",%22xmux%22:%7B%22hMaxRequestTimes%22:{share}%7D")
+        });
+        let extra = format!("%7B%22scMaxEachPostBytes%22:1000{xmux}%7D");
+        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, PIECES * 1_000)]));
+        let server = world.add_server(Path::default());
+        // What comes over another connection than the download is not sent back.
+        world.client.tasks[0].is_echoed = false;
+        let posts = Posts::default();
+        let taken = posts.clone();
+        world.listen(server, move || {
+            let mut echo = Echo::new();
+            echo.posts = taken.clone();
+            Box::new(echo)
+        });
+        let mut at = Duration::ZERO;
+        for one in 0..PIECES {
+            world.client.speech.push((at, (one + 1) * 1_000));
+            at += Duration::from_millis(3_000 + (one as u64 * 7_919) % 2_001);
+        }
+        let (mut opened, mut now) = (Vec::new(), Duration::ZERO);
+        while now < at {
+            now += Duration::from_secs(1);
+            world.run(now);
+            opened.resize(world.usage().connections as usize, now.as_secs());
+        }
+        assert!(!has_failed(&world));
+        assert_eq!(posts.borrow().len(), PIECES, "each is a request of its own");
+        let nearest = opened.windows(2).map(|two| two[1] - two[0]).min();
+        println!(
+            "share {share:?}: {} connections in {} s, the nearest two {nearest:?} s apart: {opened:?}",
+            opened.len(),
+            at.as_secs()
+        );
+        (opened.len(), nearest)
+    };
+    // As a link without `xmux` has it: 600 to 900 requests, half an hour to 50 minutes.
+    let (opened, nearest) = count(None);
+    assert!(opened <= 6, "{opened}");
+    assert!(nearest.is_none_or(|nearest| nearest >= 10), "{nearest:?}");
+    for share in [100, 20] {
+        let (opened, _) = count(Some(share));
+        assert!(opened <= PIECES / share + 2, "{share}: {opened}");
+    }
+}
+
 /// Not where that one is the only way on: the first connection's server takes no more, and new ones do not
 /// open. What the application says after a long silence still arrives.
 #[test]

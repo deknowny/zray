@@ -190,10 +190,18 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   with the response that was already on its way.
 - gRPC tells the end of the application's data after the answer has been quiet for 2 s, or when the call is over.
   HTTP/2 can say it at once, but sing-box 1.8.8 then drops the rest of the answer.
+- That quiet, for gRPC as for Shadowsocks and Trojan, begins when the application has taken the last of the answer
+  that had arrived: while it does not read, neither does zray, and more may lie in the socket. So a server hears
+  of the end up to 2 s after an application that reads slowly has caught up.
 - A gRPC message that would fill a frame goes in two when the server's window ends inside it: what still fits goes at
   once, the rest when the server gives more. That is on purpose. Chrome cuts its data frames by the windows of the stream
   and of the connection in the same way (`SpdySession::CreateDataBuffer` in Chromium), and waiting for room for a whole
   frame would leave a part of the window unused.
+- A connection gives its read buffers back after one or two seconds without data. One whose application has
+  stopped reading keeps them until it reads again: up to 64 KiB for TLS records, perhaps 128 KiB with a record half
+  arrived, beside the unread answer itself.
+- All queues of an upload above a connection of its own hold 64 KiB together, as they do above a shared HTTP/2
+  connection.
 - HTTPUpgrade asks without `Sec-WebSocket-Key` first: sing-box refuses a request that has it. A web server
   in front may refuse one that has not. After status 400 or 426 the opening asks once more with the key,
   on a new connection and within its budget, and the next connections send the key for 10 minutes.

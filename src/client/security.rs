@@ -141,6 +141,13 @@ impl SecureStream {
         }
     }
 
+    /// Gives back empty read buffers (see [`TlsStream::release`]).
+    pub fn release(&mut self) {
+        if let Self::Tls(stream) = self {
+            stream.release();
+        }
+    }
+
     /// Writes continue below TLS (see [`TlsStream::write_raw`]).
     pub fn write_raw(&mut self) {
         if let Self::Tls(stream) = self {
