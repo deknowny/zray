@@ -226,8 +226,10 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   between two `POST`s is meant for one as large as the link allows. After a `POST` of 128 KiB or more, where the link
   allows more, it is shorter in proportion: with 1 MB allowed about 4 ms after 128 KiB and 11 ms after 352 KiB, so for
   each byte it is never shorter than after 1 MB. An application that shares the processor with others does not always
-  fill a request in time. Smaller requests have the whole pause. A link that sets another pause keeps it as it is; 30 ms
-  in a link mean the same as nothing, because many spell out the defaults.
+  fill a request in time. But each request costs a part of its connection, so after such a `POST` one that could still
+  grow, by 64 KiB or more, goes 20 ms after it at the soonest. The end of an upload does not wait for that. Smaller
+  requests have the whole pause. A link that sets another pause keeps it as it is; 30 ms in a link mean the same as
+  nothing, because many spell out the defaults.
 - A long upload in `packet-up`, over HTTP/2 and HTTP/3, replaces a connection that has carried its share of requests at
   any time, not only while the opening still has time and handshakes. Each replacement is one handshake of its own with
   10 s of time, and uploads on the same connection share it. Until it is open they go on over the old one: after 980

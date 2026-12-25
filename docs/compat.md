@@ -1,7 +1,7 @@
 # Which servers this client was tried against
 
-`.github/workflows/servers.yml` runs `lab/compat.py` every night: releases of the servers people really
-run (`lab/servers.json`: versions pinned by install scripts of panels, checked by SHA-256;
+`.github/workflows/servers.yml` runs `lab/compat.py`, last on 24.12.2026, not every night any more:
+releases of the servers people really run (`lab/servers.json`: versions pinned by install scripts of panels, checked by SHA-256;
 shadowsocks-libev, trojan, nginx, haproxy and Caddy are the packages of Ubuntu) and this client.
 This page and the table of each run hold its results only. A second client on the same links
 tells a fault of ours from one of the server; how it did is not published.
@@ -28,12 +28,16 @@ Hysteria 2, plain and with Salamander, against Xray 26.11.9 and Hysteria 2.14.1:
   0.2 s (median), 4.3 s at worst.
 - Memory the program itself uses: WebSocket and HTTPUpgrade 79 to 80 KB from the first hour to the last, but for one
   measurement of 241; gRPC and XHTTP 101 to 391 KB without a direction, 101 or 102 once their connections were closed.
-- Hysteria 2 keeps its connection open and uses 148 to 244 KB, the last two hours as the first. **One point is not explained:**
-  in one of three clients the very last measurement was 314 KB, and still was after 5 minutes of silence on the same
-  connection. Not measured further yet.
-- A closed connection of Hysteria 2 gives little back: 185 KB with it, 182 KB 90 s after the server had gone and the
-  socket with it; with Salamander 178 and 175. gRPC and XHTTP go down to 102. Nothing added up in five hours, so it looks like
-  the state of one connection; since then the stand ends with 30 minutes of silence and four closings to tell that from a leak.
+- Hysteria 2 keeps its connection open and uses 148 to 244 KB, the last two hours as the first. What it uses goes with the
+  age of the connection, not of the program: 148 to 207 KB up to 110 s after its handshake, in the first hour and in the
+  fifth, 176 to 244 KB later. **One point is not explained:** in one of three clients the very last measurement was
+  314 KB, and still was after 5 minutes of silence on the same connection, which had lived through 52 s of lost packets.
+  The list of sent packets that BBR keeps gave no room back then and does since: on another stand, after a long upload
+  and a silence, 83 KiB in use instead of 238. Whether that was it was not measured.
+- A closed connection of Hysteria 2 or TUIC used to stay in memory until the next one was opened: 192 to 219 KB in use
+  15 minutes after the server had gone. Nothing added up: 144 to 151 KB after each of 20 closings in a row. Now it is let go,
+  78 to 80 KB 90 s after the server has gone and after each of 20 closings, and the next connection is as quick, 0.1 s.
+  gRPC and XHTTP go down to 102.
 - The whole process had 7 to 12 MB in the silences.
 
 ## VLESS, raw, REALITY (23.12.2026)
@@ -251,8 +255,7 @@ name, 30 streams at once, a half-close, UDP to two peers, with and without XPlus
 loses every 15th datagram, port hopping, and three refusals.
 
 - The official server cuts its UDP packets to the datagram size the client offers, not to what a packet has
-  room for. Offered Chrome's 65536, packets over about 1200 bytes came late or never. This client offers 1150,
-  the one place where its hello differs from Chrome's besides ALPN.
+  room for. Offered Chrome's 65536, packets over about 1200 bytes came late or never. This client offers 1150.
 - It returns no more than 4096 bytes of a UDP answer; the rest is lost. sing-box returns 7000 whole.
 - Both close the connection at once after a wrong password, and the reason may not arrive before that. The error is
   `proxy: auth` either way. A wrong XPlus password looks like UDP that does not get through.
