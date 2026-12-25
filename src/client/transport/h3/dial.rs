@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use zray_browser_tls::verify::ServerCertVerifier;
 use zray_machine::{DialError, PortRange};
 use zray_outbound::Dialer;
-use zray_quic::congestion::{CubicConfig, Recovering};
+use zray_quic::congestion::cubic;
 use zray_quic::{Config, Quic, Sockets, TransportConfig};
 use zray_quic_chrome::chrome::{self, ChromeHello};
 use zray_quic_chrome::flight::ChromeFlight;
@@ -99,7 +99,7 @@ fn transport() -> TransportConfig {
         .send_window(SEND_WINDOW)
         .initial_rtt(FIRST_RTT)
         .allow_spin(false)
-        .congestion_controller_factory(Arc::new(Recovering(Arc::new(CubicConfig::default()))));
+        .congestion_controller_factory(cubic());
     transport
 }
 

@@ -603,10 +603,14 @@ impl Quic {
             return false;
         }
         self.packet.clear();
+        self.recovery.ask();
         let sent = self
             .connection
             .poll_transmit(env.now, 1, &mut self.packet)
             .is_some();
+        if !sent {
+            self.recovery.had_none();
+        }
         self.settle();
         if !sent {
             return false;
@@ -691,10 +695,27 @@ impl Quic {
         state(&self.connection, self.path.socket)
     }
 
+    #[cfg(test)]
+    pub(crate) fn window(&self) -> u64 {
+        self.connection.congestion_state().window()
+    }
+
     /// Bytes that left above the congestion window.
     #[cfg(test)]
     pub(crate) fn above(&self) -> u64 {
         self.recovery.above()
+    }
+
+    /// The most bytes that were ever in flight.
+    #[cfg(test)]
+    pub(crate) fn most_in_flight(&self) -> u64 {
+        self.recovery.most_in_flight()
+    }
+
+    /// There was nothing to send when quinn was asked last.
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.recovery.is_idle()
     }
 
     /// How often the path was started afresh, and forgotten again because of an old packet.

@@ -1,0 +1,68 @@
+# An experiment, not a check: the public main and a change to the congestion window, in real time. The server is the one
+# of our own tests.
+name: Clock
+
+on:
+  push:
+    branches: ["run/window-why*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clock-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  BASE: 334d0d9440bdf49940213dd0dad6bec428f73587
+
+jobs:
+  clock:
+    name: clock ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: The sides
+        run: |
+          git fetch --depth 1 origin "$BASE"
+          mkdir -p "$RUNNER_TEMP/sides" programs
+          git worktree add --detach "$RUNNER_TEMP/sides/base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/sides/fix" HEAD
+          git worktree add --detach "$RUNNER_TEMP/sides/bare" HEAD
+          python3 lab/clock-side.py "$RUNNER_TEMP/sides/base" old
+          python3 lab/clock-side.py "$RUNNER_TEMP/sides/fix" new
+          python3 lab/clock-side.py "$RUNNER_TEMP/sides/bare" new bare
+          diff -rq "$RUNNER_TEMP/sides/base" "$RUNNER_TEMP/sides/fix" -x .git || true
+      # Each in a directory of its own: in a common one cargo takes the copies for the same package.
+      - name: Build
+        run: |
+          for side in base fix bare; do
+            cd "$RUNNER_TEMP/sides/$side"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target/$side" cargo test --release --locked -p zray-quic-tokio --test clock --no-run 2>&1 | tee "$RUNNER_TEMP/built.txt"
+            cp "$(sed -n 's/^ *Executable.*(\(.*\))$/\1/p' "$RUNNER_TEMP/built.txt")" "$GITHUB_WORKSPACE/programs/$side"
+          done
+          cd "$GITHUB_WORKSPACE"
+          cp programs/base programs/again
+          sha256sum programs/*
+          test "$(sha256sum programs/base programs/fix | cut -d' ' -f1 | sort -u | wc -l)" = 2
+      - name: Room for what waits in the sockets
+        run: |
+          sudo sysctl -w net.core.rmem_max=33554432 net.core.wmem_max=33554432 net.core.rmem_default=33554432 net.core.wmem_default=33554432
+          sudo modprobe sch_netem || sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+      - name: Valgrind
+        run: sudo apt-get update -q && sudo apt-get install -y -q valgrind
+      - name: Measure
+        env:
+          PART: ${{ matrix.part }}
+        run: python3 lab/clock.py

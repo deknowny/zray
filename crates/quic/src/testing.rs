@@ -613,6 +613,16 @@ pub(crate) struct World {
     last_at: [Instant; 2],
     /// The client's datagrams dropped by its queue.
     pub overflowed: u64,
+    /// The client gets rid of so many datagrams at once and is then busy for so long: a processor has its
+    /// limits, too.
+    pub batch: Option<(u64, Duration)>,
+    /// It is busy with what has just left: nothing wakes it.
+    is_busy: bool,
+    busy_until: Instant,
+    /// The client's timer wakes it so much too late; what comes from the server wakes it at once.
+    pub late: Duration,
+    /// What the server sends arrives only at multiples of this time. Zero: at any.
+    pub together: Duration,
 }
 
 pub(crate) struct Setup {
@@ -761,6 +771,11 @@ impl World {
             free_at: [now; 2],
             last_at: [now; 2],
             overflowed: 0,
+            batch: None,
+            is_busy: false,
+            busy_until: now,
+            late: Duration::ZERO,
+            together: Duration::ZERO,
         }
     }
 
@@ -828,6 +843,11 @@ impl World {
             at = at.max(self.last_at[way]);
             self.last_at[way] = at;
         }
+        if way == 1 && !self.together.is_zero() {
+            let together = self.together.as_nanos();
+            let count = (at - self.start).as_nanos().div_ceil(together);
+            at = self.start + self.together * u32::try_from(count).unwrap();
+        }
         let order = if self.reversed {
             u64::MAX - self.count
         } else {
@@ -838,14 +858,36 @@ impl World {
 
     /// Lets both sides do what they can now.
     pub(crate) fn settle(&mut self) {
-        self.with_env(|client, env| client.advance(env));
-        while let Some(transmit) = self.with_env(|client, env| client.transmit(env)) {
+        let is_awake = self.late.is_zero() || self.now >= self.busy_until;
+        if is_awake {
+            self.with_env(|client, env| client.advance(env));
+        }
+        let mut count = 0;
+        if self.now >= self.busy_until {
+            self.is_busy = false;
+        }
+        while self.now >= self.busy_until
+            && let Some(transmit) = self.with_env(|client, env| client.transmit(env))
+        {
+            count += 1;
+            if let Some((_, pause)) = self.batch.filter(|(most, _)| count == *most) {
+                self.busy_until = self.now + pause;
+                self.is_busy = !pause.is_zero();
+            }
             self.sent.0 += 1;
             self.sent.1 += transmit.datagram.len() as u64;
             // Every new socket has a port of its own.
             let port = FIRST_PORT + transmit.path.socket as u16;
             let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
             self.launch(Flight::ToServer(from, transmit.datagram));
+        }
+        // Who is busy does not sleep: it goes on.
+        if is_awake && !self.is_busy && !self.late.is_zero() {
+            let wake_at = self
+                .client
+                .wake_at()
+                .unwrap_or(self.now + Duration::from_secs(3600));
+            self.busy_until = wake_at.max(self.now) + self.late;
         }
         while let Some(event) = self.client.poll_event() {
             self.events.push(event);
@@ -858,6 +900,13 @@ impl World {
         }
     }
 
+    /// Something else than its timer wakes the client.
+    fn rouse(&mut self) {
+        if !self.late.is_zero() && !self.is_busy {
+            self.busy_until = self.now;
+        }
+    }
+
     /// One step: what is due now, then to the next moment (not past `limit`). False when
     /// nothing is left to happen before `limit`.
     pub(crate) fn step(&mut self, limit: Instant) -> bool {
@@ -867,10 +916,13 @@ impl World {
             .connection
             .as_mut()
             .and_then(|connection| connection.1.poll_timeout());
+        // Who is busy does not see that it is time.
+        let client = self.client.wake_at().map(|at| at.max(self.busy_until));
         let next = [
-            self.client.wake_at(),
+            client,
             server,
             self.flights.keys().next().map(|key| key.0),
+            Some(self.busy_until).filter(|until| *until > self.now),
         ]
         .into_iter()
         .flatten()
@@ -886,6 +938,7 @@ impl World {
             match entry.remove() {
                 Flight::ToServer(from, datagram) => self.server.receive(self.now, from, datagram),
                 Flight::ToClient(socket, datagram) => {
+                    self.rouse();
                     self.with_env(|client, env| client.receive_on(env, socket, datagram));
                 }
             }
@@ -1030,9 +1083,11 @@ impl World {
                 && let Write::Accepted(count) = self.client.write(stream, &data[sent..])
             {
                 sent += count;
+                self.rouse();
             }
             if sent == data.len() && !finished {
                 self.client.finish(stream);
+                self.rouse();
                 finished = true;
             }
             loop {

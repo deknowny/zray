@@ -165,6 +165,11 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   queue loses packets. Over TCP it is 0.5 s. 100 MB to a real server on the same machine took 6.0 s before and
   after, with 50 ms on the way 6.2 and 6.3 s. In the simulator with 5 % loss and 600 ms there and back uploads
   take 3 % longer.
+- The congestion window grows only while it is used. An application that sends a little at a time no longer gets one
+  of megabytes, all of which would go into the queue when the path becomes slow. In the simulator, with parts of 24 to
+  108 KB every 85 to 130 ms, 100 ms there and back and a timer that comes 5 to 15 ms late, it stays below a quarter of
+  what it was. The exception: 75 packets every 85 ms with a timer that is 10 ms late. There it reaches 1.05 MB, 0.29 of
+  the 3.6 MB from before, though 0.31 MB would do: the end of a part often still waits when the next one comes.
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
 - When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
   about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client

@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::{Connection, RttEstimator};
 
+use crate::used::{Queue, queue_of};
+
 /// A server that acknowledged nothing for this long, although there was something, was away. A
 /// probe leaves after three round trips at first (RFC 9002, section 6.2) and the next after twice
 /// that: on a slow path both must have had the time for an answer.
@@ -63,6 +65,9 @@ struct Flight {
     /// So much has.
     #[cfg(test)]
     above: u64,
+    /// The most there ever was.
+    #[cfg(test)]
+    most: u64,
 }
 
 impl Default for Flight {
@@ -74,6 +79,8 @@ impl Default for Flight {
             room: 0,
             #[cfg(test)]
             above: 0,
+            #[cfg(test)]
+            most: 0,
         }
     }
 }
@@ -107,6 +114,10 @@ impl Controller for Guarded {
             let window = self.inner.window();
             with(&self.flight, |flight| {
                 flight.bytes += bytes;
+                #[cfg(test)]
+                {
+                    flight.most = flight.most.max(flight.bytes);
+                }
                 if flight.bytes >= window && flight.room > 0 {
                     flight.room = flight.room.saturating_sub(bytes);
                     #[cfg(test)]
@@ -207,6 +218,8 @@ impl Controller for Guarded {
 pub(crate) struct Recovery {
     /// `None`: the connection has another controller, and only its path is started afresh.
     flight: Option<Shared>,
+    /// Only [`crate::congestion::cubic`] has one.
+    queue: Option<Arc<Queue>>,
     /// When the path was started afresh and the round trip assumed then, until one is measured.
     afresh: Option<(Instant, Duration)>,
     /// The usual round trip before the last silence.
@@ -227,8 +240,10 @@ pub(crate) struct Recovery {
 
 impl Recovery {
     pub(crate) fn new(connection: &Connection, chance: u64) -> Self {
+        let (flight, queue) = shared_with(connection);
         Self {
-            flight: flight_of(connection),
+            flight,
+            queue,
             afresh: None,
             usual: UNKNOWN,
             is_reminded: false,
@@ -239,6 +254,20 @@ impl Recovery {
             reminders: 0,
             #[cfg(test)]
             resets: (0, 0),
+        }
+    }
+
+    /// To be called before quinn is asked for a packet.
+    pub(crate) fn ask(&self) {
+        if let Some(queue) = &self.queue {
+            queue.ask();
+        }
+    }
+
+    /// It had none.
+    pub(crate) fn had_none(&self) {
+        if let Some(queue) = &self.queue {
+            queue.had_none();
         }
     }
 
@@ -337,10 +366,16 @@ impl Recovery {
         let old = self.flight.as_ref();
         let old = old.map_or_else(Flight::default, |flight| with(flight, |flight| *flight));
         connection.path_changed(now);
-        self.flight = flight_of(connection);
+        (self.flight, self.queue) = shared_with(connection);
         if let Some(flight) = &self.flight {
             with(flight, |flight| *flight = old);
         }
+    }
+
+    /// There was nothing to send when quinn was asked last.
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.queue.as_ref().unwrap().is_idle()
     }
 
     #[cfg(test)]
@@ -354,10 +389,19 @@ impl Recovery {
         let flight = self.flight.as_ref();
         flight.map_or(0, |flight| with(flight, |flight| flight.above))
     }
+
+    #[cfg(test)]
+    pub(crate) fn most_in_flight(&self) -> u64 {
+        let flight = self.flight.as_ref();
+        flight.map_or(0, |flight| with(flight, |flight| flight.most))
+    }
 }
 
-fn flight_of(connection: &Connection) -> Option<Shared> {
+/// What the machine and its controller both see.
+fn shared_with(connection: &Connection) -> (Option<Shared>, Option<Arc<Queue>>) {
     let controller = connection.congestion_state().clone_box().into_any();
-    let guarded = controller.downcast::<Guarded>().ok()?;
-    Some(guarded.flight)
+    let Ok(guarded) = controller.downcast::<Guarded>() else {
+        return (None, None);
+    };
+    (Some(guarded.flight), queue_of(guarded.inner))
 }

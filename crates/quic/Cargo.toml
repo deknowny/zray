@@ -28,6 +28,8 @@ zray-browser-tls = { path = "../browser-tls", default-features = false, features
 # no ring; src/tls.rs and src/keys.rs implement its crypto traits on rock.
 # What came out of order it keeps in the memory of its datagram, and it counts no more than that: every
 # datagram we give it has a buffer of its own, see src/sockets.rs.
+# With another version look first at these tests in src/tests.rs, src/used.rs relies on what they say:
+# quinn_paces_as_reckoned, quinn_paces_as_reckoned_in_batches, quinn_asks_for_the_window_only_when_something_waits.
 quinn-proto = { version = "0.11.19", default-features = false }
 # The same rock as zray-browser-tls: AES and ChaCha20 for packet and header protection.
 rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }

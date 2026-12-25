@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -13,6 +14,7 @@ use crate::bbr::BbrConfig;
 use crate::recovery::Recovering;
 use crate::spare::{Choice, choose};
 use crate::testing::{Conditions, REFUSAL, Server, Setup, World, numbered, pattern};
+use crate::used::{Steady, cubic};
 use crate::{Event, Quic, Read, Write};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -1156,18 +1158,26 @@ fn heard_after_a_pause(
     }
 }
 
-/// quinn's Cubic and NewReno and our BBR, each with [`Recovering`] if `is_new`.
-fn controllers(is_new: bool) -> [(&'static str, Congestion); 3] {
-    let cubic: Congestion = Arc::new(CubicConfig::default());
+/// quinn's Cubic and NewReno and our BBR, each with [`Recovering`] if `is_new`, and Cubic as HTTP/3 has it
+/// then.
+fn controllers(is_new: bool) -> [(&'static str, Congestion); 4] {
+    let plain: Congestion = Arc::new(CubicConfig::default());
     let reno: Congestion = Arc::new(NewRenoConfig::default());
     let bbr: Congestion = Arc::new(BbrConfig { seed: 1 });
-    [("cubic", cubic), ("new reno", reno), ("bbr", bbr)].map(|(name, congestion)| {
+    let with = |congestion: Congestion| -> Congestion {
         if is_new {
-            (name, Arc::new(Recovering(congestion)) as Congestion)
+            Arc::new(Recovering(congestion))
         } else {
-            (name, congestion)
+            congestion
         }
-    })
+    };
+    let http3 = if is_new { cubic() } else { plain.clone() };
+    [
+        ("cubic", with(plain)),
+        ("new reno", with(reno)),
+        ("bbr", with(bbr)),
+        ("cubic of HTTP/3", http3),
+    ]
 }
 
 /// How many of `seeds` got stuck and their stories, and the times of the others.
@@ -1212,21 +1222,28 @@ fn pauses_are_survived(name: &str, congestion: &Congestion) {
 
 #[test]
 fn cubic_survives_a_pause_of_the_network() {
-    let [cubic, _, _] = controllers(true);
+    let [cubic, ..] = controllers(true);
     tell("cubic");
     pauses_are_survived(cubic.0, &cubic.1);
 }
 
 #[test]
+fn cubic_of_http3_survives_a_pause_of_the_network() {
+    let [.., cubic] = controllers(true);
+    tell("cubic of HTTP/3");
+    pauses_are_survived(cubic.0, &cubic.1);
+}
+
+#[test]
 fn new_reno_survives_a_pause_of_the_network() {
-    let [_, reno, _] = controllers(true);
+    let [_, reno, ..] = controllers(true);
     tell("new reno");
     pauses_are_survived(reno.0, &reno.1);
 }
 
 #[test]
 fn bbr_survives_a_pause_of_the_network() {
-    let [_, _, bbr] = controllers(true);
+    let [_, _, bbr, _] = controllers(true);
     tell("bbr");
     pauses_are_survived(bbr.0, &bbr.1);
 }
@@ -1314,7 +1331,8 @@ fn reminders_are_few_and_have_an_end() {
 /// What the machine does after a pause is worth something: without it some get stuck.
 #[test]
 fn without_recovery_a_pause_is_not_always_survived() {
-    for (name, congestion) in controllers(false) {
+    // The last is the first without what is new.
+    for (name, congestion) in controllers(false).into_iter().take(3) {
         tell(&format!("{name} as before"));
         let stuck: usize = [12, 14, 15]
             .map(|pause| after_pauses(&congestion, pause, 40).0.len())
@@ -1486,6 +1504,11 @@ fn cubic_without_a_pause_is_as_before() {
 }
 
 #[test]
+fn cubic_of_http3_without_a_pause_is_as_before() {
+    no_pause(3);
+}
+
+#[test]
 fn new_reno_without_a_pause_is_as_before() {
     no_pause(1);
 }
@@ -1619,6 +1642,728 @@ fn neither_a_short_queue_nor_room_costs_speed() {
         wrong |= room > long.mul_f64(1.02);
     }
     assert!(!wrong, "see the times above");
+}
+
+/// Seen in the logs of passed tests, too.
+macro_rules! report {
+    ($($told:tt)*) => {
+        let line = format!("window: {}\n", format_args!($($told)*));
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    };
+}
+
+/// A client that uploads with Cubic as HTTP/3 has it, or as it was before. The server takes more unread
+/// than the client sends: only the congestion window and the client's own limit hold it back.
+fn uploading(seed: u64, conditions: Conditions, grows_with_use: bool, most: u64) -> World {
+    let mut world = World::new(Setup {
+        seed,
+        conditions,
+        congestion: Some(if grows_with_use {
+            cubic()
+        } else {
+            Arc::new(Recovering(Arc::new(CubicConfig::default())))
+        }),
+        takes_each: Some(8 * 1024 * 1024),
+        ..Setup::default()
+    });
+    world.mute();
+    world.connect();
+    world.client.keep_queue_short(most);
+    world
+}
+
+/// The path is fast, and the processor decides how much is in flight: some 23 MB/s, 0.1 MB.
+#[test]
+fn a_window_that_nobody_fills_does_not_grow() {
+    let conditions = Conditions {
+        delay: Duration::from_millis(2),
+        ..Conditions::default()
+    };
+    let [before, now] = [false, true].map(|grows_with_use| {
+        let mut world = uploading(1, conditions, grows_with_use, 4 * 1024 * 1024);
+        world.batch = Some((32, Duration::from_millis(2)));
+        let mut largest = 0;
+        world.echo(&pattern(20_000_000), 60 * SECOND, |world, _| {
+            largest = largest.max(world.client.window());
+        });
+        largest
+    });
+    report!("the largest window: before {before}, now {now}");
+    assert!(before > 4_000_000, "{before}");
+    assert!(now < 1_000_000, "{now}");
+}
+
+/// Whether the path or the window is the limit: nothing is slower than before.
+#[test]
+fn a_window_in_use_grows_as_before() {
+    let mut wrong = false;
+    for (rate, delay, loss, len, seeds) in [
+        (10_000_000, 5, 0, 5_000_000, 1),
+        (10_000_000, 125, 0, 20_000_000, 1),
+        (1_250_000, 25, 0, 5_000_000, 1),
+        // Short ones on a fresh connection.
+        (10_000_000, 25, 0, 200_000, 1),
+        (10_000_000, 125, 0, 200_000, 1),
+        (10_000_000, 25, 10, 1_000_000, 40),
+        (1_250_000, 125, 10, 500_000, 40),
+    ] {
+        let conditions = Conditions {
+            delay: Duration::from_millis(delay),
+            loss,
+            narrow: Some((rate, Duration::from_millis(200))),
+            ..Conditions::default()
+        };
+        let [before, now] = [false, true].map(|grows_with_use| {
+            let all = (0..seeds).map(|seed| {
+                let mut world = uploading(seed, conditions, grows_with_use, 4 * 1024 * 1024);
+                let start = world.now;
+                world.echo(&pattern(len), 300 * SECOND, |_, _| {});
+                world.now - start
+            });
+            all.sum::<Duration>() / u32::try_from(seeds).unwrap()
+        });
+        report!("{rate} B/s, {delay} ms, loss {loss}, {len} bytes: before {before:?}, now {now:?}");
+        wrong |= now > before.mul_f64(1.05);
+    }
+    assert!(!wrong, "see the times above");
+}
+
+/// How the machine wakes up must not decide how fast an upload gets: the pacing lets out only a part of the
+/// window at one time, and who comes late gets no more.
+#[test]
+fn a_late_timer_slows_nothing_down_that_was_fast_before() {
+    let mut wrong = Vec::new();
+    for delay in [25, 40, 50, 75] {
+        for late in [5, 10, 15] {
+            for together in [0, 15] {
+                let conditions = Conditions {
+                    delay: Duration::from_millis(delay),
+                    ..Conditions::default()
+                };
+                let [before, now] = [false, true].map(|grows_with_use| {
+                    let mut world = uploading(1, conditions, grows_with_use, 4 * 1024 * 1024);
+                    world.late = Duration::from_millis(late);
+                    world.together = Duration::from_millis(together);
+                    let start = world.now;
+                    let mut largest = 0;
+                    world.echo(&pattern(8_000_000), 120 * SECOND, |world, _| {
+                        largest = largest.max(world.client.window());
+                    });
+                    ((world.now - start).as_millis(), largest)
+                });
+                report!(
+                    "{delay} ms, the timer {late} ms late, answers every {together} ms: time in ms and largest window: before {before:?}, now {now:?}"
+                );
+                if now.0 * 20 > before.0 * 21 {
+                    wrong.push((delay, late, together, before.0, now.0));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "slower: {wrong:?}");
+}
+
+/// The same while the path gets longer and shorter, after a loss has ended the first quick growth: quinn paces
+/// by the newest round trip, and what is reckoned of it must follow.
+#[test]
+fn a_late_timer_slows_nothing_down_while_the_path_changes() {
+    let mut wrong = Vec::new();
+    for (least, most) in [(5, 15), (25, 75), (50, 100)] {
+        for late in [5, 15] {
+            let conditions = Conditions {
+                delay: Duration::from_millis(least),
+                ordered: true,
+                ..Conditions::default()
+            };
+            let [before, now] = [false, true].map(|grows_with_use| {
+                let mut world = uploading(1, conditions, grows_with_use, 4 * 1024 * 1024);
+                world.late = Duration::from_millis(late);
+                let (start, sent) = (world.now, world.sent.1);
+                let (mut largest, mut lost_at) = (0, None);
+                world.echo(&pattern(8_000_000), 120 * SECOND, |world, _| {
+                    largest = largest.max(world.client.window());
+                    // Up in two seconds, down in two.
+                    let place = (world.now - start).as_millis() as u64 % 4_000;
+                    let place = if place < 2_000 { place } else { 4_000 - place };
+                    let delay = least + (most - least) * place / 2_000;
+                    world.conditions.delay = Duration::from_millis(delay);
+                    // What leaves next gets lost, once.
+                    if lost_at.is_none() && world.sent.1 - sent > 300_000 {
+                        lost_at = Some(world.sent.0);
+                    }
+                    world.conditions.blocked = lost_at == Some(world.sent.0);
+                });
+                let state = world.client.state();
+                assert!(!state.contains(" lost 0,"), "nothing got lost: {state}");
+                ((world.now - start).as_millis(), largest)
+            });
+            report!(
+                "{least} to {most} ms, the timer {late} ms late: time in ms and largest window: before {before:?}, now {now:?}"
+            );
+            if now.0 * 20 > before.0 * 21 {
+                wrong.push((least, late, before.0, now.0));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "slower: {wrong:?}");
+}
+
+/// quinn paces the same whether its packets go out all at once or in batches, and its probes of the packet size,
+/// which it sends while the upload is under way, count as well.
+#[test]
+fn quinn_paces_as_reckoned_in_batches() {
+    const TRIP: Duration = Duration::from_millis(100);
+    // 80 packets of the window leave at one time, and all of the 256 that ever do.
+    for (window, burst, breath) in [
+        (4_000, 80, 50),
+        (4_000, 80, 300),
+        (4_000, 80, 500),
+        (20_000, 256, 50),
+    ] {
+        let steady = Steady::new(10);
+        let mut world = World::new(Setup {
+            conditions: Conditions {
+                delay: TRIP / 2,
+                ..Conditions::default()
+            },
+            congestion: Some(Arc::new(steady.clone())),
+            takes_each: Some(32 * 1024 * 1024),
+            ..Setup::default()
+        });
+        world.connect();
+        world.client.keep_queue_short(32 * 1024 * 1024);
+        world.batch = Some((32, Duration::from_micros(breath)));
+        steady.packets.store(window, Ordering::Relaxed);
+        // quinn still looks for the size of packets: the answer to one probe comes now, and the next one leaves.
+        world.run_for(TRIP);
+        steady.hidden.store(0, Ordering::Relaxed);
+        steady.sent.lock().unwrap().clear();
+        let stream = world.client.open_bi().unwrap();
+        let data = pattern(24_000_000);
+        let mut written = 0;
+        while let Write::Accepted(count @ 1..) = world.client.write(stream, &data[written..]) {
+            written += count;
+        }
+        // Before the window is full.
+        world.run_for(Duration::from_millis(60));
+
+        // quinn waits for 1.6 ms, or 1 ms where 256 packets are the most.
+        let sent = steady.sent.lock().unwrap().clone();
+        let bursts: Vec<_> = sent
+            .chunk_by(|one, next| next.0 - one.0 <= Duration::from_micros(breath + breath / 10))
+            .collect();
+        let sizes: Vec<_> = bursts.iter().map(|burst| burst.len()).collect();
+        let hidden = steady.hidden.load(Ordering::Relaxed);
+        report!(
+            "a window of {window} packets leaves in batches, {breath} us between them, together {sizes:?}, {hidden} not told of"
+        );
+        assert!(bursts.len() >= 5, "{window}, {breath} us: {sizes:?}");
+        assert!(hidden > 0, "{window}, {breath} us: no probe");
+        // The first and the last may be parts.
+        for now in &bursts[1..bursts.len() - 1] {
+            // Whoever wakes up late after it has missed something.
+            assert!(
+                now.last().unwrap().1,
+                "{window}, {breath} us: another end than reckoned, {sizes:?}"
+            );
+            let early = now.iter().take(burst / 2);
+            assert!(
+                now.len() < burst / 2 || early.clone().all(|packet| !packet.1),
+                "{window}, {breath} us: too early, {sizes:?}"
+            );
+        }
+    }
+}
+
+/// There is always something to send, the timer comes late, and acknowledgements come at any time: a burst may end
+/// anywhere, and still no silence is taken for an empty queue.
+#[test]
+fn a_late_timer_on_an_uneven_path_slows_nothing_down() {
+    let mut wrong = Vec::new();
+    for millis in [25, 50] {
+        for jitter in [5, 10, 20] {
+            let (mut times, mut windows, mut dry) = ([Vec::new(), Vec::new()], [0, 0], 0);
+            for seed in 1..=5 {
+                for (side, times) in times.iter_mut().enumerate() {
+                    let conditions = Conditions {
+                        delay: Duration::from_millis(millis),
+                        jitter: Duration::from_millis(jitter),
+                        // Otherwise most of it counts as lost, and the window stays small.
+                        ordered: true,
+                        ..Conditions::default()
+                    };
+                    let mut world = uploading(seed, conditions, side == 1, 4 * 1024 * 1024);
+                    world.late = Duration::from_millis(15);
+                    let start = world.now;
+                    crate::used::DRY_TIMES.set(0);
+                    // What comes back is as large. At the end the queue does run dry, but nothing leaves after that.
+                    world.echo(&pattern(8_000_000), 120 * SECOND, |world, _| {
+                        windows[side] = windows[side].max(world.client.window());
+                    });
+                    times.push((world.now - start).as_millis());
+                    dry += crate::used::DRY_TIMES.get();
+                }
+            }
+            let [before, now] = times.each_ref().map(|times| times.iter().sum::<u128>());
+            report!(
+                "{millis} ms and up to {jitter} more, the timer 15 ms late: time in ms before and now {times:?}, largest windows {windows:?}, {dry} times dry"
+            );
+            if now * 20 > before * 21 || dry > 0 {
+                wrong.push((millis, jitter, before, now, dry));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "slower, or dry: {wrong:?}");
+}
+
+/// What a packet holds once quinn knows the path of [`World`].
+const PACKET: u64 = 1_452;
+
+/// The least window with which so many bytes leave in this time, in ms, though the timer comes late. What quinn lets
+/// out at one time is 2 ms of the window but at least ten packets, and it comes back 1.25 times as fast as the window
+/// says.
+fn needed(bytes: u64, time: u64, late: u64, trip: u64) -> u64 {
+    // How often ten packets have to leave, in us.
+    let often = 10 * PACKET * time * 1_000 / bytes;
+    if often > late * 1_000 + 1_600 {
+        10 * PACKET * trip * 1_000 * 4 / 5 / (often - late * 1_000)
+    } else {
+        bytes * (late * 10 + 16) * trip / (time * 20)
+    }
+}
+
+/// [`needed`] against quinn itself, with a window that does not change: with a smaller one more and more waits, with a
+/// larger one every part leaves before the next one comes.
+///
+/// The known limit: it is not right for the largest parts. With 90 packets every 130 ms and a timer that is 15 ms late,
+/// 60 % of it are enough. When the timer is 5 ms late, 90 packets every 100 ms take a tenth more, and every 130 ms more
+/// than another fifth. Those are measured and printed, but not asserted.
+#[test]
+fn a_late_timer_needs_the_window_that_is_reckoned() {
+    const PARTS: usize = 60;
+    let mut wrong = Vec::new();
+    for (packets, pause, late) in [
+        (90, 100, 15),
+        (90, 130, 15),
+        (90, 100, 5),
+        (90, 130, 5),
+        (50, 130, 15),
+        (75, 85, 10),
+        (75, 115, 10),
+        (45, 85, 10),
+    ] {
+        let part = pattern(packets * 1_200);
+        let reckoned = needed(part.len() as u64, pause, late, 100);
+        let mut waits = Vec::new();
+        for percent in [50, 60, 70, 80, 90, 100, 110, 120] {
+            let steady = Steady::new(10);
+            let mut world = World::new(Setup {
+                conditions: Conditions {
+                    delay: Duration::from_millis(50),
+                    ..Conditions::default()
+                },
+                congestion: Some(Arc::new(steady.clone())),
+                takes_each: Some(8 * 1024 * 1024),
+                ..Setup::default()
+            });
+            world.mute();
+            world.connect();
+            world.client.keep_queue_short(8 * 1024 * 1024);
+            let stream = world.client.open_bi().unwrap();
+            // Until the round trip and the size of a packet are known.
+            for _ in 0..30 {
+                assert!(matches!(
+                    world.client.write(stream, &part[..6_000]),
+                    Write::Accepted(6_000)
+                ));
+                world.run_for(Duration::from_millis(200));
+            }
+            assert_eq!(world.client.window(), 10 * PACKET);
+            steady.packets.store(
+                (reckoned * percent / 100).div_ceil(PACKET),
+                Ordering::Relaxed,
+            );
+            world.late = Duration::from_millis(late);
+            let before = world.sent;
+            let (mut written, mut unsent) = (0, 0);
+            let mut most = 0;
+            for place in 0..PARTS {
+                written += part.len() as u64;
+                unsent += part.len();
+                // What finds no room waits, too.
+                while let Write::Accepted(count @ 1..) =
+                    world.client.write(stream, &part[..unsent.min(part.len())])
+                {
+                    unsent -= count;
+                }
+                world.run_for(Duration::from_millis(pause));
+                // What is no data takes some 36 bytes of every packet.
+                let packets = world.sent.0 - before.0;
+                let left = world.sent.1 - before.1 - packets * 36;
+                let waiting = written.saturating_sub(left);
+                if place >= PARTS / 2 {
+                    most = most.max(waiting);
+                }
+            }
+            // In parts: the most that still waited when the next one came, in the second half.
+            waits.push((percent, most as f64 / part.len() as f64));
+        }
+        report!(
+            "{packets} packets every {pause} ms, the timer {late} ms late: {reckoned} are reckoned; of 100 parts of that, so many parts wait: {waits:.1?}"
+        );
+        let waiting = |percent| waits.iter().find(|wait| wait.0 == percent).unwrap().1;
+        let is_beyond = matches!((packets, pause, late), (90, 130, 15) | (90, _, 5));
+        if !is_beyond && (waiting(80) < 2.0 || waiting(110) > 0.5) {
+            wrong.push((packets, pause, late, reckoned));
+        }
+    }
+    assert!(wrong.is_empty(), "another window than reckoned: {wrong:?}");
+}
+
+/// The server takes less than the path: a window much larger than it takes to send that would send nothing more.
+#[test]
+fn what_the_server_does_not_take_makes_no_window() {
+    let mut wrong = Vec::new();
+    for takes in [200_000, 600_000] {
+        for late in [0, 5, 15] {
+            let [before, now] = [false, true].map(|grows_with_use| {
+                let mut world = World::new(Setup {
+                    seed: 1,
+                    conditions: Conditions {
+                        delay: Duration::from_millis(50),
+                        ..Conditions::default()
+                    },
+                    congestion: Some(if grows_with_use {
+                        cubic()
+                    } else {
+                        Arc::new(Recovering(Arc::new(CubicConfig::default())))
+                    }),
+                    takes_each: Some(takes),
+                    ..Setup::default()
+                });
+                world.mute();
+                world.connect();
+                world.client.keep_queue_short(4 * 1024 * 1024);
+                world.late = Duration::from_millis(late);
+                let start = world.now;
+                let mut largest = 0;
+                world.echo(&pattern(8_000_000), 120 * SECOND, |world, _| {
+                    largest = largest.max(world.client.window());
+                });
+                let time = (world.now - start).as_millis();
+                (time, largest, world.client.most_in_flight())
+            });
+            report!(
+                "the server takes {takes}, the timer {late} ms late: time in ms, largest window and most in flight: before {before:?}, now {now:?}, {:.1} times as large",
+                now.1 as f64 / now.2 as f64
+            );
+            let (time, window, most) = now;
+            // With a late timer it may take a larger window to send as much, so only what was before is a limit.
+            let limit = match late {
+                0 => 2 * most + 1_500,
+                _ => before.1,
+            };
+            if time * 20 > before.0 * 21 || window > limit {
+                wrong.push((takes, late, before, now));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "slower or too large: {wrong:?}");
+}
+
+/// A slow processor, a coarse timer and quinn's probes of the packet size together: the window still grows.
+#[test]
+fn a_late_timer_after_batches_and_probes_slows_nothing_down() {
+    let mut wrong = Vec::new();
+    for breath in [300, 500] {
+        for millis in [10, 50] {
+            let conditions = Conditions {
+                delay: Duration::from_millis(millis),
+                ..Conditions::default()
+            };
+            let [before, now] = [false, true].map(|grows_with_use| {
+                let mut world = uploading(1, conditions, grows_with_use, 4 * 1024 * 1024);
+                world.late = Duration::from_millis(15);
+                world.batch = Some((32, Duration::from_micros(breath)));
+                let start = world.now;
+                let mut largest = 0;
+                world.echo(&pattern(20_000_000), 120 * SECOND, |world, _| {
+                    largest = largest.max(world.client.window());
+                });
+                ((world.now - start).as_millis(), largest)
+            });
+            report!(
+                "{millis} ms, 32 packets and then {breath} us, the timer 15 ms late: time in ms and largest window: before {before:?}, now {now:?}"
+            );
+            if now.0 * 20 > before.0 * 21 {
+                wrong.push((millis, breath, before.0, now.0));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "slower: {wrong:?}");
+}
+
+/// What `used` reckons of the pacing is how the real quinn-proto paces. If this fails after an update of
+/// quinn-proto, its `pacing.rs` has changed, and the constants in `used` have to follow.
+#[test]
+fn quinn_paces_as_reckoned() {
+    const TRIP: Duration = Duration::from_millis(100);
+    // The window, how many packets leave at one time, and for how long to look: before the first
+    // acknowledgement only the pacing holds anything back.
+    for (window, burst, time) in [(100, 10, 50), (1_010, 20, 10), (20_000, 256, 5)] {
+        let steady = Steady::new(10);
+        let mut world = World::new(Setup {
+            conditions: Conditions {
+                delay: TRIP / 2,
+                ..Conditions::default()
+            },
+            congestion: Some(Arc::new(steady.clone())),
+            takes_each: Some(8 * 1024 * 1024),
+            ..Setup::default()
+        });
+        world.connect();
+        world.client.keep_queue_short(4 * 1024 * 1024);
+        // Until the round trip is known well.
+        for _ in 0..30 {
+            assert!(world.ask(SECOND).is_some());
+        }
+        world.run_for(SECOND);
+        steady.packets.store(window, Ordering::Relaxed);
+        steady.sent.lock().unwrap().clear();
+        let stream = world.client.open_bi().unwrap();
+        let data = pattern(2_000_000);
+        let mut written = 0;
+        while let Write::Accepted(count @ 1..) = world.client.write(stream, &data[written..]) {
+            written += count;
+        }
+        world.run_for(Duration::from_millis(time));
+
+        let sent = steady.sent.lock().unwrap().clone();
+        let bursts: Vec<_> = sent.chunk_by(|one, next| one.0 == next.0).collect();
+        let sizes: Vec<_> = bursts.iter().map(|burst| burst.len()).collect();
+        report!("a window of {window} packets leaves in bursts of {sizes:?}");
+        // The last one is cut short by the end of the look, or of the data.
+        let bursts = &bursts[..bursts.len() - 1];
+        assert!(bursts.len() >= 4, "{window}: {sizes:?}");
+        // The first one also takes what was left from before, and only after another whole one does `used`
+        // know what quinn has left.
+        for (place, pair) in bursts.windows(2).enumerate() {
+            let [before, now] = pair else { unreachable!() };
+            assert!(
+                (burst - 1..=burst).contains(&now.len()),
+                "{window}: {sizes:?}"
+            );
+            let ends: Vec<_> = now.iter().map(|packet| packet.1).collect();
+            // quinn leaves out a number now and then, to see who acknowledges what was never sent. That looks like
+            // a probe, and the bucket seems to be empty up to two packets sooner. It does no harm: nothing was
+            // missed in no time.
+            let hidden: u64 = now.iter().map(|packet| packet.2).sum();
+            let first = ends.iter().position(|is_end| *is_end).unwrap_or(ends.len());
+            let soonest = (ends.len() - 1).saturating_sub(2 * hidden as usize);
+            let is_right = (soonest..ends.len()).contains(&first);
+            assert!(
+                place == 0 || is_right && ends[first..].iter().all(|is_end| *is_end),
+                "{window}: another end than reckoned: {ends:?}"
+            );
+            // It comes back 1.25 times as fast as the window says.
+            let passed = (now[0].0 - before[0].0).as_secs_f64();
+            let reckoned = TRIP.as_secs_f64() * burst as f64 / window as f64 / 1.25;
+            assert!(
+                (passed / reckoned - 1.0).abs() < 0.15,
+                "{window}: {passed} s, not {reckoned} s"
+            );
+        }
+    }
+}
+
+/// An application that sends a little at a time: the pacing holds back a part of each for a moment, and on a
+/// long path a window that grows for that would grow to megabytes.
+#[test]
+fn a_little_at_a_time_does_not_make_the_window_large() {
+    let wrong = a_little_at_a_time(0, &[20, 30, 40, 50, 60, 90], [100, 130]);
+    assert!(wrong.is_empty(), "too large: {wrong:?}");
+}
+
+/// Nor does it when the timer comes late, though more could have left until then: there was no more.
+#[test]
+fn a_little_at_a_time_with_a_late_timer_does_not_either() {
+    let mut wrong = a_little_at_a_time(5, &[20, 30, 40, 50, 60, 90], [100, 130]);
+    wrong.extend(a_little_at_a_time(
+        15,
+        &[20, 30, 40, 50, 60, 90],
+        [100, 130],
+    ));
+    wrong.extend(a_little_at_a_time(10, &[45, 75], [85, 115]));
+    assert!(wrong.is_empty(), "too large: {wrong:?}");
+}
+
+/// After so many parts what waited at the start has left, see below.
+const SETTLED: usize = 20;
+
+/// What became too large.
+///
+/// With an exact timer the window is at most twice what is in flight. With a late one that cannot be asked for: at the
+/// start the window is small, several parts wait one behind another, and it doubles in every round trip until they
+/// have left. For that it has to be larger than [`needed`] says, which is only for parts that come one by one, and
+/// nothing makes it smaller again but a loss. How much larger depends on how far the last doubling goes, so no
+/// multiple of either is right. What must hold instead:
+/// - Once those have left, the window does not grow with a part that found the queue empty and left it empty. Where only
+///   one of these holds, growth is not looked at here.
+/// - It stays below a quarter of what it is without all this.
+///
+/// In one case the quarter is NOT kept: 75 packets every 85 ms with a timer that is 10 ms late. There a part takes most of
+/// the time until the next one, so its end often still waits when that comes, and the window grows for a reason: to
+/// 0.29 of what it was. That is known and accepted, and has a limit of its own.
+fn a_little_at_a_time(late: u64, packets: &[usize], pauses: [u64; 2]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for &packets in packets {
+        // The answers come while the next part leaves, or before that.
+        for pause in pauses {
+            let conditions = Conditions {
+                delay: Duration::from_millis(50),
+                ..Conditions::default()
+            };
+            let part = pattern(packets * 1_200);
+            // The parts with which it grew though nothing waited.
+            let mut idle = Vec::new();
+            let [before, now] = [false, true].map(|grows_with_use| {
+                let mut world = uploading(1, conditions, grows_with_use, 4 * 1024 * 1024);
+                world.late = Duration::from_millis(late);
+                let stream = world.client.open_bi().unwrap();
+                let mut largest = 0;
+                let mut unsent = 0;
+                let mut was_idle = false;
+                for place in 1..=300 {
+                    unsent += part.len();
+                    // What finds no room waits for the next time.
+                    while let Write::Accepted(count @ 1..) =
+                        world.client.write(stream, &part[..unsent.min(part.len())])
+                    {
+                        unsent -= count;
+                    }
+                    world.run_for(Duration::from_millis(pause));
+                    let is_idle = grows_with_use && world.client.is_idle();
+                    let window = world.client.window();
+                    if place > SETTLED && window > largest && was_idle && is_idle {
+                        idle.push(place);
+                    }
+                    was_idle = is_idle;
+                    largest = largest.max(window);
+                }
+                assert_eq!(
+                    unsent, 0,
+                    "{packets} packets every {pause} ms: falls behind"
+                );
+                (largest, world.client.most_in_flight())
+            });
+            report!(
+                "{packets} packets every {pause} ms, the timer {late} ms late: the largest window and the most in flight: before {before:?}, now {now:?}; grew with nothing to send: {idle:?}"
+            );
+            let (window, most) = now;
+            let limit = match (packets, pause, late) {
+                // A window of four initial ones grows freely. The last packet goes beyond that.
+                (_, _, 0) => (2 * most).max(4 * 12_000) + 1_500,
+                (75, 85, 10) => before.0 * 30 / 100,
+                _ => before.0 / 4,
+            };
+            if window > limit || !idle.is_empty() {
+                wrong.push(format!(
+                    "{packets} every {pause} ms, {late} ms late: {now:?}, the limit is {limit}, {idle:?}"
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// quinn asks for the window only when there is something to send. Nothing else tells whether a silence is the
+/// pacing, the window or the application.
+#[test]
+fn quinn_asks_for_the_window_only_when_something_waits() {
+    let conditions = Conditions {
+        delay: Duration::from_millis(50),
+        ..Conditions::default()
+    };
+    let mut world = uploading(1, conditions, true, 4 * 1024 * 1024);
+    let stream = world.client.open_bi().unwrap();
+    world.run_for(SECOND);
+    assert!(world.client.is_idle(), "nothing was written yet");
+    // Three round trips with the first window.
+    let part = pattern(60_000);
+    assert!(matches!(
+        world.client.write(stream, &part),
+        Write::Accepted(60_000)
+    ));
+    let before = world.sent.1;
+    let mut held = 0;
+    while world.sent.1 - before < part.len() as u64 {
+        world.run_for(Duration::from_millis(1));
+        if world.sent.1 - before < part.len() as u64 {
+            assert!(!world.client.is_idle(), "after {held} ms");
+            held += 1;
+        }
+    }
+    // By the pacing, and by the window, which is much smaller than this.
+    assert!(held > 100, "{held}");
+    world.run_for(SECOND);
+    assert!(world.client.is_idle(), "all has left");
+}
+
+/// Small requests leave the window small, and a large upload after them and after a pause gets its
+/// speed.
+#[test]
+fn an_upload_after_a_quiet_time_speeds_up() {
+    let conditions = Conditions {
+        narrow: Some((10_000_000, Duration::from_millis(200))),
+        ..Conditions::default()
+    };
+    let times = [false, true].map(|is_warm| {
+        let mut world = uploading(1, conditions, true, 4 * 1024 * 1024);
+        if is_warm {
+            for _ in 0..100 {
+                world.echo(&pattern(2_000), SECOND, |_, _| {});
+            }
+            let window = world.client.window();
+            assert!(window <= 50_000, "{window}");
+            world.run_for(5 * SECOND);
+        }
+        let start = world.now;
+        world.echo(&pattern(5_000_000), 60 * SECOND, |_, _| {});
+        world.now - start
+    });
+    report!("on a fresh connection and on a used one: {times:?}");
+    assert!(times[1] < times[0].mul_f64(1.05), "{times:?}");
+}
+
+/// A fast path becomes slow: all that may be unacknowledged must not go into its queue at once.
+#[test]
+fn less_overflows_when_a_path_becomes_slow() {
+    const FAST: usize = 20_000_000;
+    let [before, now] = [false, true].map(|grows_with_use| {
+        let conditions = Conditions {
+            delay: Duration::from_micros(2_500),
+            ..Conditions::default()
+        };
+        let mut world = uploading(1, conditions, grows_with_use, 4 * 1024 * 1024);
+        world.batch = Some((32, Duration::from_millis(2)));
+        let mut round_trip = Duration::ZERO;
+        let (start, sent) = (world.now, world.sent.1);
+        let mut fast = Duration::ZERO;
+        world.echo(&pattern(26_000_000), 120 * SECOND, |world, _| {
+            if world.conditions.narrow.is_none() && world.sent.1 - sent >= FAST as u64 {
+                world.conditions.narrow = Some((700_000, 2 * SECOND));
+                fast = world.now - start;
+            }
+            round_trip = round_trip.max(world.client.rtt());
+        });
+        (world.overflowed, world.now - start, round_trip, fast)
+    });
+    report!(
+        "overflowed, time, longest round trip, time while it was fast: before {before:?}, now {now:?}"
+    );
+    assert!(now.0 * 3 < before.0 * 2, "{before:?}, {now:?}");
+    assert!(now.1 < before.1.mul_f64(1.05), "{before:?}, {now:?}");
+    assert!(now.3 < before.3.mul_f64(1.05), "{before:?}, {now:?}");
 }
 
 /// The network takes far more than may be unconfirmed, so that limit alone sets the speed. The room

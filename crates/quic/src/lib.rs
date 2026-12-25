@@ -24,6 +24,7 @@ mod tls;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+mod used;
 
 pub use keys::initial;
 pub use machine::{Config, Event, PacketMask, Path, Quic, Read, Transmit, Write};
@@ -33,6 +34,7 @@ pub use quinn_proto::{Dir, StreamId, TransportConfig, VarInt};
 /// queues, [`bbr`] is the one to take.
 pub mod congestion {
     pub use crate::recovery::Recovering;
+    pub use crate::used::cubic;
     pub use quinn_proto::congestion::{
         Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
     };
