@@ -49,6 +49,9 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
 
     /// Why the server takes nothing more of the upload, if that is known. A write tells it only when the
     /// answer has been read; whoever reads on after an error of the writer need not wait.
+    ///
+    /// That says nothing of the answer. If the end of a whole one is still to be read, there may be an
+    /// error here now and `None` later: ask again then.
     fn upload_error(&self) -> Option<std::io::Error> {
         None
     }
@@ -104,8 +107,9 @@ pub trait Outbound: Send + Sync + Debug {
     fn network_changed(&self) {}
 
     /// The process was suspended and runs again: a shared connection checks whether it is still
-    /// alive, so that the next opening does not wait on a dead one. Starts no handshake. This is for
-    /// the return from the background, not for a change of network.
+    /// alive, so that the next opening does not wait on a dead one. Over HTTP/2 it may bring back a
+    /// second connection that uploads needed before: at most one handshake, and none within a minute
+    /// of the last. This is for the return from the background, not for a change of network.
     fn revive(&self) {}
 }
 

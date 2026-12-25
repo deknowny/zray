@@ -76,7 +76,7 @@ struct Wakers {
     held_at: Option<tokio::time::Instant>,
     /// For the reader's own error.
     holding: Option<Pin<Box<Sleep>>>,
-    /// Nobody read for too long.
+    /// The wait for the reader is over: it read nothing for too long, or kept what it took.
     is_refused: bool,
 }
 
@@ -227,6 +227,16 @@ impl State {
                 caller.is_lost =
                     self.streams.get(*id).is_some_and(is_waiting) || self.protocol.unsent(*id) > 0;
             }
+            // Nobody waits for these, and nothing more of them can leave.
+            let streams = &mut self.streams;
+            self.endings.retain(|id, ending| {
+                if ending.is_dropped()
+                    && let Some(entry) = streams.get_mut(*id)
+                {
+                    entry.abandoned = true;
+                }
+                !ending.is_dropped()
+            });
             match self.advance_protocol(env) {
                 Ok(()) => why = self.protocol.explain(error),
                 Err(refusal) if refusal.reason == Reason::Auth => why = refusal,
@@ -275,7 +285,8 @@ impl State {
         let down = &entry.pipes.down;
         if self.is_cut && down.is_ended() && !is_doubtful && !caller.is_lost {
             let farewell = caller.farewell.saturating_add(count.unwrap_or(0));
-            if count.is_none() || (!caller.is_told && farewell <= FAREWELL) {
+            // A shutdown after a write that got nothing in has something to tell too.
+            if farewell <= FAREWELL && (count.is_none() || !caller.is_told) {
                 caller.farewell = farewell;
                 return Some(Poll::Ready(Ok(())));
             }
@@ -573,9 +584,11 @@ impl Connection {
         id
     }
 
-    /// Waits until the connection is not in doubt any more, or over.
+    /// Waits until the connection is not in doubt any more, or over. By the clock, like
+    /// [`Member::health`]: otherwise whoever chooses by that would come back at once, again and
+    /// again, until the task has had its turn.
     pub(crate) async fn heard(&self) {
-        self.wait(|state| (!state.quic.is_in_doubt()).then_some(()))
+        self.wait(|state| (!state.quic.health(Instant::now()).in_doubt).then_some(()))
             .await;
     }
 
@@ -848,6 +861,8 @@ impl Connection {
         let mut state = self.shared.lock();
         state.packet_wakers.remove(&session);
         state.protocol.close_udp(session);
+        // The server is to hear of it now, not when something else happens.
+        self.shared.work.notify_one();
     }
 
     /// Queues a datagram; dropped when the queue is full, as a socket would.
@@ -930,11 +945,13 @@ impl Member for Connection {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zray_machine::{Host, PacketDuplex};
     use zray_quic::testing::Server;
     use zray_quic::{Read, Write};
 
     use crate::protocol::Accepted;
+    use crate::stream::ProxiedStream;
 
     use super::*;
 
@@ -996,7 +1013,9 @@ mod tests {
                     let stream = quic.open_bi().expect("the server allows streams");
                     (stream, BytesMut::new(), false)
                 });
-                entry.state = StreamState::Open;
+                if entry.state == StreamState::Opening {
+                    entry.state = StreamState::Open;
+                }
                 while let Some(data) = entry.pipes.up.pop() {
                     unsent.extend_from_slice(&data);
                 }
@@ -1039,6 +1058,8 @@ mod tests {
         connection: Connection,
         server: Server,
         stream: StreamId,
+        /// How long ago all this happens.
+        age: Duration,
     }
 
     impl Bench {
@@ -1052,7 +1073,14 @@ mod tests {
         }
 
         fn unconnected(protocol: Plain) -> Self {
-            let quic = with_env(Server::client);
+            Self::aged(protocol, Duration::ZERO)
+        }
+
+        fn aged(protocol: Plain, age: Duration) -> Self {
+            let quic = with_env(|env| {
+                env.now -= age;
+                Server::client(env)
+            });
             let connection = Connection {
                 shared: Arc::new(Shared {
                     state: Mutex::new(State::new(quic, Box::new(protocol), None)),
@@ -1065,22 +1093,30 @@ mod tests {
                 connection,
                 server: Server::default(),
                 stream: StreamId(0),
+                age,
             }
         }
 
         /// What the client sends now.
         fn send(&mut self) {
             let mut out = Vec::new();
-            with_env(|env| self.connection.shared.lock().run(env, &mut out));
+            with_env(|env| {
+                env.now -= self.age;
+                self.connection.shared.lock().run(env, &mut out);
+            });
             for transmit in out {
-                self.server.receive(Instant::now(), transmit.datagram);
+                let now = Instant::now() - self.age;
+                self.server.receive(now, transmit.datagram);
             }
         }
 
         fn receive(&mut self, datagrams: Vec<BytesMut>) {
             let mut state = self.connection.shared.lock();
             for datagram in datagrams {
-                with_env(|env| state.quic.receive(env, datagram));
+                with_env(|env| {
+                    env.now -= self.age;
+                    state.quic.receive(env, datagram);
+                });
             }
         }
 
@@ -1092,7 +1128,7 @@ mod tests {
                     "it takes too long"
                 );
                 self.send();
-                let datagrams = self.server.run(Instant::now());
+                let datagrams = self.server.run(Instant::now() - self.age);
                 self.receive(datagrams);
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1193,11 +1229,13 @@ mod tests {
             assert!(all.len() > 128 * 1024, "{} bytes", all.len());
             assert!(all.len() == data.len() || !is_whole);
             assert_eq!(end.is_ok(), is_whole);
+            let shutdown = bench.connection.poll_finished(bench.stream, &mut cx);
+            assert_eq!(shutdown == Poll::Ready(Ok(())), is_whole);
             // Now it has to know.
             let written = bench.connection.poll_write(bench.stream, &mut cx, b"more");
             assert!(matches!(written, Poll::Ready(Err(_))));
             let shutdown = bench.connection.poll_finished(bench.stream, &mut cx);
-            assert_eq!(shutdown == Poll::Ready(Ok(())), is_whole);
+            assert!(matches!(shutdown, Poll::Ready(Err(_))));
         }
     }
 
@@ -1237,6 +1275,113 @@ mod tests {
             }
             assert!(all == data, "{} bytes", all.len());
         }
+    }
+
+    /// It keeps its own reason when the connection ends after it.
+    #[tokio::test]
+    async fn a_failed_stream_keeps_its_reason_when_the_connection_ends() {
+        let mut bench = Bench::new(Plain::default());
+        let id = bench.stream;
+        let data = pattern(40 * 1024);
+        bench.write(&data, false);
+        bench.until(|bench| {
+            let state = bench.connection.shared.lock();
+            state.streams.get(id).unwrap().pipes.down.len() == data.len()
+        });
+        let reset = DialError::new(Stage::Proxy, Reason::Closed, "reset");
+        let mut state = bench.connection.shared.lock();
+        state.streams.get_mut(id).unwrap().state = StreamState::Failed(reset);
+        drop(state);
+        bench.server.close(Instant::now());
+        bench.until(|bench| bench.connection.shared.lock().is_cut);
+        let mut cx = Context::from_waker(Waker::noop());
+        let written = bench.connection.poll_write(id, &mut cx, b"more");
+        assert!(written.is_pending());
+        let (read, end) = bench.read();
+        assert!(read == data, "{} bytes", read.len());
+        assert_eq!(end.unwrap_err().detail, "reset");
+        let Poll::Ready(Err(error)) = bench.connection.poll_write(id, &mut cx, b"more") else {
+            panic!("it has failed");
+        };
+        assert_eq!(error.detail, "reset");
+    }
+
+    /// The writer learns it as soon as the reader has come back, not when its patience ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_in_another_task_is_woken_by_the_reader() {
+        let mut bench = Bench::new(Plain::default());
+        let data = pattern(4 * 1024);
+        bench.answer_and_close(&data, false);
+        let id = bench.stream;
+        let connection = Arc::new(bench.connection);
+        let start = tokio::time::Instant::now();
+        let writer = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let written = poll_fn(|cx| connection.poll_write(id, cx, b"more")).await;
+                (written.is_err(), start.elapsed())
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished());
+        let mut count = 0;
+        let read = || poll_fn(|cx| connection.poll_read(id, cx, 16 * 1024, false));
+        while let Ok(piece) = read().await {
+            count += piece.len();
+        }
+        assert_eq!(count, data.len());
+        let (is_err, took) = writer.await.unwrap();
+        assert!(is_err && took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// tokio's own copy, between the server and a client that writes on and reads slowly.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_both_ways_passes_on_all_that_came() {
+        for is_whole in [true, false] {
+            let mut bench = Bench::new(Plain::default());
+            let data = pattern(40 * 1024);
+            bench.write(&data, is_whole);
+            bench.until(|bench| {
+                let state = bench.connection.shared.lock();
+                let down = &state.streams.get(bench.stream).unwrap().pipes.down;
+                down.len() == data.len() && down.is_ended() == is_whole
+            });
+            bench.server.close(Instant::now());
+            bench.until(|bench| bench.connection.shared.lock().is_cut);
+            let mut stream = ProxiedStream::of(Arc::new(bench.connection), bench.stream);
+            let (mut near, far) = tokio::io::duplex(1024);
+            let copy = async move {
+                // Dropped at the first error, with all that the copy still held.
+                tokio::io::copy_bidirectional(&mut near, &mut stream).await
+            };
+            let (mut from, mut to) = tokio::io::split(far);
+            let writer = async move { while to.write_all(&[1; 1024]).await.is_ok() {} };
+            let reader = async move {
+                let (mut all, mut piece) = (Vec::new(), [0; 1024]);
+                while let Ok(count @ 1..) = from.read(&mut piece).await {
+                    all.extend_from_slice(&piece[..count]);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                all
+            };
+            let (copied, (), all) = tokio::join!(copy, writer, reader);
+            assert!(copied.is_err());
+            assert!(all == data, "{is_whole}: {} bytes", all.len());
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_upload_is_withdrawn_once_the_answer_is_whole() {
+        let mut bench = Bench::new(Plain::default());
+        let data = pattern(200 * 1024);
+        bench.write(&data, true);
+        bench.until(|bench| bench.server.delivered() == 1);
+        assert!(bench.connection.upload_error(bench.stream).is_none());
+        bench.server.close(Instant::now());
+        bench.until(|bench| bench.connection.shared.lock().error.is_some());
+        assert!(bench.connection.upload_error(bench.stream).is_some());
+        assert_eq!(bench.read(), (data, Ok(())));
+        assert!(bench.connection.upload_error(bench.stream).is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1314,8 +1459,8 @@ mod tests {
         assert!(start.elapsed() >= HELD);
     }
 
-    #[test]
-    fn a_goodbye_after_the_servers_end_is_no_loss() {
+    #[tokio::test(start_paused = true)]
+    async fn a_goodbye_after_the_servers_end_is_no_loss() {
         let mut bench = Bench::new(Plain::default());
         let data = pattern(4 * 1024);
         bench.answer_and_close(&data, true);
@@ -1340,11 +1485,16 @@ mod tests {
         let goodbye = bench.connection.poll_write(id, &mut cx, &[7; FAREWELL]);
         assert_eq!(goodbye, Poll::Ready(Ok(FAREWELL)));
         assert_eq!(bench.connection.upload_error(id), None);
+        let shutdown = bench.connection.poll_finished(id, &mut cx);
+        assert_eq!(shutdown, Poll::Ready(Ok(())));
         let written = bench.connection.poll_write(id, &mut cx, b"more");
         assert!(written.is_pending());
         assert!(bench.connection.upload_error(id).is_some());
-        // Nothing was taken of it, so the answer ends as it did.
+        // The application may give the write up, so a shutdown has to tell as well.
+        assert!(bench.connection.poll_finished(id, &mut cx).is_pending());
         assert_eq!(bench.read(), (data, Ok(())));
+        let shutdown = bench.connection.poll_finished(id, &mut cx);
+        assert!(matches!(shutdown, Poll::Ready(Err(_))));
         let written = bench.connection.poll_write(id, &mut cx, b"more");
         assert!(matches!(written, Poll::Ready(Err(_))));
     }
@@ -1371,10 +1521,10 @@ mod tests {
     }
 
     /// Who only writes hears of the end at once.
-    #[test]
-    fn without_an_answer_a_writer_fails_at_once() {
+    #[tokio::test(start_paused = true)]
+    async fn without_an_answer_a_writer_fails_at_once() {
         let mut bench = Bench::new(Plain::default());
-        bench.until(|bench| bench.server.delivered() == 0);
+        bench.send();
         bench.server.close(Instant::now());
         bench.until(|bench| bench.connection.shared.lock().error.is_some());
         let mut cx = Context::from_waker(Waker::noop());
@@ -1434,6 +1584,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_task_hears_at_once_that_a_session_is_closed() {
+        let bench = Bench::new(Plain::default());
+        let session = bench.connection.open_session();
+        let is_told = || {
+            let mut cx = Context::from_waker(Waker::noop());
+            let told = std::pin::pin!(bench.connection.shared.work.notified());
+            told.poll(&mut cx).is_ready()
+        };
+        assert!(is_told() && !is_told());
+        bench.connection.close_session(session);
+        assert!(is_told());
+    }
+
+    /// The server's idle timeout is over by the clock, and the task has not had its turn since.
+    #[test]
+    fn a_connection_given_up_by_the_clock_is_not_heard() {
+        let mut bench = Bench::aged(Plain::default(), Duration::from_secs(40));
+        bench.until(|bench| bench.connection.shared.lock().settled);
+        assert!(!bench.connection.shared.lock().quic.is_in_doubt());
+        assert!(bench.connection.health().unwrap().in_doubt);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut heard = std::pin::pin!(bench.connection.heard());
+        assert!(heard.as_mut().poll(&mut cx).is_pending());
+    }
+
     /// The end comes together with the handshake: nothing was asked, so nothing was refused.
     #[test]
     fn a_login_that_was_never_sent_is_not_refused() {
@@ -1472,6 +1648,20 @@ mod tests {
         bench.answer_and_close(&pattern(4 * 1024), true);
         bench.connection.finish(bench.stream);
         bench.connection.abandon(bench.stream);
+        let state = bench.connection.shared.lock();
+        assert!(state.streams.get(bench.stream).is_none() && state.endings.is_empty());
+    }
+
+    /// Dropped while its last bytes were on their way, and then the connection ends.
+    #[test]
+    fn a_dropped_stream_takes_no_room_after_the_end() {
+        let mut bench = Bench::new(Plain::default());
+        bench.write(&pattern(4 * 1024), false);
+        bench.connection.finish(bench.stream);
+        bench.connection.abandon(bench.stream);
+        assert_eq!(bench.connection.shared.lock().endings.len(), 1);
+        bench.server.close(Instant::now());
+        bench.until(|bench| bench.connection.shared.lock().error.is_some());
         let state = bench.connection.shared.lock();
         assert!(state.streams.get(bench.stream).is_none() && state.endings.is_empty());
     }

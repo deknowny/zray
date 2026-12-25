@@ -184,7 +184,10 @@ impl PacketLayer for Datagrams {
                 continue;
             }
             let mut out = Vec::with_capacity(MAX_ADDRESS + 4 + packet.payload.len());
-            address::put(&mut out, &packet.peer)?;
+            // Only this datagram is lost, not those to other targets.
+            if address::put(&mut out, &packet.peer).is_err() {
+                continue;
+            }
             out.extend_from_slice(&(packet.payload.len() as u16).to_be_bytes());
             out.extend_from_slice(CRLF);
             out.extend_from_slice(&packet.payload);

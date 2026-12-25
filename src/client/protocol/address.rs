@@ -9,7 +9,7 @@ const IPV4: u8 = 1;
 const NAME: u8 = 3;
 const IPV6: u8 = 4;
 
-/// Appends `target`.
+/// Appends `target`, or nothing if its name does not fit.
 pub fn put(out: &mut Vec<u8>, target: &Target) -> Result<(), DialError> {
     match &target.host {
         Host::Ip(IpAddr::V4(ip)) => {
@@ -24,9 +24,9 @@ pub fn put(out: &mut Vec<u8>, target: &Target) -> Result<(), DialError> {
             let length = u8::try_from(name.len()).unwrap_or(0);
             if length == 0 {
                 return Err(DialError::new(
-                    Stage::Proxy,
-                    Reason::Protocol,
-                    "target name length",
+                    Stage::Target,
+                    Reason::Unsupported,
+                    "the target's name is empty or too long",
                 ));
             }
             out.extend_from_slice(&[NAME, length]);
@@ -79,7 +79,16 @@ mod tests {
             bytes.push(9);
             assert_eq!(read(&bytes), Some((target, length)));
         }
-        let endless = Target::new(Host::Domain("x".repeat(256)), 1);
-        assert!(put(&mut Vec::new(), &endless).is_err());
+        // Another target may do: it is not the server's fault.
+        for length in [0, 256] {
+            let mut bytes = vec![7];
+            let target = Target::new(Host::Domain("x".repeat(length)), 1);
+            let error = put(&mut bytes, &target).unwrap_err();
+            assert_eq!(
+                (error.stage, error.reason),
+                (Stage::Target, Reason::Unsupported)
+            );
+            assert_eq!(bytes, [7]);
+        }
     }
 }

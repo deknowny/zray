@@ -37,6 +37,7 @@ pub struct Client<S> {
     udp: BTreeMap<SessionId, Session<S>>,
     next_session: u32,
     reassembler: Reassembler,
+    relays_udp: bool,
 }
 
 enum Phase<S> {
@@ -161,6 +162,7 @@ impl<S> Client<S> {
             udp: BTreeMap::new(),
             next_session: 0,
             reassembler: Reassembler::default(),
+            relays_udp: true,
         }
     }
 
@@ -171,6 +173,13 @@ impl<S> Client<S> {
             Phase::Ready(rates) => Some(rates),
             _ => None,
         }
+    }
+
+    /// False: the server takes no datagrams, which packets travel in. Known once it let us in.
+    /// Whether it has UDP turned off it says only to a session.
+    #[must_use]
+    pub const fn relays_udp(&self) -> bool {
+        self.relays_udp
     }
 
     /// The server has what it needs to decide about us, and we have not heard what it decided.
@@ -239,8 +248,9 @@ impl<S: Copy + Ord> Client<S> {
         id
     }
 
-    /// Why a session is over although it was not closed: what the server said to it, or
-    /// [`Reason::Closed`]. What came before may still be read.
+    /// Why a session is over although it was not closed: what the server said to it,
+    /// [`Reason::Refused`] also if it said nothing and the session never began, or [`Reason::Closed`]. What
+    /// came before may still be read.
     #[must_use]
     pub fn udp_end(&self, session: SessionId) -> Option<DialError> {
         self.udp.get(&session)?.end.clone()
@@ -280,6 +290,7 @@ impl<S: Copy + Ord> Client<S> {
         if self.accepted().is_none() {
             return Ok(());
         }
+        self.relays_udp = quic.max_datagram_size().is_some();
         self.refused.retain(|id| streams.get(*id).is_some());
         self.tcp.retain(|id, tcp| {
             let Some(entry) = streams.get_mut(*id) else {
@@ -378,7 +389,9 @@ impl<S: Copy + Ord> Session<S> {
         let Some(number) = self.number else {
             self.question.send(quic, stream);
             let take = message::take_answer_to_request;
-            match self.question.receive(quic, stream, take)? {
+            // Without a number it never began, which is no ordinary end.
+            let answer = self.question.receive(quic, stream, take);
+            match answer.map_err(|error| refused(error.detail))? {
                 Some((answer, _)) => self.number = Some(answer.map_err(refused)?),
                 None => return Ok(()),
             }
@@ -512,6 +525,7 @@ mod tests {
         incoming: VecDeque<Bytes>,
         /// The server does not read any more.
         is_stopped: bool,
+        takes_no_datagrams: bool,
     }
 
     impl QuicStreams for Fake {
@@ -562,7 +576,7 @@ mod tests {
 
     impl Quic for Fake {
         fn max_datagram_size(&mut self) -> Option<usize> {
-            Some(100)
+            (!self.takes_no_datagrams).then_some(100)
         }
 
         fn send_datagram(&mut self, datagram: Bytes) {
@@ -755,6 +769,20 @@ mod tests {
         assert_eq!(bed.quic.given_up, [1, 2]);
     }
 
+    /// Packets would vanish without a word.
+    #[test]
+    fn a_server_without_datagrams_relays_no_udp() {
+        for takes_none in [false, true] {
+            let mut bed = Bed::new();
+            bed.quic.takes_no_datagrams = takes_none;
+            bed.run().unwrap();
+            bed.answer(0, &hello_answer(1, 400, b""));
+            bed.run().unwrap();
+            assert!(bed.client.accepted().is_some());
+            assert_eq!(bed.client.relays_udp(), !takes_none);
+        }
+    }
+
     #[test]
     fn packets_wait_for_the_sessions_number() {
         let mut bed = Bed::ready();
@@ -790,6 +818,19 @@ mod tests {
         bed.run().unwrap();
         assert_eq!(bed.quic.given_up, [1, 2]);
         assert!(bed.client.udp.is_empty());
+    }
+
+    #[test]
+    fn a_session_that_never_began_has_not_simply_ended() {
+        for end in [Read::End, Read::Reset] {
+            let mut bed = Bed::ready();
+            let session = bed.client.open_udp();
+            bed.run().unwrap();
+            bed.quic.answers.entry(1).or_default().push_back(end);
+            bed.run().unwrap();
+            let reason = bed.client.udp_end(session).unwrap().reason;
+            assert_eq!(reason, Reason::Refused);
+        }
     }
 
     #[test]

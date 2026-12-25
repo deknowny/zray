@@ -133,7 +133,7 @@ const HIDDEN: &str = "(hidden)";
 
 /// The name of an unknown parameter for an error. A password with a bare `&` ends in what looks
 /// like one: whatever is no usual name is not repeated. A password that looks like a name is.
-fn shown_name(name: &str) -> String {
+pub(crate) fn shown_name(name: &str) -> String {
     let is_usual = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
     if name.len() <= 32 && name.bytes().all(is_usual) {
         name.to_owned()
@@ -197,7 +197,7 @@ fn quic_tls(parameters: &mut Parameters) -> Result<QuicTls, LinkError> {
         server_name: stream::same(parameters, &["sni", "peer", "servername"])?,
         disable_sni: parameters.flag("disable_sni")?,
         alpn: parameters.list("alpn"),
-        insecure: parameters.flag("insecure")? | parameters.flag("allowInsecure")?,
+        insecure: parameters.same_flag(&["insecure", "allowInsecure"])?,
         pin_sha256,
     })
 }
