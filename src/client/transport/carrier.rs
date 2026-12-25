@@ -78,6 +78,8 @@ pub(crate) struct Reply<'a> {
 pub(crate) trait Carrier: Send + Sized + 'static {
     /// The protocol the TLS below must have chosen, if it chose any.
     const ALPN: &'static str;
+    /// Whether a new request that got no connection of its own asks a silent one first.
+    const IS_LAST_RESORT: bool = false;
     type Lines: Lines;
 
     /// For a connection that is open now.
@@ -140,6 +142,12 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn is_unconfirmed(&self, _id: u64) -> bool {
         false
     }
+    /// Some of the request's body, or the headers of one without a body, waits for the line: in the wire,
+    /// or because the wire is full. A closed window of the server does not count. `false` also if nobody
+    /// knows.
+    fn is_in_line(&self, _id: u64, _wire: &Wire<Self>) -> bool {
+        false
+    }
     /// How many bytes the line has taken from the wire so far, and how many wait there for it. Zeros if
     /// nobody knows.
     fn line(_wire: &Wire<Self>) -> (u64, usize) {
@@ -197,6 +205,11 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     }
     /// Silent for so long that the network may have forgotten it, and it may not ask any more: a
     /// request would find out for itself.
+    fn is_forgotten(&self) -> bool {
+        false
+    }
+    /// The same for one that nobody uses. Of one in use something should have been heard by then, so it
+    /// is rather dead.
     fn is_unsure(&self) -> bool {
         false
     }
