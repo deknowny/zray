@@ -22,7 +22,7 @@ use self::request::{BASE62, Body, DataPlace, Disguise, PaddingPlace, Place, Shap
 use super::carrier::Carrier;
 use super::h2::Field;
 use super::h2::connection::Connection;
-use super::h2::pool::{Sharing, Span};
+use super::h2::pool::{Pool, Sharing, Span};
 use super::h2::tunnels::{self, Following, Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
 use super::{Plan, browser, h3};
@@ -54,6 +54,11 @@ const MAX_KEPT: usize = 200 * 1024;
 /// How long an upload waits for a new connection after the server has said that the old one takes no
 /// more. Long enough for the try that comes a minute after two that failed.
 const MAX_STUCK: Duration = Duration::from_secs(90);
+
+/// How long an upload with nothing to say keeps connections that have carried their share. Nobody else may
+/// use them, and the next `POST` has a new one opened anyway. That `POST` may have to wait for the handshake.
+const KEPT_WORN: Duration = Duration::from_secs(2);
+
 /// How long the answers to the last `POST`s may come after the end of the download, where the target
 /// may have got everything, answered and ended, and its end was faster. As long the application's own
 /// end waits for them.
@@ -149,6 +154,7 @@ fn tunnels<C: Carrier>(
                 upload_place: None,
                 former_places: Vec::new(),
                 awaits_next: false,
+                quiet_since: None,
                 stuck_since: None,
                 is_resting: false,
                 received_at: None,
@@ -680,6 +686,8 @@ struct PacketUp {
     /// The newest of them is kept only until the next connection is open. That one has no request of
     /// this tunnel yet, so its opening gives the tunnel no turn.
     awaits_next: bool,
+    /// Since when the upload has nothing to send and every answer.
+    quiet_since: Option<Instant>,
     /// Since when no connection takes a `POST`.
     stuck_since: Option<Instant>,
     /// See [`Pool::rest`](super::h2::pool::Pool::rest).
@@ -1033,12 +1041,51 @@ impl PacketUp {
         Ok(())
     }
 
+    /// Leaves the worn-out connections, but not the only way on: where the first one takes no more, or the
+    /// last replacement did not open, the newest that does stays.
+    fn give_back<C: Carrier>(&mut self, pool: &mut Pool<C>, now: Instant, first: LinkId) {
+        let carries = |pool: &Pool<C>, link| pool.has_spare(link) && !pool.is_doubtful(link);
+        // One that failed stays, see `upload_link`.
+        let is_failed = |link: &LinkId| pool.failure(*link).is_some();
+        let has_failed = self.upload_place.as_ref().is_some_and(is_failed);
+        let newest = self.upload_place.filter(|_| !has_failed);
+        let kept = newest
+            .into_iter()
+            .chain(self.former_places.iter().rev().copied())
+            .find(|link| carries(pool, *link))
+            .filter(|_| has_failed || !carries(pool, first));
+        if newest.is_some() && newest != kept {
+            pool.leave(now, &mut self.upload_place);
+        }
+        self.former_places.retain(|place| {
+            let is_kept = kept == Some(*place);
+            if !is_kept {
+                pool.leave(now, &mut Some(*place));
+            }
+            is_kept
+        });
+    }
+
     fn upload<C: Carrier>(
         &mut self,
         scene: &mut Scene<'_, '_, C>,
         first: LinkId,
     ) -> Result<bool, DialError> {
         let now = scene.env.now;
+        if self.has_unsent() || !self.unanswered.is_empty() {
+            self.quiet_since = None;
+        } else {
+            let until = *self.quiet_since.get_or_insert(now) + KEPT_WORN;
+            let pool = &mut *scene.pool;
+            let is_worn = self
+                .upload_place
+                .is_none_or(|link| pool.is_retired(now, link));
+            if is_worn && now >= until {
+                self.give_back(pool, now, first);
+            } else if is_worn && (self.upload_place.is_some() || !self.former_places.is_empty()) {
+                self.wake_at = Some(until);
+            }
+        }
         // One that has carried its share itself does as well as the one before it.
         let has_next = self.upload_place.is_some_and(|link| {
             let pool = &scene.pool;
