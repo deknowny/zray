@@ -5,6 +5,7 @@
 //! `cargo test --test transports -- --ignored`.
 
 mod ends;
+mod own_grpc;
 mod ports;
 mod receiver;
 
@@ -21,7 +22,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -1200,13 +1201,19 @@ async fn every_transport_tells_a_missing_target() {
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());
 }
 
+/// When a target first closed a connection.
+type Closed = Arc<Mutex<Option<Instant>>>;
+
 /// Reads `takes` bytes, answers with [`ANSWER`] bytes and leaves; if `lingers`, only after a while, so
 /// that what it does not read does not destroy the answer.
-async fn leaving(takes: usize, lingers: bool) -> SocketAddr {
+async fn leaving(takes: usize, lingers: bool) -> (SocketAddr, Closed) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
+    let closed = Closed::default();
+    let first = closed.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let first = first.clone();
             tokio::spawn(async move {
                 let mut request = vec![0; takes];
                 if stream.read_exact(&mut request).await.is_ok() {
@@ -1214,57 +1221,264 @@ async fn leaving(takes: usize, lingers: bool) -> SocketAddr {
                     let _ = stream.shutdown().await;
                 }
                 if lingers {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(LINGERS).await;
                 }
+                drop(stream);
+                first.lock().unwrap().get_or_insert_with(Instant::now);
             });
         }
     });
-    address
+    (address, closed)
 }
 
 const ANSWER: usize = 50_000;
 
-/// Sends `size` bytes and reads to the end: how much came, how that ended, how our own side did,
-/// and how long our end took. It is made at once if `is_early`, otherwise after the answer.
+/// What became of one upload.
+struct Asked {
+    /// How much of the answer came.
+    got: usize,
+    /// How that ended.
+    read: Option<String>,
+    /// How our own side did.
+    ours: Option<String>,
+    /// How long our end took.
+    took: Duration,
+    /// After the end of the answer: when the writer had written all or got its error, and when its end was made.
+    after: [Duration; 2],
+}
+
+/// Reads to the end, always into an empty buffer. `read_to_end` keeps what it has read in the same one: that
+/// looks like a reader who has yet to pass it on, and the writer's error waits 2 s for those.
+async fn read_all(reader: &mut (impl AsyncRead + Unpin)) -> (usize, std::io::Result<()>) {
+    let mut part = vec![0; 16 * 1024];
+    let mut got = 0;
+    loop {
+        match reader.read(&mut part).await {
+            Ok(0) => return (got, Ok(())),
+            Ok(size) => got += size,
+            Err(error) => return (got, Err(error)),
+        }
+    }
+}
+
+/// Sends `size` bytes and reads to the end. Our own end is made at once if `is_early`, otherwise after the
+/// answer.
 async fn asks(
     outbound: &dyn Outbound,
     target: SocketAddr,
     size: usize,
     is_early: bool,
-) -> Result<(usize, Option<String>, Option<String>, Duration), DialError> {
+) -> Result<Asked, DialError> {
     let stream = outbound.connect_tcp(&target.into(), &opening()).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut got = Vec::new();
     let limit = Duration::from_secs(40);
-    let reading = tokio::time::timeout(limit, reader.read_to_end(&mut got));
+    let reading = async {
+        let mut got = 0;
+        let read = tokio::time::timeout(limit, async {
+            let (count, end) = read_all(&mut reader).await;
+            got = count;
+            end
+        });
+        let read = match read.await {
+            Ok(read) => read.err().map(|error| error.to_string()),
+            Err(_) => Some("the answer hangs".to_owned()),
+        };
+        (got, read, Instant::now())
+    };
     let writing = async {
-        writer.write_all(&vec![5; size]).await?;
-        writer.flush().await?;
-        let begun = std::time::Instant::now();
-        if is_early {
-            writer.shutdown().await?;
+        let written = tokio::time::timeout(limit, async {
+            writer.write_all(&vec![5; size]).await?;
+            writer.flush().await?;
+            let begun = Instant::now();
+            if is_early {
+                writer.shutdown().await?;
+            }
+            std::io::Result::Ok(begun.elapsed())
+        });
+        (written.await, Instant::now())
+    };
+    let ((got, read, ended), (written, wrote)) = tokio::join!(reading, writing);
+    let answered = Instant::now();
+    let (ours, took) = match written {
+        Err(_) => (Some("the upload hangs".to_owned()), limit),
+        Ok(written) => {
+            let (shut, took) = match &written {
+                Ok(took) if is_early => (Ok(()), *took),
+                _ => (writer.shutdown().await, answered.elapsed()),
+            };
+            let error = written.and(shut).err();
+            (error.map(|error| error.to_string()), took)
         }
-        std::io::Result::Ok(begun.elapsed())
     };
-    let (read, written) = tokio::join!(reading, tokio::time::timeout(limit, writing));
-    let read = match read {
-        Ok(read) => read.err().map(|error| error.to_string()),
-        Err(_) => Some("the answer hangs".to_owned()),
-    };
-    let Ok(written) = written else {
-        return Ok((got.len(), read, Some("the upload hangs".to_owned()), limit));
-    };
-    let answered = std::time::Instant::now();
-    let (shut, took) = match &written {
-        Ok(took) if is_early => (Ok(()), *took),
-        _ => (writer.shutdown().await, answered.elapsed()),
-    };
-    let ours = written.and(shut).err().map(|error| error.to_string());
-    Ok((got.len(), read, ours, took))
+    let after = [wrote, Instant::now()].map(|at| at.saturating_duration_since(ended));
+    Ok(Asked {
+        got,
+        read,
+        ours,
+        took,
+        after,
+    })
+}
+
+/// Whoever hears within this time after the target has gone that the upload was cut has waited for nothing.
+const NO_WAIT: Duration = Duration::from_secs(1);
+/// So long after its answer a target goes. A client without a word from the server waits at least 2 s from the
+/// answer, so with this it hears 1.5 s after the target has gone, and that is not near [`NO_WAIT`].
+const LINGERS: Duration = Duration::from_millis(500);
+
+/// Whether somebody who heard then that the upload was cut has waited for that. Not if it was before the target
+/// was `closed`.
+fn has_waited(closed: Option<Instant>, heard: Instant) -> bool {
+    closed.is_some_and(|at| heard.saturating_duration_since(at) >= NO_WAIT)
+}
+
+#[test]
+fn only_a_long_time_after_the_target_is_a_wait() {
+    let closed = Instant::now();
+    let after = |ms| closed + Duration::from_millis(ms);
+    assert!(!has_waited(None, after(5_000)));
+    assert!(!has_waited(Some(after(300)), closed));
+    assert!(!has_waited(Some(closed), after(900)));
+    assert!(has_waited(Some(closed), after(1_100)));
+}
+
+/// What became of some uploads over one transport.
+#[derive(Default)]
+struct CutSome {
+    /// Answers in part.
+    partial: usize,
+    /// About uploads that the target took to their end.
+    errors: usize,
+    /// Those of them that the server may have caused.
+    refused: usize,
+    /// Cut, and nobody was told.
+    silent: usize,
+    /// Cut, and somebody was told without a wait.
+    quick: usize,
+    /// How long our end took after the answer, and at once.
+    ends: [Vec<Duration>; 2],
+    /// [`Asked::after`] of those that were cut.
+    after: Vec<[Duration; 2]>,
+    words: std::collections::BTreeMap<String, usize>,
+}
+
+/// `count` small uploads that a target takes and answers, and `cuts` of `cut_size` that it leaves in the
+/// middle, `at_once` at the same time.
+async fn cut_some(
+    outbound: &Arc<dyn Outbound>,
+    count: usize,
+    cuts: usize,
+    cut_size: usize,
+    at_once: usize,
+) -> CutSome {
+    let (whole, _) = leaving(300, false).await;
+    let turns = Arc::new(Semaphore::new(at_once));
+    let mut all = JoinSet::new();
+    for number in 0..count + cuts {
+        let (outbound, turns) = (outbound.clone(), turns.clone());
+        all.spawn(async move {
+            let _turn = turns.acquire_owned().await;
+            let is_cut = number >= count;
+            // Each of these has a target of its own, that tells when it has gone.
+            let (target, size, closed) = if is_cut {
+                let (cut, closed) = leaving(100_000, true).await;
+                (cut, cut_size, closed)
+            } else {
+                (whole, 300, Closed::default())
+            };
+            let is_early = number % 2 == 0;
+            let asked = asks(&*outbound, target, size, is_early);
+            let limit = Duration::from_secs(90);
+            let asked = tokio::time::timeout(limit, asked).await;
+            let closed = *closed.lock().unwrap();
+            (is_cut, is_early, asked, has_waited(closed, Instant::now()))
+        });
+    }
+    let mut seen = CutSome::default();
+    while let Some(asked) = all.join_next().await {
+        let (is_cut, is_early, asked, has_waited) = asked.unwrap();
+        let (got, read, ours) = match asked {
+            Ok(Ok(asked)) => {
+                if is_cut {
+                    seen.after.push(asked.after);
+                } else {
+                    seen.ends[usize::from(is_early)].push(asked.took);
+                }
+                (asked.got, asked.read, asked.ours)
+            }
+            Ok(Err(error)) => (0, Some(error.to_string()), None),
+            Err(_) => (0, Some("hangs".to_owned()), None),
+        };
+        let is_told = is_cut
+            && read
+                .as_ref()
+                .is_some_and(|word| word.contains("whole upload"));
+        if got != ANSWER
+            || read.is_some() && !is_told
+            || ours.as_deref() == Some("the upload hangs")
+        {
+            seen.partial += 1;
+        }
+        seen.errors += usize::from(!is_cut && ours.is_some());
+        let is_refused = (ours.as_ref()).is_some_and(|word| word.contains("whole upload"));
+        seen.refused += usize::from(!is_cut && got == ANSWER && read.is_none() && is_refused);
+        // The reader hears it, or the writer.
+        seen.quick += usize::from(is_cut && (is_told || ours.is_some()) && !has_waited);
+        seen.silent += usize::from(is_cut && ours.is_none() && read.is_none());
+        for word in read.into_iter().chain(ours) {
+            *seen
+                .words
+                .entry(format!("cut {is_cut}: {word}"))
+                .or_default() += 1;
+        }
+    }
+    seen
+}
+
+/// The next test finds a server that says nothing: with our own one, that refuses the rest or says nothing of it,
+/// everybody is told at once, or nobody. Ours still answers a `PING`: it is silent about the upload, not dead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_refuse_the_rest_is_found_out() {
+    const CUTS: usize = 5;
+    // The target takes less than the server, and the client holds what is left. So the application has written all
+    // before anybody ends: nobody has to tell one that is still in the middle of a write.
+    const SIZE: usize = own_grpc::TAKES + 30_000;
+    for resets in [true, false] {
+        let server = own_grpc::start(resets).await;
+        let link = format!(
+            "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@{server}\
+             ?encryption=none&security=none&type=grpc&serviceName=p#own"
+        );
+        // Each over a connection of its own: one may ask only so often. After a whole upload the end comes late,
+        // else early.
+        let one = |number: usize| {
+            let client = client(&link);
+            async move { cut_some(&client, number % 2, 1, SIZE, 1).await }
+        };
+        let all: JoinSet<CutSome> = (0..CUTS).map(one).collect();
+        let (mut counts, mut words) = ([0; 4], Vec::new());
+        for seen in all.join_all().await {
+            for (count, more) in
+                counts
+                    .iter_mut()
+                    .zip([seen.partial, seen.errors, seen.silent, seen.quick])
+            {
+                *count += more;
+            }
+            words.push((seen.words, seen.after));
+        }
+        let quick = if resets { CUTS } else { 0 };
+        assert_eq!(
+            counts,
+            [0, 0, 0, quick],
+            "resets: {resets}, what was heard, and the writer after the answer: {words:?}"
+        );
+    }
 }
 
 /// A target that takes a request, answers and leaves is no failure. One that leaves in the middle of an
-/// upload is, and over XHTTP that is told, to the writer or after the whole answer.
+/// upload is, and over XHTTP that is told, to the writer or after the whole answer. Over gRPC it is told
+/// at once.
 /// `REQUESTS`: how many of the first kind, 40 if not set. `AT_ONCE`: how many at the same time.
 /// `ROWS`: only the transports with this in their names. `CUTS`: how many are cut, 5 if not set, and
 /// `CUT_SIZE`: the size of those.
@@ -1278,64 +1492,22 @@ async fn every_transport_tells_a_cut_upload_from_a_whole_one() {
     let cuts = std::env::var("CUTS").map_or(5, |count| count.parse().unwrap());
     // More than a server takes in advance: it says that it has a `POST`, not that the target does.
     let cut_size = std::env::var("CUT_SIZE").map_or(60_000_000, |size| size.parse().unwrap());
-    let (whole, cut) = (leaving(300, false).await, leaving(100_000, true).await);
     let mut wrong = String::new();
     let at_once = std::env::var("AT_ONCE").map_or(10, |count| count.parse().unwrap());
     let chosen = std::env::var("ROWS").unwrap_or_default();
     for row in stand.rows.iter().filter(|row| row.name.contains(&chosen)) {
-        let outbound = client(&row.link);
-        let turns = Arc::new(Semaphore::new(at_once));
-        let mut all = JoinSet::new();
-        for number in 0..count + cuts {
-            let (outbound, turns) = (outbound.clone(), turns.clone());
-            all.spawn(async move {
-                let _turn = turns.acquire_owned().await;
-                let is_cut = number >= count;
-                let (target, size) = if is_cut {
-                    (cut, cut_size)
-                } else {
-                    (whole, 300)
-                };
-                let is_early = number % 2 == 0;
-                let asked = asks(&*outbound, target, size, is_early);
-                let limit = Duration::from_secs(90);
-                (is_cut, is_early, tokio::time::timeout(limit, asked).await)
-            });
-        }
-        // Answers in part, false errors, those of them that the server may have caused, uploads cut in silence.
-        let (mut partial, mut errors, mut refused, mut silent) = (0, 0, 0, 0);
-        let mut ends = [Vec::new(), Vec::new()];
-        let mut words = std::collections::BTreeMap::<String, usize>::new();
-        while let Some(asked) = all.join_next().await {
-            let (is_cut, is_early, asked) = asked.unwrap();
-            let (got, read, ours) = match asked {
-                Ok(Ok((got, read, ours, took))) => {
-                    if !is_cut {
-                        ends[usize::from(is_early)].push(took);
-                    }
-                    (got, read, ours)
-                }
-                Ok(Err(error)) => (0, Some(error.to_string()), None),
-                Err(_) => (0, Some("hangs".to_owned()), None),
-            };
-            let is_told = is_cut
-                && read
-                    .as_ref()
-                    .is_some_and(|word| word.contains("whole upload"));
-            if got != ANSWER
-                || read.is_some() && !is_told
-                || ours.as_deref() == Some("the upload hangs")
-            {
-                partial += 1;
-            }
-            errors += usize::from(!is_cut && ours.is_some());
-            let is_refused = (ours.as_ref()).is_some_and(|word| word.contains("whole upload"));
-            refused += usize::from(!is_cut && got == ANSWER && read.is_none() && is_refused);
-            silent += usize::from(is_cut && ours.is_none() && read.is_none());
-            for word in read.into_iter().chain(ours) {
-                *words.entry(format!("cut {is_cut}: {word}")).or_default() += 1;
-            }
-        }
+        let seen = cut_some(&client(&row.link), count, cuts, cut_size, at_once).await;
+        let CutSome {
+            partial,
+            errors,
+            refused,
+            silent,
+            quick,
+            ends,
+            words,
+            // Only our own server's times are shown.
+            after: _,
+        } = seen;
         let name = &row.name;
         println!(
             "CUT {name}: {count} whole, {errors} false errors; {cuts} cut, {silent} in silence; {partial} answers in part; {words:?}"
@@ -1361,6 +1533,10 @@ async fn every_transport_tells_a_cut_upload_from_a_whole_one() {
         let ours = if is_theirs { errors - refused } else { errors };
         if name.contains("xhttp") && ours + partial + silent > 0 {
             writeln!(wrong, "{name}: {errors}, {silent}, {partial}; {words:?}").unwrap();
+        }
+        // Without a word from the server it may take 90 s, see "A cut upload" in `docs/transports.md`.
+        if name.contains("grpc") && quick < cuts {
+            writeln!(wrong, "{name}: a cut upload is not told of at once").unwrap();
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}\n{}", stand.logs());

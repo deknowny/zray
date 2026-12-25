@@ -16,6 +16,7 @@ use zray_machine::{DialError, Duplex, Env, Layer, Reason, Stage};
 use super::deflate::{Inflater, stored};
 use super::h1::{BAD_REQUEST, OtherWay};
 use super::{Plan, browser, h1, whole_piece};
+use crate::client::protocol::last_words;
 use crate::client::security::Alpn;
 use crate::client::settings::{StreamServer, WebSocketSettings};
 
@@ -43,11 +44,17 @@ pub(super) fn plan(settings: &WebSocketSettings, server: &StreamServer) -> Resul
     h1::check("path", &settings.path)?;
     let scheme = browser::scheme(server);
     let settings = settings.clone();
+    let last_words = last_words(&server.protocol);
     let plainly = OtherWay::default();
     Ok(Plan::Layer {
         alpn: Alpn::Only(&["http/1.1"]),
         repeat_on: BAD_REQUEST,
-        new: Box::new(move || Box::new(WebSocket::new(scheme, settings.clone(), plainly.clone()))),
+        new: Box::new(move || {
+            Box::new(WebSocket {
+                last_words,
+                ..WebSocket::new(scheme, settings.clone(), plainly.clone())
+            })
+        }),
     })
 }
 
@@ -56,7 +63,13 @@ struct WebSocket {
     settings: WebSocketSettings,
     state: State,
     incoming: Incoming,
+    has_close: bool,
+    /// The same, or it has hung up between frames: nothing goes out any more.
     is_closed: bool,
+    /// See [`last_words`].
+    last_words: usize,
+    /// More than that waited here then, or came later.
+    has_lost: bool,
     /// Taken by connections that do not offer compression, because the server could not do it.
     plainly: OtherWay,
     /// Decided with the request.
@@ -98,7 +111,10 @@ impl WebSocket {
             settings,
             state: State::New,
             incoming: Incoming::Header,
+            has_close: false,
             is_closed: false,
+            last_words: 0,
+            has_lost: false,
             plainly,
             is_offered: false,
             inflater: None,
@@ -224,7 +240,7 @@ impl WebSocket {
                     wire.up.push(frame(env, opcode::CLOSE, &[&control[head..]]));
                     wire.up.finish();
                     app.down.finish();
-                    self.is_closed = true;
+                    self.has_close = true;
                     return Ok(());
                 }
                 _ => return Err(protocol("an unknown kind of frame")),
@@ -282,17 +298,21 @@ impl WebSocket {
         if self.state != State::Open {
             return Ok(());
         }
-        if !self.is_closed && !app.down.is_ended() {
+        if !self.has_close && !app.down.is_ended() {
             self.read(env, app, wire)?;
         }
-        if self.is_closed || app.down.is_ended() {
+        if self.has_close || app.down.is_ended() {
             if self.inflater.is_some() && !self.is_answered {
                 // It took the offer and hung up on our first frames.
                 self.plainly.take(env.now);
             }
-            app.up.skip(app.up.len());
+            self.is_closed = true;
+            let left = app.up.skip(app.up.len());
             wire.down.skip(wire.down.len());
             wire.up.finish();
+            // Once the application has ended, so little may be all the protocol's own: VMess says that
+            // the direction is over. Whose it is nobody can tell here.
+            self.has_lost |= left > 0 && !(app.up.is_ended() && left <= self.last_words);
             return Ok(());
         }
         while wire.up.room() > 0 {
@@ -334,6 +354,14 @@ impl Layer for WebSocket {
             }
         }
         result
+    }
+
+    fn is_closed(&self) -> bool {
+        self.is_closed
+    }
+
+    fn has_lost(&self) -> bool {
+        self.has_lost
     }
 
     fn is_open(&self) -> bool {
@@ -431,12 +459,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-    use zray_machine::SeededRandom;
+    use zray_machine::{Host, SeededRandom, Stack, Target};
     use zray_simnet::hostile::{End, play};
 
     use super::super::super::driver::{Below, LayerStream};
+    use super::super::super::protocol::vmess;
+    use super::super::super::settings::{Protocol, Transport, VmessCipher, VmessSettings};
     use super::super::deflate::tests::Deflater;
     use super::*;
+    use crate::client::ServerSettings;
+    use crate::link::Link;
 
     fn layer(early_data: usize) -> WebSocket {
         let settings = WebSocketSettings {
@@ -611,6 +643,320 @@ mod tests {
     }
 
     impl Below for Torn {}
+
+    /// Passes everything on and may say something of its own at the end, as VMess does.
+    struct LastWords(bool);
+
+    impl Layer for LastWords {
+        fn advance(
+            &mut self,
+            _env: &mut Env<'_>,
+            app: &mut Duplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            wire.down.forward(&mut app.down);
+            if app.up.is_finished() && std::mem::take(&mut self.0) {
+                wire.up.push_slice(&[7; vmess::MAX_END]);
+            }
+            app.up.forward(&mut wire.up);
+            Ok(())
+        }
+    }
+
+    /// Ends the answer itself after so many bytes, as VMess does.
+    struct Short(usize);
+
+    impl Layer for Short {
+        fn advance(
+            &mut self,
+            _env: &mut Env<'_>,
+            app: &mut Duplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            if let Some(part) = wire.down.pop_up_to(self.0) {
+                self.0 -= part.len();
+                app.down.push(part);
+            }
+            if self.0 == 0 {
+                app.down.finish();
+            }
+            app.up.forward(&mut wire.up);
+            Ok(())
+        }
+    }
+
+    /// The reader has its end from the protocol, and the `Close` comes later, when nobody reads. What is
+    /// written after it is an error. What was written before it is not, whenever the end comes.
+    #[tokio::test]
+    async fn a_close_that_nobody_has_read_is_noticed_by_a_write() {
+        for is_before in [true, false] {
+            let (wire, mut server) = tokio::io::duplex(64 * 1024);
+            let (closes, waits) = tokio::sync::oneshot::channel();
+            let serving = async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(server.read_u8().await.unwrap());
+                }
+                server
+                    .write_all(welcome(&request).as_bytes())
+                    .await
+                    .unwrap();
+                server.write_all(b"\x82\x05hello").await.unwrap();
+                waits.await.unwrap();
+                server.write_all(b"\x88\x02\x03\xe8").await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            let application = async {
+                let stack = Stack::new(Short(5), layer(0));
+                let mut stream = LayerStream::new(Box::new(stack), wire);
+                let mut got = Vec::new();
+                stream.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"hello");
+                let pause = Duration::from_millis(100);
+                if is_before {
+                    closes.send(()).unwrap();
+                    tokio::time::sleep(pause).await;
+                    let written = stream.write_all(&[7; 1_000]).await;
+                    let error = written.expect_err("nobody hears of it").to_string();
+                    assert!(error.contains("whole upload"), "{error}");
+                } else {
+                    stream.write_all(&[7; 1_000]).await.unwrap();
+                    closes.send(()).unwrap();
+                    tokio::time::sleep(pause).await;
+                }
+                stream.shutdown().await.unwrap();
+            };
+            tokio::select! {
+                () = serving => unreachable!(),
+                () = application => {}
+            }
+        }
+    }
+
+    /// A target refuses a long upload: a short answer and the `Close` come at once, and some of the upload
+    /// still waits between the layers. The application gets all of the answer, however slowly it reads, and
+    /// then the same error as over any other transport.
+    #[tokio::test]
+    async fn a_refusal_of_an_upload_is_read_to_its_end() {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        for (size, pause) in [(5, 0), (60_000, 0), (60_000, 2)] {
+            let answer: Vec<u8> = (0..=250).cycle().take(size).collect();
+            let (wire, mut server) = tokio::io::duplex(4 * 1024);
+            let (goes_on, waits) = tokio::sync::oneshot::channel();
+            let sent = answer.clone();
+            let serving = async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(server.read_u8().await.unwrap());
+                }
+                let head = welcome(&request);
+                server.write_all(head.as_bytes()).await.unwrap();
+                waits.await.unwrap();
+                // VLESS's own answer stands before the target's.
+                let length = u16::try_from(sent.len() + 2).unwrap();
+                let mut frames = vec![0x82, 126];
+                frames.extend(length.to_be_bytes());
+                frames.extend([0, 0]);
+                frames.extend(sent);
+                frames.extend(b"\x88\x02\x03\xe8");
+                server.write_all(&frames).await.unwrap();
+                // It takes nothing more.
+                std::future::pending::<()>().await;
+            };
+            let application = async {
+                let target = Target::new(Host::parse("chat.example"), 443);
+                let protocol = crate::client::protocol::protocol(&server_of()).unwrap();
+                let stack = Stack::new(protocol.tcp(&target).unwrap(), layer(0));
+                let mut stream = LayerStream::new(Box::new(stack), wire);
+                let part = [7; 1_000];
+                let short = Duration::from_millis(300);
+                let mut written = 0;
+                while let Ok(count) = tokio::time::timeout(short, stream.write(&part)).await {
+                    written += count.unwrap();
+                }
+                assert!(written > 64 * 1024, "only {written} bytes wait");
+                goes_on.send(()).unwrap();
+                let mut got = Vec::new();
+                let reading = async {
+                    let mut part = [0; 1_000];
+                    loop {
+                        let count = stream.read(&mut part).await.unwrap();
+                        if count == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&part[..count]);
+                        tokio::time::sleep(Duration::from_millis(pause)).await;
+                    }
+                };
+                tokio::time::timeout(PATIENCE, reading)
+                    .await
+                    .expect("an end");
+                assert!(got == answer, "{} bytes of {size} came", got.len());
+                let ended = tokio::time::timeout(PATIENCE, stream.shutdown()).await;
+                let error = ended.expect("an end").unwrap_err().to_string();
+                assert!(error.contains("whole upload"), "{error}");
+            };
+            tokio::select! {
+                () = serving => unreachable!(),
+                () = application => {}
+            }
+        }
+    }
+
+    fn server_of() -> StreamServer {
+        let link = "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
+                    ?encryption=none&security=tls&sni=front.test&type=ws&path=/p#x";
+        let ServerSettings::Stream(server) = Link::parse(link).unwrap().settings else {
+            panic!("not a stream server");
+        };
+        *server
+    }
+
+    fn welcome(request: &[u8]) -> String {
+        let request = std::str::from_utf8(request).unwrap();
+        let key = request
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "));
+        let accept = accept(key.unwrap());
+        format!("HTTP/1.1 101 Sure\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
+    }
+
+    /// The layers that the plan makes know what the protocol above them says at the end.
+    #[test]
+    fn a_plan_knows_whose_last_words_wait() {
+        let vless = server_of();
+        let mut vmess = server_of();
+        let Protocol::Vless(settings) = &vless.protocol else {
+            panic!("not VLESS");
+        };
+        vmess.protocol = Protocol::Vmess(VmessSettings {
+            user: settings.user,
+            cipher: VmessCipher::Auto,
+        });
+        for (server, size, is_loss) in [
+            (&vless, 1, true),
+            (&vmess, vmess::MAX_END, false),
+            (&vmess, vmess::MAX_END + 1, true),
+        ] {
+            let Transport::WebSocket(settings) = &server.transport else {
+                panic!("not a WebSocket");
+            };
+            let Ok(Plan::Layer { new, .. }) = plan(settings, server) else {
+                panic!("not a layer");
+            };
+            let mut layer = new();
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let env = &mut Env {
+                now: Instant::now(),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, &mut app, &mut wire).unwrap();
+            let request = wire.up.pop().unwrap();
+            wire.down.push_slice(welcome(&request).as_bytes());
+            wire.down.push_slice(b"\x88\x02\x03\xe8");
+            app.up.push_slice(&vec![7; size]);
+            app.up.finish();
+            layer.advance(env, &mut app, &mut wire).unwrap();
+            assert!(app.down.is_finished() && layer.is_closed());
+            assert_eq!(layer.has_lost(), is_loss, "{size}");
+        }
+    }
+
+    /// What waits here when the server closes is lost.
+    #[test]
+    fn a_close_before_the_upload_has_left_is_an_error() {
+        for (size, last_words, has_ended, is_loss) in [
+            (0, 0, false, false),
+            (0, 0, true, false),
+            (1, 0, false, true),
+            (1, 0, true, true),
+            (1, vmess::MAX_END, false, true),
+            (vmess::MAX_END, vmess::MAX_END, true, false),
+            (vmess::MAX_END + 1, vmess::MAX_END, true, true),
+        ] {
+            let mut layer = layer(0);
+            layer.last_words = last_words;
+            layer.state = State::Open;
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            app.up.push_slice(&vec![7; size]);
+            if has_ended {
+                app.up.finish();
+            }
+            wire.down.push_slice(b"\x82\x05hello\x88\x02\x03\xe8");
+            step(&mut layer, &mut app, &mut wire).unwrap();
+            assert_eq!(
+                layer.has_lost(),
+                is_loss,
+                "{size}, {last_words}, ended: {has_ended}"
+            );
+            assert_eq!(app.down.take(5).unwrap(), &b"hello"[..]);
+            assert!(app.down.is_finished() && layer.is_closed());
+        }
+    }
+
+    /// Nothing may follow a `Close` (RFC 6455, 5.5.1), so what the application writes after the server's
+    /// is lost, and it has to hear of that, a goodbye of TLS included. The answer is whole all the same. If
+    /// it writes nothing more, there is nothing to hear, whatever a protocol in between says at the end.
+    #[tokio::test]
+    async fn what_is_written_after_a_close_is_an_error() {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let mut wrong = Vec::new();
+        for (size, has_words) in [0, 19, 40, 1_000, 100_000]
+            .into_iter()
+            .flat_map(|size| [(size, false), (size, true)])
+        {
+            let (wire, mut server) = tokio::io::duplex(64 * 1024);
+            let serving = async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(server.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let key = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "));
+                let head = format!(
+                    "HTTP/1.1 101 Sure\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    accept(key.unwrap())
+                );
+                server.write_all(head.as_bytes()).await.unwrap();
+                let frames = b"\x82\x05hello\x88\x02\x03\xe8";
+                server.write_all(frames).await.unwrap();
+                // Whatever still comes is read, so nothing breaks on the way.
+                let mut rest = Vec::new();
+                let _ = server.read_to_end(&mut rest).await;
+                std::future::pending::<()>().await;
+            };
+            let application = async {
+                let stream = LayerStream::new(Box::new(layer(0)), wire);
+                let mut stream = LayerStream::new(Box::new(LastWords(has_words)), stream);
+                let mut got = Vec::new();
+                let reading = tokio::time::timeout(PATIENCE, stream.read_to_end(&mut got));
+                reading.await.expect("an end").unwrap();
+                assert_eq!(got, b"hello");
+                let data = vec![7; size];
+                let wrote = tokio::time::timeout(PATIENCE, stream.write_all(&data)).await;
+                let ended = tokio::time::timeout(PATIENCE, stream.shutdown()).await;
+                (wrote, ended)
+            };
+            let (wrote, ended) = tokio::select! {
+                () = serving => unreachable!(),
+                result = application => result,
+            };
+            let line = format!(
+                "{size} bytes after a close, last words: {has_words}: written {wrote:?}, the end {ended:?}"
+            );
+            println!("{line}");
+            // To wait for ever is no way to tell of it.
+            let hangs = wrote.is_err() || ended.is_err();
+            let is_told = matches!(wrote, Ok(Err(_)));
+            if hangs || is_told != (size > 0) || (size == 0 && !matches!(ended, Ok(Ok(())))) {
+                wrong.push(line);
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
 
     /// A reset right behind the frames hides none of them, and after a close the end is an
     /// ordinary one.
