@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use serde_json::{Map, Value};
-use zray_machine::{DialError, Env, LinkId, Pipe, StreamEntry, StreamState, Upload};
+use zray_machine::{DialError, Env, LinkId, Pipe, Reason, Stage, StreamEntry, StreamState, Upload};
 
 use self::request::{BASE62, Body, DataPlace, Disguise, PaddingPlace, Place, Shape};
 use super::carrier::Carrier;
@@ -29,6 +29,7 @@ use super::{Plan, browser, h3};
 use crate::client::security::{Alpn, Limits, Second};
 use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
+use crate::link::shown_name;
 
 /// What is kept while the next `POST` may not go out yet, so no `POST` is much larger. Servers hand
 /// one on only when all of it is there: on a slow line a larger one is a silence that ends the
@@ -107,24 +108,6 @@ pub(super) fn plan(
     })
 }
 
-/// `packet-up` as most links have it.
-#[cfg(test)]
-pub(super) fn packet_up<C: Carrier>() -> Tunnels<C> {
-    let options = Options::default();
-    let shape = Shape {
-        scheme: "https",
-        host: "h.test".to_owned(),
-        base: "/p".to_owned(),
-        query: String::new(),
-        padding: options.padding,
-        headers: options.headers,
-        upload_type: None,
-        disguise: options.disguise,
-    };
-    let posts = (options.post_size, options.post_interval);
-    tunnels(XhttpMode::PacketUp, shape, posts, options.sharing)
-}
-
 /// Over connections of either version. `posts`: the size of a `packet-up` request and the pause
 /// after it.
 fn tunnels<C: Carrier>(
@@ -180,6 +163,24 @@ fn tunnels<C: Carrier>(
     Tunnels::new(sharing, Box::new(new))
 }
 
+/// With nothing out of the ordinary.
+#[cfg(test)]
+pub(super) fn plain_tunnels<C: Carrier>(mode: XhttpMode, sharing: Sharing) -> Tunnels<C> {
+    let options = Options::default();
+    let shape = Shape {
+        scheme: "https",
+        host: "server.invalid".to_owned(),
+        base: "/path".to_owned(),
+        query: String::new(),
+        padding: options.padding,
+        headers: options.headers,
+        upload_type: None,
+        disguise: options.disguise,
+    };
+    let posts = (options.post_size, options.post_interval);
+    tunnels(mode, shape, posts, sharing)
+}
+
 /// `auto` is what Xray's client takes for it, because servers and CDNs are set up for that: some
 /// let nothing but `packet-up` through.
 pub(in crate::client) fn mode(
@@ -233,7 +234,7 @@ impl Options {
         let mut options = Self::default();
         for (name, value) in extra.into_iter().flatten() {
             // Not the value: headers may hold a key.
-            let refuse = || unsupported(&format!("xhttp extra {name}"));
+            let refuse = || unsupported(&format!("xhttp extra {}", shown_name(name)));
             match name.as_str() {
                 // Zero means the default here, and only here.
                 "xPaddingBytes" => {
@@ -512,7 +513,7 @@ fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
         ..Sharing::default()
     };
     for (name, value) in xmux {
-        let refuse = || unsupported(&format!("xhttp extra xmux.{name}"));
+        let refuse = || unsupported(&format!("xhttp extra xmux.{}", shown_name(name)));
         let field = match name.as_str() {
             "maxConcurrency" => &mut sharing.concurrency,
             "maxConnections" => &mut sharing.connections,
@@ -572,7 +573,8 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
         };
         let (sent, is_lost) = self.body.send(scene, upload, &mut entry.pipes.up);
         let received = scene.receive_into(download, &mut entry.pipes.down)?;
-        if !entry.pipes.down.is_ended() {
+        // After the connection's end only the rest of the download matters, and it tells the error.
+        if !entry.pipes.down.is_ended() && scene.pool.failure(download.link).is_none() {
             // The answer to the upload is only something to keep the connection busy.
             while scene.receive(upload)?.is_some() {}
         }
@@ -612,6 +614,15 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
     fn upload(&self) -> Option<Request> {
         self.requests.map(|(_, upload)| upload)
     }
+}
+
+/// The server may have answered all the same.
+fn cut_short() -> DialError {
+    DialError::new(
+        Stage::Transport,
+        Reason::Closed,
+        "the server took only a part of a request",
+    )
 }
 
 /// A `POST` without an answer.
@@ -708,8 +719,14 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
             return Ok(self.end_upload(scene, entry) || received);
         }
         let owed = self.unanswered.len();
+        // Without the download's connection nothing more goes out, and the application gets the error
+        // once it has read the rest. If all had left and was answered before, nothing is lost.
         if self.lost.is_none()
-            && let Err(error) = self.take_answers(scene)
+            && let Err(error) = self.take_answers(scene).and_then(|()| {
+                let broken = scene.pool.failure(download.link);
+                let has_more = !entry.pipes.up.is_empty() || self.has_unsent();
+                broken.filter(|_| has_more).map_or(Ok(()), Err)
+            })
         {
             // A server that refuses the first request as well does not know us.
             if !scene.is_answered(download)? {
@@ -727,10 +744,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         entry.pipes.up.forward(&mut self.waiting);
         let sent = self.upload(scene, download.link)?;
         entry.moves += u64::from(sent || self.unanswered.len() != owed);
-        entry.is_sending = !self.waiting.is_empty()
-            || self.sending.is_some()
-            || !self.unanswered.is_empty()
-            || !self.refused.is_empty();
+        entry.is_sending = self.has_unsent() || !self.unanswered.is_empty();
         entry.upload = self.upload_so_far(scene.env.now, entry);
         // The server does not learn of the application's end, so this may last for seconds.
         if let Some(place) = self.place {
@@ -772,7 +786,7 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
     }
 
     fn is_restless(&self) -> bool {
-        !self.waiting.is_empty() || self.sending.is_some() || !self.refused.is_empty()
+        self.has_unsent()
     }
 
     fn request(&self) -> Option<Request> {
@@ -785,11 +799,22 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
     }
 
     fn upload(&self) -> Option<Request> {
-        let is_over = self.waiting.is_empty()
-            && self.sending.is_none()
-            && self.refused.is_empty()
-            && self.unanswered.is_empty();
+        let is_over = !self.has_unsent() && self.unanswered.is_empty();
         self.download.filter(|_| is_over)
+    }
+
+    fn wants_place(&self, now: Instant) -> bool {
+        let has_new = !self.waiting.is_empty() && self.ahead() < MAX_AHEAD;
+        let has_next = !self.refused.is_empty() || has_new;
+        let is_free = self.lost.is_none() && self.sending.is_none();
+        let is_time = self.next_at.is_none_or(|at| at <= now);
+        self.download.is_none() || is_free && has_next && is_time
+    }
+
+    fn any_upload(&self, is_so: &mut dyn FnMut(Request) -> bool) -> bool {
+        let sending = self.sending.iter().map(|(_, post, _)| post);
+        let mut posts = self.unanswered.values().chain(sending);
+        posts.any(|post| is_so(post.request))
     }
 
     fn kept(&self) -> usize {
@@ -809,6 +834,11 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
 }
 
 impl PacketUp {
+    /// Something that was taken from the application has yet to leave.
+    fn has_unsent(&self) -> bool {
+        !self.waiting.is_empty() || self.sending.is_some() || !self.refused.is_empty()
+    }
+
     /// How many are out since the oldest one without an answer, with that one.
     fn ahead(&self) -> u64 {
         let oldest = self.unanswered.keys().chain(self.refused.keys()).min();
@@ -833,7 +863,7 @@ impl PacketUp {
         if !entry.is_sending {
             return Upload::Taken;
         }
-        if !self.waiting.is_empty() || self.sending.is_some() || !self.refused.is_empty() {
+        if self.has_unsent() {
             self.left_at = None;
             return Upload::Asked;
         }
@@ -883,9 +913,8 @@ impl PacketUp {
         let is_lost = self.lost.is_some()
             || skipped
             || is_left
-            || self.sending.is_some()
             || self.take_answers(scene).is_err()
-            || !self.refused.is_empty()
+            || self.has_unsent()
             || !self.unanswered.is_empty() && now >= until;
         entry.upload = if is_lost {
             self.forget_posts(scene);
@@ -901,7 +930,8 @@ impl PacketUp {
     }
 
     /// Takes the answers. What the server refused goes out once more, but not twice more, and only if
-    /// it was kept; otherwise the upload ends with an error.
+    /// it was kept; otherwise the upload ends with an error. So it does if a part of a `POST` will not
+    /// go out any more, whatever the server says to the rest.
     fn take_answers<C: Carrier>(&mut self, scene: &mut Scene<'_, '_, C>) -> Result<(), DialError> {
         if let Some((number, post, _)) = &mut self.sending
             && scene.pool.is_refused(post.request.link, post.request.id)
@@ -910,6 +940,18 @@ impl PacketUp {
             scene.forget(post.request);
             self.refused.insert(*number, kept);
             self.sending = None;
+        }
+        // All of it is out, or nobody takes the rest.
+        if let Some((number, post, rest)) = self
+            .sending
+            .take_if(|(_, post, _)| scene.is_sent(post.request))
+        {
+            let request = post.request;
+            self.unanswered.insert(number, post);
+            if !rest.is_empty() {
+                while scene.receive(request)?.is_some() {}
+                return Err(cut_short());
+            }
         }
         let mut from = 0;
         while let Some((number, post)) = self.unanswered.range_mut(from..).next() {
@@ -921,6 +963,9 @@ impl PacketUp {
                 self.refused.insert(number, kept);
             } else {
                 while scene.receive(request)?.is_some() {}
+                if scene.is_cut(request) {
+                    return Err(cut_short());
+                }
                 if !scene.is_received(request) {
                     continue;
                 }
@@ -954,12 +999,14 @@ impl PacketUp {
         });
         if let Some((number, post, mut body)) = self.sending.take() {
             let moved = scene.send_from(post.request, &mut body);
-            if scene.is_sent(post.request) {
+            let is_over = scene.is_sent(post.request);
+            if is_over && body.is_empty() {
                 self.unanswered.insert(number, post);
-            } else {
-                self.sending = Some((number, post, body));
+                return Ok(moved);
             }
-            return Ok(moved);
+            // Over with a rest: `take_answers` says what that means.
+            self.sending = Some((number, post, body));
+            return Ok(moved || is_over);
         }
         let has_new = !self.waiting.is_empty() && self.ahead() < MAX_AHEAD;
         if self.refused.is_empty() && !has_new {
@@ -1110,7 +1157,7 @@ impl PacketUp {
 
 #[cfg(test)]
 mod tests {
-    use zray_machine::{Reason, SeededRandom, Stage};
+    use zray_machine::SeededRandom;
 
     use super::*;
 
@@ -1236,6 +1283,10 @@ mod tests {
             r#"{"headers":{"X-Key":"SECRET","Host":"x"}}"#,
             r#"{"seqKey":"SECRET=","seqPlacement":"query"}"#,
             r#"{"xmux":{"somethingNew":"SECRET"}}"#,
+            // No name is so long, or has such letters.
+            r#"{"SECRETSECRETSECRETSECRETSECRETSECRET":1}"#,
+            r#"{"SECRET!":1}"#,
+            r#"{"xmux":{"SECRET!":1}}"#,
         ] {
             let error = parse(extra).unwrap_err();
             assert!(!format!("{error} {error:?}").contains("SECRET"), "{error}");

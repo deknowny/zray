@@ -288,6 +288,17 @@ mod tests {
         }
     }
 
+    /// A path is often the only secret of a link.
+    #[test]
+    fn a_broken_path_is_named_and_not_repeated() {
+        for (name, text) in [("path", "/SECRET a"), ("host", "SECRET\r\nA: b")] {
+            let error = check(name, text).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains(name) && !shown.contains("SECRET"), "{shown}");
+        }
+        assert!(check("path", "/a?b=%20").is_ok());
+    }
+
     #[test]
     fn a_refusal_has_its_status() {
         let mut layer = Preamble::new("GET\r\n\r\n".to_owned(), 101, true);

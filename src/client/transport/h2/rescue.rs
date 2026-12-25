@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use zray_machine::{DialError, Pipe, StreamEntry};
+use zray_machine::{DialError, Pipe, StreamEntry, Upload};
 
 use super::super::carrier::{Carrier, Pulse};
 use super::tunnels::{NewTunnel, Request, Scene, Tunnel};
@@ -42,6 +42,8 @@ struct Second<C: Carrier> {
     entry: StreamEntry,
     /// What the first tunnel has not sent of that yet: its connection may be stuck.
     unsent: Pipe,
+    /// Some of that is lost with the first, which matters only if its answer comes first.
+    has_lost: bool,
     /// The first had its headers before.
     was_answered: bool,
 }
@@ -140,10 +142,16 @@ impl<C: Carrier> Rescued<C> {
                 if unsent.is_ended() {
                     entry.pipes.up.finish();
                 }
+                // The second has all of it once more.
+                let has_lost = entry.upload == Upload::Cut;
+                if has_lost {
+                    entry.upload = Upload::Open;
+                }
                 self.second = Some(Second {
                     tunnel: new(scene.env),
                     entry: again,
                     unsent,
+                    has_lost,
                     was_answered: is_answered(scene, Some(request)),
                 });
             }
@@ -172,9 +180,15 @@ impl<C: Carrier> Rescued<C> {
                 Ok(progress) => moved = progress,
                 Err(error) => {
                     self.tunnel.close(scene);
+                    // Another answer does not go on where this one broke off. Whoever hears of the
+                    // error closes the second tunnel.
+                    if has_begun(&entry.pipes.down) {
+                        return Err(error);
+                    }
                     self.failed = Some(error);
                 }
             }
+            second.has_lost |= entry.upload == Upload::Cut;
             let is_enough = has_begun(&entry.pipes.down)
                 || !second.was_answered && has_more && is_answered(scene, self.tunnel.request());
             if self.failed.is_none()
@@ -182,6 +196,9 @@ impl<C: Carrier> Rescued<C> {
                 && let Some(mut second) = self.second.take()
             {
                 second.tunnel.close(scene);
+                if second.has_lost {
+                    entry.upload = Upload::Cut;
+                }
                 put_back(second.unsent, &mut entry.pipes.up);
                 return Ok(true);
             }
@@ -196,6 +213,9 @@ impl<C: Carrier> Rescued<C> {
             Err(error) => {
                 second.tunnel.close(scene);
                 if let Some(second) = self.second.take() {
+                    if second.has_lost {
+                        entry.upload = Upload::Cut;
+                    }
                     put_back(second.unsent, &mut entry.pipes.up);
                 }
                 // The first may still answer.
@@ -215,6 +235,7 @@ impl<C: Carrier> Rescued<C> {
                 self.tunnel.close(scene);
             }
             second.entry.pipes.down.forward(&mut entry.pipes.down);
+            entry.upload = second.entry.upload;
             self.tunnel = second.tunnel;
             moved = true;
         }
@@ -231,6 +252,13 @@ impl<C: Carrier> Rescued<C> {
             || self.tunnel.is_restless()
     }
 
+    /// See [`Tunnel::wants_place`].
+    pub(super) fn wants_place(&self, now: Instant) -> bool {
+        let second = self.second.as_ref();
+        self.failed.is_none() && self.tunnel.wants_place(now)
+            || second.is_some_and(|second| second.tunnel.wants_place(now))
+    }
+
     /// See [`Tunnel::leave`].
     pub(super) fn leave(&mut self) -> bool {
         let second = self.second.as_mut().map(|second| second.tunnel.leave());
@@ -240,6 +268,13 @@ impl<C: Carrier> Rescued<C> {
     /// See [`Tunnel::upload`]. `None` as long as there are two.
     pub(super) fn upload(&self) -> Option<Request> {
         self.tunnel.upload().filter(|_| self.second.is_none())
+    }
+
+    /// See [`Tunnel::any_upload`]. Either may be the one that brings it there.
+    pub(super) fn any_upload(&self, is_so: &mut dyn FnMut(Request) -> bool) -> bool {
+        let second = self.second.as_ref();
+        self.failed.is_none() && self.tunnel.any_upload(is_so)
+            || second.is_some_and(|second| second.tunnel.any_upload(is_so))
     }
 
     /// See [`Tunnel::kept`].
