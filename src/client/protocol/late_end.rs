@@ -21,6 +21,8 @@ pub struct LateEnd {
     quiet_since: Option<Instant>,
     /// The incoming pipe as it was left the last time.
     heard: u64,
+    /// Then some of the answer waited for the application.
+    was_held: bool,
 }
 
 impl Default for LateEnd {
@@ -35,6 +37,7 @@ impl LateEnd {
             quiet,
             quiet_since: None,
             heard: 0,
+            was_held: false,
         }
     }
 
@@ -53,9 +56,12 @@ impl LateEnd {
 
     /// Asked again and again after the application's end: whether the answer has been quiet for
     /// long enough. `heard` changes with everything that arrives; `is_held`: some of it waits.
+    /// Meanwhile nobody reads from the network, and what lies there shows only afterwards: so the
+    /// quiet begins when the application has taken the last of it.
     pub fn is_quiet(&mut self, now: Instant, heard: u64, is_held: bool) -> bool {
-        let is_busy = heard != self.heard || is_held;
+        let is_busy = heard != self.heard || is_held || self.was_held;
         self.heard = heard;
+        self.was_held = is_held;
         match self.quiet_since {
             Some(since) if !is_busy => now >= since + self.quiet,
             _ => {
@@ -100,8 +106,9 @@ mod tests {
         assert_eq!(at(1500, &mut app, &mut wire), (false, wake(3500)));
         assert_eq!(at(3500, &mut app, &mut wire), (false, wake(5500)));
         app.down.pop();
-        assert_eq!(at(5499, &mut app, &mut wire), (false, wake(5500)));
-        assert_eq!(at(5500, &mut app, &mut wire), (true, None));
+        assert_eq!(at(9000, &mut app, &mut wire), (false, wake(11_000)));
+        assert_eq!(at(10_999, &mut app, &mut wire), (false, wake(11_000)));
+        assert_eq!(at(11_000, &mut app, &mut wire), (true, None));
     }
 
     #[test]

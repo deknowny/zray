@@ -20,7 +20,7 @@ pub mod driver;
 pub mod fragment;
 mod harmless;
 pub mod head;
-mod parting;
+pub(crate) mod parting;
 mod pins;
 pub mod probe;
 pub mod protocol;

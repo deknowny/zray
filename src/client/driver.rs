@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::mem::{Discriminant, discriminant};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use bytes::{BufMut, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 use zray_machine::{
@@ -51,10 +51,10 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
     }
 }
 
-/// What all queues between the application and a shared connection hold together. Each of them alone
-/// would hold as much, and an upload that waits fills them all.
-const SHARED_QUEUES: usize = 64 * 1024;
-/// The largest piece of a write there. It stays in memory until its last byte has left.
+/// What all queues between the application and a connection hold together, be it shared or its own.
+/// Each of them alone would hold as much, and an upload that waits fills them all.
+const MOST_HELD: usize = 64 * 1024;
+/// The largest piece of a write to a shared one. It stays in memory until its last byte has left.
 const SHARED_PIECE: usize = 32 * 1024;
 
 /// How much of a write of `size` bytes goes into `room` now. With frames there is none unless a whole
@@ -107,6 +107,17 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
         Poll::Ready(Upload::Untold)
     }
+    /// The most that one read brings.
+    fn most_at_once(&self) -> usize {
+        SMALL_READ_SIZE
+    }
+    /// How much of an upload may wait above this, in all queues together; else each of them counts alone.
+    /// Only for a connection of its own: what waits above a shared one is not measured there.
+    fn most_above(&self) -> usize {
+        usize::MAX
+    }
+    /// Nothing has come for a while: gives back the read buffers that are empty.
+    fn release(&mut self) {}
 }
 
 impl Below for zray_quic_tokio::SharedStream {
@@ -143,6 +154,22 @@ impl Below for SecureStream {
     fn read_raw(&mut self) {
         Self::read_raw(self);
     }
+
+    fn most_at_once(&self) -> usize {
+        if self.is_tls() {
+            SMALL_READ_SIZE
+        } else {
+            READ_SIZE
+        }
+    }
+
+    fn most_above(&self) -> usize {
+        MOST_HELD
+    }
+
+    fn release(&mut self) {
+        Self::release(self);
+    }
 }
 
 impl Below for tokio::io::DuplexStream {}
@@ -175,10 +202,26 @@ impl<S: Below> Below for LayerStream<S> {
     fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
         self.wire.io.poll_upload(cx)
     }
+
+    fn most_above(&self) -> usize {
+        self.wire.io.most_above()
+    }
+
+    fn release(&mut self) {
+        self.wire.release();
+    }
 }
 
-/// What one read asks the socket for.
-const READ_SIZE: usize = 16 * 1024;
+/// What one read asks the socket for. Mostly it brings less; but a download through a kernel that
+/// sees only small reads may crawl, its receive window never growing.
+const READ_SIZE: usize = 64 * 1024;
+
+/// The same where a read brings no more than a TLS record, or the pipe has little room.
+const SMALL_READ_SIZE: usize = 16 * 1024;
+
+/// After so long without a byte a connection gives its read buffers back. Not at once: a download
+/// waits for the next bytes all the time, and new buffers for each of them cost speed.
+const SILENCE: Duration = Duration::from_secs(1);
 
 /// How long the end of a connection that refuses our writes may take to show itself to the reader.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
@@ -222,6 +265,10 @@ struct Wire<S> {
     needs_flush: bool,
     is_shut: bool,
     read_buffer: BytesMut,
+    read_size: usize,
+    /// Something came since `silence` began.
+    has_read: bool,
+    silence: Option<Pin<Box<Sleep>>>,
     stage: Stage,
     /// The other side takes no more of ours. What it said before is still to be read.
     refusal: Option<DialError>,
@@ -232,6 +279,7 @@ struct Wire<S> {
 impl<S: Below> Wire<S> {
     fn new(io: S) -> Self {
         Self {
+            read_size: io.most_at_once(),
             io,
             pipes: Duplex::default(),
             writing: BytesMut::new(),
@@ -239,10 +287,40 @@ impl<S: Below> Wire<S> {
             needs_flush: false,
             is_shut: false,
             read_buffer: BytesMut::new(),
+            has_read: false,
+            silence: None,
             stage: Stage::Proxy,
             refusal: None,
             broken: None,
         }
+    }
+
+    /// Nothing to read now. Whoever holds buffers for a flow gives them back when it has ended;
+    /// without one there is nothing to hold them for.
+    fn wait(&mut self, cx: &mut Context<'_>) {
+        if self.silence.is_none() && !self.has_read {
+            self.release();
+            return;
+        }
+        loop {
+            let silence = self.silence.get_or_insert_with(|| {
+                self.has_read = false;
+                Box::pin(tokio::time::sleep(SILENCE))
+            });
+            if silence.as_mut().poll(cx).is_pending() {
+                return;
+            }
+            self.silence = None;
+            if !self.has_read {
+                self.release();
+                return;
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.read_buffer = BytesMut::new();
+        self.io.release();
     }
 
     /// Moves what can be moved both ways.
@@ -254,8 +332,13 @@ impl<S: Below> Wire<S> {
     }
 
     /// The same, but a refused write is only noted: a whole answer may have come before it. So is
-    /// a failed read while something read before it waits for the layer.
-    fn pump_past_refusal(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+    /// a failed read while something read before it waits for the layer. Without `is_wanted` it
+    /// does not read.
+    fn pump_past_refusal(
+        &mut self,
+        cx: &mut Context<'_>,
+        is_wanted: bool,
+    ) -> Result<(), DialError> {
         if self.broken.is_some() {
             return Ok(());
         }
@@ -267,6 +350,9 @@ impl<S: Below> Wire<S> {
         }
         if self.refusal.is_some() {
             self.pipes.up.skip(self.pipes.up.len());
+        }
+        if !is_wanted {
+            return Ok(());
         }
         let result = self.read(cx).map_err(|error| {
             let refusal = self.refusal.clone();
@@ -310,6 +396,10 @@ impl<S: Below> Wire<S> {
                 Poll::Ready(Ok(count)) => {
                     let _ = self.writing.split_to(count);
                     self.written += count as u64;
+                    if self.writing.is_empty() {
+                        // Even an empty rest would keep the whole chunk in memory.
+                        self.writing = BytesMut::new();
+                    }
                     self.needs_flush = true;
                 }
                 Poll::Ready(Err(error)) => return Err(error),
@@ -329,29 +419,47 @@ impl<S: Below> Wire<S> {
         while self.pipes.down.room() > 0 {
             if self.pipes.down.is_direct() {
                 self.io.read_raw();
+                self.read_size = READ_SIZE;
             }
-            if self.read_buffer.len() < READ_SIZE {
-                self.read_buffer.resize(READ_SIZE, 0);
+            // No more than there is room for, so that a pipe holds no more than it did.
+            let size = if self.read_size > self.pipes.down.room() {
+                SMALL_READ_SIZE
+            } else {
+                self.read_size
+            };
+            if self.read_buffer.capacity() < size {
+                self.read_buffer = BytesMut::with_capacity(size);
             }
-            let mut chunk = ReadBuf::new(&mut self.read_buffer);
-            match Pin::new(&mut self.io).poll_read(cx, &mut chunk) {
-                Poll::Pending => return Ok(()),
+            // The buffer may be a large one, left from a small read.
+            let mut space = (&mut self.read_buffer).limit(size);
+            let reading = pin!(self.io.read_buf(&mut space)).poll(cx);
+            let count = match reading {
+                Poll::Pending => {
+                    self.wait(cx);
+                    return Ok(());
+                }
                 Poll::Ready(result) => result?,
-            }
-            let count = chunk.filled().len();
+            };
             if count == 0 {
                 self.pipes.down.finish();
-                self.read_buffer = BytesMut::new();
+                // Nobody reads any more, and the application may go on sending for long.
+                self.release();
+                self.silence = None;
                 return Ok(());
             }
+            self.has_read = true;
             // A full read is handed over as it is, a small one copied: a pipe full of tiny
-            // chunks must not pin 16 KiB each.
-            if count * 4 >= READ_SIZE {
-                let mut full = std::mem::take(&mut self.read_buffer);
-                full.truncate(count);
-                self.pipes.down.push(full);
+            // chunks must not pin a whole buffer each.
+            let parts = if self.read_buffer.capacity() > SMALL_READ_SIZE {
+                2
             } else {
-                self.pipes.down.push_slice(&self.read_buffer[..count]);
+                4
+            };
+            if count * parts >= self.read_buffer.capacity() {
+                self.pipes.down.push(std::mem::take(&mut self.read_buffer));
+            } else {
+                self.pipes.down.push_slice(&self.read_buffer);
+                self.read_buffer.clear();
             }
         }
         Ok(())
@@ -419,6 +527,11 @@ struct Timer {
 }
 
 impl Timer {
+    /// Nobody may have looked since then.
+    fn is_due(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now >= at)
+    }
+
     /// `true`: the time has come, call the machine again.
     fn poll(&mut self, at: Option<Instant>, cx: &mut Context<'_>) -> bool {
         let Some(at) = at else {
@@ -485,6 +598,8 @@ pub struct LayerStream<S> {
     ending: Stillness,
     /// It has waited long enough.
     is_let_through: bool,
+    /// The layer has not had its turn yet, see [`Self::read_before_time_counts`].
+    is_put_off: bool,
     /// The end of the answer does, if some of the application's data is still here.
     leaving: Stillness,
     /// An error does, while the reader may still hold a part of the answer.
@@ -528,6 +643,7 @@ impl<S: Below> LayerStream<S> {
             patience: None,
             ending: Stillness::default(),
             is_let_through: false,
+            is_put_off: false,
             leaving: Stillness::default(),
             holding: Stillness::default(),
             share: None,
@@ -556,11 +672,16 @@ impl<S: Below> LayerStream<S> {
             .as_ref()
             .map_or(usize::MAX, |share| share.room(most, &waker));
         let Some(below) = self.wire.io.queued(&mut Context::from_waker(&waker)) else {
-            let room = up.room().min(shared_room);
-            return accepted(room, up.is_empty(), size, self.piece());
+            // A piece larger than [`SHARED_PIECE`] may find too little room and yet no place in the line at the
+            // ceiling. Then something is kept, and the socket that takes it wakes the writer.
+            let kept = self.kept();
+            let room = up
+                .room()
+                .min(self.wire.io.most_above().saturating_sub(kept));
+            return accepted(room.min(shared_room), kept == 0, size, self.piece());
         };
         let queued = self.kept() + below;
-        let room = up.room().min(SHARED_QUEUES.saturating_sub(queued));
+        let room = up.room().min(MOST_HELD.saturating_sub(queued));
         let room = room.min(shared_room);
         accepted(room, queued == 0, size.min(SHARED_PIECE), self.piece())
     }
@@ -572,7 +693,7 @@ impl<S: Below> LayerStream<S> {
 
     /// The stream does not wait for the server's end for ever after the application's.
     #[must_use]
-    pub(super) fn parting(mut self, parting: Parting) -> Self {
+    pub(crate) fn parting(mut self, parting: Parting) -> Self {
         self.parting = Some(parting);
         self
     }
@@ -596,6 +717,10 @@ impl<S: Below> LayerStream<S> {
     fn drive_layer(&mut self) {
         let waker = Waker::from(self.wakers.clone());
         let cx = &mut Context::from_waker(&waker);
+        self.is_put_off = false;
+        if self.timer.is_due(Instant::now()) && !self.read_before_time_counts(cx) {
+            return;
+        }
         while self.failed.is_none() {
             let before = self.app.version() + self.wire.pipes.version();
             let mut random = SystemRandom;
@@ -612,8 +737,11 @@ impl<S: Below> LayerStream<S> {
                 {
                     parting.hear();
                 }
+                // With a full pipe before it the layer takes nothing: what is read now would only
+                // lie in memory. The application's next read comes back here.
+                let is_wanted = self.app.down.is_ended() || self.app.down.room() > 0;
                 result
-                    .and_then(|()| self.wire.pump_past_refusal(cx))
+                    .and_then(|()| self.wire.pump_past_refusal(cx, is_wanted))
                     .and_then(|()| self.part(now, unread))
             };
             if let Err(error) = result {
@@ -669,6 +797,35 @@ impl<S: Below> LayerStream<S> {
                 return;
             }
         }
+    }
+
+    /// A time has run out, perhaps while nobody read here: whoever copies stops when the application takes
+    /// no more. What the server said meanwhile lies in the socket, and it must not pass for silence. So the
+    /// layer gets that first. `false`: not now.
+    fn read_before_time_counts(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.failed.is_some() || self.parting.as_ref().is_some_and(Parting::is_over) {
+            return true;
+        }
+        let before = self.wire.pipes.down.version();
+        let is_wanted = self.app.down.is_ended() || self.app.down.room() > 0;
+        if let Err(error) = self.wire.pump_past_refusal(cx, is_wanted) {
+            self.failed = Some(error);
+            self.wakers.wake_by_ref();
+            return false;
+        }
+        if self.wire.pipes.down.version() != before {
+            // The answer goes on, even if the layer can do nothing with this piece alone.
+            self.refused_until = None;
+            if let Some(parting) = &mut self.parting {
+                parting.begin_anew();
+            }
+        }
+        // A task that has done much is told that there is nothing to read, whatever there is.
+        self.is_put_off = !tokio::task::coop::has_budget_remaining();
+        if self.is_put_off {
+            cx.waker().wake_by_ref();
+        }
+        !self.is_put_off
     }
 
     /// `unread`: how much the application had to read before the layer's turn.
@@ -979,6 +1136,10 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
             ready!(this.poll_heard());
             this.has_told_writer = true;
             return Poll::Ready(Err(error));
+        }
+        // The layer has not heard of the end yet, and it may have last words.
+        if this.is_put_off {
+            return Poll::Pending;
         }
         // The server has ended without a word: an error follows when all of ours has left.
         if this.is_withheld() && this.app.down.is_ended() {
@@ -1875,6 +2036,7 @@ pub(crate) async fn within<T>(
 mod tests {
     use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1885,6 +2047,7 @@ mod tests {
 
     use super::super::ceiling::{ALWAYS, Ceiling};
     use super::super::harmless::tests::{hello, record};
+    use super::super::protocol::late_end::LateEnd;
     use super::*;
     use crate::client::Platform;
     use crate::client::settings::Security;
@@ -2077,6 +2240,62 @@ mod tests {
                 assert_eq!(got, b"answer", "{what}");
                 let error = written.err().or(end.err()).expect(&what);
                 assert!(is_cut(&error), "{what}: {error}");
+            }
+        }
+    }
+
+    /// Takes nothing, and lets so much wait above.
+    struct Closed(usize);
+
+    impl AsyncRead for Closed {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Closed {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Closed {
+        fn most_above(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// The queues above a connection of its own count together. Above any other each still holds as much
+    /// as it may alone.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_waits_above_its_own_connection_is_bounded() {
+        for (most, expected) in [(MOST_HELD, MOST_HELD), (usize::MAX, 2 * 64 * 1024)] {
+            let mut stream = LayerStream::new(Box::new(Transparent), Closed(most));
+            let mut taken = 0;
+            let quiet = Duration::from_millis(100);
+            while let Ok(count) = tokio::time::timeout(quiet, stream.write(&[7; 1_000])).await {
+                taken += count.unwrap();
+            }
+            if most == usize::MAX {
+                assert!(taken >= expected, "{taken}");
+            } else {
+                assert_eq!(taken, expected);
             }
         }
     }
@@ -2763,6 +2982,447 @@ mod tests {
         }
     }
 
+    /// Brings so much at a time, or as much as is asked for.
+    struct Brings(VecDeque<usize>);
+
+    impl AsyncRead for Brings {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some(size) = self.0.pop_front() else {
+                return Poll::Pending;
+            };
+            let size = size.min(buf.remaining());
+            buf.put_slice(&vec![7; size]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Brings {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Brings {}
+
+    /// A small read leaves a large buffer. Without room for as much the next ones must not fill it.
+    #[test]
+    fn a_large_buffer_does_not_overfill_a_pipe() {
+        let steps = [20_000, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
+        let mut wire = Wire::new(Brings(steps.into()));
+        wire.read_size = READ_SIZE;
+        let mut cx = Context::from_waker(Waker::noop());
+        wire.read(&mut cx).unwrap();
+        // The last of them starts with room for 12,768 bytes.
+        assert_eq!(wire.pipes.down.len(), 20_000 + 3 * SMALL_READ_SIZE);
+    }
+
+    /// Bursts both ways with silence between them: every byte comes, and a connection that has been
+    /// silent for a while holds neither a buffer, however large they were, nor a timer.
+    #[tokio::test(start_paused = true)]
+    async fn buffers_are_given_back_in_every_silence() {
+        const BURST: usize = 1_000_000;
+        let (near, mut far) = tokio::io::duplex(256 * 1024);
+        let mut stream = LayerStream::new(Box::new(Transparent), near);
+        stream.wire.read_size = READ_SIZE;
+        for round in 0..5 {
+            let sent: Vec<u8> = (0..BURST).map(|place| (place / 7 + round) as u8).collect();
+            let (mut down, mut up) = (vec![0; BURST], vec![0; BURST]);
+            let (mut far_reader, mut far_writer) = tokio::io::split(&mut far);
+            let near = async {
+                let mut got = 0;
+                while got < BURST {
+                    got += stream.read(&mut down[got..]).await.unwrap();
+                }
+                stream.write_all(&sent).await.unwrap();
+                stream.flush().await.unwrap();
+            };
+            let (_, written, read) = tokio::join!(
+                near,
+                far_writer.write_all(&sent),
+                far_reader.read_exact(&mut up)
+            );
+            written.unwrap();
+            read.unwrap();
+            assert!(down == sent && up == sent, "round {round}");
+            for (silence, waits) in [(SILENCE / 10, true), (SILENCE * 2, false)] {
+                let end = tokio::time::timeout(silence, stream.read(&mut [0; 9])).await;
+                assert!(end.is_err(), "round {round}: something came");
+                assert_eq!(stream.wire.silence.is_some(), waits, "round {round}");
+            }
+            let wire = &stream.wire;
+            assert_eq!(
+                (wire.read_buffer.capacity(), wire.writing.capacity()),
+                (0, 0),
+                "round {round}"
+            );
+        }
+    }
+
+    /// While the application does not read, no more is read than its pipe holds. Later all of it
+    /// arrives, and the end.
+    #[tokio::test]
+    async fn nothing_is_read_ahead_of_a_full_pipe() {
+        const SIZE: usize = 1_000_000;
+        let (near, mut far) = tokio::io::duplex(2 * SIZE);
+        let mut stream = LayerStream::new(Box::new(Transparent), near);
+        let sent: Vec<u8> = (0..SIZE).map(|place| (place / 7) as u8).collect();
+        far.write_all(&sent).await.unwrap();
+        far.shutdown().await.unwrap();
+        let mut got = vec![0; 1];
+        stream.read_exact(&mut got).await.unwrap();
+        let ahead = &stream.wire.pipes.down;
+        assert_eq!((stream.app.down.len(), ahead.len()), (READ_SIZE - 1, 0));
+        stream.read_to_end(&mut got).await.unwrap();
+        assert!(got == sent);
+    }
+
+    /// The application reads nothing, and its pipe is full: all of its upload arrives nevertheless,
+    /// and its end. The answer waits for as long as it takes.
+    #[tokio::test]
+    async fn an_upload_arrives_beside_an_unread_answer() {
+        const SIZE: usize = 1_000_000;
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        let mut stream =
+            LayerStream::new(Box::new(Transparent), near).parting(Parting::new(true, true));
+        let bytes = |seed: usize| -> Vec<u8> {
+            let bytes = (0..SIZE).map(|place| (place / 7 + seed) as u8);
+            bytes.collect()
+        };
+        let (question, answer) = (bytes(0), bytes(1));
+        let (mut reader, mut writer) = tokio::io::split(far);
+        let answering = tokio::spawn({
+            let answer = answer.clone();
+            async move {
+                writer.write_all(&answer).await.unwrap();
+                writer.shutdown().await.unwrap();
+            }
+        });
+        let limit = Duration::from_secs(10);
+        let upload = async {
+            stream.write_all(&question).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let mut arrived = Vec::new();
+        let arriving = reader.read_to_end(&mut arrived);
+        let both = async { tokio::join!(upload, arriving) };
+        let (_, end) = tokio::time::timeout(limit, both)
+            .await
+            .expect("the upload hangs");
+        end.unwrap();
+        assert!(arrived == question);
+        assert_eq!(stream.app.down.room(), 0);
+        assert!(!answering.is_finished());
+        let mut got = Vec::new();
+        let reading = tokio::time::timeout(limit, stream.read_to_end(&mut got)).await;
+        reading.expect("the answer hangs").unwrap();
+        assert!(got == answer);
+        answering.await.unwrap();
+    }
+
+    /// Tells the application's end late.
+    struct EndsLate(LateEnd);
+
+    impl Layer for EndsLate {
+        fn advance(
+            &mut self,
+            env: &mut Env<'_>,
+            app: &mut Duplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            while let Some(chunk) = app.up.pop() {
+                wire.up.push(chunk);
+            }
+            wire.down.forward(&mut app.down);
+            self.0.advance(env, app, wire);
+            Ok(())
+        }
+
+        fn wake_at(&self) -> Option<Instant> {
+            self.0.wake_at()
+        }
+    }
+
+    /// The application has sent its end and reads with long pauses. The rest of the answer lies in the
+    /// socket all the time, so the server must not hear of the end yet: it could drop that rest.
+    #[tokio::test]
+    async fn the_end_waits_for_an_application_that_reads_slowly() {
+        const QUIET: Duration = Duration::from_millis(300);
+        let (near, mut far) = tokio::io::duplex(2_000_000);
+        let layer = Box::new(EndsLate(LateEnd::after(QUIET)));
+        let mut stream = LayerStream::new(layer, near);
+        let sent: Vec<u8> = (0..1_000_000).map(|place| (place / 7) as u8).collect();
+        far.write_all(&sent).await.unwrap();
+        let server = tokio::spawn(async move {
+            assert_eq!(far.read(&mut [0; 9]).await.unwrap(), 0);
+            far.shutdown().await.unwrap();
+        });
+        let mut got = vec![0; READ_SIZE];
+        stream.read_exact(&mut got).await.unwrap();
+        // The server is told only later, and this does not wait for it.
+        let _ = tokio::time::timeout(Duration::from_millis(1), stream.shutdown()).await;
+        for _ in 0..5 {
+            tokio::time::sleep(3 * QUIET).await;
+            let mut more = vec![0; READ_SIZE];
+            stream.read_exact(&mut more).await.unwrap();
+            got.extend(more);
+            assert!(!server.is_finished(), "told after {} bytes", got.len());
+        }
+        stream.read_to_end(&mut got).await.unwrap();
+        assert!(got == sent);
+        server.await.unwrap();
+    }
+
+    /// Fails once it is told to, when all that came before has been read.
+    struct Breaks {
+        io: tokio::io::DuplexStream,
+        is_broken: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for Breaks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let result = Pin::new(&mut self.io).poll_read(cx, buf);
+            if result.is_pending() && self.is_broken.load(Ordering::Relaxed) {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            result
+        }
+    }
+
+    impl AsyncWrite for Breaks {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, data)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    impl Below for Breaks {}
+
+    /// What the server says while nobody reads.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        More,
+        End,
+        Break,
+    }
+
+    /// The application has sent its end and heard a part of the answer. Then nobody reads for longer than
+    /// the server may be silent, because the application's own client takes no more. What the server
+    /// says in that time is what the application gets.
+    #[tokio::test]
+    async fn what_came_while_nobody_read_is_no_silence() {
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let mut cases = tokio::task::JoinSet::new();
+        for (is_end_answered, tells_late, meanwhile) in [true, false]
+            .into_iter()
+            .flat_map(|answered| [true, false].map(|late| (answered, late)))
+            .flat_map(|(answered, late)| {
+                use Meanwhile::{Break, End, More};
+                [More, End, Break].map(|meanwhile| (answered, late, meanwhile))
+            })
+        {
+            cases.spawn(async move {
+                let what = format!("answered {is_end_answered}, late {tells_late}, {meanwhile:?}");
+                let (io, mut far) = tokio::io::duplex(100_000);
+                let is_broken = Arc::new(AtomicBool::new(false));
+                let near = Breaks {
+                    io,
+                    is_broken: is_broken.clone(),
+                };
+                let layer: Box<dyn Layer> = if tells_late {
+                    Box::new(EndsLate(LateEnd::after(PATIENCE)))
+                } else {
+                    Box::new(Transparent)
+                };
+                let parting = Parting::new(is_end_answered, true).patient_for(PATIENCE);
+                let mut stream = LayerStream::new(layer, near).parting(parting);
+                far.write_all(b"one").await.unwrap();
+                let mut got = [0; 9];
+                assert_eq!(stream.read(&mut got).await.unwrap(), 3, "{what}");
+                let soon = Duration::from_millis(100);
+                let _ = tokio::time::timeout(soon, stream.shutdown()).await;
+                let silent = tokio::time::timeout(soon, stream.read(&mut got)).await;
+                assert!(silent.is_err(), "{what}: {silent:?}");
+                match meanwhile {
+                    Meanwhile::More => far.write_all(b"more").await.unwrap(),
+                    Meanwhile::End => far.shutdown().await.unwrap(),
+                    Meanwhile::Break => is_broken.store(true, Ordering::Relaxed),
+                }
+                tokio::time::sleep(PATIENCE * 2).await;
+                let read = stream.read(&mut got).await;
+                match meanwhile {
+                    Meanwhile::More => {
+                        assert_eq!(read.unwrap(), 4, "{what}");
+                        // The server has not heard of the end: it might drop the rest.
+                        if tells_late {
+                            let told = tokio::time::timeout(soon, far.read(&mut [0; 9])).await;
+                            assert!(told.is_err(), "{what}: {told:?}");
+                        }
+                        far.write_all(b"rest").await.unwrap();
+                        far.shutdown().await.unwrap();
+                        let mut rest = Vec::new();
+                        stream.read_to_end(&mut rest).await.unwrap();
+                        assert_eq!(rest, b"rest", "{what}");
+                    }
+                    Meanwhile::End => assert_eq!(read.expect(&what), 0),
+                    Meanwhile::Break => {
+                        let error = read.expect_err(&what);
+                        assert!(!error.to_string().contains("silent"), "{what}: {error}");
+                    }
+                }
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            case.unwrap();
+        }
+    }
+
+    /// Takes nothing of an answer until four bytes of it are there. Says "bye" at the application's end.
+    struct Gathers {
+        wakes_at: Option<Instant>,
+    }
+
+    impl Layer for Gathers {
+        fn advance(
+            &mut self,
+            env: &mut Env<'_>,
+            app: &mut Duplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            self.wakes_at = self.wakes_at.filter(|at| env.now < *at);
+            while let Some(chunk) = app.up.pop() {
+                wire.up.push(chunk);
+            }
+            if app.up.is_finished() && !wire.up.is_ended() {
+                wire.up.push_slice(b"bye");
+                wire.up.finish();
+            }
+            if wire.down.len() >= 4 {
+                wire.down.forward(&mut app.down);
+            }
+            Ok(())
+        }
+
+        fn wake_at(&self) -> Option<Instant> {
+            self.wakes_at
+        }
+    }
+
+    /// The server takes nothing any more, nobody reads for a while, and what comes first then is only a
+    /// part of a piece. The answer goes on all the same.
+    #[tokio::test]
+    async fn a_part_of_an_answer_after_a_refusal_is_waited_for() {
+        /// Refuses every write.
+        struct Refuses(tokio::io::DuplexStream);
+
+        impl AsyncRead for Refuses {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for Refuses {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Below for Refuses {}
+
+        let (near, mut far) = tokio::io::duplex(1000);
+        let mut stream = LayerStream::new(Box::new(Gathers { wakes_at: None }), Refuses(near));
+        let _ = stream.write(b"upload").await;
+        let soon = Duration::from_millis(50);
+        let mut got = [0; 9];
+        let read = tokio::time::timeout(soon, stream.read(&mut got)).await;
+        assert!(read.is_err(), "{read:?}");
+        tokio::time::sleep(REFUSAL_LIMIT + soon * 4).await;
+        far.write_all(b"an").await.unwrap();
+        let read = tokio::time::timeout(soon, stream.read(&mut got)).await;
+        assert!(read.is_err(), "{read:?}");
+        far.write_all(b"swer").await.unwrap();
+        assert_eq!(stream.read(&mut got).await.unwrap(), 6);
+    }
+
+    /// A task that has done much ends the stream after a time of the layer has run out.
+    #[tokio::test]
+    async fn the_last_words_of_a_layer_leave_with_a_late_turn() {
+        let (near, mut far) = tokio::io::duplex(1000);
+        let soon = Duration::from_millis(50);
+        let layer = Gathers {
+            wakes_at: Some(Instant::now() + soon),
+        };
+        let mut stream = LayerStream::new(Box::new(layer), near);
+        let read = tokio::time::timeout(soon / 5, stream.read(&mut [0; 9])).await;
+        assert!(read.is_err(), "{read:?}");
+        tokio::time::sleep(soon * 2).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..10_000 {
+            sender.send(()).unwrap();
+        }
+        let mut is_first = true;
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut is_first) {
+                while tokio::task::coop::has_budget_remaining() {
+                    assert!(receiver.poll_recv(cx).is_ready());
+                }
+            }
+            Pin::new(&mut stream).poll_shutdown(cx)
+        })
+        .await
+        .unwrap();
+        drop(stream);
+        let mut said = Vec::new();
+        far.read_to_end(&mut said).await.unwrap();
+        assert_eq!(said, b"bye");
+    }
+
     /// Opens a connection for every stream.
     #[derive(Default)]
     struct OneEach(BTreeMap<StreamId, LinkId>);
@@ -2852,11 +3512,11 @@ mod tests {
     async fn the_queues_above_a_shared_connection_count_together() {
         const LARGE: usize = 1_000_000;
         for (piece, size, held) in [
-            (usize::MAX, LARGE, SHARED_QUEUES),
+            (usize::MAX, LARGE, MOST_HELD),
             (16_367, LARGE, 4 * 16_367),
-            (usize::MAX, 100, SHARED_QUEUES),
-            (16_367, 100, SHARED_QUEUES / 100 * 100),
-            (16_367, 1, SHARED_QUEUES),
+            (usize::MAX, 100, MOST_HELD),
+            (16_367, 100, MOST_HELD / 100 * 100),
+            (16_367, 1, MOST_HELD),
         ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let shared = Shared::new(Box::new(Holds {
@@ -2942,12 +3602,119 @@ mod tests {
         let shared = Shared::new(Box::new(Drowns::default()));
         let mut stream = stream(&shared, &listener).await;
         let data = vec![7; 1_000_000];
-        assert_eq!(fill(&mut stream, &data).await, SHARED_QUEUES);
+        assert_eq!(fill(&mut stream, &data).await, MOST_HELD);
         let both = async { tokio::join!(stream.write_all(&data), tell(&shared)) };
         // The connection is open and the failure comes from the machine, so nothing waits for the network.
         tokio::time::pause();
         let both = tokio::time::timeout(UNREAD_LIMIT + Duration::from_secs(5), both).await;
         assert!(both.expect("the writer was woken").0.is_err());
+    }
+
+    /// Frames of one size; takes 1000 bytes every millisecond.
+    struct Sips {
+        piece: usize,
+        pause: Pin<Box<Sleep>>,
+    }
+
+    impl AsyncRead for Sips {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Sips {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.pause.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let next = tokio::time::Instant::now() + Duration::from_millis(1);
+            self.pause.as_mut().reset(next);
+            Poll::Ready(Ok(data.len().min(1_000)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Sips {
+        fn max_piece(&self) -> usize {
+            self.piece
+        }
+
+        fn most_above(&self) -> usize {
+            MOST_HELD
+        }
+    }
+
+    struct IsWoken(AtomicBool);
+
+    impl std::task::Wake for IsWoken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// With frames a write waits for room for a whole one, and under a full ceiling there is seldom any.
+    /// The writer is woken all the same, also when only the reader moves what waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_of_frames_under_a_full_ceiling_is_woken() {
+        const LIMIT: usize = 1024 * 1024;
+        let data = vec![7; 100_000];
+        for piece in [1_000, 16_000, 40_000] {
+            let ceiling = Ceiling::new(LIMIT);
+            let full = ceiling.share();
+            full.set(Place::Above, LIMIT);
+            let new = || {
+                let pause = Box::pin(tokio::time::sleep(Duration::ZERO));
+                let stream = LayerStream::new(Box::new(Transparent), Sips { piece, pause });
+                stream.under(Some(ceiling.share()))
+            };
+            let limit = Duration::from_secs(10);
+            let mut stream = new();
+            let written = tokio::time::timeout(limit, stream.write_all(&data)).await;
+            written.expect("the writer was woken").unwrap();
+            drop(stream);
+
+            let mut stream = new();
+            let is_woken = Arc::new(IsWoken(true.into()));
+            let waker = Waker::from(is_woken.clone());
+            let mut taken = 0;
+            let both = std::future::poll_fn(|cx| {
+                loop {
+                    let mut buffer = [0; 1];
+                    let mut buffer = ReadBuf::new(&mut buffer);
+                    let read = Pin::new(&mut stream).poll_read(cx, &mut buffer);
+                    assert!(read.is_pending());
+                    if taken == data.len() {
+                        return Poll::Ready(());
+                    }
+                    if !is_woken.0.swap(false, Ordering::Relaxed) {
+                        return Poll::Pending;
+                    }
+                    let writer = &mut Context::from_waker(&waker);
+                    let written = Pin::new(&mut stream).poll_write(writer, &data[taken..]);
+                    if let Poll::Ready(count) = written {
+                        taken += count.unwrap();
+                        is_woken.0.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            let both = tokio::time::timeout(limit, both).await;
+            both.unwrap_or_else(|_| panic!("frames of {piece}: the writer sleeps"));
+        }
     }
 
     /// Under a full ceiling a slow line takes an upload a little at a time. It still comes in large

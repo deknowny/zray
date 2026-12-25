@@ -111,6 +111,12 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+      - name: The oldest Rust that Cargo.toml promises
+        run: |
+          oldest="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$oldest"
+          rustup toolchain install "$oldest" --profile minimal
+          cargo "+$oldest" check --locked --workspace --lib --bins
 
   mobile:
     needs: plan

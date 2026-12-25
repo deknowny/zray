@@ -1302,8 +1302,8 @@ async fn every_transport_tells_a_cut_upload_from_a_whole_one() {
                 (is_cut, is_early, tokio::time::timeout(limit, asked).await)
             });
         }
-        // Answers in part, false errors, uploads cut in silence.
-        let (mut partial, mut errors, mut silent) = (0, 0, 0);
+        // Answers in part, false errors, those of them that the server may have caused, uploads cut in silence.
+        let (mut partial, mut errors, mut refused, mut silent) = (0, 0, 0, 0);
         let mut ends = [Vec::new(), Vec::new()];
         let mut words = std::collections::BTreeMap::<String, usize>::new();
         while let Some(asked) = all.join_next().await {
@@ -1329,6 +1329,8 @@ async fn every_transport_tells_a_cut_upload_from_a_whole_one() {
                 partial += 1;
             }
             errors += usize::from(!is_cut && ours.is_some());
+            let is_refused = (ours.as_ref()).is_some_and(|word| word.contains("whole upload"));
+            refused += usize::from(!is_cut && got == ANSWER && read.is_none() && is_refused);
             silent += usize::from(is_cut && ours.is_none() && read.is_none());
             for word in read.into_iter().chain(ours) {
                 *words.entry(format!("cut {is_cut}: {word}")).or_default() += 1;
@@ -1352,7 +1354,12 @@ async fn every_transport_tells_a_cut_upload_from_a_whole_one() {
                 ends.len()
             );
         }
-        if name.contains("xhttp") && errors + partial + silent > 0 {
+        // This one resets a `POST` it has not answered when the target ends its side, and nothing tells such a
+        // `POST` from a lost one: see the known limit in docs/transports.md. The answer is whole all the same. More
+        // than two are taken for our fault.
+        let is_theirs = name == "shoes, xhttp packet" && refused <= 2;
+        let ours = if is_theirs { errors - refused } else { errors };
+        if name.contains("xhttp") && ours + partial + silent > 0 {
             writeln!(wrong, "{name}: {errors}, {silent}, {partial}; {words:?}").unwrap();
         }
     }

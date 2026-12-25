@@ -1640,8 +1640,10 @@ fn crowd(uploads: usize, size: usize) -> (u64, usize, usize) {
     (world.usage().connections, renewals, requests.get())
 }
 
-/// Smaller requests wear a connection out sooner, but not by much. As much as 500 Mbit/s carry in 20 s,
-/// scaled. With requests of 512 KiB there were 4 connections for 12 uploads and 5 for 28, measured here.
+/// Smaller requests wear a connection out sooner, but not by much. As many bytes as 500 Mbit/s carry in 20 s,
+/// scaled, but not so fast: here a connection gets no more than 21 Mbit/s, see `Path::rate` of the simulated
+/// network. So this counts connections for that many bytes and says nothing about a crowd on a line that is
+/// really so fast. With requests of 512 KiB there were 4 connections for 12 uploads and 5 for 28, measured here.
 #[test]
 fn a_crowd_of_uploads_opens_few_connections() {
     let mut wrong = Vec::new();
@@ -4008,7 +4010,11 @@ async fn an_end_told_late_hides_no_loss() {
                 (1_000, 1_000, false),
                 (1_000, 1_000, true),
                 (1_000, usize::MAX, false),
-                (MUCH, 50_000, true),
+                // More than a read of the server, 16 KiB: the first goes back before it knows where to end, and
+                // past that place it never ends. And its first window and all that it gave back with the last
+                // piece of the answer, 16 KiB again, are together less than the upload. So some of that is
+                // always still here at the end, whoever is faster.
+                (MUCH, 17_000, true),
             ] {
                 // Its session is over with the download, whatever the server says of a `POST`.
                 let refuses_rest = refuses_rest && *transport != MODES[2];
@@ -4070,7 +4076,9 @@ async fn an_end_told_late_hides_no_loss() {
         );
         println!("{line}");
         let is_good = if size == MUCH {
-            (ends_after..size).contains(&got)
+            // Or nothing was cut, and the test is about something else.
+            taken < size
+                && (ends_after..size).contains(&got)
                 && end.is_err_and(|error| error.contains("whole upload"))
         } else {
             // A server that waits for our end gets it after 2 s of silence, and with `stream-one`
