@@ -7,10 +7,15 @@ use rock::hash::Hash;
 use rock::hkdf;
 use rock::hmac;
 use rock::sha2::{Sha256, Sha384};
+use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::error::Alert;
 use crate::profile::suite;
+
+/// Secret bytes, wiped when dropped. They live on the heap, so a move (out of a `Result`, into a
+/// struct) copies the pointer and leaves nothing behind.
+pub type SecretBytes = Zeroizing<Vec<u8>>;
 
 /// The suite's hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +45,9 @@ impl HashAlg {
 
     /// HKDF-Extract(salt, ikm).
     #[must_use]
-    pub fn extract(self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    pub fn extract(self, salt: &[u8], ikm: &[u8]) -> SecretBytes {
         // RFC 5869: HMAC(salt, ikm); rock's Prk keeps it opaque, so compute the HMAC directly.
-        self.hmac(salt, &[ikm])
+        self.hmac(salt, &[ikm]).into()
     }
 
     /// HMAC(key, concat(parts)).
@@ -64,15 +69,16 @@ impl HashAlg {
 
     /// The TLS 1.2 PRF: P_hash(secret, label + seed) (RFC 5246 §5).
     #[must_use]
-    pub fn prf(self, secret: &[u8], label: &[u8], seed: &[&[u8]], len: usize) -> Vec<u8> {
+    pub fn prf(self, secret: &[u8], label: &[u8], seed: &[&[u8]], len: usize) -> SecretBytes {
         let mut seeds = vec![label];
         seeds.extend_from_slice(seed);
         let mut chain = self.hmac(secret, &seeds);
-        let mut out = Vec::with_capacity(len + self.len());
+        // Never grows: that would leave the old buffer behind.
+        let mut out = SecretBytes::new(Vec::with_capacity(len + self.len()));
         while out.len() < len {
             let mut parts = vec![&chain[..]];
             parts.extend_from_slice(&seeds);
-            out.extend(self.hmac(secret, &parts));
+            out.extend_from_slice(&SecretBytes::new(self.hmac(secret, &parts)));
             chain = self.hmac(secret, &[&chain]);
         }
         out.truncate(len);
@@ -80,10 +86,10 @@ impl HashAlg {
     }
 
     /// HKDF-Expand(prk, info, len).
-    pub fn expand(self, prk: &[u8], info: &[&[u8]], len: usize) -> Vec<u8> {
-        fn run<H: Hash>(prk: &[u8], info: &[&[u8]], len: usize) -> Vec<u8> {
+    pub fn expand(self, prk: &[u8], info: &[&[u8]], len: usize) -> SecretBytes {
+        fn run<H: Hash>(prk: &[u8], info: &[&[u8]], len: usize) -> SecretBytes {
             let prk = hkdf::Prk::<H>::from_secret(prk);
-            let mut out = vec![0u8; len];
+            let mut out = SecretBytes::new(vec![0; len]);
             prk.expand(info, &mut out)
                 .expect("TLS labels are far below 255 hash lengths");
             out
@@ -96,7 +102,13 @@ impl HashAlg {
 
     /// HKDF-Expand-Label(secret, label, context, len) (RFC 8446 §7.1).
     #[must_use]
-    pub fn expand_label(self, secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
+    pub fn expand_label(
+        self,
+        secret: &[u8],
+        label: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> SecretBytes {
         let length = (len as u16).to_be_bytes();
         let label_len = [(6 + label.len()) as u8];
         let context_len = [context.len() as u8];
@@ -109,7 +121,7 @@ impl HashAlg {
 
     /// Derive-Secret(secret, label, transcript hash).
     #[must_use]
-    pub fn derive_secret(self, secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+    pub fn derive_secret(self, secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> SecretBytes {
         self.expand_label(secret, label, transcript_hash, self.len())
     }
 
@@ -185,17 +197,19 @@ impl std::fmt::Debug for Aead {
 pub const TAG_LEN: usize = 16;
 
 impl Aead {
+    /// The key is built in place: `from_slice(..).expect(..)` would move it out of its `Result` and
+    /// leave a copy behind.
     fn new(suite: CipherSuite, key: &[u8]) -> Self {
         match suite {
             CipherSuite::Aes128GcmSha256 => {
-                Self::Aes128(Aes128Gcm::from_slice(key).expect("16-byte key"))
+                Self::Aes128(Aes128Gcm::new(key.try_into().expect("16-byte key")))
             }
             CipherSuite::Aes256GcmSha384 => {
-                Self::Aes256(Aes256Gcm::from_slice(key).expect("32-byte key"))
+                Self::Aes256(Aes256Gcm::new(key.try_into().expect("32-byte key")))
             }
-            CipherSuite::Chacha20Poly1305Sha256 => {
-                Self::Chacha(chacha20poly1305::Key::copy_from_slice(key).expect("32-byte key"))
-            }
+            CipherSuite::Chacha20Poly1305Sha256 => Self::Chacha(chacha20poly1305::Key::new(
+                *<&[u8; 32]>::try_from(key).expect("32-byte key"),
+            )),
         }
     }
 
@@ -265,14 +279,23 @@ enum Layout {
 const EXPLICIT_NONCE_LEN: usize = 8;
 
 /// One direction's record protection: key, IV, sequence number.
-#[derive(Debug)]
 pub struct DirectionKeys {
     aead: Aead,
     iv: [u8; 12],
     sequence: u64,
     suite: CipherSuite,
-    secret: Vec<u8>,
+    secret: SecretBytes,
     layout: Layout,
+}
+
+impl std::fmt::Debug for DirectionKeys {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DirectionKeys")
+            .field("suite", &self.suite)
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DirectionKeys {
@@ -289,7 +312,7 @@ impl DirectionKeys {
             iv,
             sequence: 0,
             suite,
-            secret: secret.to_vec(),
+            secret: secret.to_vec().into(),
             layout: Layout::Tls13,
         }
     }
@@ -304,7 +327,7 @@ impl DirectionKeys {
             iv: full,
             sequence: 0,
             suite,
-            secret: Vec::new(),
+            secret: SecretBytes::default(),
             layout: Layout::Tls12 {
                 explicit_nonce: suite != CipherSuite::Chacha20Poly1305Sha256,
             },
@@ -434,12 +457,20 @@ impl DirectionKeys {
 }
 
 /// The key schedule's secrets for one connection.
-#[derive(Debug)]
 pub struct Schedule {
     pub hash: HashAlg,
-    early: Vec<u8>,
-    handshake: Option<Vec<u8>>,
-    master: Option<Vec<u8>>,
+    early: SecretBytes,
+    handshake: Option<SecretBytes>,
+    master: Option<SecretBytes>,
+}
+
+impl std::fmt::Debug for Schedule {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Schedule")
+            .field("hash", &self.hash)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Schedule {
@@ -458,13 +489,17 @@ impl Schedule {
 
     /// The PSK binder key for resumption ("res binder").
     #[must_use]
-    pub fn resumption_binder_key(&self) -> Vec<u8> {
+    pub fn resumption_binder_key(&self) -> SecretBytes {
         let empty = self.hash.digest(b"");
         self.hash.derive_secret(&self.early, b"res binder", &empty)
     }
 
     /// Mixes in the (EC)DHE shared secret; returns (client, server) handshake traffic secrets.
-    pub fn handshake(&mut self, shared: &[u8], transcript_hash: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn handshake(
+        &mut self,
+        shared: &[u8],
+        transcript_hash: &[u8],
+    ) -> (SecretBytes, SecretBytes) {
         let empty = self.hash.digest(b"");
         let derived = self.hash.derive_secret(&self.early, b"derived", &empty);
         let handshake = self.hash.extract(&derived, shared);
@@ -480,7 +515,7 @@ impl Schedule {
 
     /// The master secret; returns (client, server) application traffic secrets for the
     /// transcript through the server Finished.
-    pub fn application(&mut self, transcript_hash: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn application(&mut self, transcript_hash: &[u8]) -> (SecretBytes, SecretBytes) {
         let handshake = self.handshake.as_ref().expect("handshake secret first");
         let empty = self.hash.digest(b"");
         let derived = self.hash.derive_secret(handshake, b"derived", &empty);
@@ -498,7 +533,7 @@ impl Schedule {
 
     /// The exporter master secret for the transcript through the server Finished.
     #[must_use]
-    pub fn exporter_master(&self, transcript_hash: &[u8]) -> Vec<u8> {
+    pub fn exporter_master(&self, transcript_hash: &[u8]) -> SecretBytes {
         let master = self.master.as_ref().expect("master secret first");
         self.hash
             .derive_secret(master, b"exp master", transcript_hash)
@@ -506,7 +541,7 @@ impl Schedule {
 
     /// The resumption master secret for the transcript through the client Finished.
     #[must_use]
-    pub fn resumption_master(&self, transcript_hash: &[u8]) -> Vec<u8> {
+    pub fn resumption_master(&self, transcript_hash: &[u8]) -> SecretBytes {
         let master = self.master.as_ref().expect("master secret first");
         self.hash
             .derive_secret(master, b"res master", transcript_hash)
@@ -515,7 +550,7 @@ impl Schedule {
 
 /// The PSK of a ticket: HKDF-Expand-Label(resumption_master, "resumption", nonce, Hash.len).
 #[must_use]
-pub fn ticket_psk(hash: HashAlg, resumption_master: &[u8], nonce: &[u8]) -> Vec<u8> {
+pub fn ticket_psk(hash: HashAlg, resumption_master: &[u8], nonce: &[u8]) -> SecretBytes {
     hash.expand_label(resumption_master, b"resumption", nonce, hash.len())
 }
 

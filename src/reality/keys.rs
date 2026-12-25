@@ -17,16 +17,22 @@ pub struct BadParameter {
     pub expected: &'static str,
 }
 
-fn key_from_text(parameter: &'static str, text: &str) -> Result<[u8; 32], BadParameter> {
-    URL_SAFE_NO_PAD
-        .decode(text)
-        .map(Zeroizing::new)
-        .ok()
-        .and_then(|bytes| bytes.as_slice().try_into().ok())
-        .ok_or(BadParameter {
+/// Writes the key to `out`: a private one returned in a `Result` would leave copies behind.
+fn key_from_text(
+    parameter: &'static str,
+    text: &str,
+    out: &mut [u8; 32],
+) -> Result<(), BadParameter> {
+    match &URL_SAFE_NO_PAD.decode(text).map(Zeroizing::new) {
+        Ok(bytes) if bytes.len() == out.len() => {
+            out.copy_from_slice(bytes);
+            Ok(())
+        }
+        _ => Err(BadParameter {
             parameter,
             expected: "32 bytes in base64url without padding",
-        })
+        }),
+    }
 }
 
 /// The server's public key, `pbk` in links.
@@ -43,7 +49,9 @@ impl PublicKeyBytes {
     ///
     /// When `text` is not 32 bytes in base64url.
     pub fn from_base64_url(text: &str) -> Result<Self, BadParameter> {
-        key_from_text("public key", text).map(Self)
+        let mut key = Self([0; 32]);
+        key_from_text("public key", text, &mut key.0)?;
+        Ok(key)
     }
 
     #[must_use]
@@ -101,7 +109,9 @@ impl PrivateKey {
     ///
     /// When `text` is not 32 bytes in base64url.
     pub fn from_base64_url(text: &str) -> Result<Self, BadParameter> {
-        key_from_text("private key", text).map(Self::from_bytes)
+        let mut key = Self(Zeroizing::new([0; 32]));
+        key_from_text("private key", text, &mut key.0)?;
+        Ok(key)
     }
 
     #[must_use]

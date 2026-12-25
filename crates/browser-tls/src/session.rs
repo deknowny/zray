@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::crypto::{CipherSuite, HashAlg};
+use crate::crypto::{CipherSuite, HashAlg, SecretBytes};
 
 /// A resumable session.
 #[derive(Clone)]
 pub struct Ticket {
     pub ticket: Vec<u8>,
-    pub psk: Vec<u8>,
+    pub psk: SecretBytes,
     pub suite: CipherSuite,
     pub age_add: u32,
     pub received: Instant,

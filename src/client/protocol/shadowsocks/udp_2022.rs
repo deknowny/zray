@@ -13,6 +13,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use rock::aead::xchacha20poly1305;
 use rock::aes::{Aes128, Aes256};
+use zeroize::Zeroizing;
 use zray_machine::{DatagramCodec, DialError, Env, Packet, Reason, Stage, Target};
 
 use super::super::address;
@@ -62,9 +63,9 @@ impl Window {
 }
 
 fn decrypt_block(key: &[u8], block: &mut [u8; 16]) {
-    if let Ok(key) = Aes128::from_slice(key) {
+    if let Ok(key) = &Aes128::from_slice(key) {
         key.decrypt_block(block);
-    } else if let Ok(key) = Aes256::from_slice(key) {
+    } else if let Ok(key) = &Aes256::from_slice(key) {
         key.decrypt_block(block);
     }
 }
@@ -87,9 +88,9 @@ impl Datagrams {
 
     /// The master key of the ChaCha20 method.
     fn long_key(&self) -> xchacha20poly1305::Key {
-        let mut key = [0; 32];
+        let mut key = Zeroizing::new([0; 32]);
         key.copy_from_slice(&self.master.key);
-        xchacha20poly1305::Key::new(key)
+        xchacha20poly1305::Key::new(*key)
     }
 
     /// Decrypts a datagram: session and packet, then the body.

@@ -128,6 +128,7 @@ impl Shared {
             SharedStream {
                 core: self.core.clone(),
                 id,
+                takes_all: false,
             }
         };
         self.core.work.notify_one();
@@ -161,6 +162,8 @@ impl Drop for Shared {
 pub struct SharedStream {
     core: Arc<Core>,
     id: StreamId,
+    /// See [`SharedStream::take_all`].
+    takes_all: bool,
 }
 
 fn gone() -> DialError {
@@ -200,6 +203,21 @@ impl SharedStream {
         let mut state = self.core.lock();
         let entry = state.streams.get_mut(self.id);
         entry.is_none_or(|entry| entry.pipes.up.is_empty() && !entry.is_sending)
+    }
+
+    /// From now on writes are taken whatever room there is: the application has ended, and the little that
+    /// is left goes down with its end. The limit of the queue does not hold for it: nobody would come back to
+    /// write the rest.
+    pub const fn take_all(&mut self) {
+        self.takes_all = true;
+    }
+
+    /// The machine has taken everything written.
+    #[must_use]
+    pub fn is_drained(&self) -> bool {
+        let state = self.core.lock();
+        let entry = state.streams.get(self.id);
+        entry.is_none_or(|entry| entry.pipes.up.is_empty())
     }
 
     /// Another number whenever something written has moved on towards the server.
@@ -307,7 +325,11 @@ impl AsyncWrite for SharedStream {
             if up.is_ended() {
                 return Poll::Ready(Err(gone().into_io()));
             }
-            let count = up.room().min(data.len());
+            let count = if self.takes_all {
+                data.len()
+            } else {
+                up.room().min(data.len())
+            };
             if count == 0 && !data.is_empty() {
                 return Poll::Pending;
             }

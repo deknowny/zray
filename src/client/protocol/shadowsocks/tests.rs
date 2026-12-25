@@ -107,7 +107,7 @@ fn accept_2022(
     let salt = &head[..salt_len];
     if let [outer] = &outer[..] {
         let mut subkey = vec![0; salt_len];
-        blake3::derive_key(IDENTITY_CONTEXT, &[outer, salt].concat(), &mut subkey);
+        blake3::derive_key(IDENTITY_CONTEXT, &[&outer[..], salt].concat(), &mut subkey);
         let mut expected = short_hash(&master.key);
         encrypt_block(&subkey, &mut expected);
         assert_eq!(head[salt_len..front], expected);

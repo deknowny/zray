@@ -16,7 +16,7 @@ use zray_browser_tls::Error;
 use zray_browser_tls::codec::{
     Reader, extensions, handshake_message, push_block8, push_block16, push_u16, push_u24,
 };
-use zray_browser_tls::crypto::{CipherSuite, Schedule};
+use zray_browser_tls::crypto::{CipherSuite, Schedule, SecretBytes};
 use zray_browser_tls::error::Alert;
 use zray_browser_tls::handshake::{
     ServerHello, decompress_certificate, message_hash, parse_certificate, parse_server_hello,
@@ -143,16 +143,16 @@ struct Session {
     alps: bool,
     certificate_request: Option<Vec<u8>>,
     server_key: Option<ServerKey>,
-    exporter: Option<Vec<u8>>,
+    exporter: Option<SecretBytes>,
     /// Traffic secrets of the current key phase: client, server.
-    application: Option<(Vec<u8>, Vec<u8>)>,
+    application: Option<(SecretBytes, SecretBytes)>,
 }
 
 struct Handshake {
     suite: CipherSuite,
     schedule: Schedule,
-    client: Vec<u8>,
-    server: Vec<u8>,
+    client: SecretBytes,
+    server: SecretBytes,
 }
 
 impl Session {
@@ -163,11 +163,12 @@ impl Session {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or(Error::InvalidInput("a hello serves one connection"))?;
-        let shares = hello
-            .share_groups()
-            .iter()
-            .map(|group| Share::generate(*group))
-            .collect::<Result<Vec<_>, _>>()?;
+        let groups = hello.share_groups();
+        // Room for all of them at once: a vector that grows leaves private keys in its old place.
+        let mut shares = Vec::with_capacity(groups.len());
+        for group in groups {
+            shares.push(Share::generate(*group)?);
+        }
         let first_hello = hello.encode(&shares, None, &transport_parameters);
         Ok(Self {
             config,

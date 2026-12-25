@@ -95,11 +95,15 @@ With `stream-up`, `stream-one`, `http` and gRPC the upload is the body of one re
 of it says so after its answer (`RST_STREAM`, over HTTP/3 `STOP_SENDING`). If some of the data had not left by then,
 that is the same error in the same places, and the answer is whole. `shutdown` waits for the data to leave, no
 longer than 2 s for the last of it, or 2 s without any of it moving, as with `packet-up`. Then it returns without an
-error, because the rest may still arrive. If the server does not take it,
-the reader gets the error, after the whole answer and in place of the ordinary end; that end waits up to 2 s for the
-server's word if some of the data is still here, but `shutdown` does not wait longer for that. So an application that
-does not read to the end after `shutdown` does not hear of the loss. If all of it had left, nobody tells how much the
-target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have no such word from the server at all.
+error, because the rest may still arrive. If the server does not take it, the reader gets the error, after the whole
+answer and in place of the ordinary end. If some of the data is still here, that end waits up to 2 s for the server's
+word and then for as long as the data moves, up to 2 s without: 4 s if nothing does. `shutdown` does not wait longer
+for that. When it returns so, the rest and the end no longer need the application: they are with the connection's
+side, about 320 KiB for a stream at most, and leave as described above also if the stream is dropped at once. That is
+not so over Trojan and Shadowsocks, which tell the end only after 2 s of silence: a stream dropped before that is
+given up, and the rest is lost. An application that does not read to the end after `shutdown` does not hear of the
+loss. If all of it had left, nobody tells how much the target read, and the upload looks like a whole one.
+WebSocket and HTTPUpgrade have no such word from the server at all.
 
 If the connection breaks after a whole answer, an upload counts as cut only if some of it had not left. Over HTTP/3
 that is what QUIC had not taken, over HTTP/2 what still waited in the connection's queue. What had left the queue for
@@ -122,6 +126,13 @@ within 1 s if only writes fail and reading does not: an answer may still be on i
 not come back, it may still be passing it on, and the error waits up to 2 s for it, the reader's own error too.
 `read_to_end` and `read_exact` look like that even while they wait. So an application that writes everything and reads
 only then may wait 30 s if the answer is there early; it can still read the answer after the error.
+
+Those 30 s are for a loss that is known and an answer that waits to be read. Over Hysteria 1 and 2 `shutdown` may
+wait for another reason: the server has ended without a byte of an answer, the application has not ended before that,
+and QUIC has yet to take a part of the upload. Whether that part is lost is not known then. `shutdown` succeeds as soon
+as QUIC has taken all, returns the error as soon as something is lost, and gives up with `proxy: timeout` 300 s after
+the last byte that left, or after its own beginning if that came later. The 30 s do not come on top: there is no
+answer to read. See `docs/compat.md`.
 
 `flush` does not wait until the answer is read. While there is something to read it succeeds, and the loss is an error
 for the next write, for `shutdown`, or for the reader in place of the ordinary end. Otherwise the reader gets an

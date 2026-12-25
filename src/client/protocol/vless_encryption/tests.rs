@@ -105,7 +105,7 @@ impl Shared {
         let iv: [u8; IV] = data[..IV].try_into().unwrap();
         let mut rest = &data[IV..];
         let mut tie: Option<Ctr<Aes256>> = None;
-        let mut secret = Secret::default();
+        let mut secret = Secret::new(vec![0; 32]);
         for key in &self.keys {
             let public = key.public();
             if let Some(tie) = &mut tie {
@@ -131,13 +131,16 @@ impl Shared {
                     assert_eq!(exchange[31] >> 7, 0);
                     agree(key, &x25519::PublicKey::from_slice(&exchange).unwrap()).unwrap()
                 }
-                Private::MlKem(key) => {
-                    Zeroizing::new(*key.decapsulate(&exchange).unwrap().as_bytes())
-                }
+                Private::MlKem(key) => key
+                    .decapsulate(&exchange)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+                    .into(),
             };
-            tie = Some(mask(&*secret, &iv));
+            tie = Some(mask(&secret, &iv));
         }
-        let key = self.settings.aead(&iv, &*secret);
+        let key = self.settings.aead(&iv, &secret);
         Known { iv, secret, key }
     }
 }
@@ -211,11 +214,11 @@ impl Server {
             let random: [u8; IV] = env.bytes();
             out.extend_from_slice(&random);
             self.sealer = Some(Sealer {
-                key: shared.settings.aead(&random, &*united),
+                key: shared.settings.aead(&random, &united),
                 headers: shared.settings.headers(&united, &random),
             });
             self.opener = Some(Opener::new(
-                shared.settings.aead(&sealed, &*united),
+                shared.settings.aead(&sealed, &united),
                 shared.settings.headers(&united, &known.iv),
             ));
             self.reading = Reading::Records;
@@ -226,7 +229,7 @@ impl Server {
             let ours = x25519::PrivateKey::from_bytes(env.bytes());
             let theirs = x25519::PublicKey::from_slice(&data[KEM_KEY..]).unwrap();
             let second = agree(&ours, &theirs).unwrap();
-            let united = unite(&[&first.as_bytes()[..], &*second].concat(), &known.secret);
+            let united = unite(&[&first.as_bytes()[..], &second].concat(), &known.secret);
             let keys = [&ciphertext[..], ours.public_key().as_bytes()].concat();
             out.extend_from_slice(&keys);
             known.key.key.seal(&ANSWER_NONCE, &[], &mut out, 0);
@@ -234,7 +237,7 @@ impl Server {
             ticket[..2].copy_from_slice(&shared.seconds.to_be_bytes());
             let secrets = united[..64].to_vec();
             shared.tickets.lock().unwrap().push((ticket, secrets));
-            let mut key = shared.settings.aead(&keys, &*united);
+            let mut key = shared.settings.aead(&keys, &united);
             key.seal_onto(&ticket, &[], &mut out);
             key.seal_onto(&316_u16.to_be_bytes(), &[], &mut out);
             key.seal_onto(&[0; 300], &[], &mut out);
@@ -243,7 +246,7 @@ impl Server {
                 headers: shared.settings.headers(&united, &ticket),
             });
             self.opener = Some(Opener::new(
-                shared.settings.aead(&data, &*united),
+                shared.settings.aead(&data, &united),
                 shared.settings.headers(&united, &known.iv),
             ));
             self.reading = Reading::PaddingLength(Box::new(known.key));

@@ -32,6 +32,7 @@ use rock::aes::{Aes128, Aes256};
 use rock::md5::md5;
 use rock::sha1::Sha1;
 use rock::{blake3, hkdf};
+use zeroize::Zeroizing;
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, Packet, Pipe, Reason, Stage, Target,
 };
@@ -108,7 +109,7 @@ impl Cipher {
     fn with(self, key: &[u8; 32]) -> Aead {
         match self {
             Self::Aes128Gcm => {
-                let mut half = [0; 16];
+                let mut half = Zeroizing::new([0; 16]);
                 half.copy_from_slice(&key[..16]);
                 Aead::Aes128Gcm(aes_gcm::Aes128Gcm::new(&half))
             }
@@ -121,9 +122,9 @@ impl Cipher {
 
 /// One block of AES with a key of 16 or 32 bytes.
 fn encrypt_block(key: &[u8], block: &mut [u8; 16]) {
-    if let Ok(key) = Aes128::from_slice(key) {
+    if let Ok(key) = &Aes128::from_slice(key) {
         key.encrypt_block(block);
-    } else if let Ok(key) = Aes256::from_slice(key) {
+    } else if let Ok(key) = &Aes256::from_slice(key) {
         key.encrypt_block(block);
     }
 }
@@ -149,24 +150,27 @@ fn broken(detail: &str) -> DialError {
     DialError::new(Stage::Proxy, Reason::Protocol, detail)
 }
 
+/// On the heap: a move leaves no copy behind.
+type Key = Zeroizing<Vec<u8>>;
+
 /// The key everything is derived from.
 #[derive(Clone)]
 struct Master {
     cipher: Cipher,
-    key: Vec<u8>,
+    key: Key,
     /// `None`: the methods before 2022. Else the keys of the servers in front, outermost first.
-    outer: Option<Vec<Vec<u8>>>,
+    outer: Option<Vec<Key>>,
 }
 
 impl Master {
     /// Every 16 bytes of the key are the MD5 of the 16 before and the password.
     fn new(cipher: Cipher, password: &str) -> Self {
-        let mut key = Vec::new();
-        let mut last = Vec::new();
+        // Never grows: that would leave the old buffer behind.
+        let mut key = Key::new(Vec::with_capacity(cipher.key_len()));
         while key.len() < cipher.key_len() {
-            last.extend_from_slice(password.as_bytes());
-            last = md5(&last).to_vec();
-            key.extend_from_slice(&last);
+            let last = &key[key.len().saturating_sub(16)..];
+            let next = Zeroizing::new(md5(&Key::new([last, password.as_bytes()].concat())));
+            key.extend_from_slice(&next[..]);
         }
         Self {
             cipher,
@@ -186,6 +190,7 @@ impl Master {
         for part in text.split(':') {
             let key = LENIENT
                 .decode(part)
+                .map(Key::new)
                 .ok()
                 .filter(|key| key.len() == cipher.key_len())
                 .ok_or_else(|| {
@@ -210,18 +215,18 @@ impl Master {
 
     /// The key for one salt: BLAKE3, or HKDF-SHA1 (RFC 5869) before 2022.
     fn subkey(&self, salt: &[u8]) -> Aead {
-        let mut key = [0; 32];
+        let mut key = Zeroizing::new([0; 32]);
         if self.outer.is_some() {
             let length = self.cipher.key_len();
             blake3::derive_key(
                 SUBKEY_CONTEXT,
-                &[&self.key, salt].concat(),
+                &Key::new([&self.key[..], salt].concat()),
                 &mut key[..length],
             );
             return self.cipher.with(&key);
         }
         // The only error is an output far longer than this.
-        let _ = hkdf::extract::<Sha1>(salt, &self.key).expand(&[SUBKEY_INFO], &mut key);
+        let _ = hkdf::extract::<Sha1>(salt, &self.key).expand(&[SUBKEY_INFO], &mut key[..]);
         self.cipher.with(&key)
     }
 
@@ -230,8 +235,9 @@ impl Master {
     fn identities(&self, salt: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for (key, next) in self.steps() {
-            let mut subkey = vec![0; key.len()];
-            blake3::derive_key(IDENTITY_CONTEXT, &[key, salt].concat(), &mut subkey);
+            let mut subkey = Key::new(vec![0; key.len()]);
+            let material = Key::new([key, salt].concat());
+            blake3::derive_key(IDENTITY_CONTEXT, &material, &mut subkey);
             let mut block = short_hash(next);
             encrypt_block(&subkey, &mut block);
             out.extend_from_slice(&block);
@@ -245,8 +251,8 @@ impl Master {
         let inner = outer.iter().skip(1).chain([&self.key]);
         outer
             .iter()
-            .map(Vec::as_slice)
-            .zip(inner.map(Vec::as_slice))
+            .map(|key| key.as_slice())
+            .zip(inner.map(|key| key.as_slice()))
     }
 
     /// A new salt.

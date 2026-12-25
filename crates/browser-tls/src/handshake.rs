@@ -12,12 +12,14 @@ mod tls12;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroizing;
+
 use crate::Error;
 use crate::codec::{
     Reader, extensions, handshake_message, push_block8, push_block16, push_u16, push_u24,
 };
 use crate::config::ClientConfig;
-use crate::crypto::{CipherSuite, DirectionKeys, HashAlg, Schedule};
+use crate::crypto::{CipherSuite, DirectionKeys, HashAlg, Schedule, SecretBytes};
 use crate::delegated::DelegatedCredential;
 use crate::error::Alert;
 use crate::hello::{HelloOptions, HelloState, PskOffer, offsets};
@@ -375,7 +377,7 @@ pub(crate) struct SessionInfo {
     pub store: std::sync::Arc<dyn crate::session::SessionStore>,
     pub key: String,
     pub suite: CipherSuite,
-    pub resumption_master: Vec<u8>,
+    pub resumption_master: SecretBytes,
     pub alpn: Option<String>,
 }
 
@@ -404,8 +406,8 @@ struct Encrypted {
     suite: CipherSuite,
     schedule: Schedule,
     server_keys: DirectionKeys,
-    server_hs: Vec<u8>,
-    client_hs: Vec<u8>,
+    server_hs: SecretBytes,
+    client_hs: SecretBytes,
     messages: HandshakeBuffer,
     resumed: bool,
     negotiated: Option<Negotiated>,
@@ -458,7 +460,8 @@ pub struct Handshake {
     server_name: String,
     hello: HelloState,
     shares: Vec<Share>,
-    x25519_private: Option<[u8; 32]>,
+    /// On the heap: the handshake is moved, and a move leaves a copy.
+    x25519_private: Option<Box<Zeroizing<[u8; 32]>>>,
     ticket: Option<Ticket>,
     first_hello: Vec<u8>,
     /// The ServerHello message, once it is here.
@@ -497,7 +500,11 @@ impl Handshake {
         options.post_quantum = config.post_quantum;
         let state = HelloState::new_with(config.profile, options, random)?;
         let shares = state.generate_shares_with(random)?;
-        let x25519_private = shares.iter().find_map(Share::x25519_private);
+        let x25519_private = shares.iter().find_map(Share::x25519_private).map(|key| {
+            let mut private = Box::new(Zeroizing::new([0u8; 32]));
+            private.copy_from_slice(key);
+            private
+        });
         let offered_suites = config.profile.tls13_suites();
         let ticket = config
             .sessions
@@ -515,9 +522,11 @@ impl Handshake {
             ticket.as_ref().map(|ticket| offer(ticket, at.now)).as_ref(),
         )?;
         if let Some(mutator) = &config.hello_mutator {
-            let private =
-                x25519_private.ok_or(Error::InvalidInput("the hello has no X25519 share"))?;
-            mutator.mutate(&mut hello.message, &private)?;
+            let private = x25519_private
+                .as_deref()
+                .map(|key| &**key)
+                .ok_or(Error::InvalidInput("the hello has no X25519 share"))?;
+            mutator.mutate(&mut hello.message, private)?;
         }
         if let (Some(ticket), Some(offset)) = (&ticket, hello.binders_offset) {
             let binder = psk_binder(ticket, &[], &hello.message[..offset]);
@@ -767,7 +776,7 @@ impl Handshake {
         let shared = share.agree(server_share)?;
         let psk = match (server_hello.psk_selected, &self.ticket) {
             (None, _) => None,
-            (Some(0), Some(ticket)) if ticket.hash() == hash => Some(ticket.psk.clone()),
+            (Some(0), Some(ticket)) if ticket.hash() == hash => Some(ticket.psk.as_slice()),
             _ => {
                 return Err(Error::protocol(
                     Alert::IllegalParameter,
@@ -775,7 +784,7 @@ impl Handshake {
                 ));
             }
         };
-        let mut schedule = Schedule::new(hash, psk.as_deref());
+        let mut schedule = Schedule::new(hash, psk);
         self.transcript.extend_from_slice(message);
         let (client_hs, server_hs) = schedule.handshake(&shared, &hash.digest(&self.transcript));
         self.client_keys = Some(DirectionKeys::new(suite, &client_hs));
@@ -901,7 +910,7 @@ impl Handshake {
                     ocsp: ocsp.as_deref(),
                     client_hello: &self.first_hello,
                     server_hello: &self.server_hello,
-                    x25519_private: self.x25519_private,
+                    x25519_private: self.x25519_private.as_deref().map(|key| &**key),
                     unix_time: at.unix_time,
                 })?;
                 if let (Some(credential), ServerKey::Certificate(leaf)) = (delegated, &server_key) {

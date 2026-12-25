@@ -116,6 +116,14 @@ impl Parting {
         }
     }
 
+    /// The clock here is not tokio's: a test cannot wind it on.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn patient_for(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
+    }
+
     /// Called after the layers. `is_answer`: they have just given the application something;
     /// `ours`: how the upload is doing. Ends `app` when it is time.
     pub fn advance(

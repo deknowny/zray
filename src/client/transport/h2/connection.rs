@@ -519,6 +519,12 @@ impl Connection {
         self.queued > CONNECTION_WINDOW - STREAM_WINDOW
     }
 
+    /// As if answers that nobody reads held the whole window.
+    #[cfg(test)]
+    pub(super) const fn clog(&mut self) {
+        self.queued = CONNECTION_WINDOW;
+    }
+
     /// See [`Carrier::wants_relief`](crate::client::transport::carrier::Carrier::wants_relief).
     /// It may well be quiet: the server has sent all it could.
     pub(crate) fn wants_relief(&self) -> bool {

@@ -1,16 +1,23 @@
+use std::io;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use zray_machine::{Host, Packet, PacketDuplex, PacketLayer, Pipe, SeededRandom, Stack, Upload};
-use zray_outbound::{Opening, SystemDialer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::oneshot;
+use zray_machine::{
+    Host, Packet, PacketDuplex, PacketLayer, Pipe, SeededRandom, Stack, StreamEntry, Transparent,
+};
+use zray_outbound::{BoxFuture, Dialer, Opening, SystemDialer};
 use zray_simnet::hostile::{End, play_shared};
 use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Path, ServerId, Service, World};
 
 use super::session::{PATIENCE, PAUSE};
 use super::*;
-use crate::client::driver::{LayerStream, Shared, SharedStream};
+use crate::client::driver::{Below, LayerStream, Shared, SharedStream, is_cut};
 use crate::client::parting::Parting;
 use crate::client::security::Connector;
 use crate::client::{Limits, Platform};
@@ -129,8 +136,11 @@ impl Server {
                     if self.has_target {
                         self.inner.up.push_slice(data);
                     } else {
-                        assert_eq!(address::read(data), Some((target(), length)));
+                        // Late writes of a session are joined: the first data may stand behind it.
+                        let (to, end) = address::read(data).expect("a whole address");
+                        assert_eq!(to, target());
                         self.has_target = true;
+                        self.inner.up.push_slice(&data[end..]);
                     }
                 }
                 3 => self.stream = None,
@@ -416,6 +426,656 @@ fn an_upload_ends_with_its_stream() {
     assert_eq!((entry.upload, entry.pipes.up.len()), (Upload::Cut, 0));
 }
 
+/// The application's end of a stream of the bed.
+struct OnBed(Arc<Mutex<Bed>>, StreamId);
+
+impl OnBed {
+    fn with<T>(&self, what: impl FnOnce(&mut StreamEntry) -> T) -> T {
+        let mut bed = self.0.lock().unwrap();
+        let result = what(bed.streams.get_mut(self.1).unwrap());
+        bed.run(Duration::ZERO);
+        result
+    }
+}
+
+impl AsyncRead for OnBed {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.with(|entry| {
+            let down = &mut entry.pipes.down;
+            if let Some(data) = down.pop_up_to(buf.remaining()) {
+                buf.put_slice(&data);
+            } else if !down.is_finished() {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        })
+    }
+}
+
+impl AsyncWrite for OnBed {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.with(|entry| {
+            let count = data.len().min(entry.pipes.up.room());
+            entry.pipes.up.push_slice(&data[..count]);
+            if count == 0 && !data.is_empty() {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(count))
+        })
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.with(|entry| entry.pipes.up.finish());
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Below for OnBed {
+    fn has_arrived(&self) -> bool {
+        self.with(|entry| entry.pipes.up.is_empty() && !entry.is_sending)
+    }
+
+    fn moves(&self) -> u64 {
+        self.with(|entry| entry.pipes.up.version() + entry.moves)
+    }
+
+    fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+        let known = self.with(|entry| entry.known_upload());
+        known.map_or(Poll::Pending, Poll::Ready)
+    }
+}
+
+/// The rest of an upload stands in the connection's queue when the server answers and ends the stream. If the
+/// network has not taken it by then, nobody will: the answer is whole, and then somebody hears of it. TLS's
+/// goodbye after a whole upload costs nothing.
+#[tokio::test(start_paused = true)]
+async fn what_waits_in_the_connections_queue_is_lost_with_the_servers_end() {
+    for (has_left, ends_first) in [(false, true), (true, true), (false, false), (true, false)] {
+        let what = format!("all has left: {has_left}, the application ends first: {ends_first}");
+        let mut bed = Bed::new(Server::default);
+        let id = bed.ask(10);
+        assert_eq!(bed.received(id), 14);
+        bed.is_cut = true;
+        let bed = Arc::new(Mutex::new(bed));
+        let mut stream = LayerStream::new(Box::new(Transparent), OnBed(bed.clone(), id));
+        stream.write_all(&[7; 20_000]).await.unwrap();
+        if ends_first {
+            stream.shutdown().await.unwrap();
+        }
+        {
+            let mut bed = bed.lock().unwrap();
+            assert!(bed.streams.get(id).unwrap().pipes.up.is_empty(), "{what}");
+            let (_, link) = bed.links.iter_mut().next().unwrap();
+            assert!(link.pipes.up.len() > 20_000, "{what}");
+            if has_left {
+                link.pipes.up.skip(usize::MAX);
+            }
+            bed.deliver(&[frame(2, 1, b"answer"), frame(3, 1, b"")].concat());
+        }
+        let goodbye = async {
+            if !ends_first {
+                stream.write_all(&[21; 24]).await?;
+                stream.shutdown().await?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let written = goodbye.await;
+        let mut got = Vec::new();
+        let read = stream.read_to_end(&mut got).await;
+        assert_eq!(got, b"answer", "{what}");
+        let end = written.and(read);
+        assert_eq!(end.is_ok(), has_left, "{what}: {end:?}");
+        assert!(end.is_ok() || is_cut(&end.unwrap_err()), "{what}");
+    }
+}
+
+/// A stream with an answer behind it that has asked about a silence. The network stands still, the
+/// application ends after `size` more bytes, and our end is told. Then the answer to the question comes.
+fn ended_after_a_question(size: usize) -> (Bed, StreamId) {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.is_cut = true;
+    bed.run(Duration::from_secs(46));
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&vec![0; size]);
+    up.finish();
+    bed.run(PAUSE);
+    bed.deliver(&frame(9, 0, b""));
+    (bed, id)
+}
+
+/// After an answer to an earlier question the stream ends by itself when nothing moves any more. What has
+/// not even gone out by then is lost.
+#[test]
+fn an_end_that_nobody_confirms_tells_what_did_not_leave() {
+    let (mut bed, id) = ended_after_a_question(20_000);
+    bed.run(PATIENCE - Duration::from_secs(1));
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    bed.run(Duration::from_secs(1));
+    assert_eq!(bed.error(id), None);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Cut);
+}
+
+/// The server cannot have answered an end that is still on its way.
+#[test]
+fn the_time_for_an_answer_begins_when_our_end_has_left() {
+    let (mut bed, id) = ended_after_a_question(50_000);
+    let mut pieces = 0;
+    loop {
+        bed.run(PATIENCE - Duration::from_secs(1));
+        let entry = bed.streams.get(id).unwrap();
+        assert!(!entry.pipes.down.is_ended(), "after {pieces} pieces");
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        if link.pipes.up.pop().is_none() {
+            break;
+        }
+        pieces += 1;
+        bed.run(Duration::ZERO);
+    }
+    assert!(pieces > 2);
+    bed.run(Duration::from_secs(1));
+    assert_eq!(bed.error(id), None);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Taken);
+}
+
+/// The server has answered a question, and after that the connection died: our end is not confirmed.
+#[test]
+fn an_answer_from_before_our_end_does_not_confirm_it() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.run(Duration::from_secs(46));
+    let server = bed.servers.values().next().unwrap();
+    assert!(server.seen.ends_with(&[(8, 0, 0)]));
+    bed.is_cut = true;
+    bed.streams.get_mut(id).unwrap().pipes.up.finish();
+    bed.run(PAUSE);
+    bed.run(PATIENCE);
+    let reason = bed.error(id).map(|error| error.reason);
+    assert_eq!(reason, Some(Reason::Timeout));
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+}
+
+/// The application has gone, and the server has answered two questions at once. What it asks itself does not
+/// make our connection wait for another answer for ever.
+#[test]
+fn a_connection_whose_end_is_not_confirmed_is_given_up() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    bed.is_cut = true;
+    bed.run(Duration::from_secs(46));
+    bed.abandon(id);
+    bed.run(Duration::ZERO);
+    bed.deliver(&frame(9, 0, b""));
+    let take_all = |bed: &mut Bed| {
+        let up = &mut bed.links.iter_mut().next().unwrap().1.pipes.up;
+        let count = up.skip(usize::MAX);
+        bed.run(Duration::ZERO);
+        count
+    };
+    assert!(take_all(&mut bed) > 0);
+    bed.run(PATIENCE - Duration::from_secs(1));
+    bed.deliver(&frame(8, 0, b""));
+    assert!(take_all(&mut bed) > 0);
+    assert!(!bed.links.is_empty());
+    bed.run(Duration::from_secs(1));
+    assert!(bed.links.is_empty());
+}
+
+fn first_version() -> Server {
+    Server {
+        version: 1,
+        ..Server::default()
+    }
+}
+
+/// The server has answered, and the network stands still. The application has ended after `size` more bytes,
+/// and our end is in the queue behind them.
+fn ended_on(new_server: fn() -> Server, size: usize) -> (Bed, StreamId) {
+    let mut bed = Bed::new(new_server);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.is_cut = true;
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&vec![0; size]);
+    up.finish();
+    bed.run(PAUSE);
+    (bed, id)
+}
+
+/// It confirms no end, so the stream ends when that has gone out. Until then the answer goes on, and the
+/// connection is for nobody else.
+#[test]
+fn the_first_version_ends_a_stream_when_the_rest_has_gone_out() {
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    let before = uploaded(&bed);
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    bed.deliver(&frame(2, 1, &[7; 100]));
+    assert_eq!(bed.received(id), 100);
+    let other = bed.ask(20);
+    assert_eq!(bed.links.iter_mut().count(), 2);
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    bed.is_cut = false;
+    bed.run(Duration::ZERO);
+    assert_eq!(bed.error(id), None);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Taken);
+    assert_eq!(uploaded(&bed) - before, 20_000);
+    assert_eq!(bed.received(other), 24);
+    // Now it is.
+    let next = bed.ask(30);
+    assert_eq!((bed.received(next), bed.servers.len()), (34, 2));
+}
+
+/// However long that takes: longer than an unused connection is kept.
+#[test]
+fn the_first_version_has_time_while_the_rest_moves() {
+    let (mut bed, id) = ended_on(first_version, 60_000);
+    let started = bed.now;
+    loop {
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        if link.pipes.up.is_empty() {
+            break;
+        }
+        bed.run(PATIENCE - Duration::from_secs(1));
+        assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        link.pipes.up.pop();
+        bed.run(Duration::ZERO);
+    }
+    assert!(bed.now - started > Duration::from_secs(60));
+    assert_eq!(bed.error(id), None);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Taken);
+}
+
+/// The answer that came is whole, and then the application hears of the loss.
+#[test]
+fn the_first_version_ends_a_stream_before_the_rest_has_gone_out() {
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    bed.deliver(&[frame(2, 1, &[7; 100]), frame(3, 1, b"")].concat());
+    assert_eq!(bed.received(id), 100);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Cut);
+}
+
+/// Whoever waits for the end of the answer hears of what was still here.
+#[test]
+fn a_connection_that_breaks_before_the_rest_has_gone_out_is_an_error() {
+    for new_server in [first_version, Server::default] {
+        let (mut bed, id) = ended_on(new_server, 20_000);
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        link.pipes.down.push_slice(&frame(2, 1, &[7; 100]));
+        link.state = LinkState::Failed(DialError::new(Stage::Transport, Reason::Closed, "cut"));
+        bed.run(Duration::ZERO);
+        assert_eq!(bed.received(id), 100);
+        let reason = bed.error(id).map(|error| error.reason);
+        assert_eq!(reason, Some(Reason::Closed));
+        assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    }
+}
+
+/// The network takes one piece after another until the answer ends: never while something waits here.
+fn ended_well(new_server: fn() -> Server) -> (Bed, StreamId) {
+    let (mut bed, id) = ended_on(new_server, 50_000);
+    let is_ended = |bed: &Bed| bed.streams.get(id).unwrap().pipes.down.is_ended();
+    while !bed.links.iter_mut().next().unwrap().1.pipes.up.is_empty() {
+        assert!(!is_ended(&bed), "the rest still waits");
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        link.pipes.up.pop();
+        bed.run(Duration::ZERO);
+    }
+    // The second version says that it has everything.
+    assert_eq!(is_ended(&bed), new_server().version == 1);
+    if !is_ended(&bed) {
+        bed.deliver(&frame(9, 0, b""));
+    }
+    assert!(is_ended(&bed));
+    (bed, id)
+}
+
+/// Nobody would hear of it any more, so there is nothing left to lose.
+#[test]
+fn a_connection_that_breaks_after_the_end_costs_nothing() {
+    for new_server in [first_version, Server::default] {
+        let (mut bed, id) = ended_well(new_server);
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        assert!(link.pipes.up.is_empty());
+        link.state = LinkState::Failed(DialError::new(Stage::Transport, Reason::Closed, "cut"));
+        bed.run(Duration::ZERO);
+        assert!(bed.links.is_empty());
+        assert_eq!(bed.error(id), None);
+        assert_eq!(bed.streams.get(id).unwrap().upload, Upload::Taken);
+    }
+}
+
+/// A closed client stops as soon as it has no streams, and its connections with it.
+#[test]
+fn a_client_that_is_closed_after_the_end_takes_nothing_along() {
+    for new_server in [first_version, Server::default] {
+        let (mut bed, id) = ended_well(new_server);
+        bed.abandon(id);
+        bed.run(Duration::ZERO);
+        assert!(bed.streams.is_empty());
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        assert!(link.pipes.up.is_empty());
+    }
+}
+
+/// Nobody waits for ever, and nobody else gets such a connection.
+#[test]
+fn the_first_version_does_not_wait_for_a_network_that_stands_still() {
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    bed.run(PATIENCE - Duration::from_secs(1));
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    bed.run(Duration::from_secs(1));
+    assert_eq!(bed.error(id), None);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Cut);
+    bed.ask(20);
+    assert_eq!(bed.links.iter_mut().count(), 2);
+}
+
+/// The application goes while its end is on its way. A closed client runs on for as long as there are
+/// streams, so this one has to stay until the rest has gone out, and no longer.
+#[test]
+fn a_closed_client_stays_until_the_rest_has_gone_out() {
+    for new_server in [first_version, Server::default] {
+        let (mut bed, id) = ended_on(new_server, 20_000);
+        let before = uploaded(&bed);
+        bed.abandon(id);
+        bed.run(Duration::from_secs(9));
+        assert!(!bed.streams.is_empty());
+        bed.is_cut = false;
+        bed.run(Duration::ZERO);
+        assert_eq!(uploaded(&bed) - before, 20_000);
+        assert!(bed.streams.is_empty(), "nothing is on its way");
+
+        let (mut bed, id) = ended_on(new_server, 20_000);
+        bed.abandon(id);
+        bed.run(LINGER);
+        assert!(bed.streams.is_empty());
+    }
+}
+
+/// No question stands behind the end, so there will be no answer to it from the second version either.
+#[test]
+fn a_version_that_shows_after_our_end_changes_nothing() {
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    bed.deliver(&frame(10, 0, b"v=2"));
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    bed.is_cut = false;
+    bed.run(Duration::ZERO);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Taken);
+    let next = bed.ask(20);
+    assert_eq!((bed.received(next), bed.servers.len()), (24, 1));
+}
+
+/// How long a silent server gets in the tests below.
+const SOON: Duration = Duration::from_secs(1);
+
+/// The application sends and ends, and the network takes one piece after another, for longer than a silent
+/// server gets. Nobody hears an error meanwhile.
+async fn sent_slowly(bed: &Arc<Mutex<Bed>>, id: StreamId) -> LayerStream<OnBed> {
+    let mut stream = LayerStream::new(Box::new(Transparent), OnBed(bed.clone(), id))
+        .parting(Parting::new(true, true).patient_for(SOON));
+    stream.write_all(&[7; 60_000]).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let (started, before) = (Instant::now(), bed.lock().unwrap().now);
+    let all = {
+        let mut bed = bed.lock().unwrap();
+        bed.run(PAUSE);
+        bed.links.iter_mut().next().unwrap().1.pipes.up.added()
+    };
+    loop {
+        let waited = tokio::time::timeout(SOON * 3 / 10, stream.read(&mut [0; 10])).await;
+        assert!(waited.is_err(), "the rest still waits: {waited:?}");
+        let mut bed = bed.lock().unwrap();
+        bed.run(Duration::from_secs(10));
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        link.pipes.up.pop();
+        // Our questions may follow.
+        let is_out = link.pipes.up.removed() >= all;
+        bed.run(Duration::ZERO);
+        if is_out {
+            break;
+        }
+    }
+    assert!(started.elapsed() > SOON);
+    assert!(bed.lock().unwrap().now - before > Duration::from_secs(30));
+    stream
+}
+
+#[tokio::test]
+async fn a_whole_answer_ends_well_on_a_slow_line() {
+    let mut bed = Bed::new(first_version);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.is_cut = true;
+    let mut stream = sent_slowly(&Arc::new(Mutex::new(bed)), id).await;
+    assert_eq!(stream.read(&mut [0; 10]).await.unwrap(), 0);
+}
+
+/// The server has reached the target, and the network takes nothing more by itself.
+fn unanswered() -> (Arc<Mutex<Bed>>, StreamId) {
+    let mut bed = Bed::new(Server::default);
+    bed.is_cut = true;
+    let id = bed.ask(10);
+    bed.deliver(&[frame(10, 0, b"v=2"), frame(7, 1, b"")].concat());
+    (Arc::new(Mutex::new(bed)), id)
+}
+
+#[tokio::test]
+async fn an_answer_may_begin_after_a_slow_upload() {
+    let (bed, id) = unanswered();
+    let mut stream = sent_slowly(&bed, id).await;
+    let answer = [frame(2, 1, b"answer"), frame(3, 1, b"")].concat();
+    bed.lock().unwrap().deliver(&answer);
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"answer");
+}
+
+#[tokio::test]
+async fn a_server_that_is_silent_after_a_slow_upload_is_given_up() {
+    let (bed, id) = unanswered();
+    let mut stream = sent_slowly(&bed, id).await;
+    let end = tokio::time::timeout(SOON * 10, stream.read(&mut [0; 10])).await;
+    assert!(end.is_ok(), "nobody gives up");
+    let error = end.unwrap().unwrap_err().to_string();
+    assert!(error.contains("silent after our end"), "{error}");
+}
+
+/// The application's end waits while the connection's queue moves, be it by a byte, and 2 s longer.
+#[tokio::test(start_paused = true)]
+async fn an_end_waits_for_the_connections_queue_while_that_moves() {
+    let (bed, id) = unanswered();
+    let mut stream = LayerStream::new(Box::new(Transparent), OnBed(bed.clone(), id));
+    stream.write_all(&[7; 200_000]).await.unwrap();
+    for _ in 0..3 {
+        let pause = Duration::from_millis(1_500);
+        let waited = tokio::time::timeout(pause, stream.shutdown()).await;
+        assert!(waited.is_err(), "it still moves: {waited:?}");
+        let mut bed = bed.lock().unwrap();
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        assert_eq!(link.pipes.up.skip(1), 1);
+        bed.run(Duration::ZERO);
+    }
+    let started = tokio::time::Instant::now();
+    stream.shutdown().await.unwrap();
+    let took = started.elapsed().as_millis();
+    assert!(took.abs_diff(2_000) < 100, "{took} ms");
+}
+
+/// Whether some of a stream still waits in the connection's queue, and how often that has moved.
+fn on_its_way(bed: &Bed, id: StreamId) -> (bool, u64) {
+    let entry = bed.streams.get(id).unwrap();
+    (entry.is_sending, entry.moves)
+}
+
+/// The network takes all but the last `rest` bytes.
+fn take_but(bed: &mut Bed, rest: usize) {
+    let (_, link) = bed.links.iter_mut().next().unwrap();
+    let size = link.pipes.up.len() - rest;
+    assert!(size > 0);
+    link.pipes.up.skip(size);
+    bed.run(Duration::ZERO);
+}
+
+#[test]
+fn a_stream_is_on_its_way_until_its_end_has_gone_out_or_it_is_over() {
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    let (is_sending, before) = on_its_way(&bed, id);
+    assert!(is_sending);
+    take_but(&mut bed, 1);
+    let last = on_its_way(&bed, id);
+    assert_eq!(last, (true, before + 1), "a byte of our end");
+    bed.deliver(&frame(3, 1, b""));
+    assert!(bed.streams.get(id).unwrap().pipes.down.is_ended());
+    assert!(!on_its_way(&bed, id).0, "the server has ended it");
+
+    let (mut bed, id) = ended_on(Server::default, 20_000);
+    assert!(on_its_way(&bed, id).0);
+    let (_, link) = bed.links.iter_mut().next().unwrap();
+    link.state = LinkState::Failed(DialError::new(Stage::Transport, Reason::Closed, "cut"));
+    bed.run(Duration::ZERO);
+    assert!(bed.error(id).is_some());
+    assert!(!on_its_way(&bed, id).0, "the connection broke");
+}
+
+/// Neither our answers to the server nor the rest of the stream before count.
+#[test]
+fn only_a_streams_own_data_is_on_its_way() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    bed.is_cut = true;
+    let before = on_its_way(&bed, id);
+    assert!(!before.0);
+    bed.deliver(&frame(8, 0, b""));
+    take_but(&mut bed, 0);
+    assert_eq!(on_its_way(&bed, id), before, "an answer to the server");
+
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    bed.abandon(id);
+    let next = bed.streams.add();
+    bed.run(Duration::ZERO);
+    assert_eq!(bed.links.iter_mut().count(), 1);
+    assert!(!on_its_way(&bed, next).0, "it has sent nothing");
+    let up = &mut bed.streams.get_mut(next).unwrap().pipes.up;
+    up.push_slice(b"data");
+    bed.run(Duration::ZERO);
+    assert!(on_its_way(&bed, next).0);
+}
+
+/// The target has answered something before the upload, as in a handshake. Its answer to the upload gets its
+/// time from the moment when the last of that has gone out. If there is none, the end is an ordinary one.
+#[test]
+fn the_pause_before_our_end_begins_when_the_upload_has_left() {
+    for new_server in [first_version, Server::default] {
+        let mut bed = Bed::new(new_server);
+        let id = bed.ask(10);
+        assert_eq!(bed.received(id), 14);
+        bed.is_cut = true;
+        let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+        up.push_slice(&[7; 60_000]);
+        up.finish();
+        bed.run(Duration::ZERO);
+        for rest in [50_000, 40_000, 30_000, 20_000, 10_000, 0] {
+            bed.run(Duration::from_secs(5));
+            take_but(&mut bed, rest);
+        }
+        bed.run(PAUSE - Duration::from_secs(1));
+        let is_ended = |bed: &Bed| bed.streams.get(id).unwrap().pipes.down.is_ended();
+        assert!(!is_ended(&bed), "our end went out with the data");
+        let is_quiet = |bed: &mut Bed| bed.links.iter_mut().all(|(_, one)| one.pipes.up.is_empty());
+        assert!(is_quiet(&mut bed));
+        bed.run(Duration::from_secs(1));
+        assert!(!is_quiet(&mut bed));
+        take_but(&mut bed, 0);
+        if new_server().version == 2 {
+            bed.deliver(&frame(9, 0, b""));
+        }
+        assert!(is_ended(&bed));
+        assert_eq!(bed.error(id), None);
+        assert_eq!(bed.streams.get(id).unwrap().upload, Upload::Taken);
+    }
+}
+
+/// Everything had gone out, and the wait for the server's end began. When our end follows, the driver has a
+/// reason to look again.
+#[test]
+fn our_end_on_its_way_is_news() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.is_cut = true;
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&[7; 100]);
+    up.finish();
+    bed.run(Duration::ZERO);
+    take_but(&mut bed, 0);
+    assert!(!on_its_way(&bed, id).0);
+    let before = bed.streams.get(id).unwrap().version();
+    bed.run(PAUSE);
+    assert!(on_its_way(&bed, id).0);
+    let after = bed.streams.get(id).unwrap().version();
+    assert_ne!(after, before, "nobody looks again");
+}
+
+/// A target without an answer is given its time from the moment when the last of the upload has gone out.
+#[test]
+fn the_time_for_a_first_answer_begins_when_the_upload_has_left() {
+    let mut bed = Bed::new(first_version);
+    bed.is_cut = true;
+    let id = bed.ask(10);
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&[7; 60_000]);
+    up.finish();
+    let started = bed.now;
+    loop {
+        bed.run(Duration::from_secs(10));
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        link.pipes.up.pop();
+        if link.pipes.up.is_empty() {
+            break;
+        }
+        bed.run(Duration::ZERO);
+    }
+    assert!(bed.now - started > Duration::from_secs(30));
+    bed.run(Duration::from_secs(29));
+    assert!(bed.error(id).is_none(), "our end went out too early");
+    let has_end = |bed: &mut Bed| !bed.links.iter_mut().next().unwrap().1.pipes.up.is_empty();
+    assert!(!has_end(&mut bed));
+    bed.run(Duration::from_secs(1));
+    assert!(has_end(&mut bed));
+    take_but(&mut bed, 0);
+    let reason = bed.error(id).map(|error| error.reason);
+    assert_eq!(reason, Some(Reason::Timeout));
+}
+
 /// Answers after `takes` bytes and ends the stream. Reads on: the connection is for others, too.
 async fn answer_and_end(listener: &TcpListener, takes: usize, answer: &[u8]) {
     let (mut stream, _) = listener.accept().await.unwrap();
@@ -443,8 +1103,12 @@ async fn answer_and_end(listener: &TcpListener, takes: usize, answer: &[u8]) {
 
 /// A stream over AnyTLS to the server at `listener`.
 async fn stream_to(listener: &TcpListener) -> LayerStream<SharedStream> {
+    stream_over(Arc::new(SystemDialer), listener).await
+}
+
+async fn stream_over(dialer: Arc<dyn Dialer>, listener: &TcpListener) -> LayerStream<SharedStream> {
     let server = listener.local_addr().unwrap().into();
-    let platform = Platform::new(Arc::new(SystemDialer));
+    let platform = Platform::new(dialer);
     let connector = Arc::new(Connector::new(server, &Security::None, &platform).unwrap());
     let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
     let shared = Shared::new(sessions());
@@ -532,6 +1196,381 @@ async fn an_upload_cut_by_the_target_is_an_error_for_somebody() {
             }
         }
     }
+}
+
+/// What a target that has read nothing does after the application's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    /// Reads everything, answers and ends the stream.
+    Reads,
+    /// The same, but the application left right after its end.
+    ReadsAlone,
+    /// Answers and ends the stream without having read a byte.
+    Ends,
+    /// The whole connection breaks.
+    Breaks,
+}
+
+/// Takes nothing until it is told how much the application has sent. Gives back what it took.
+async fn answer_late(
+    listener: &TcpListener,
+    size: oneshot::Receiver<usize>,
+    then: Then,
+) -> Vec<u8> {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let size = size.await.unwrap();
+    if then == Then::Breaks {
+        return Vec::new();
+    }
+    let (mut server, mut wire) = (Server::default(), Duplex::new(usize::MAX));
+    let mut buffer = vec![0; 64 * 1024];
+    while then != Then::Ends && server.inner.up.len() < size {
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert!(count > 0, "ended after {}", server.inner.up.len());
+        wire.up.push_slice(&buffer[..count]);
+        server.read(&mut wire);
+        while let Some(part) = wire.down.pop() {
+            stream.write_all(&part).await.unwrap();
+        }
+    }
+    let end = [frame(2, 1, b"answer"), frame(3, 1, b"")].concat();
+    stream.write_all(&end).await.unwrap();
+    let mut taken = Vec::new();
+    while let Some(part) = server.inner.up.pop() {
+        taken.extend_from_slice(&part);
+    }
+    // The connection is for others, too.
+    while let Ok(count @ 1..) = stream.read(&mut buffer).await {
+        wire.up.push_slice(&buffer[..count]);
+        server.read(&mut wire);
+        while let Some(part) = wire.down.pop() {
+            let _ = stream.write_all(&part).await;
+        }
+    }
+    taken
+}
+
+/// How much the system holds of what nobody reads. Left to itself, it may take more after a while, and
+/// what stood still moves on.
+const HELD: u32 = 64 * 1024;
+
+/// Its connections hold [`HELD`].
+#[derive(Debug)]
+struct NarrowDialer;
+
+impl Dialer for NarrowDialer {
+    fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, io::Result<Vec<std::net::IpAddr>>> {
+        SystemDialer.resolve(host)
+    }
+
+    fn connect(&self, address: std::net::SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
+        Box::pin(async move {
+            let socket = TcpSocket::new_v4()?;
+            socket.set_send_buffer_size(HELD)?;
+            let stream = socket.connect(address).await?;
+            stream.set_nodelay(true)?;
+            Ok(stream)
+        })
+    }
+
+    fn bind_udp(&self, peer: std::net::IpAddr) -> io::Result<std::net::UdpSocket> {
+        SystemDialer.bind_udp(peer)
+    }
+}
+
+/// The same for the server's side.
+fn narrow_listener() -> TcpListener {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(HELD).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket.listen(1).unwrap()
+}
+
+/// The target takes no more, and the application reads only after its end: that end must not wait for ever.
+/// What was still here arrives later, also without the application, or the reader hears that it did not.
+#[tokio::test]
+async fn an_end_behind_a_target_that_does_not_read_is_let_through() {
+    // More than the system's buffers take.
+    let data: Vec<u8> = (0..=250).cycle().take(32 << 20).collect();
+    for then in [Then::Reads, Then::ReadsAlone, Then::Ends, Then::Breaks] {
+        let listener = narrow_listener();
+        let (tell, size) = oneshot::channel();
+        let application = async {
+            let mut stream = stream_over(Arc::new(NarrowDialer), &listener).await;
+            let mut sent = 0;
+            let pause = Duration::from_secs(1);
+            while let Ok(count) = tokio::time::timeout(pause, stream.write(&data[sent..])).await {
+                sent += count.unwrap();
+                assert!(sent < data.len(), "everything finds room");
+            }
+            let started = Instant::now();
+            let ending = tokio::time::timeout(Duration::from_secs(10), stream.shutdown()).await;
+            ending.expect("the end waits for ever").unwrap();
+            let took = started.elapsed().as_secs();
+            let left = stream.left();
+            assert!(
+                (2..9).contains(&took),
+                "{then:?}: {took} s, {sent} written, {left:?}"
+            );
+            if then == Then::ReadsAlone {
+                drop(stream);
+                tell.send(sent).unwrap();
+                return sent;
+            }
+            tell.send(sent).unwrap();
+            let mut got = Vec::new();
+            let end = stream.read_to_end(&mut got).await;
+            match (then, end) {
+                (Then::Reads, Ok(_)) => assert_eq!(got, b"answer"),
+                (Then::Ends, Err(error)) => {
+                    assert_eq!(got, b"answer");
+                    assert!(is_cut(&error), "{error}");
+                }
+                (Then::Breaks, Err(_)) => assert_eq!(got, b""),
+                (_, end) => panic!("{then:?}: {end:?}"),
+            }
+            sent
+        };
+        let both = async { tokio::join!(application, answer_late(&listener, size, then)) };
+        let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+        let (sent, taken) = both.unwrap_or_else(|_| panic!("{then:?}: hangs"));
+        assert!(
+            matches!(then, Then::Ends | Then::Breaks) || taken == data[..sent],
+            "{then:?}: {} bytes of {sent}",
+            taken.len()
+        );
+    }
+}
+
+/// A stream with an answer behind it, `size` bytes of upload and its end. The network has just stopped, and
+/// the application goes.
+fn left_behind(new_server: fn() -> Server, size: usize) -> (Bed, StreamId) {
+    let mut bed = Bed::new(new_server);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.is_cut = true;
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&vec![0; size]);
+    up.finish();
+    bed.run(Duration::ZERO);
+    bed.abandon(id);
+    bed.run(Duration::ZERO);
+    (bed, id)
+}
+
+/// How much data the first server has got.
+fn uploaded(bed: &Bed) -> usize {
+    let seen = bed.servers.values().next().unwrap().seen.iter();
+    seen.filter(|seen| seen.0 == 2).map(|seen| seen.2).sum()
+}
+
+/// The application has gone after its end. All it sent arrives, and then the end; nobody gets the answer,
+/// neither does the next stream.
+#[test]
+fn an_upload_outlives_its_application() {
+    // The second fits into the connection's queue.
+    for size in [200_000, 20_000] {
+        let (mut bed, id) = left_behind(Server::default, size);
+        let before = uploaded(&bed);
+        for _ in 0..3 {
+            bed.deliver(&frame(2, 1, &[7; 60_000]));
+        }
+        let (_, link) = bed.links.iter_mut().next().unwrap();
+        assert!(link.pipes.down.is_empty(), "{size}: the answer waits");
+        assert_eq!(bed.received(id), 0, "{size}");
+        bed.run(Duration::from_secs(9));
+        // Its connection is not for others yet.
+        let other = bed.ask(20);
+        assert_eq!(bed.links.iter_mut().count(), 2, "{size}");
+        bed.is_cut = false;
+        bed.run(Duration::ZERO);
+        assert_eq!(uploaded(&bed) - before, size);
+        let server = bed.servers.values().next().unwrap();
+        assert!(server.seen.ends_with(&[(3, 1, 0), (8, 0, 0)]), "{size}");
+        assert!(bed.streams.get(id).is_none(), "{size}");
+        assert_eq!(bed.received(other), 24, "{size}");
+        let next = bed.ask(30);
+        assert_eq!((bed.received(next), bed.servers.len()), (34, 2), "{size}");
+    }
+}
+
+/// The first version confirms no end, so only the queue shows what is still here. Not even another network
+/// may take that along.
+#[test]
+fn an_upload_outlives_its_application_with_the_first_version() {
+    let first = || Server {
+        version: 1,
+        ..Server::default()
+    };
+    for (size, is_changed) in [
+        (20_000, false),
+        (20_000, true),
+        (200_000, false),
+        (200_000, true),
+    ] {
+        let what = format!("{size}, another network: {is_changed}");
+        let (mut bed, _) = left_behind(first, size);
+        let before = uploaded(&bed);
+        if is_changed {
+            bed.machine.network_changed(bed.now);
+        }
+        bed.run(Duration::from_secs(9));
+        assert!(!bed.streams.is_empty(), "{what}");
+        bed.is_cut = false;
+        bed.run(Duration::ZERO);
+        assert_eq!(uploaded(&bed) - before, size, "{what}");
+        let server = bed.servers.values().next().unwrap();
+        assert!(server.seen.ends_with(&[(3, 1, 0)]), "{what}");
+        assert!(bed.streams.is_empty(), "{what}");
+        // Of a connection from the old network nothing more is wanted.
+        assert_eq!(bed.links.is_empty(), is_changed, "{what}");
+    }
+    // The network never takes it.
+    let (mut bed, _) = left_behind(first, 20_000);
+    bed.machine.network_changed(bed.now);
+    bed.run(Duration::from_secs(10));
+    assert!(bed.streams.is_empty() && !bed.links.is_empty());
+    bed.run(Duration::from_secs(50));
+    assert!(bed.links.is_empty());
+}
+
+/// The end stands behind all of the upload, so it says nothing wrong whenever it arrives: the stream goes
+/// when its time is up, and the connection stays.
+#[test]
+fn an_end_that_is_told_costs_no_connection() {
+    let (mut bed, _) = left_behind(Server::default, 20_000);
+    let before = uploaded(&bed);
+    bed.run(Duration::from_secs(10));
+    assert!(bed.streams.is_empty() && !bed.links.is_empty());
+    bed.is_cut = false;
+    bed.run(Duration::ZERO);
+    assert_eq!(uploaded(&bed) - before, 20_000);
+    let next = bed.ask(30);
+    assert_eq!((bed.received(next), bed.servers.len()), (34, 1));
+}
+
+/// What the queue has let go may still be on the way, and the last stream keeps the connection alive.
+#[test]
+fn an_upload_is_through_when_the_server_confirms_its_end() {
+    let (mut bed, _) = left_behind(Server::default, 20_000);
+    let (_, link) = bed.links.iter_mut().next().unwrap();
+    assert!(link.pipes.up.skip(usize::MAX) > 20_000);
+    bed.run(Duration::from_secs(1));
+    assert!(!bed.streams.is_empty());
+    bed.deliver(&frame(9, 0, b""));
+    assert!(bed.streams.is_empty());
+}
+
+/// The target never reads again. The stream does not stay for ever, and no end says that this was all.
+#[test]
+fn an_upload_without_its_application_does_not_wait_for_ever() {
+    for (moves, stays) in [(false, 10), (true, 30)] {
+        let (mut bed, _) = left_behind(Server::default, 400_000);
+        for second in 1..stays {
+            bed.run(Duration::from_secs(1));
+            assert!(!bed.streams.is_empty(), "{moves}: {second} s");
+            let (_, link) = bed.links.iter_mut().next().unwrap();
+            assert!(link.pipes.up.len() < 100_000);
+            if moves && u32::is_multiple_of(second, 5) {
+                link.pipes.up.pop();
+            }
+        }
+        bed.run(Duration::from_secs(1));
+        assert!(bed.streams.is_empty() && bed.links.is_empty(), "{moves}");
+        assert_eq!(bed.machine.wake_at(), None);
+        let server = bed.servers.values().next().unwrap();
+        assert!(server.seen.iter().all(|seen| seen.0 != 3), "{moves}");
+    }
+}
+
+/// Without an end there is nothing to see through, and neither is there after the server's word.
+#[test]
+fn an_upload_that_nobody_needs_does_not_stay() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    bed.is_cut = true;
+    let up = &mut bed.streams.get_mut(id).unwrap().pipes.up;
+    up.push_slice(&[0; 200_000]);
+    bed.run(Duration::ZERO);
+    bed.abandon(id);
+    bed.run(Duration::ZERO);
+    assert!(bed.streams.is_empty());
+
+    let (mut bed, _) = left_behind(Server::default, 200_000);
+    assert!(!bed.streams.is_empty());
+    bed.deliver(&frame(3, 1, b""));
+    assert!(bed.streams.is_empty() && !bed.links.is_empty());
+
+    let (mut bed, _) = left_behind(Server::default, 200_000);
+    let (_, link) = bed.links.iter_mut().next().unwrap();
+    link.state = LinkState::Failed(DialError::new(Stage::Transport, Reason::Closed, "cut"));
+    bed.run(Duration::ZERO);
+    assert!(bed.streams.is_empty() && bed.links.is_empty());
+}
+
+/// Uploads without an application are memory for nobody: the oldest go when there are too many of them, or
+/// too many bytes.
+#[test]
+fn not_many_uploads_outlive_their_applications() {
+    for (count, size) in [(MOST_LEAVING + 1, 90_000), (80, 300_000)] {
+        let mut bed = Bed::new(Server::default);
+        bed.is_cut = true;
+        let ids: Vec<_> = (0..count).map(|_| bed.streams.add()).collect();
+        for id in &ids {
+            let up = &mut bed.streams.get_mut(*id).unwrap().pipes.up;
+            up.push_slice(&vec![0; size]);
+            up.finish();
+        }
+        bed.run(Duration::ZERO);
+        for id in &ids {
+            bed.abandon(*id);
+        }
+        bed.run(Duration::ZERO);
+        let stay: Vec<_> = ids.iter().filter_map(|id| bed.streams.get(*id)).collect();
+        let unsent: Vec<_> = stay.iter().map(|entry| entry.pipes.up.len()).collect();
+        let all: usize = unsent.iter().sum();
+        assert!(all <= MOST_UNSENT, "{all} bytes");
+        assert!(stay.len() == MOST_LEAVING || all + size > MOST_UNSENT);
+        assert!(bed.streams.get(ids[0]).is_none() && bed.streams.get(ids[count - 1]).is_some());
+        assert_eq!(bed.links.iter_mut().count(), unsent.len());
+    }
+}
+
+/// If there are too many, one whose end is told goes first: that costs nothing. If the bytes are too many, it
+/// would free none of them.
+#[test]
+fn an_upload_with_its_end_told_goes_only_when_that_helps() {
+    let many = [vec![90_000; MOST_LEAVING], vec![20_000]].concat();
+    let large = [vec![20_000], vec![300_000; 80]].concat();
+    for (sizes, goes) in [(many, MOST_LEAVING), (large, 1)] {
+        let mut bed = Bed::new(Server::default);
+        bed.is_cut = true;
+        let ids: Vec<_> = sizes.iter().map(|_| bed.streams.add()).collect();
+        for (id, size) in ids.iter().zip(&sizes) {
+            let up = &mut bed.streams.get_mut(*id).unwrap().pipes.up;
+            up.push_slice(&vec![0; *size]);
+            up.finish();
+        }
+        bed.run(Duration::ZERO);
+        for id in &ids {
+            bed.abandon(*id);
+        }
+        bed.run(Duration::ZERO);
+        assert!(bed.streams.get(ids[0]).is_some(), "{goes}");
+        assert!(bed.streams.get(ids[goes]).is_none(), "{goes}");
+    }
+}
+
+/// Nothing else may happen until then.
+#[test]
+fn the_machine_comes_back_when_the_time_of_an_upload_is_up() {
+    // The first version leaves no question that would wake it before.
+    let first = || Server {
+        version: 1,
+        ..Server::default()
+    };
+    let (bed, _) = left_behind(first, 20_000);
+    assert_eq!(bed.machine.wake_at(), Some(bed.now + LINGER));
 }
 
 #[test]
@@ -709,9 +1748,12 @@ fn a_dead_connection_is_noticed_and_a_quiet_one_kept() {
     let id = bed.ask(10);
     bed.run(Duration::from_secs(600));
     assert_eq!(bed.error(id), None);
+    assert_eq!(bed.streams.get(id).unwrap().upload, Upload::Awaited);
     bed.is_cut = true;
     bed.run(Duration::from_secs(70));
     assert_eq!(bed.error(id).unwrap().reason, Reason::Timeout);
+    // All had left, and nobody will tell any more.
+    assert_eq!(bed.streams.get(id).unwrap().upload, Upload::Untold);
 }
 
 #[test]

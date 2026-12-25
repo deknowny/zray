@@ -6,6 +6,8 @@
 //! order, ECH GREASE bytes) so the second ClientHello after a HelloRetryRequest is the first
 //! one with only the key share changed and the cookie added, as the browsers do.
 
+use zeroize::Zeroizing;
+
 use crate::Error;
 use crate::codec::{push_block8, push_block16, push_u16, push_u32};
 use crate::keyshare::Share;
@@ -213,21 +215,25 @@ impl HelloState {
 
     /// Fresh key shares for the first hello, from `source`.
     pub fn generate_shares_with(&self, source: &mut dyn Source) -> Result<Vec<Share>, Error> {
-        let one_key: Option<[u8; 32]> = if self.profile.template().one_x25519_key {
-            Some(rng::draw(source)?)
-        } else {
-            None
-        };
-        self.key_share_groups()
-            .into_iter()
-            .filter(|group_id| *group_id != GREASE)
-            .map(|group_id| match one_key {
+        let mut one_key = None;
+        if self.profile.template().one_x25519_key {
+            source.fill(&mut one_key.insert(Zeroizing::new([0; 32]))[..])?;
+        }
+        let groups = self.key_share_groups();
+        // Room for all of them at once: a vector that grows leaves private keys in its old place.
+        let mut shares = Vec::with_capacity(groups.len());
+        for group_id in groups {
+            if group_id == GREASE {
+                continue;
+            }
+            shares.push(match &one_key {
                 Some(key) if matches!(group_id, group::X25519 | group::X25519_MLKEM768) => {
-                    Share::with_x25519(group_id, key, source)
+                    Share::with_x25519(group_id, key, source)?
                 }
-                _ => Share::generate_with(group_id, source),
-            })
-            .collect()
+                _ => Share::generate_with(group_id, source)?,
+            });
+        }
+        Ok(shares)
     }
 
     /// The ALPN protocols offered.
