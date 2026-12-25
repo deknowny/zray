@@ -235,6 +235,8 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   then. If it fails, all together try again after 2 s, then every 60 s, and the pause between two `POST`s is the usual
   one. When the server takes no more over the old one, an upload waits up to 90 s for the new one, and then the
   application gets the error.
+  An upload that has had nothing to send and every answer for 2 s gives back the connections that have carried their
+  share, except the only one that still works. So its next `POST` may have to wait for a handshake.
 - Over HTTP/2 a `POST` of `packet-up` goes out a second time only if the server has said that it did nothing with the
   first (RFC 9113, 8.7): its stream is above the last one that `GOAWAY` names, or was reset with `REFUSED_STREAM`, and no
   part of an answer has come. It keeps its number and goes before anything new. In any doubt, when the connection
@@ -422,6 +424,16 @@ patience: with another it is another number.
 No call helps when the own address and the interface stay and the connections are dead all the same: a change
 of NAT, another network with the same address, any change under a VPN. There is nothing to tell then, and the
 rules for silent connections below are all there is.
+
+## What an executor must not do
+
+Streams that share a connection share a lock, and some `Waker`s are called and dropped while it is held. So `wake`
+may only put its task into a queue. Neither `wake` nor the drop of a `Waker` may poll a task or drop one that has a
+stream of the same connection: that stream would wait for the lock for ever.
+
+tokio does neither. Its `wake` queues the task, and a task's future is dropped when it ends, is aborted or the
+runtime shuts down, not with the last `Waker`. This was read in the source of tokio 1.52.3, 1.53.3 and 1.54.1. It is
+for an executor of your own, and for a `Waker` of your own around another.
 
 ## A server without UDP
 

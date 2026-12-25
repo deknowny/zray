@@ -1455,6 +1455,98 @@ fn a_replacement_nobody_writes_to_lets_the_old_one_go() {
     assert!(wrong.is_empty(), "pieces, connections: {wrong:?}");
 }
 
+/// The same where no replacement is begun, because two worn-out ones are there already: an upload that has
+/// been silent for a while keeps no connection that has carried its share, as nobody else may use it.
+#[test]
+fn a_silent_upload_keeps_no_worn_out_connection() {
+    const SHARE: u32 = 20;
+    let (mut wrong, mut most) = (Vec::new(), 0);
+    // The last answer to a connection's requests comes after the next one has carried its share, too.
+    let path = Path {
+        delay: Duration::from_millis(150),
+        ..Path::default()
+    };
+    for count in 40..=160 {
+        // Of every connection, in the order they came.
+        let requests = Rc::new(RefCell::new(Vec::<Rc<Cell<usize>>>::new()));
+        let all = requests.clone();
+        let echo = move |_| {
+            let echo = Echo::new();
+            all.borrow_mut().push(echo.requests.clone());
+            echo
+        };
+        let tasks = [(0, count * 1_000)];
+        let (mut world, posts, _) =
+            pieces_over(1, path.clone(), &tasks, SHARE, Duration::from_secs(3), echo);
+        most = most.max(world.client.connections.len());
+        world.run(Duration::from_secs(20));
+        assert!(!has_failed(&world));
+        assert!(is_whole(&posts, count as u32), "{count}");
+        let left = world.client.connections.len();
+        let newest = requests.borrow().last().unwrap().get();
+        // The download's own stays, whatever it has carried.
+        if left > 2 || left == 2 && newest >= SHARE as usize {
+            wrong.push((count, left, newest));
+        }
+    }
+    println!("at most {most} after 3 s; wrong: {wrong:?}");
+    assert!(wrong.is_empty(), "pieces, connections, requests: {wrong:?}");
+}
+
+/// Not where that one is the only way on: the first connection's server takes no more, and new ones do not
+/// open. What the application says after a long silence still arrives.
+#[test]
+fn a_silent_upload_keeps_its_only_way_on() {
+    const GAP: Duration = Duration::from_millis(20);
+    let requests = Rc::new(RefCell::new(Vec::<Rc<Cell<usize>>>::new()));
+    let all = requests.clone();
+    let echo = move |_| {
+        let echo = Echo {
+            share: 985,
+            ..Echo::new()
+        };
+        all.borrow_mut().push(echo.requests.clone());
+        echo
+    };
+    let tasks = [(0, 10_000_000)];
+    let (mut world, posts, _) = pieces_over(1, Path::default(), &tasks, 900, Duration::ZERO, echo);
+    // The first one carries on until its server takes no more, and the next one works.
+    world.client.slow_renewals = Duration::from_secs(3);
+    world.client.speech = (0..5_000)
+        .map(|one| (GAP * one, (one as usize + 1) * 1_000))
+        .collect();
+    let carried = |place: usize| requests.borrow().get(place).map_or(0, |one| one.get());
+    let mut until = Duration::ZERO;
+    while carried(1) < 910 {
+        until += GAP;
+        assert!(
+            until < Duration::from_secs(90),
+            "{} and {}",
+            carried(0),
+            carried(1)
+        );
+        world.run(until);
+        if carried(1) > 0 {
+            world.client.failing_renewals = usize::MAX;
+        }
+    }
+    assert!(carried(0) >= 980, "{}", carried(0));
+    let sent = world.client.tasks[0].sent;
+    let again = until + Duration::from_secs(20);
+    world.client.speech = vec![(Duration::ZERO, sent), (again, sent + 1_000)];
+    world.run(again - GAP);
+    assert_eq!(posts.borrow().len() * 1_000, sent, "something waits");
+    let before = carried(1);
+    world.run(again + Duration::from_secs(5));
+    assert!(!has_failed(&world));
+    assert_eq!(
+        posts.borrow().len() * 1_000,
+        sent + 1_000,
+        "it did not arrive"
+    );
+    assert_eq!(carried(1), before + 1);
+}
+
 /// Uploads that never end send `size` bytes together over a fast line, and a connection carries a tenth
 /// of the usual share of requests, so this is what ten times as much is with the usual one. How many
 /// connections there were, how many of them in place of worn-out ones, and how many `POST`s.
