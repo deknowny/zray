@@ -58,6 +58,11 @@ impl Ending {
         entry.pipes.up.finish();
     }
 
+    /// The application has dropped the stream.
+    pub(crate) const fn is_dropped(&self) -> bool {
+        self.dropped
+    }
+
     /// `unsent`: bytes that the protocol has taken and QUIC has not. True: nothing is left to do
     /// here.
     pub(crate) fn advance(&mut self, now: Instant, entry: &mut StreamEntry, unsent: usize) -> bool {
@@ -101,10 +106,6 @@ impl Ending {
             self.since = now;
         }
         false
-    }
-
-    pub(crate) const fn is_dropped(&self) -> bool {
-        self.dropped
     }
 
     pub(crate) fn wake_at(&self) -> Option<Instant> {

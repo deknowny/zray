@@ -364,15 +364,50 @@ fn the_end_of_the_connection_cuts_a_body() {
     }
 }
 
+/// The same without a whole answer: that of another request may be the one somebody reads. Headers that
+/// had not left are no body.
+#[test]
+fn a_body_without_an_answer_is_cut_too() {
+    for (before, after, size, is_cut) in [
+        (usize::MAX, usize::MAX, 100, false),
+        (usize::MAX, 10, 100, true),
+        (0, 0, 0, false),
+    ] {
+        let mut server = Server::new();
+        let mut connection = started(&mut server);
+        server.window = before;
+        let id = connection.request(&fields("/"), false, &mut server);
+        server.window = after;
+        let mut up = Pipe::default();
+        up.push_slice(&vec![7; size]);
+        connection.send_from(id, &mut up, &mut server);
+        assert!(up.is_empty());
+        assert_eq!(connection.has_unsent(id), after < 100);
+        connection.fail(DialError::new(Stage::Transport, Reason::Closed, "gone"));
+        assert!(connection.is_sent(id) && !connection.has_unsent(id));
+        assert_eq!(connection.is_cut(id), is_cut, "{after}, {size} bytes");
+        assert_eq!(reason(&mut connection, id), Some(Reason::Closed));
+    }
+}
+
 #[test]
 fn goaway_ends_only_what_the_server_did_not_take() {
     let mut server = Server::new();
     let mut connection = started(&mut server);
     let kept = connection.request(&fields("/1"), true, &mut server);
     let lost = connection.request(&fields("/2"), true, &mut server);
+    let open = connection.request(&fields("/body"), false, &mut server);
     server.give(CONTROL, &frame(7, &[4]));
     connection.advance(&mut server).unwrap();
     assert!(connection.is_leaving() && !connection.has_place());
+    // Their streams are over for QUIC too, and only theirs.
+    let ends = [0, 4, 8].map(|id| (server.stream(id).was_reset, server.stream(id).was_stopped));
+    let cancelled = Some(0x10c);
+    assert_eq!(
+        ends,
+        [(None, None), (None, cancelled), (cancelled, cancelled)]
+    );
+    assert_eq!(reason(&mut connection, open), Some(Reason::Closed));
     assert_eq!(reason(&mut connection, kept), None);
     assert_eq!(reason(&mut connection, lost), Some(Reason::Closed));
     let late = connection.request(&fields("/3"), true, &mut server);
