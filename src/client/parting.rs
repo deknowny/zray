@@ -214,6 +214,12 @@ impl Parting {
         self.has_answer = true;
     }
 
+    /// Something lay unread in the socket: the server was not silent, only nobody listened.
+    pub const fn begin_anew(&mut self) {
+        self.silent_since = None;
+        self.arrived_since = None;
+    }
+
     /// An end now would say nothing about the target, and an application that has sent all must
     /// not take it for an ordinary one.
     pub const fn is_withheld(&self) -> bool {

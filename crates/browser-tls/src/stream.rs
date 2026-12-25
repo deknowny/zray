@@ -6,11 +6,12 @@
 //! Closing does not send close_notify (Chrome closes idle sockets without it).
 
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use crate::Error;
 use crate::codec::Reader;
@@ -27,6 +28,15 @@ const KEY_UPDATE: u8 = 24;
 /// Longest ticket lifetime honoured (RFC 8446 §4.6.1: 7 days).
 const MAX_TICKET_LIFETIME: u32 = 7 * 24 * 3600;
 
+/// What one read asks the transport for: a record. More made long downloads slower: a read that
+/// brings less than it asked for ends the turn, and four small turns cost more than a long one.
+const READ_SIZE: usize = 16 * 1024 + 512;
+/// What it asks for at the start of a connection. With small reads the kernel may leave the receive
+/// window small for seconds.
+const FIRST_READ_SIZE: usize = 64 * 1024;
+/// How many bytes are the start: enough for the window to grow.
+const FIRST_BYTES: usize = 32 * 1024 * 1024;
+
 /// A TLS 1.3 client stream.
 pub struct TlsStream<S> {
     io: S,
@@ -38,7 +48,9 @@ pub struct TlsStream<S> {
     shaping: Shaping,
     record_limit: usize,
     /// Raw bytes from the peer not yet a whole record.
-    incoming: Vec<u8>,
+    incoming: BytesMut,
+    /// What is left of [`FIRST_BYTES`].
+    first_left: usize,
     /// Decrypted application data not yet read.
     plaintext: Vec<u8>,
     plaintext_read: usize,
@@ -86,7 +98,8 @@ impl<S> TlsStream<S> {
             session: parts.session,
             shaping: parts.shaping,
             record_limit: parts.record_limit,
-            incoming,
+            incoming: BytesMut::from(&incoming[..]),
+            first_left: FIRST_BYTES,
             plaintext: Vec::new(),
             plaintext_read: 0,
             pending: Vec::new(),
@@ -109,6 +122,17 @@ impl<S> TlsStream<S> {
     /// peer announced that the rest is TLS of its own.
     pub fn read_raw(&mut self) {
         self.raw_read = true;
+    }
+
+    /// Gives back the read buffers that are empty. Reads keep them, for a stream that flows needs
+    /// them again at once; so this is for one that has been silent for a while.
+    pub fn release(&mut self) {
+        if self.incoming.is_empty() {
+            self.incoming = BytesMut::new();
+        }
+        if self.plaintext.is_empty() {
+            self.plaintext = Vec::new();
+        }
     }
 
     /// From now on writes go to the transport as they are, after the records already sealed.
@@ -287,7 +311,7 @@ impl<S> TlsStream<S> {
                 return Ok(());
             }
             let body = self.incoming[5..5 + header.length].to_vec();
-            self.incoming.drain(..5 + header.length);
+            self.incoming.advance(5 + header.length);
             if !self.read_keys.expects(header.content_type)? {
                 continue;
             }
@@ -368,9 +392,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 if !this.incoming.is_empty() {
                     let count = this.incoming.len().min(buf.remaining());
                     buf.put_slice(&this.incoming[..count]);
-                    this.incoming.drain(..count);
+                    this.incoming.advance(count);
                     return Poll::Ready(Ok(()));
                 }
+                // It is never needed again.
+                this.incoming = BytesMut::new();
                 return Pin::new(&mut this.io).poll_read(cx, buf);
             }
             if this.read_closed {
@@ -390,11 +416,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
             if this.plaintext_read < this.plaintext.len() || this.read_closed {
                 continue;
             }
-            let mut chunk = [0u8; 16 * 1024 + 512];
-            let mut read_buf = ReadBuf::new(&mut chunk);
-            ready!(Pin::new(&mut this.io).poll_read(cx, &mut read_buf))?;
-            let filled = read_buf.filled();
-            if filled.is_empty() {
+            let reading = if this.first_left > 0 {
+                let missing = FIRST_READ_SIZE.saturating_sub(this.incoming.len());
+                this.incoming.reserve(missing);
+                pin!(this.io.read_buf(&mut this.incoming)).poll(cx)
+            } else {
+                let mut chunk = [0; READ_SIZE];
+                let mut read_buf = ReadBuf::new(&mut chunk);
+                let reading = Pin::new(&mut this.io).poll_read(cx, &mut read_buf);
+                this.incoming.extend_from_slice(read_buf.filled());
+                reading.map_ok(|()| read_buf.filled().len())
+            };
+            let count = ready!(reading)?;
+            this.first_left = this.first_left.saturating_sub(count);
+            if count == 0 {
                 if this.incoming.is_empty() {
                     // EOF without close_notify: browsers treat it as the end too.
                     this.read_closed = true;
@@ -405,7 +440,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                     "TLS stream ended inside a record",
                 )));
             }
-            this.incoming.extend_from_slice(filled);
         }
     }
 }
@@ -532,6 +566,38 @@ mod tests {
         let mut space = [0; 16];
         let mut cx = Context::from_waker(std::task::Waker::noop());
         Pin::new(stream).poll_read(&mut cx, &mut ReadBuf::new(&mut space))
+    }
+
+    /// Neither when it is told to release them nor below TLS, whether something was left there or not.
+    #[test]
+    fn empty_buffers_are_released() {
+        for rest in [&b""[..], b"below TLS"] {
+            let mut inner = b"in TLS".to_vec();
+            inner.push(record::APPLICATION_DATA);
+            let record = DirectionKeys::new(SUITE, &[2; 32]).seal_record(inner);
+            let mut stream = stream([&record[..], rest].concat());
+            let mut got = Vec::new();
+            let mut take = |stream: &mut TlsStream<OneWay>| {
+                let mut space = [0; 16];
+                let mut buffer = ReadBuf::new(&mut space);
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                let result = Pin::new(stream).poll_read(&mut cx, &mut buffer);
+                got.extend_from_slice(buffer.filled());
+                result.is_ready()
+            };
+            assert!(take(&mut stream));
+            if rest.is_empty() {
+                assert!(!take(&mut stream));
+                assert!(stream.incoming.capacity() > 0);
+                stream.release();
+                assert_eq!(stream.incoming.capacity(), 0);
+                assert_eq!(stream.plaintext.capacity(), 0);
+            }
+            stream.read_raw();
+            while take(&mut stream) {}
+            assert_eq!(stream.incoming.capacity(), 0);
+            assert_eq!(got, [b"in TLS", rest].concat());
+        }
     }
 
     #[test]

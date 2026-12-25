@@ -10,8 +10,9 @@ const DEFAULT_CAPACITY: usize = 64 * 1024;
 /// See [`Pipe::push_joined`].
 const JOINED: usize = 2 * 1024;
 
-/// A smaller chunk does not wait in the buffer it was cut from. A read of the network brings up to
-/// 16 KiB in one buffer, so what waits keeps at most four times its length.
+/// A smaller chunk does not wait in the buffer it was cut from. A read of the network mostly brings up
+/// to 16 KiB in one buffer, so what waits keeps at most four times its length. Without TLS it may bring
+/// 64 KiB, and then it is sixteen times.
 const OWN_BELOW: usize = 4 * 1024;
 
 /// One direction between two neighbours: a queue of chunks.

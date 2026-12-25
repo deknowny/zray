@@ -16,7 +16,8 @@ pub struct Path {
     pub loss_run: u32,
     /// Packets, of a thousand, that arrive late, after the ones sent behind them.
     pub reorder: u32,
-    /// Bytes per second, each way.
+    /// Bytes per second, each way. A TCP connection gets no more than its send buffer of 128 KiB for every
+    /// round trip, however fast the line is: some 21 Mbit/s with 50 ms.
     pub rate: Option<u64>,
     /// With `rate`: a packet that would wait longer than this is dropped.
     pub queue: Duration,

@@ -15,7 +15,8 @@
 //!
 //! What it does not tell: the TCP here is a plain one (slow start, additive increase, selective
 //! acknowledgements, no tail loss probe, no pacing), so times compare clients with each other
-//! and say nothing exact about a real network. The censor's rules are models of what was
+//! and say nothing exact about a real network. Nor is one of its connections ever faster than 128 KiB
+//! for every round trip, see [`Path::rate`]. The censor's rules are models of what was
 //! measured from outside, not the rules themselves.
 
 #![forbid(unsafe_code)]
