@@ -1,0 +1,38 @@
+# Not for merging: what answers keep in memory that an application reads slowly (lab/slow_readers.py).
+name: Slow readers
+
+on:
+  push:
+    branches: ["run/slow-readers*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slow-readers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [h2, quic]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: Build
+        shell: bash  # a failure in the middle of a pipe counts
+        run: |
+          cargo test --locked --release --lib --no-run --message-format=json |
+            jq -r 'select(.executable != null and .profile.test) | .executable' > binary
+          test -x "$(cat binary)"
+      - run: python3 -I lab/slow_readers.py "$(cat binary)" ${{ matrix.way }} 3

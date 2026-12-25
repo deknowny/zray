@@ -7,7 +7,7 @@ name: CI
 on:
   push:
     # The excluded ones start only the workflow of their name.
-    branches: [main, "run/**", "!run/servers*", "!run/soak*", "!run/browser-watch*"]
+    branches: [main, "run/**", "!run/servers*", "!run/soak*", "!run/browser-watch*", "!run/slow-readers*"]
   pull_request:
   workflow_dispatch:
     inputs:
