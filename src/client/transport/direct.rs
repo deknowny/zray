@@ -256,15 +256,24 @@ impl<M: Muxed + 'static> Application<M> {
 
     /// Leaves. How long the machine keeps the stream after that.
     pub(super) async fn leave(self) -> Duration {
+        self.leave_for(Duration::ZERO).await
+    }
+
+    /// The same, and the connection goes on for `rest` when the stream is gone.
+    pub(super) async fn leave_for(self, rest: Duration) -> Duration {
         let Self(stream, inner) = self;
         drop(stream);
         let begun = Instant::now();
+        let mut kept = None;
         loop {
             let is_over = run(&inner, &mut Context::from_waker(Waker::noop()))
                 .streams
                 .is_empty();
             if is_over {
-                return begun.elapsed();
+                let kept = *kept.get_or_insert_with(|| begun.elapsed());
+                if begun.elapsed() >= kept + rest {
+                    return kept;
+                }
             }
             tokio::time::sleep(TICK).await;
         }

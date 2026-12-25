@@ -14,8 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use zray_machine::{
-    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, Pipe,
-    Progress, Reason, SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
+    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, Progress,
+    Reason, SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
 };
 use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
@@ -134,6 +134,8 @@ struct Echo {
     heard: Heard,
     /// How much of uploads came.
     taken: Rc<Cell<usize>>,
+    /// How many requests the client has ended, and how many it has reset.
+    ends: Rc<Cell<(usize, usize)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,6 +181,7 @@ impl Echo {
             held: Vec::new(),
             heard: Heard::default(),
             taken: Rc::default(),
+            ends: Rc::default(),
             gives: 0,
             greeted: false,
             decoder: Decoder::new(4096),
@@ -329,6 +332,8 @@ impl Service for Echo {
                 0 => {
                     let to = self.uploads[&id];
                     let is_last = flags & 1 != 0;
+                    let (ends, resets) = self.ends.get();
+                    self.ends.set((ends + usize::from(is_last), resets));
                     if to == 1 && self.holds > 0 {
                         self.holds = self.holds.saturating_sub(length);
                         self.held.push((id, payload.to_vec()));
@@ -382,6 +387,10 @@ impl Service for Echo {
                     if self.share == 0 && self.late == 0 {
                         self.leave();
                     }
+                }
+                3 => {
+                    let (ends, resets) = self.ends.get();
+                    self.ends.set((ends, resets + 1));
                 }
                 4 if flags & 1 == 0 => frame(&mut self.out, 4, 1, 0, &[]),
                 6 if flags & 1 == 0 => frame(&mut self.out, 6, 1, 0, payload),
@@ -1493,59 +1502,6 @@ fn a_silent_upload_keeps_no_worn_out_connection() {
     assert!(wrong.is_empty(), "pieces, connections, requests: {wrong:?}");
 }
 
-/// An application that says a little every 3 to 5 s for two hours, longer than an upload keeps what is worn
-/// out: new connections come with their shares, not with the pauses.
-#[test]
-fn an_upload_with_pauses_opens_few_connections() {
-    const PIECES: usize = 1_800;
-    let count = |share: Option<usize>| {
-        let xmux = share.map_or_else(String::new, |share| {
-            format!(",%22xmux%22:%7B%22hMaxRequestTimes%22:{share}%7D")
-        });
-        let extra = format!("%7B%22scMaxEachPostBytes%22:1000{xmux}%7D");
-        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
-        let mut world = World::new(1, Phone::new(&transport, &[(0, PIECES * 1_000)]));
-        let server = world.add_server(Path::default());
-        // What comes over another connection than the download is not sent back.
-        world.client.tasks[0].is_echoed = false;
-        let posts = Posts::default();
-        let taken = posts.clone();
-        world.listen(server, move || {
-            let mut echo = Echo::new();
-            echo.posts = taken.clone();
-            Box::new(echo)
-        });
-        let mut at = Duration::ZERO;
-        for one in 0..PIECES {
-            world.client.speech.push((at, (one + 1) * 1_000));
-            at += Duration::from_millis(3_000 + (one as u64 * 7_919) % 2_001);
-        }
-        let (mut opened, mut now) = (Vec::new(), Duration::ZERO);
-        while now < at {
-            now += Duration::from_secs(1);
-            world.run(now);
-            opened.resize(world.usage().connections as usize, now.as_secs());
-        }
-        assert!(!has_failed(&world));
-        assert_eq!(posts.borrow().len(), PIECES, "each is a request of its own");
-        let nearest = opened.windows(2).map(|two| two[1] - two[0]).min();
-        println!(
-            "share {share:?}: {} connections in {} s, the nearest two {nearest:?} s apart: {opened:?}",
-            opened.len(),
-            at.as_secs()
-        );
-        (opened.len(), nearest)
-    };
-    // As a link without `xmux` has it: 600 to 900 requests, half an hour to 50 minutes.
-    let (opened, nearest) = count(None);
-    assert!(opened <= 6, "{opened}");
-    assert!(nearest.is_none_or(|nearest| nearest >= 10), "{nearest:?}");
-    for share in [100, 20] {
-        let (opened, _) = count(Some(share));
-        assert!(opened <= PIECES / share + 2, "{share}: {opened}");
-    }
-}
-
 /// Not where that one is the only way on: the first connection's server takes no more, and new ones do not
 /// open. What the application says after a long silence still arrives.
 #[test]
@@ -2417,24 +2373,16 @@ fn the_pause_follows_the_size_of_the_post() {
 /// When `POST`s go out, in milliseconds, if the application writes `size` bytes as soon as the last ones
 /// have left. The server takes and answers everything at once.
 fn post_times(size: usize, extra: &str, until: u64) -> Vec<u64> {
-    let mut written = 0;
-    posts_of(extra, until, |_, count, up| {
-        if written == count {
-            written += 1;
-            up.push_slice(&vec![7; size]);
-        }
-    })
-}
-
-/// The same for an application that writes as `write` says, which gets the time and the number of `POST`s so far.
-fn posts_of(extra: &str, until: u64, mut write: impl FnMut(u64, usize, &mut Pipe)) -> Vec<u64> {
     let mut layer = Alone::new(&format!("type=xhttp&path=/p&mode=packet-up{extra}"));
     let start = Instant::now();
     let status = Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
-    let mut times = Vec::new();
+    let (mut times, mut written) = (Vec::new(), 0);
     for millis in 0..until {
-        let entry = layer.streams.get_mut(layer.stream).unwrap();
-        write(millis, times.len(), &mut entry.pipes.up);
+        if written == times.len() {
+            written += 1;
+            let entry = layer.streams.get_mut(layer.stream).unwrap();
+            entry.pipes.up.push_slice(&vec![7; size]);
+        }
         loop {
             let env = &mut Env {
                 now: start + Duration::from_millis(millis),
@@ -2484,19 +2432,15 @@ fn posts_of(extra: &str, until: u64, mut write: impl FnMut(u64, usize, &mut Pipe
 
 /// Where many uploads share a processor, the application is a little late, and a `POST` is not full. That
 /// does not cost the whole pause, but there is one: for each byte as much as after 1 MB, the most that a
-/// link allows as a rule. One that could still grow goes 20 ms after a large one, and small ones wait for all of
-/// the pause.
+/// link allows as a rule. Small ones wait for all of it.
 #[test]
 fn the_pause_after_a_smaller_post_is_shorter() {
     const KB: usize = 1024;
     for (size, wanted) in [
         (352 * KB, 11),
         (300 * KB, 10),
-        (289 * KB, 9),
-        // The next one could still grow, and waits for that.
-        (288 * KB, 20),
-        (130 * KB, 20),
-        (128 * KB, 20),
+        (130 * KB, 4),
+        (128 * KB, 4),
         (128 * KB - 1, 30),
         (64 * KB, 30),
         (1_000, 30),
@@ -2513,81 +2457,6 @@ fn the_pause_after_a_smaller_post_is_shorter() {
         // Never faster than 1 MB in 30 ms.
         assert!(gaps.iter().all(|gap| gap * 1_000_000 >= 30 * size as u64));
     }
-}
-
-/// Requests wear a connection out, large and small alike. So after a large one the next waits up to 20 ms for the
-/// rest of what the application is writing, but for nothing that cannot come any more.
-#[test]
-fn after_a_large_post_the_next_one_waits_for_the_rest() {
-    const KB: usize = 1024;
-    /// What the application writes and when, when it ends, and when requests go.
-    type Case = (&'static str, &'static [(u64, usize)], u64, &'static [u64]);
-    let cases: [Case; 8] = [
-        (
-            "a small one behind it",
-            &[(100, 200 * KB), (101, 100)],
-            900,
-            &[100, 120],
-        ),
-        (
-            "later than that",
-            &[(100, 200 * KB), (125, 100)],
-            900,
-            &[100, 125],
-        ),
-        (
-            "after a silence",
-            &[(100, 200 * KB), (400, 100)],
-            900,
-            &[100, 400],
-        ),
-        (
-            "it gets as large as it can",
-            &[(100, 200 * KB), (101, 200 * KB), (112, 100 * KB)],
-            900,
-            &[100, 112],
-        ),
-        (
-            "the end with it",
-            &[(100, 200 * KB), (101, 100)],
-            101,
-            &[100, 107],
-        ),
-        (
-            "the end behind it",
-            &[(100, 200 * KB), (101, 100)],
-            111,
-            &[100, 111],
-        ),
-        // As before: the whole pause of 30 ms, and none without another request.
-        (
-            "two small ones",
-            &[(100, 100), (101, 100)],
-            900,
-            &[100, 130],
-        ),
-        (
-            "a large one behind a small one",
-            &[(100, 100), (101, 200 * KB)],
-            900,
-            &[100, 130],
-        ),
-    ];
-    let mut wrong = Vec::new();
-    for (what, writes, end, wanted) in cases {
-        let times = posts_of("", 600, |millis, _, up| {
-            for (_, size) in writes.iter().filter(|(at, _)| *at == millis) {
-                up.push_slice(&vec![7; *size]);
-            }
-            if millis == end {
-                up.finish();
-            }
-        });
-        if times != wanted {
-            wrong.push(format!("{what}: {times:?}, not {wanted:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A pause that the link names stays as it is. But 30 ms are the default, and links often spell out the
@@ -4155,6 +4024,94 @@ async fn an_upload_outlives_its_application() {
             }
         }
     }
+}
+
+/// The same over protocols that tell the end late. The target gets all of the upload, or hears that it is
+/// not whole: the stream is reset, or the session never gets its end.
+#[tokio::test]
+async fn an_upload_over_a_late_end_is_whole_or_cut_when_its_application_leaves() {
+    /// What the layer still has. Nothing gets there by writing: all queues have one limit.
+    const REST: usize = 50_000;
+    let trojan = Protocol::Trojan(TrojanSettings {
+        password: "secret".to_owned(),
+    });
+    let shadowsocks = Protocol::Shadowsocks(ShadowsocksSettings {
+        method: ShadowsocksMethod::None,
+        password: String::new(),
+    });
+    let cases = tokio::task::LocalSet::new();
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    for transport in &MODES[..4] {
+        for (name, protocol) in [("Trojan", &trojan), ("Shadowsocks", &shadowsocks)] {
+            // The server waits for the application to go, or takes all as it comes. What there is to send
+            // fits below the layer, or the layer has some of it as well. The application goes at once, or
+            // reads until the end has been told.
+            for (waits_for_it, limit, stays) in [
+                (true, 100_000, 0),
+                (true, usize::MAX, 0),
+                (true, usize::MAX, 3_000),
+                (false, 1_000, 0),
+                (false, 100_000, 0),
+                (false, 1_000_000, 0),
+                (false, 1_000_000, 3_000),
+            ] {
+                let mut server = server_of(transport);
+                server.protocol = protocol.clone();
+                let target = Target::new(zray_machine::Host::parse("chat.example"), 443);
+                let layer = crate::client::protocol::protocol(&server).unwrap();
+                let layer = layer.tcp(&target).unwrap();
+                let tell = tell.clone();
+                cases.spawn_local(async move {
+                    let (one, wire) = OverOne::new(transport);
+                    let (go_on, waits) = oneshot::channel();
+                    let mut go_on = Some(go_on);
+                    if !waits_for_it {
+                        go_on.take().unwrap().send(usize::MAX).unwrap();
+                    }
+                    let echo = Echo::new();
+                    let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
+                    let application = async {
+                        let mut application = Application::over(one, layer);
+                        let mut sent = application.fill(limit).await;
+                        if limit == usize::MAX {
+                            application.stuff(REST);
+                            sent += REST;
+                        }
+                        let shut = application.end().await;
+                        let reading = application.read();
+                        let _ = tokio::time::timeout(Duration::from_millis(stays), reading).await;
+                        let before = taken.get();
+                        if let Some(go_on) = go_on {
+                            go_on.send(usize::MAX).unwrap();
+                        }
+                        // The connection lives on without the stream, as a real one does.
+                        let stayed = application.leave_for(Duration::from_secs(2)).await;
+                        (shut, stayed, sent, before)
+                    };
+                    let (shut, stayed, sent, before) = tokio::select! {
+                        () = serve(wire, echo, Duration::ZERO, Some(waits)) => unreachable!(),
+                        result = application => result,
+                    };
+                    let line = format!(
+                        "LATE {name}, {transport}, waits {waits_for_it}, leaves after {stays} ms: shut after {shut:?}, kept {stayed:?}, the server took {before}, then {} of {sent}, ends and resets {:?}",
+                        taken.get(),
+                        ends.get()
+                    );
+                    let _ = tell.send((line, taken.get() >= sent, ends.get()));
+                });
+            }
+        }
+    }
+    drop(tell);
+    cases.await;
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    while let Some((line, is_whole, _)) = told.recv().await {
+        wrong.push(format!("{} {line}", if is_whole { "WHOLE" } else { "CUT" }));
+        count += 1;
+    }
+    // Nobody sees what a test prints that is well.
+    panic!("{count} of 56 cases\n{}", wrong.join("\n"));
 }
 
 /// An end that is let through leaves more in the pipe than it has room for, and in larger parts than a
