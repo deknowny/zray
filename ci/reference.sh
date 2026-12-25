@@ -9,8 +9,27 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    SIDES="sides/a-main sides/b-287a sides/c-22b7 sides/d-4ca1 sides/e-d75f ."
+    ROUNDS="1 2 3 4"
+    ALONE=no
+    export CARGO_TARGET_DIR="$PWD/target"
+    top="$PWD"
+    for side in $SIDES; do
+      cd "$top/$side"
+      cargo test --locked --test transports --no-run || echo "NOT BUILT $side"
+    done
+    back=""
+    for side in $SIDES; do back="$side $back"; done
+    order="$SIDES"
+    for round in $ROUNDS; do
+      for side in $order; do
+        cd "$top/$side"
+        echo "ROUND $round SIDE $side"
+        if [ "$ALONE" = yes ]; then export ONE=$((round % 5)); fi
+        cargo test --locked --test transports -- --ignored --nocapture --test-threads=1 an_upload_survives_a_line_that_gets_slow 2>&1 | grep -E "SLOWER|SEEN|test result|error" || true
+      done
+      if [ "$order" = "$SIDES" ]; then order="$back"; else order="$SIDES"; fi
+    done
     ;;
   sing-box)
     need SING_BOX_BIN

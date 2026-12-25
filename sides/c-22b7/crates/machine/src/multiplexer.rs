@@ -1,0 +1,348 @@
+//! Many streams over connections the machine asks for.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+
+use crate::{DialError, Duplex, Env};
+
+/// A proxied connection inside a multiplexer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamId(pub u64);
+
+/// A connection to the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinkId(pub u64);
+
+/// A transport that carries streams over as many connections as it sees fit: gRPC and HTTP/2
+/// put many streams on one, XHTTP may spread one stream over several requests and connections.
+///
+/// The driver adds streams to [`Streams`] and marks those the application dropped, connects
+/// what [`Links::open`] asked for, moves bytes, and calls `advance` after any change.
+pub trait Multiplexer: Send {
+    fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links);
+
+    /// When to call `advance` even if nothing arrives.
+    fn wake_at(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The device moved to another network: the present connections are probably dead, though
+    /// nothing says so. New streams should not wait for them. `advance` follows.
+    fn network_changed(&mut self, _now: Instant) {}
+
+    /// The process was suspended and runs again: the present connections may be dead. `advance`
+    /// follows.
+    fn revive(&mut self, _now: Instant) {}
+
+    /// The most bytes of a stream that one frame carries, see
+    /// [`Layer::max_piece`](crate::Layer::max_piece). The same for all streams at all times.
+    fn max_piece(&self) -> usize {
+        usize::MAX
+    }
+}
+
+/// How a stream is doing, set by the multiplexer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    /// Not accepted by the server yet.
+    Opening,
+    Open,
+    Failed(DialError),
+}
+
+/// The most that [`StreamEntry::replay`] keeps.
+pub const MAX_REPLAY: usize = 16 * 1024;
+
+/// A stream's entry.
+pub struct StreamEntry {
+    pub pipes: Duplex,
+    pub state: StreamState,
+    /// The application dropped the stream: free what it holds and [`Streams::remove`] it.
+    pub abandoned: bool,
+    /// All the stream has sent so far, while the target may get it twice; set by the driver.
+    /// `None`: it may not, or the server has answered.
+    pub replay: Option<BytesMut>,
+    /// The machine has taken bytes from `pipes.up` that the server has not confirmed. Only a
+    /// protocol that hears of it sets this.
+    pub is_sending: bool,
+    /// Grows whenever something moves of what `is_sending` is about.
+    pub moves: u64,
+}
+
+impl fmt::Debug for StreamEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamEntry")
+            .field("pipes", &self.pipes)
+            .field("state", &self.state)
+            .field("abandoned", &self.abandoned)
+            .field("replay", &self.replay.as_ref().map(BytesMut::len))
+            .field("is_sending", &self.is_sending)
+            .finish()
+    }
+}
+
+impl Default for StreamEntry {
+    fn default() -> Self {
+        Self {
+            pipes: Duplex::default(),
+            state: StreamState::Opening,
+            abandoned: false,
+            replay: None,
+            is_sending: false,
+            moves: 0,
+        }
+    }
+}
+
+/// The streams of a multiplexer.
+///
+/// Most of them are silent most of the time. So the machine may ask which ones the driver touched
+/// since the last time ([`Streams::take_touched`]) and look only at those, and the driver learns
+/// which ones the machine may have changed ([`Streams::take_changed`]). A machine that does not
+/// care takes them all with [`Streams::iter_mut`].
+#[derive(Debug, Default)]
+pub struct Streams {
+    entries: BTreeMap<StreamId, StreamEntry>,
+    next: u64,
+    touched: BTreeSet<StreamId>,
+    served: BTreeSet<StreamId>,
+}
+
+impl Streams {
+    /// Adds a stream (the driver does).
+    pub fn add(&mut self) -> StreamId {
+        let id = StreamId(self.next);
+        self.next += 1;
+        self.entries.insert(id, StreamEntry::default());
+        self.touched.insert(id);
+        id
+    }
+
+    /// To look only. This is no reason for anybody to look again.
+    #[must_use]
+    pub fn get(&self, id: StreamId) -> Option<&StreamEntry> {
+        self.entries.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: StreamId) -> Option<&mut StreamEntry> {
+        let entry = self.entries.get_mut(&id)?;
+        self.touched.insert(id);
+        Some(entry)
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (StreamId, &mut StreamEntry)> {
+        self.touched.extend(self.entries.keys());
+        self.entries.iter_mut().map(|(id, entry)| (*id, entry))
+    }
+
+    pub fn remove(&mut self, id: StreamId) {
+        self.entries.remove(&id);
+        self.touched.remove(&id);
+        self.served.remove(&id);
+    }
+
+    /// The same as [`Streams::get_mut`] for a machine that goes by [`Streams::take_touched`]:
+    /// its own changes are no news to it.
+    pub fn serve(&mut self, id: StreamId) -> Option<&mut StreamEntry> {
+        let entry = self.entries.get_mut(&id)?;
+        self.served.insert(id);
+        Some(entry)
+    }
+
+    /// The streams somebody may have changed since the last time, new ones too (a machine asks).
+    pub fn take_touched(&mut self) -> BTreeSet<StreamId> {
+        let touched = std::mem::take(&mut self.touched);
+        self.served.extend(&touched);
+        touched
+    }
+
+    /// The streams the machine may have changed since the last time (the driver asks, after
+    /// [`Multiplexer::advance`]).
+    pub fn take_changed(&mut self) -> BTreeSet<StreamId> {
+        let mut changed = std::mem::take(&mut self.served);
+        changed.append(&mut self.touched);
+        changed
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// How a connection is doing, set by the driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Connecting,
+    /// Secured; with the ALPN the server chose.
+    Open {
+        alpn: Option<String>,
+    },
+    /// Could not connect, or broke.
+    Failed(DialError),
+}
+
+/// A connection's entry.
+#[derive(Debug)]
+pub struct LinkEntry {
+    pub pipes: Duplex,
+    pub state: LinkState,
+    /// See [`Links::renew`].
+    pub is_renewal: bool,
+}
+
+/// The connections of a multiplexer. As with [`Streams`], each side can learn which ones the other
+/// may have changed.
+#[derive(Debug, Default)]
+pub struct Links {
+    entries: BTreeMap<LinkId, LinkEntry>,
+    next: u64,
+    touched: BTreeSet<LinkId>,
+    served: BTreeSet<LinkId>,
+}
+
+impl Links {
+    /// The time a connection begun by [`Links::renew`] has to open.
+    pub const RENEWAL_LIMIT: Duration = Duration::from_secs(10);
+
+    /// Asks for a connection (the multiplexer does).
+    pub fn open(&mut self) -> LinkId {
+        self.add(false)
+    }
+
+    /// Asks for a connection in place of one that works but has carried its share. An open stream
+    /// needs it long after its opening is over, so no opening pays for it: it is one handshake.
+    pub fn renew(&mut self) -> LinkId {
+        self.add(true)
+    }
+
+    fn add(&mut self, is_renewal: bool) -> LinkId {
+        let id = LinkId(self.next);
+        self.next += 1;
+        self.entries.insert(
+            id,
+            LinkEntry {
+                pipes: Duplex::default(),
+                state: LinkState::Connecting,
+                is_renewal,
+            },
+        );
+        self.served.insert(id);
+        id
+    }
+
+    pub fn get_mut(&mut self, id: LinkId) -> Option<&mut LinkEntry> {
+        let entry = self.entries.get_mut(&id)?;
+        self.touched.insert(id);
+        Some(entry)
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (LinkId, &mut LinkEntry)> {
+        self.touched.extend(self.entries.keys());
+        self.entries.iter_mut().map(|(id, entry)| (*id, entry))
+    }
+
+    /// The driver's turn with a connection. `turn` says whether anything changed: only then does the
+    /// machine have a reason to look at it. `None`: the connection is gone.
+    pub fn drive(&mut self, id: LinkId, turn: impl FnOnce(&mut LinkEntry) -> bool) -> Option<bool> {
+        let changed = turn(self.entries.get_mut(&id)?);
+        if changed {
+            self.touched.insert(id);
+        }
+        Some(changed)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = LinkId> {
+        self.entries.keys().copied()
+    }
+
+    /// Drops a connection; the driver closes its socket.
+    pub fn close(&mut self, id: LinkId) {
+        self.entries.remove(&id);
+        self.touched.remove(&id);
+        self.served.insert(id);
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The same as [`Links::get_mut`] for a machine that goes by [`Links::take_touched`]: its own
+    /// changes are no news to it.
+    pub fn serve(&mut self, id: LinkId) -> Option<&mut LinkEntry> {
+        let entry = self.entries.get_mut(&id)?;
+        self.served.insert(id);
+        Some(entry)
+    }
+
+    /// The connections somebody may have changed since the last time (a machine asks).
+    pub fn take_touched(&mut self) -> BTreeSet<LinkId> {
+        let touched = std::mem::take(&mut self.touched);
+        self.served.extend(&touched);
+        touched
+    }
+
+    /// The connections the machine may have changed since the last time, new and closed ones too (the
+    /// driver asks, after [`Multiplexer::advance`]).
+    pub fn take_changed(&mut self) -> BTreeSet<LinkId> {
+        let mut changed = std::mem::take(&mut self.served);
+        changed.append(&mut self.touched);
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_sides_learn_what_the_other_touched() {
+        let mut streams = Streams::default();
+        let ids: Vec<_> = (0..3).map(|_| streams.add()).collect();
+        let set = |numbers: &[usize]| numbers.iter().map(|one| ids[*one]).collect::<BTreeSet<_>>();
+        assert_eq!(streams.take_touched(), set(&[0, 1, 2]));
+        // What the machine does is news for the driver only.
+        assert!(streams.serve(ids[1]).is_some());
+        assert!(streams.get(ids[0]).is_some());
+        assert_eq!(streams.take_touched(), set(&[]));
+        assert_eq!(streams.take_changed(), set(&[0, 1, 2]));
+        assert!(streams.get_mut(ids[2]).is_some());
+        assert_eq!(streams.take_touched(), set(&[2]));
+        assert!(streams.serve(ids[1]).is_some());
+        assert_eq!(streams.take_changed(), set(&[1, 2]));
+        assert_eq!(streams.take_changed(), set(&[]));
+        // A machine that goes over all of them, and one that is gone.
+        assert_eq!(streams.iter_mut().count(), 3);
+        streams.remove(ids[0]);
+        assert_eq!(streams.take_changed(), set(&[1, 2]));
+        assert!(streams.get_mut(ids[0]).is_none());
+        assert_eq!(streams.take_touched(), set(&[]));
+    }
+    #[test]
+    fn the_driver_learns_of_new_and_closed_connections() {
+        let mut links = Links::default();
+        let (first, second) = (links.open(), links.open());
+        let set = |ids: &[LinkId]| ids.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(links.take_touched(), set(&[]));
+        assert_eq!(links.take_changed(), set(&[first, second]));
+        assert!(links.get_mut(first).is_some());
+        assert_eq!(links.take_touched(), set(&[first]));
+        assert!(links.serve(second).is_some());
+        assert_eq!(links.drive(second, |_| false), Some(false));
+        assert_eq!(links.take_touched(), set(&[]));
+        assert_eq!(links.drive(second, |_| true), Some(true));
+        assert_eq!(links.take_touched(), set(&[second]));
+        assert_eq!(links.ids().count(), 2);
+        links.close(first);
+        assert_eq!(links.drive(first, |_| true), None);
+        assert_eq!(links.take_touched(), set(&[]));
+        assert_eq!(links.take_changed(), set(&[first, second]));
+        assert!(links.serve(first).is_none() && links.get_mut(first).is_none());
+        assert_eq!(links.take_changed(), set(&[]));
+    }
+}

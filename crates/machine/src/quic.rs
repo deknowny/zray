@@ -39,6 +39,11 @@ pub trait QuicStreams {
     /// How many bytes were accepted; fewer than given: wait.
     fn write(&mut self, stream: Self::Stream, data: &[u8]) -> Result<usize, Stopped>;
     fn finish(&mut self, stream: Self::Stream);
+    /// After [`QuicStreams::finish`]: the server's QUIC has everything, the end too. Until then giving
+    /// up receiving may overtake the data. `true` also if nobody knows.
+    fn is_confirmed(&self, _stream: Self::Stream) -> bool {
+        true
+    }
     /// Gives up sending.
     fn reset(&mut self, stream: Self::Stream, code: u32);
     /// Gives up receiving.

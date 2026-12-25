@@ -1864,6 +1864,103 @@ mod tests {
         }
     }
 
+    /// The server's word may change between any two looks at it, also within one call. Whenever it does, the
+    /// writer or the reader hears of the loss.
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_that_shows_between_two_looks_is_told() {
+        // A flush looks once and the end three times; after that the reader does.
+        for (flushes, looks) in [(false, 3), (true, 4)] {
+            for before in 0..=looks {
+                let what = format!("flushes: {flushes}, {before} looks before");
+                let says = Arc::new(std::sync::Mutex::new(VecDeque::from([Upload::Untold])));
+                let doubted = Doubted {
+                    answer: b"answer",
+                    says: says.clone(),
+                };
+                let mut stream = LayerStream::new(Box::new(Transparent), doubted);
+                stream.write_all(b"upload").await.unwrap();
+                let mut words = VecDeque::from(vec![Upload::Untold; before]);
+                words.push_back(Upload::Cut);
+                *says.lock().unwrap() = words;
+                if flushes {
+                    stream.flush().await.expect(&what);
+                }
+                let written = stream.shutdown().await;
+                let mut got = Vec::new();
+                let end = stream.read_to_end(&mut got).await;
+                assert_eq!(got, b"answer", "{what}");
+                let error = written.err().or(end.err()).expect(&what);
+                assert!(is_cut(&error), "{what}: {error}");
+            }
+        }
+    }
+
+    /// Has the whole answer at once and takes nothing.
+    struct Stuck {
+        answer: &'static [u8],
+        says: Arc<std::sync::Mutex<Upload>>,
+    }
+
+    impl AsyncRead for Stuck {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buf.put_slice(std::mem::take(&mut self.answer));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Stuck {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Stuck {
+        fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+            Poll::Ready(*self.says.lock().unwrap())
+        }
+    }
+
+    /// The end was let through with data still here. It does not leave after the answer either: the reader
+    /// hears of that, and not only when somebody else gives up.
+    #[tokio::test(start_paused = true)]
+    async fn what_never_leaves_is_a_loss_soon_after_the_answer() {
+        let says = Arc::new(std::sync::Mutex::new(Upload::Open));
+        let stuck = Stuck {
+            answer: b"answer",
+            says: says.clone(),
+        };
+        let mut stream = LayerStream::new(Box::new(Transparent), stuck);
+        stream.write_all(b"upload").await.unwrap();
+        stream.shutdown().await.unwrap();
+        *says.lock().unwrap() = Upload::Untold;
+        let start = tokio::time::Instant::now();
+        // With an empty buffer each time: whoever passes on what it got is given time for that.
+        let mut buffer = [0; 16];
+        assert_eq!(stream.read(&mut buffer).await.unwrap(), 6);
+        assert_eq!(buffer[..6], *b"answer");
+        let reading = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer));
+        let end = reading.await.expect("the reader waits for ever");
+        assert!(is_cut(&end.unwrap_err()));
+        let took = start.elapsed();
+        assert!((2_000..2_100).contains(&took.as_millis()), "{took:?}");
+    }
+
     /// The server has answered and ended. What is written after that is lost.
     struct Ended {
         answer: BytesMut,

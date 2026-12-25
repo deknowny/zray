@@ -1,0 +1,36 @@
+[package]
+name = "zray-hysteria2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Hysteria 2 client as sans-IO state machines, written from the public protocol page and RFCs"
+
+
+[features]
+default = ["quic"]
+# Runs on zray-quic: the traits of src/over_quic.rs.
+quic = ["dep:zray-quic", "dep:zray-quic-chrome"]
+
+[dependencies]
+# Payloads travel between layers without copying.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# Typed errors only (AGENTS.md).
+thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
+# Time, randomness, pipes and typed failures shared by every machine.
+zray-machine = { path = "../machine" }
+# The interface of congestion controllers. No crypto backend enabled: no ring, no rustls.
+quinn-proto = { version = "0.11.19", default-features = false }
+# The login is an HTTP/3 request; QPACK and QUIC's integers are there too.
+zray-http3 = { path = "../http3" }
+# The QUIC machine with TLS 1.3 on rock; no sockets of its own here.
+zray-quic = { path = "../quic", default-features = false, optional = true }
+# Chrome's hello and first datagrams.
+zray-quic-chrome = { path = "../quic-chrome", optional = true }
+
+[dev-dependencies]
+# Certificate verification in the tests.
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }
+# The test server's self-signed certificate. Test-only: ring signs nothing else.
+rcgen = { version = "0.13.2", default-features = false, features = ["ring", "crypto", "pem"] }

@@ -1,0 +1,14 @@
+[package]
+name = "zray-tuic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "TUIC v5 client as sans-IO state machines, written from the protocol's public description"
+
+[dependencies]
+# Payloads travel between layers without copying.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# Time, randomness, pipes, packets in pieces and typed failures shared by every machine.
+zray-machine = { path = "../machine" }

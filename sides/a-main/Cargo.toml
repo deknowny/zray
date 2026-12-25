@@ -1,0 +1,93 @@
+[package]
+name = "zray"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/deknowny/zray"
+publish = false
+
+[workspace]
+members = [".", "crates/browser-tls", "crates/hysteria1", "crates/hysteria1-tokio", "crates/hysteria2", "crates/hysteria2-tokio", "crates/http3", "crates/machine", "crates/opener", "crates/outbound", "crates/pilot", "crates/pilot-lab", "crates/quic", "crates/quic-chrome", "crates/quic-tokio", "crates/simnet", "crates/tuic", "crates/tuic-tokio"]
+exclude = ["fuzz"]
+
+[features]
+default = []
+
+[dependencies]
+# Browser ClientHello and TLS 1.3 client on rock: TLS and REALITY of the client side.
+zray-browser-tls = { path = "crates/browser-tls", default-features = false, features = ["tokio", "webpki-roots"] }
+# Our cryptographic primitives (pure Rust and assembly, no C): what the client side uses for
+# hashes, AEADs and key derivation. The same revision as zray-browser-tls.
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
+# The sans-IO building blocks every protocol is written with.
+zray-machine = { path = "crates/machine" }
+# Requests over QUIC, for XHTTP.
+zray-http3 = { path = "crates/http3" }
+# QUIC under them: the machine, Chrome's first flight, sockets and attempts on tokio.
+zray-quic = { path = "crates/quic", features = ["tokio"] }
+zray-quic-chrome = { path = "crates/quic-chrome" }
+zray-quic-tokio = { path = "crates/quic-tokio" }
+# The contract every outbound protocol implements (targets, dial errors, sockets); shared with
+# the QUIC protocols' crate, which cannot depend on this one.
+zray-outbound = { path = "crates/outbound" }
+# Hysteria 2 with its own QUIC.
+zray-hysteria1-tokio = { path = "crates/hysteria1-tokio" }
+zray-hysteria2-tokio = { path = "crates/hysteria2-tokio" }
+zray-tuic-tokio = { path = "crates/tuic-tokio" }
+# Which hello gets through to one server, within the caller's budget of handshakes.
+zray-opener = { path = "crates/opener" }
+# Async runtime for TCP/UDP IO, timers, task scheduling, channels, signals, and
+# async read/write utilities. `full` is intentionally not enabled; only the
+# runtime features needed by the first implementation phases are selected.
+tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+
+# DEFLATE of WebSocket messages (RFC 7692): browsers offer it, and a server may take the offer.
+# Pure Rust; zray-browser-tls has it already.
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
+# Shared byte storage for protocol payloads, copy loops, and low-copy buffer
+# ownership transitions. `std` is needed for the networked runtime environment.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+
+# JSON of share links, settings inside them and the lines of `zray check`.
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+
+# The only error abstraction allowed in project code. All
+# errors should be typed enums or structs derived with `thiserror`.
+thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
+
+# Warnings for whoever embeds the library and subscribes.
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+
+# Secure zeroing for private keys, short IDs, session secrets, and other
+# sensitive buffers. `derive` supports explicit zeroizing secret wrapper types.
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "derive"] }
+
+# Constant-time comparison helpers for authentication tags, keys, and protocol
+# values where branching on equality would be inappropriate.
+subtle = { version = "2.6.1", default-features = false, features = ["i128"] }
+
+# UUID parsing and serialization for VLESS/VMess user IDs. RNG features are not
+# enabled because config/user IDs are parsed rather than generated in core code.
+uuid = { version = "1.23.1", default-features = false, features = ["std", "serde"] }
+
+# Base64 decoding/encoding for public keys and config-facing protocol material.
+# `alloc` is enough for owned encoded/decoded buffers; `std` is not needed.
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+
+# Hex decoding/encoding for short IDs and byte-level config/protocol fixtures.
+# `alloc` is enough for owned encoded/decoded buffers; `std` is not needed.
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# Tests of long waits run on a paused clock.
+tokio = { version = "1.52.3", default-features = false, features = ["test-util"] }
+# Protocol machines over a network that repeats from a seed.
+zray-simnet = { path = "crates/simnet" }
+# Fixtures.
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }
+# An independent TLS server. Test-only: zray itself links no ring.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring", "crypto"] }

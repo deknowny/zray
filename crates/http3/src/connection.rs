@@ -80,12 +80,16 @@ struct Active<S> {
     /// They are encoded when there is a stream: the table changes with every request.
     fields: Vec<Field>,
     unsent: VecDeque<Bytes>,
+    /// Some of the body was taken. Before that `unsent` has only the headers, and never both.
+    has_body: bool,
     /// The request ends after `unsent`.
     is_last: bool,
     /// Its fields say how long the body is.
     has_length: bool,
     /// It is with QUIC, or the server stopped taking it.
     is_sent: bool,
+    /// And the server has confirmed it, or nobody will any more.
+    is_confirmed: bool,
     /// The server stopped taking it or the connection ended, and some of the body was not with QUIC yet.
     is_cut: bool,
     reader: ResponseReader,
@@ -288,6 +292,7 @@ impl<S: Copy + Ord> Connection<S> {
         self.open_streams(quic)?;
         for active in self.active.values_mut() {
             active.flush(quic);
+            active.confirm(quic);
             active.receive(&mut self.decoder, quic)?;
         }
         let waiting = self.active.values().filter(|one| one.is_waiting()).count();
@@ -370,9 +375,11 @@ impl<S: Copy + Ord> Connection<S> {
             number: None,
             fields: fields.to_vec(),
             unsent: VecDeque::new(),
+            has_body: false,
             is_last,
             has_length: fields.iter().any(|(name, _)| name == "content-length"),
             is_sent: false,
+            is_confirmed: false,
             is_cut: false,
             reader: ResponseReader::default(),
             is_read: false,
@@ -446,6 +453,7 @@ impl<S: Copy + Ord> Connection<S> {
             varint::put(&mut head, FRAME_DATA);
             varint::put(&mut head, chunk.len() as u64);
             active.unsent.extend([Bytes::from(head), chunk.freeze()]);
+            active.has_body = true;
             moved = true;
         }
         if tells_end && from.is_finished() {
@@ -473,8 +481,8 @@ impl<S: Copy + Ord> Connection<S> {
         self.active.get(&id).is_none_or(|active| active.is_sent)
     }
 
-    /// The server stopped taking the body, or the connection ended with an answer, before QUIC had all
-    /// that [`Connection::send_from`] took.
+    /// The server stopped taking the body, or the connection ended, before QUIC had all that
+    /// [`Connection::send_from`] took.
     #[must_use]
     pub fn is_cut(&self, id: RequestId) -> bool {
         self.active.get(&id).is_some_and(|active| active.is_cut)
@@ -488,6 +496,14 @@ impl<S: Copy + Ord> Connection<S> {
             .is_some_and(|active| !active.unsent.is_empty())
     }
 
+    /// The whole request is with QUIC, but the server has not confirmed it.
+    #[must_use]
+    pub fn is_unconfirmed(&self, id: RequestId) -> bool {
+        self.active
+            .get(&id)
+            .is_some_and(|active| active.is_sent && !active.is_confirmed)
+    }
+
     /// What came. Taking from the body makes room: call [`Connection::advance`] afterwards.
     pub fn exchange(&mut self, id: RequestId) -> Option<&mut Exchange> {
         self.active.get_mut(&id).map(|active| &mut active.exchange)
@@ -496,10 +512,7 @@ impl<S: Copy + Ord> Connection<S> {
     /// Ends a request, whatever state it is in.
     pub fn forget<Q: QuicStreams<Stream = S>>(&mut self, id: RequestId, quic: &mut Q) {
         if let Some(mut active) = self.active.remove(&id) {
-            if let Some(number) = active.number.filter(|_| !active.is_read) {
-                self.decoder.cancel(number);
-            }
-            active.give_up(quic, H3_REQUEST_CANCELLED);
+            active.cancel(&mut self.decoder, quic);
         }
     }
 
@@ -509,6 +522,13 @@ impl<S: Copy + Ord> Connection<S> {
         self.active
             .values()
             .any(|one| one.is_held && one.exchange.body.room() > 0)
+    }
+
+    /// The requests whose body is full: more of it waits in QUIC and holds a part of the
+    /// connection's window.
+    pub fn held(&self) -> impl Iterator<Item = RequestId> {
+        let held = self.active.iter().filter(|(_, one)| one.is_held);
+        held.map(|(id, _)| *id)
     }
 
     /// Requests wait only for the packet before them: send it, then call [`Connection::advance`]
@@ -587,7 +607,7 @@ impl<S: Copy + Ord> Connection<S> {
                     Read::Data(_) if matches!(one.kind, Kind::Ignored) => {}
                     Read::Data(data) => {
                         one.frames.push(data);
-                        result = self.hear(one);
+                        result = self.hear(one, quic);
                     }
                     Read::Blocked => return true,
                     Read::End | Read::Reset => {
@@ -607,7 +627,11 @@ impl<S: Copy + Ord> Connection<S> {
         result
     }
 
-    fn hear(&mut self, one: &mut Incoming<S>) -> Result<(), Broken> {
+    fn hear<Q: QuicStreams<Stream = S>>(
+        &mut self,
+        one: &mut Incoming<S>,
+        quic: &mut Q,
+    ) -> Result<(), Broken> {
         if matches!(one.kind, Kind::Unknown) {
             let Some(kind) = one.frames.integer() else {
                 return Ok(());
@@ -676,7 +700,7 @@ impl<S: Copy + Ord> Connection<S> {
             let body = std::mem::take(body);
             match kind {
                 FRAME_SETTINGS => self.settings(&body)?,
-                FRAME_GOAWAY => self.goaway(&body)?,
+                FRAME_GOAWAY => self.goaway(&body, quic)?,
                 _ => {}
             }
         }
@@ -740,7 +764,11 @@ impl<S: Copy + Ord> Connection<S> {
         Ok(())
     }
 
-    fn goaway(&mut self, mut body: &[u8]) -> Result<(), Broken> {
+    fn goaway<Q: QuicStreams<Stream = S>>(
+        &mut self,
+        mut body: &[u8],
+        quic: &mut Q,
+    ) -> Result<(), Broken> {
         let first = varint::take(&mut body).filter(|_| body.is_empty());
         // Always a request's stream, and never a higher one than before.
         let first = first
@@ -749,6 +777,8 @@ impl<S: Copy + Ord> Connection<S> {
         self.goaway = Some(first);
         for active in self.active.values_mut() {
             if active.number.is_none_or(|number| number >= first) {
+                // The server ignores its stream (RFC 9114, 5.2), but both sides would keep it.
+                active.cancel(&mut self.decoder, quic);
                 active.fail(&leaving());
             }
         }
@@ -839,9 +869,16 @@ impl<S: Copy> Active<S> {
         if self.is_last {
             quic.finish(stream);
             self.is_sent = true;
+            self.confirm(quic);
             moved = true;
         }
         moved
+    }
+
+    fn confirm<Q: QuicStreams<Stream = S>>(&mut self, quic: &Q) {
+        if self.is_sent && !self.is_confirmed {
+            self.is_confirmed = self.stream.is_none_or(|stream| quic.is_confirmed(stream));
+        }
     }
 
     /// An error is the whole connection's: the tables no longer agree.
@@ -905,21 +942,29 @@ impl<S: Copy> Active<S> {
 
     /// Nothing more goes out, and what has not is lost.
     fn stop_sending(&mut self) {
-        self.is_cut |= self.unsent.iter().any(|chunk| chunk[..] != *EMPTY_DATA);
+        let is_body = |chunk: &Bytes| chunk[..] != *EMPTY_DATA;
+        self.is_cut |= self.has_body && self.unsent.iter().any(is_body);
         self.unsent.clear();
         self.is_sent = true;
+        self.is_confirmed = true;
     }
 
     fn fail(&mut self, error: &DialError) {
-        if self.is_read {
-            // The answer is whole, so the request is not sent again.
-            self.stop_sending();
-        } else {
-            self.unsent.clear();
-            self.is_sent = true;
+        self.is_held = false;
+        // A loss even without a whole answer: the one that matters may be another request's.
+        self.stop_sending();
+        if !self.is_read {
             self.is_read = true;
             self.exchange.broken = Some(error.clone());
         }
+    }
+
+    /// Nobody needs the request any more.
+    fn cancel<Q: QuicStreams<Stream = S>>(&mut self, decoder: &mut Decoder, quic: &mut Q) {
+        if let Some(number) = self.number.filter(|_| !self.is_read) {
+            decoder.cancel(number);
+        }
+        self.give_up(quic, H3_REQUEST_CANCELLED);
     }
 
     /// Tells QUIC what no longer matters.

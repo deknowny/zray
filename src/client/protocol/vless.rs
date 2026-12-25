@@ -150,7 +150,10 @@ impl ProxyProtocol for Vless {
 
     fn udp(&self, first: &Target, resume: [u8; 8]) -> Result<Udp, DialError> {
         if self.shuns_quic && first.port == QUIC_PORT {
-            return Err(unsupported(
+            // About this target only: the others get theirs.
+            return Err(DialError::new(
+                Stage::Target,
+                Reason::Unsupported,
                 "UDP to port 443 with flow xtls-rprx-vision (xtls-rprx-vision-udp443 allows it)",
             ));
         }
@@ -186,7 +189,7 @@ pub(super) fn put_target(out: &mut impl BufMut, target: &Target) -> Result<(), D
                 .filter(|&length| length > 0)
                 .ok_or_else(|| {
                     DialError::new(
-                        Stage::Proxy,
+                        Stage::Target,
                         Reason::Unsupported,
                         format!("a target name of {} bytes (1 to 255 fit)", name.len()),
                     )
@@ -600,7 +603,9 @@ mod tests {
 
     #[test]
     fn plain_vision_refuses_udp_to_port_443() {
-        assert!(vless(true).udp(&target("192.0.2.1", 443), RESUME).is_err());
+        let refused = vless(true).udp(&target("192.0.2.1", 443), RESUME).err();
+        // Not `Proxy`, which stands for a server without UDP.
+        assert_eq!(refused.map(|error| error.stage), Some(Stage::Target));
         assert!(vless(true).udp(&target("192.0.2.1", 444), RESUME).is_ok());
         assert!(vless(false).udp(&target("192.0.2.1", 443), RESUME).is_ok());
         let mut allowed = vless(true);

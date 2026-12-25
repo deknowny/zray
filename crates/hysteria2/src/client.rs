@@ -1,6 +1,7 @@
 //! The client on one QUIC connection: authentication, then TCP streams and UDP sessions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 pub use zray_machine::SessionId;
@@ -177,9 +178,12 @@ impl<S: Copy + Ord> Client<S> {
             self.phase = Phase::Failed(error.clone());
             return Err(error);
         }
-        let Phase::Ready(accepted) = self.phase else {
+        let Phase::Ready(accepted) = &mut self.phase else {
             return Ok(());
         };
+        // Whatever it says: packets travel in datagrams, and nothing would tell of their loss.
+        accepted.udp &= quic.max_datagram_size().is_some();
+        let relays_udp = accepted.udp;
         self.refused.retain(|id| streams.get(*id).is_some());
         self.tcp.retain(|id, tcp| {
             let Some(entry) = streams.get_mut(*id) else {
@@ -203,10 +207,10 @@ impl<S: Copy + Ord> Client<S> {
                 }
             }
         });
-        if accepted.udp {
+        if relays_udp {
             self.send_packets(quic);
         }
-        self.receive_packets(quic);
+        self.receive_packets(env.now, quic);
         Ok(())
     }
 
@@ -318,9 +322,9 @@ impl<S: Copy + Ord> Client<S> {
         }
     }
 
-    fn receive_packets<Q: Quic<Stream = S>>(&mut self, quic: &mut Q) {
+    fn receive_packets<Q: Quic<Stream = S>>(&mut self, now: Instant, quic: &mut Q) {
         while let Some(datagram) = quic.read_datagram() {
-            let Some(received) = self.reassembler.push(datagram) else {
+            let Some(received) = self.reassembler.push(now, datagram) else {
                 continue;
             };
             let Some(packets) = self.udp.get_mut(&SessionId(received.session)) else {
@@ -486,7 +490,7 @@ fn parse_target(address: &str) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use zray_machine::SeededRandom;
 
@@ -501,6 +505,7 @@ mod tests {
         answers: BTreeMap<u32, VecDeque<Read>>,
         /// The server does not read any more.
         is_stopped: bool,
+        takes_datagrams: bool,
     }
 
     impl QuicStreams for Fake {
@@ -543,7 +548,7 @@ mod tests {
 
     impl Quic for Fake {
         fn max_datagram_size(&mut self) -> Option<usize> {
-            None
+            self.takes_datagrams.then_some(100)
         }
 
         fn send_datagram(&mut self, _datagram: Bytes) {}
@@ -610,6 +615,20 @@ mod tests {
 
         fn state(&mut self, id: StreamId) -> StreamState {
             self.streams.get_mut(id).unwrap().state.clone()
+        }
+    }
+
+    #[test]
+    fn a_server_without_datagrams_relays_no_udp() {
+        for takes_datagrams in [false, true] {
+            let (mut bed, _) = Bed::connected();
+            bed.client.phase = Phase::Ready(Accepted {
+                udp: true,
+                rate: ServerRate::Auto,
+            });
+            bed.quic.takes_datagrams = takes_datagrams;
+            bed.run().unwrap();
+            assert_eq!(bed.client.accepted().unwrap().udp, takes_datagrams);
         }
     }
 
