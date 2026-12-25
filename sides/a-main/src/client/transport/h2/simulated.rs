@@ -1,0 +1,3558 @@
+//! The HTTP/2 transports without sockets: over bad networks that repeat from a seed, and
+//! against a server that sends nonsense.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::{BufMut, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use zray_machine::{
+    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Reason, SeededRandom,
+    Stage, StreamId, StreamState, Streams, Upload,
+};
+use zray_outbound::{Opening, SystemDialer};
+use zray_simnet::hostile::{End, play};
+use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, TcpState, World};
+
+use super::super::direct::{Application, Muxed};
+use super::super::{Plan, plan};
+use super::hpack::{Decoder, Encoder};
+use super::tunnels::TURNS;
+use crate::client::driver::{LayerStream, Shared};
+use crate::client::parting::Parting;
+use crate::client::security::{Alpn, Connector};
+use crate::client::settings::Security;
+use crate::client::{Limits, Platform, Second, ServerSettings};
+use crate::link::Link;
+
+const MODES: [&str; 5] = [
+    "type=xhttp&path=/p&mode=stream-one",
+    "type=xhttp&path=/p&mode=stream-up",
+    "type=xhttp&path=/p&mode=packet-up",
+    "type=http&path=/p",
+    "type=grpc&serviceName=p",
+];
+
+fn machine(transport: &str, second: Second) -> Box<dyn Multiplexer> {
+    machine_with(
+        transport,
+        &Limits {
+            second,
+            ..Limits::default()
+        },
+    )
+}
+
+fn machine_with(transport: &str, limits: &Limits) -> Box<dyn Multiplexer> {
+    let link = format!(
+        "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
+         ?encryption=none&security=tls&sni=front.test&{transport}#x"
+    );
+    let ServerSettings::Stream(server) = Link::parse(&link).unwrap().settings else {
+        panic!("not a stream server");
+    };
+    match plan(&server, limits).unwrap() {
+        Plan::Multiplexer { machine, .. } => machine,
+        _ => panic!("{transport} does not share connections"),
+    }
+}
+
+fn frame(out: &mut BytesMut, kind: u8, flags: u8, id: u32, payload: &[u8]) {
+    out.put_uint(payload.len() as u64, 3);
+    out.put_u8(kind);
+    out.put_u8(flags);
+    out.put_u32(id);
+    out.put_slice(payload);
+}
+
+/// An HTTP/2 server that sends every upload back as its session's download. It knows only what
+/// our client uses, and its connections do not know each other's sessions.
+struct Echo {
+    greeted: bool,
+    decoder: Decoder,
+    encoder: Encoder,
+    /// Every download begins with so much more.
+    gives: usize,
+    /// Where a request's body goes: the stream of the download.
+    uploads: BTreeMap<u32, u32>,
+    /// Streams of downloads by session.
+    sessions: BTreeMap<String, u32>,
+    /// The numbers `packet-up` gives its requests, by stream.
+    numbers: BTreeMap<u32, u32>,
+    posts: Posts,
+    out: BytesMut,
+    /// Says nothing to the first upload until this much of it came.
+    holds: usize,
+    /// Ends a download after this much of it, and takes the rest of its upload in silence.
+    ends_after: usize,
+    /// That is only for the first download on the connection.
+    ends_first: bool,
+    /// Lets this much come at once, and says nothing about an upload before its end.
+    window: usize,
+    /// Never answers a `POST`.
+    is_mute: bool,
+    /// After so many requests it takes no more, as web servers do.
+    share: usize,
+    /// It says so only when so many more have come.
+    late: usize,
+    /// The last request it took.
+    last: u32,
+    /// What happens to the request after so many, in place of an answer.
+    fault: Option<(usize, Fault)>,
+    /// Requests that came after it had said that it takes no more.
+    refused: Rc<Cell<usize>>,
+    /// How much went into each download.
+    echoed: BTreeMap<u32, usize>,
+    /// Says nothing at all for so long.
+    sleeps: Duration,
+    awake_at: Option<Instant>,
+    held: Vec<(u32, Vec<u8>)>,
+    heard: Heard,
+    /// How much of uploads came.
+    taken: Rc<Cell<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// The stream is reset with this code.
+    Reset(u32),
+    /// The connection ends without a word.
+    End,
+}
+
+/// Bodies of `packet-up` by their numbers, for one session over any connections.
+type Posts = Rc<RefCell<BTreeMap<u32, Vec<u8>>>>;
+
+/// Instead of the number of a download: the data is taken and goes nowhere.
+const ELSEWHERE: u32 = 0;
+
+/// The last byte of every piece of an upload, over any connections.
+type Heard = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+
+impl Echo {
+    fn new() -> Self {
+        Self {
+            holds: 0,
+            ends_after: usize::MAX,
+            ends_first: false,
+            window: 0,
+            is_mute: false,
+            share: usize::MAX,
+            late: 0,
+            last: 0,
+            fault: None,
+            refused: Rc::default(),
+            echoed: BTreeMap::new(),
+            sleeps: Duration::ZERO,
+            awake_at: None,
+            held: Vec::new(),
+            heard: Heard::default(),
+            taken: Rc::default(),
+            gives: 0,
+            greeted: false,
+            decoder: Decoder::new(4096),
+            encoder: Encoder::new(),
+            uploads: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            numbers: BTreeMap::new(),
+            posts: Posts::default(),
+            out: BytesMut::new(),
+        }
+    }
+
+    fn answer(&mut self, id: u32, is_last: bool) {
+        let block = self.encoder.encode(&[
+            (":status".to_owned(), "200".to_owned()),
+            ("x-padding".to_owned(), "X".repeat(300)),
+        ]);
+        frame(&mut self.out, 1, 4 | u8::from(is_last), id, &block);
+    }
+
+    /// Says that it takes no more.
+    fn leave(&mut self) {
+        let last = [&self.last.to_be_bytes()[..], &[0; 4]].concat();
+        frame(&mut self.out, 7, 0, 0, &last);
+    }
+
+    fn has_ended(&self, download: u32) -> bool {
+        let echoed = self.echoed.get(&download);
+        (download == 1 || !self.ends_first)
+            && echoed.is_some_and(|echoed| *echoed >= self.ends_after)
+    }
+
+    /// Sends upload data back and lets more come.
+    fn echo(&mut self, id: u32, payload: &[u8]) {
+        self.heard.borrow_mut().extend(payload.last());
+        self.taken.set(self.taken.get() + payload.len());
+        let to = self.uploads[&id];
+        if let Some(number) = self.numbers.get(&id) {
+            let mut posts = self.posts.borrow_mut();
+            posts.entry(*number).or_default().extend(payload);
+        }
+        if self.window > 0 {
+            return;
+        }
+        if to != ELSEWHERE && !self.has_ended(to) {
+            *self.echoed.entry(to).or_default() += payload.len();
+            let is_last = self.has_ended(to);
+            frame(&mut self.out, 0, u8::from(is_last), to, payload);
+        }
+        let more = (payload.len() as u32).to_be_bytes();
+        frame(&mut self.out, 8, 0, 0, &more);
+        frame(&mut self.out, 8, 0, id, &more);
+    }
+
+    fn request(&mut self, id: u32, block: &[u8]) {
+        let fields = self.decoder.decode(block).unwrap();
+        let value = |name| super::connection::value(&fields, name).unwrap();
+        let path = value(":path");
+        let session = path
+            .strip_prefix("/p/")
+            .map(|rest| rest.split('/').next().unwrap_or_default().to_owned())
+            .filter(|session| session.len() == 36);
+        let Some(session) = session else {
+            self.uploads.insert(id, id);
+            return self.answer(id, false);
+        };
+        if value(":method") == "GET" {
+            self.sessions.insert(session, id);
+            self.answer(id, false);
+            for _ in 0..self.gives / 10_000 {
+                frame(&mut self.out, 0, 0, id, &[0; 10_000]);
+            }
+        } else {
+            // The download may be on another connection, which this server does not see.
+            let to = self.sessions.get(&session).copied();
+            self.uploads.insert(id, to.unwrap_or(ELSEWHERE));
+            let number = path.split(['/', '?']).nth(3);
+            if let Some(number) = number.and_then(|number| number.parse().ok()) {
+                self.numbers.insert(id, number);
+            }
+        }
+    }
+}
+
+impl Service for Echo {
+    fn wake_at(&self) -> Option<Instant> {
+        self.awake_at.filter(|_| !self.sleeps.is_zero())
+    }
+
+    fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
+        if env.now < *self.awake_at.get_or_insert(env.now + self.sleeps) {
+            return Ok(());
+        }
+        self.sleeps = Duration::ZERO;
+        if !self.greeted {
+            let Some(preface) = wire.up.take(24) else {
+                return Ok(());
+            };
+            assert!(preface.starts_with(b"PRI * HTTP/2.0"));
+            self.greeted = true;
+            if self.window > 0 {
+                let window = (self.window as u32).to_be_bytes();
+                frame(&mut self.out, 4, 0, 0, &[&[0, 4], &window[..]].concat());
+                frame(&mut self.out, 8, 0, 0, &window);
+            } else {
+                frame(&mut self.out, 4, 0, 0, &[]);
+            }
+        }
+        while let Some(head) = wire.up.peek(9) {
+            let length = usize::from(head[1]) << 8 | usize::from(head[2]);
+            let (kind, flags) = (head[3], head[4]);
+            let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+            let Some(whole) = wire.up.take(9 + length) else {
+                break;
+            };
+            let payload = &whole[9..];
+            match kind {
+                // They were on their way when it said that it takes no more.
+                0 | 1 if self.share == 0 && !self.uploads.contains_key(&id) => {
+                    self.refused.set(self.refused.get() + usize::from(kind));
+                    if kind == 1 && self.late > 0 {
+                        self.late -= 1;
+                        if self.late == 0 {
+                            self.leave();
+                        }
+                    }
+                }
+                0 if !self.uploads.contains_key(&id) => {}
+                0 => {
+                    let to = self.uploads[&id];
+                    let is_last = flags & 1 != 0;
+                    if to == 1 && self.holds > 0 {
+                        self.holds = self.holds.saturating_sub(length);
+                        self.held.push((id, payload.to_vec()));
+                        if self.holds == 0 {
+                            for (id, payload) in std::mem::take(&mut self.held) {
+                                self.echo(id, &payload);
+                            }
+                        }
+                    } else if !payload.is_empty() {
+                        self.echo(id, payload);
+                    }
+                    if is_last && to == id {
+                        if !self.has_ended(to) {
+                            frame(&mut self.out, 0, 1, to, &[]);
+                        }
+                    } else if is_last && !self.is_mute {
+                        self.answer(id, true);
+                    }
+                }
+                1 => {
+                    assert!(flags & 4 != 0);
+                    if let Some((left, fault)) = &mut self.fault {
+                        if *left == 0 {
+                            let fault = *fault;
+                            self.fault = None;
+                            // The table of headers must see it all the same.
+                            self.decoder.decode(&payload[5..]).unwrap();
+                            let Fault::Reset(code) = fault else {
+                                return Err(DialError::new(Stage::Transport, Reason::Closed, ""));
+                            };
+                            frame(&mut self.out, 3, 0, id, &code.to_be_bytes());
+                            continue;
+                        }
+                        *left -= 1;
+                    }
+                    self.request(id, &payload[5..]);
+                    self.share = self.share.saturating_sub(1);
+                    self.last = id;
+                    if self.share == 0 && self.late == 0 {
+                        self.leave();
+                    }
+                }
+                4 if flags & 1 == 0 => frame(&mut self.out, 4, 1, 0, &[]),
+                6 if flags & 1 == 0 => frame(&mut self.out, 6, 1, 0, payload),
+                _ => {}
+            }
+        }
+        while !self.out.is_empty() && wire.down.room() > 0 {
+            let size = self.out.len().min(wire.down.room());
+            wire.down.push(self.out.split_to(size));
+        }
+        Ok(())
+    }
+}
+
+/// An application that sends `size` bytes at `at` and waits for them to come back.
+struct Task {
+    at: Duration,
+    size: usize,
+    stream: Option<StreamId>,
+    sent: usize,
+    /// Says no more than this for now.
+    pause_after: usize,
+    /// Never reads what comes back.
+    is_deaf: bool,
+    received: usize,
+    /// All of it comes back, in order.
+    is_echoed: bool,
+    done: Option<Duration>,
+}
+
+/// The driver with its applications, for the simulated network.
+struct Phone {
+    machine: Box<dyn Multiplexer>,
+    streams: Streams,
+    links: Links,
+    connections: BTreeMap<LinkId, ConnectionId>,
+    tasks: Vec<Task>,
+    /// Connections somebody pays for.
+    allowed: usize,
+    /// How many nobody paid for.
+    refused: usize,
+    /// Every connection but the first takes forever to open.
+    is_first_only: bool,
+    /// How many connections in place of worn-out ones fail before one opens.
+    failing_renewals: usize,
+    renewals: usize,
+    /// At this time the connections there are fall silent; new ones work.
+    silence_at: Duration,
+    silent: Vec<ConnectionId>,
+    /// Tell the machine about the silence.
+    is_told: bool,
+    /// What fits into one write may reach the target twice.
+    replays: bool,
+    /// The system takes nothing for a silent connection.
+    is_full: bool,
+    /// A failed request is only counted.
+    endures: bool,
+    /// Applications only say that they have sent everything, and the server does not hear it.
+    lingers: bool,
+    /// Every tunnel gets its turn every time, whether it has something to do or not.
+    is_thorough: bool,
+    /// How long TCP may take to connect, as with the real connector.
+    dial_limit: Duration,
+    dialed: BTreeMap<ConnectionId, Instant>,
+    now: Option<Instant>,
+    start: Option<Instant>,
+}
+
+impl Phone {
+    fn new(transport: &str, tasks: &[(u64, usize)]) -> Self {
+        Self {
+            machine: machine(transport, Second::Crowded),
+            streams: Streams::default(),
+            links: Links::default(),
+            connections: BTreeMap::new(),
+            tasks: tasks
+                .iter()
+                .map(|(at, size)| Task {
+                    at: Duration::from_millis(*at),
+                    size: *size,
+                    stream: None,
+                    sent: 0,
+                    pause_after: usize::MAX,
+                    is_deaf: false,
+                    received: 0,
+                    is_echoed: true,
+                    done: None,
+                })
+                .collect(),
+            allowed: usize::MAX,
+            refused: 0,
+            is_first_only: false,
+            failing_renewals: 0,
+            renewals: 0,
+            silence_at: Duration::MAX,
+            silent: Vec::new(),
+            is_told: false,
+            replays: false,
+            is_full: false,
+            endures: false,
+            lingers: false,
+            is_thorough: false,
+            dial_limit: Duration::from_secs(8),
+            dialed: BTreeMap::new(),
+            now: None,
+            start: None,
+        }
+    }
+
+    /// Changes when the machine moves data of an application or drops a stream.
+    fn versions(&self) -> Vec<u64> {
+        let ids = self.tasks.iter().filter_map(|task| task.stream);
+        let entries = ids.filter_map(|id| self.streams.get(id));
+        entries.map(|entry| entry.pipes.version()).collect()
+    }
+
+    /// Applications read and write what they can.
+    fn work(&mut self, now: Duration) {
+        for (number, task) in self.tasks.iter_mut().enumerate() {
+            if now < task.at || (task.done.is_some() && !self.lingers) {
+                continue;
+            }
+            let id = *task.stream.get_or_insert_with(|| self.streams.add());
+            let allowed = task.size.min(task.pause_after);
+            // As in the real driver, an application that does nothing is not noticed.
+            let entry = self.streams.get(id).unwrap();
+            if let StreamState::Failed(error) = &entry.state {
+                if self.endures {
+                    continue;
+                }
+                panic!("task {number} at {now:?}: {error}");
+            }
+            let may_send = entry.pipes.up.room() > 0 && task.sent < allowed;
+            if !may_send && entry.pipes.down.is_empty() {
+                continue;
+            }
+            let entry = self.streams.get_mut(id).unwrap();
+            let byte = |place: usize| (place * 7 + number) as u8;
+            while entry.pipes.up.room() > 0 && task.sent < allowed {
+                let size = (allowed - task.sent).min(5_000);
+                let part: BytesMut = (task.sent..task.sent + size).map(byte).collect();
+                let is_whole = size == task.size;
+                entry.replay = (self.replays && is_whole).then(|| part.clone());
+                entry.pipes.up.push(part);
+                task.sent += size;
+            }
+            if self.lingers && task.sent == task.size {
+                entry.pipes.up.finish();
+            }
+            while !task.is_deaf
+                && let Some(part) = entry.pipes.down.pop()
+            {
+                for got in part {
+                    if task.is_echoed {
+                        assert_eq!(got, byte(task.received), "task {number}");
+                    }
+                    task.received += 1;
+                }
+            }
+            if task.received == task.size {
+                task.done = Some(now);
+                entry.abandoned = !self.lingers;
+            }
+        }
+    }
+}
+
+impl Client for Phone {
+    fn advance(&mut self, host: &mut Host<'_>) {
+        self.start.get_or_insert(host.now());
+        self.now = Some(host.now());
+        if host.elapsed() >= self.silence_at {
+            self.silence_at = Duration::MAX;
+            self.silent.extend(self.connections.values());
+            if self.is_told {
+                self.machine.network_changed(host.now());
+            }
+        }
+        for round in 0.. {
+            assert!(round < 10_000, "the machine turns without end");
+            self.work(host.elapsed());
+            let before = self.versions();
+            if self.is_thorough {
+                self.streams.iter_mut().for_each(drop);
+                self.links.iter_mut().for_each(drop);
+            }
+            self.machine
+                .advance(&mut host.env(), &mut self.streams, &mut self.links);
+            // The applications have something to read or room to write.
+            let mut moved = self.versions() != before;
+            let links = &mut self.links;
+            self.connections.retain(|id, connection| {
+                let is_needed = links.get_mut(*id).is_some();
+                if !is_needed {
+                    host.close(*connection);
+                }
+                is_needed
+            });
+            let ids: Vec<_> = links.ids().collect();
+            for id in ids {
+                // As with the real driver, the machine hears only of connections that changed.
+                links.drive(id, |entry| {
+                    if matches!(entry.state, LinkState::Failed(_)) {
+                        return false;
+                    }
+                    if !self.connections.contains_key(&id) {
+                        let left = if entry.is_renewal {
+                            self.renewals += 1;
+                            usize::from(self.renewals > self.failing_renewals)
+                        } else {
+                            let left = self.allowed;
+                            self.allowed = left.saturating_sub(1);
+                            self.refused += usize::from(left == 0);
+                            left
+                        };
+                        if left == 0 {
+                            let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
+                            entry.state = LinkState::Failed(error);
+                            moved = true;
+                            return true;
+                        }
+                    }
+                    let connection = *self
+                        .connections
+                        .entry(id)
+                        .or_insert_with(|| host.connect(ServerId(0)));
+                    let dialed = *self.dialed.entry(connection).or_insert(host.now());
+                    if entry.state == LinkState::Connecting
+                        && host.now() >= dialed + self.dial_limit
+                    {
+                        let error = DialError::new(Stage::Connect, Reason::Timeout, "no answer");
+                        entry.state = LinkState::Failed(error);
+                        moved = true;
+                        return true;
+                    }
+                    let is_first = self.dialed.keys().next() == Some(&connection);
+                    if self.is_first_only && !is_first {
+                        return false;
+                    }
+                    if self.silent.contains(&connection) {
+                        // The system still takes what it has room for.
+                        let has_room = self.replays && !self.is_full;
+                        return has_room && entry.pipes.up.skip(usize::MAX) > 0;
+                    }
+                    let (before, state) = (entry.pipes.version(), entry.state.clone());
+                    match host.pump(connection, &mut entry.pipes) {
+                        Ok(TcpState::Open) if entry.state == LinkState::Connecting => {
+                            entry.state = LinkState::Open {
+                                alpn: Some("h2".to_owned()),
+                            };
+                            moved = true;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            entry.state = LinkState::Failed(error);
+                            moved = true;
+                        }
+                    }
+                    let has_changed = entry.pipes.version() != before || entry.state != state;
+                    moved |= has_changed;
+                    has_changed
+                });
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        let start = self.start?;
+        let tasks = self.tasks.iter().filter(|task| task.stream.is_none());
+        let next = tasks.map(|task| start + task.at);
+        let silence = start.checked_add(self.silence_at);
+        let now = self.now;
+        let dials = self.dialed.values().map(|at| *at + self.dial_limit);
+        next.chain(self.machine.wake_at())
+            .chain(silence)
+            .chain(dials.filter(|at| now.is_some_and(|now| *at > now)))
+            .min()
+    }
+}
+
+fn world(seed: u64, transport: &str, path: Path, tasks: &[(u64, usize)]) -> World<Phone> {
+    let mut world = World::new(seed, Phone::new(transport, tasks));
+    let id = world.add_server(path);
+    world.listen(id, || Box::new(Echo::new()));
+    world
+}
+
+#[test]
+fn bad_networks_lose_nothing_and_repeat() {
+    let path = Path {
+        loss: 30,
+        loss_run: 300,
+        reorder: 20,
+        jitter: Duration::from_millis(30),
+        rate: Some(400_000),
+        ..Path::default()
+    };
+    for transport in MODES {
+        for seed in 0..8 {
+            let run = || {
+                let tasks = [(0, 150_000), (10, 1), (500, 60_000), (2_000, 300)];
+                let mut world = world(seed, transport, path.clone(), &tasks);
+                world.run(Duration::from_secs(120));
+                for (number, task) in world.client.tasks.iter().enumerate() {
+                    let received = task.received;
+                    assert!(
+                        task.done.is_some(),
+                        "{transport}, seed {seed}, task {number}: {received}"
+                    );
+                }
+                // A stall may look like death.
+                let connections = world.usage().connections;
+                assert!(connections <= 3, "{transport}, seed {seed}: {connections}");
+                world.net().trace().digest()
+            };
+            assert_eq!(run(), run(), "{transport}, seed {seed}");
+        }
+    }
+}
+
+/// While the application was asleep the carrier forgot the connection. The next request must
+/// not wait for TCP to notice.
+#[test]
+fn a_connection_dead_after_sleep_is_replaced_soon() {
+    for transport in MODES {
+        let path = Path {
+            censor: Censor {
+                nat_idle: Some(Duration::from_secs(30)),
+                ..Censor::default()
+            },
+            ..Path::default()
+        };
+        let mut world = world(1, transport, path, &[(0, 1_000), (100_000, 1_000)]);
+        world.run(Duration::from_secs(110));
+        let done = world.client.tasks[1].done.expect(transport);
+        let took = done - Duration::from_secs(100);
+        assert!(took < Duration::from_millis(1_500), "{transport}: {took:?}");
+        assert_eq!(world.usage().connections, 2, "{transport}");
+    }
+}
+
+/// Runs `tasks` while the connections of the first second die without a word, and says how
+/// long the last one took and how many connections there were.
+fn after_silence(transport: &str, is_told: bool, tasks: &[(u64, usize)]) -> (Duration, u64) {
+    let mut world = world(1, transport, Path::default(), tasks);
+    world.client.silence_at = Duration::from_secs(1);
+    world.client.is_told = is_told;
+    world.run(Duration::from_secs(10));
+    let last = world.client.tasks.last().unwrap();
+    let done = last.done.expect(transport);
+    (done - last.at, world.usage().connections)
+}
+
+#[test]
+fn the_first_request_after_silence_gets_through() {
+    for transport in MODES {
+        let (took, connections) = after_silence(transport, false, &[(0, 1_000), (3_000, 1_000)]);
+        assert!(took < Duration::from_millis(500), "{transport}: {took:?}");
+        assert_eq!(connections, 2, "{transport}");
+    }
+}
+
+/// The request right after the silence is lost: nobody could know. The next one must not be.
+#[test]
+fn a_request_without_answer_warns_the_next() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (500, 1_000), (1_010, 1_000), (4_000, 1_000)];
+        let (took, connections) = after_silence(transport, false, &tasks);
+        assert!(took < Duration::from_millis(500), "{transport}: {took:?}");
+        assert_eq!(connections, 2, "{transport}");
+    }
+}
+
+/// The application goes on talking after the network died, and nobody can pay for another
+/// connection. The upload takes the only one there is.
+#[test]
+fn an_upload_without_a_second_connection_does_not_spin() {
+    for transport in MODES {
+        let tasks = [(0, 2_000), (4_000, 1_000), (6_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.silence_at = Duration::from_secs(1);
+        world.client.allowed = 1;
+        world.client.endures = true;
+        world.client.tasks[0].pause_after = 1_000;
+        world.run(Duration::from_millis(5_990));
+        assert_eq!(world.client.tasks[0].received, 1_000, "{transport}");
+        world.client.tasks[0].pause_after = usize::MAX;
+        world.run(Duration::from_secs(10));
+        assert_eq!(world.client.tasks[0].sent, 2_000, "{transport}");
+        assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
+/// The connection opened instead of the silent one died too. It had more patience, but not
+/// without end.
+#[test]
+fn a_replacement_that_dies_is_replaced() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (3_000, 1_000), (8_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.silence_at = Duration::from_secs(1);
+        world.run(Duration::from_secs(4));
+        world.client.silence_at = Duration::from_secs(5);
+        world.run(Duration::from_secs(14));
+        let last = &world.client.tasks[2];
+        let took = last.done.expect(transport) - last.at;
+        // 4.5 s of patience, a connection and the answer.
+        assert!(took < Duration::from_secs(5), "{transport}: {took:?}");
+        assert_eq!(world.usage().connections, 3, "{transport}");
+    }
+}
+
+/// Runs `tasks` that may be sent twice; the network dies at `silence_at`.
+fn rescued(transport: &str, silence_at: u64, tasks: &[(u64, usize)]) -> World<Phone> {
+    let mut world = world(1, transport, Path::default(), tasks);
+    world.client.silence_at = Duration::from_millis(silence_at);
+    world.client.replays = true;
+    world.run(Duration::from_secs(10));
+    world
+}
+
+/// The request right after the silence is not lost if it may be sent twice.
+#[test]
+fn a_lost_request_goes_out_again() {
+    for transport in MODES {
+        for before in [vec![], vec![(700, 1_000), (800, 1_000), (900, 1_000)]] {
+            let mut tasks = vec![(0, 1_000), (500, 1_000)];
+            tasks.extend(before);
+            tasks.push((1_010, 1_000));
+            let world = rescued(transport, 1_000, &tasks);
+            let last = world.client.tasks.last().unwrap();
+            let took = last.done.expect(transport) - last.at;
+            assert!(took < Duration::from_millis(700), "{transport}: {took:?}");
+            assert_eq!(world.usage().connections, 2, "{transport}");
+        }
+    }
+}
+
+/// Many are lost at once: one connection saves them all.
+#[test]
+fn one_connection_saves_all() {
+    for transport in MODES {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend((0..10).map(|number| (1_001 + number, 1_000)));
+        let world = rescued(transport, 1_000, &tasks);
+        for task in &world.client.tasks {
+            let took = task.done.expect(transport) - task.at;
+            assert!(took < Duration::from_millis(700), "{transport}: {took:?}");
+        }
+        assert_eq!(world.usage().connections, 2, "{transport}");
+    }
+}
+
+/// Both connections die, and the second looks as alive as the first did.
+#[test]
+fn a_request_is_not_saved_on_another_dead_connection() {
+    let extra = "%7B%22xmux%22:%7B%22maxConnections%22:2%7D%7D";
+    for mode in ["stream-one", "stream-up", "packet-up"] {
+        let transport = format!("type=xhttp&path=/p&mode={mode}&extra={extra}");
+        let tasks = [
+            (0, 1_000),
+            (100, 1_000),
+            (900, 1_000),
+            (910, 1_000),
+            (1_010, 1_000),
+        ];
+        let world = rescued(&transport, 1_000, &tasks);
+        let last = world.client.tasks.last().unwrap();
+        let took = last.done.expect(mode) - last.at;
+        assert!(took < Duration::from_millis(500), "{mode}: {took:?}");
+        assert_eq!(world.usage().connections, 3, "{mode}");
+    }
+}
+
+/// The network dies under an upload that has filled the system's buffer.
+#[test]
+fn a_request_beside_a_stuck_upload_is_saved() {
+    for transport in MODES {
+        let mut world = world(
+            1,
+            transport,
+            Path::default(),
+            &[(0, 900_000), (1_010, 1_000)],
+        );
+        world.client.silence_at = Duration::from_millis(1_000);
+        world.client.replays = true;
+        world.client.is_full = true;
+        world.run(Duration::from_secs(10));
+        let last = &world.client.tasks[1];
+        let took = last.done.expect(transport) - last.at;
+        assert!(took < Duration::from_millis(1_500), "{transport}: {took:?}");
+        assert_eq!(world.usage().connections, 2, "{transport}");
+    }
+}
+
+/// The server got the request and answers the `PING`, but the target thinks for long.
+#[test]
+fn a_slow_target_does_not_ask_twice() {
+    for transport in MODES {
+        let mut world = World::new(1, Phone::new(transport, &[(0, 1_000), (100, 1_000)]));
+        world.client.replays = true;
+        let id = world.add_server(Path::default());
+        world.listen(id, || {
+            let mut echo = Echo::new();
+            echo.holds = 1_100;
+            Box::new(echo)
+        });
+        world.run(Duration::from_secs(10));
+        assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
+/// The first connection took five seconds to open. That is not the usual round trip.
+#[test]
+fn a_slow_start_delays_the_rescue_by_seconds_at_most() {
+    for transport in MODES {
+        for asked_after in [10, 400] {
+            let tasks = [(0, 1_000), (6_000 + asked_after, 1_000)];
+            let mut world = World::new(1, Phone::new(transport, &tasks));
+            world.client.silence_at = Duration::from_secs(6);
+            let id = world.add_server(Path::default());
+            let is_first = std::cell::Cell::new(true);
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                if is_first.replace(false) {
+                    echo.sleeps = Duration::from_secs(5);
+                }
+                Box::new(echo)
+            });
+            // Nobody saves the first request: it would get a connection of its own.
+            world.run(Duration::from_millis(5_500));
+            world.client.replays = true;
+            world.run(Duration::from_secs(20));
+            let last = &world.client.tasks[1];
+            let took = last.done.expect(transport) - last.at;
+            // Not by three times those five seconds. Sooner would cost connections on a
+            // slow network, whose first round trip is as long.
+            assert!(took < Duration::from_secs(5), "{transport}: {took:?}");
+        }
+    }
+}
+
+/// The server has the request and says it is alive, and then the network dies.
+#[test]
+fn a_request_that_waits_for_its_target_is_saved() {
+    for transport in MODES {
+        for silence_at in [300, 900, 2_500] {
+            // gRPC servers do not like to be asked for the third time.
+            if silence_at > 2_000 && transport.contains("grpc") {
+                continue;
+            }
+            let mut world = World::new(1, Phone::new(transport, &[(0, 1_000)]));
+            world.client.replays = true;
+            world.client.silence_at = Duration::from_millis(silence_at);
+            let id = world.add_server(Path::default());
+            let is_first = std::cell::Cell::new(true);
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                if is_first.replace(false) {
+                    echo.holds = usize::MAX;
+                }
+                Box::new(echo)
+            });
+            world.run(Duration::from_secs(12));
+            let done = world.client.tasks[0].done.expect(transport);
+            assert!(done < Duration::from_secs(5), "{transport}: {done:?}");
+            assert_eq!(world.usage().connections, 2, "{transport}");
+        }
+    }
+}
+
+/// Connections opened for nothing on networks that are bad, but alive.
+#[test]
+fn a_bad_network_is_seldom_taken_for_a_dead_one() {
+    for (jitter, loss, rate) in [
+        (30, 0, None),
+        (100, 0, None),
+        (30, 20, None),
+        (100, 50, None),
+        (0, 0, Some(12_000)),
+        (0, 0, Some(100_000)),
+    ] {
+        let path = Path {
+            jitter: Duration::from_millis(jitter),
+            loss,
+            rate,
+            ..Path::default()
+        };
+        for transport in MODES {
+            let (mut plain, mut saving) = (0, 0);
+            for seed in 0..20 {
+                for replays in [false, true] {
+                    // An upload beside small requests, one a second.
+                    let mut tasks = vec![(0, 60_000)];
+                    tasks.extend((1..20).map(|number| (number * 1_000 + 500, 500)));
+                    let mut world = world(seed, transport, path.clone(), &tasks);
+                    world.client.replays = replays;
+                    world.run(Duration::from_secs(60));
+                    let all = world.client.tasks.iter().all(|task| task.done.is_some());
+                    assert!(all, "{transport} {jitter} {loss} {rate:?} seed {seed}");
+                    let count = world.usage().connections;
+                    // One for every request at most.
+                    assert!(
+                        count <= 1 + 20,
+                        "{transport} {jitter} {loss} {rate:?} seed {seed}"
+                    );
+                    *(if replays { &mut saving } else { &mut plain }) += count;
+                }
+            }
+            println!(
+                "jitter {jitter} ms, loss {loss}/1000, rate {rate:?}, {transport}: \
+                 connections in 20 runs of 20 requests: {plain}, with rescue {saving}"
+            );
+            // A slow network loses nothing: there one more connection only takes its share.
+            let most = if loss > 0 { plain * 3 / 2 } else { plain };
+            assert!(
+                saving <= most,
+                "{transport} {jitter} {loss} {rate:?}: {plain}, with rescue {saving}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_change_of_network_costs_the_next_request_nothing() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (500, 1_000), (1_010, 1_000)];
+        let (took, connections) = after_silence(transport, true, &tasks);
+        assert!(took < Duration::from_millis(500), "{transport}: {took:?}");
+        assert_eq!(connections, 2, "{transport}");
+    }
+}
+
+#[test]
+fn a_slow_server_is_not_a_dead_one() {
+    let path = Path {
+        delay: Duration::from_millis(400),
+        ..Path::default()
+    };
+    for transport in MODES {
+        let tasks = [(0, 1_000), (4_000, 1_000), (9_000, 1_000), (9_100, 1_000)];
+        let mut world = world(1, transport, path.clone(), &tasks);
+        world.run(Duration::from_secs(30));
+        let all = world.client.tasks.iter().all(|task| task.done.is_some());
+        assert!(all, "{transport}");
+        assert_eq!(world.usage().connections, 1, "{transport}");
+    }
+}
+
+/// Five seconds of upload stand before every question, and the server is silent until it has
+/// them all. Requests meanwhile may get one more connection, not one each.
+#[test]
+fn a_full_queue_does_not_open_connections_without_end() {
+    const SIZE: usize = 60_000;
+    let path = Path {
+        rate: Some(12_000),
+        ..Path::default()
+    };
+    let mut tasks = vec![(0, SIZE)];
+    tasks.extend((0..6).map(|number| (1_000 + number * 700, 500)));
+    for transport in MODES {
+        let mut world = World::new(1, Phone::new(transport, &tasks));
+        let id = world.add_server(path.clone());
+        let is_first = std::cell::Cell::new(true);
+        world.listen(id, move || {
+            let mut echo = Echo::new();
+            echo.holds = if is_first.replace(false) { SIZE } else { 0 };
+            Box::new(echo)
+        });
+        world.run(Duration::from_secs(60));
+        let all = world.client.tasks.iter().all(|task| task.done.is_some());
+        assert!(all, "{transport}");
+        let connections = world.usage().connections;
+        assert!(connections <= 2, "{transport}: {connections}");
+    }
+}
+
+/// Connections open, and nobody ever speaks.
+#[test]
+fn silence_everywhere_does_not_open_connections_without_end() {
+    let tasks: Vec<_> = (0..10).map(|number| (number * 1_200, 1_000)).collect();
+    for transport in MODES {
+        let mut world = World::new(1, Phone::new(transport, &tasks));
+        world.add_server(Path::default());
+        world.run(Duration::from_secs(14));
+        assert_eq!(world.usage().connections, 3, "{transport}");
+    }
+}
+
+/// The connection has carried its requests and nobody pays for another: the upload goes on.
+#[test]
+fn an_upload_outlives_its_connections_share() {
+    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = world(1, &transport, Path::default(), &[(0, 100_000)]);
+    world.client.allowed = 1;
+    world.client.failing_renewals = usize::MAX;
+    world.run(Duration::from_secs(60));
+    assert!(world.client.tasks[0].done.is_some());
+    assert_eq!(world.usage().connections, 1);
+}
+
+/// An upload that wears out connection after connection still gets the answers to its last requests
+/// on each, and the server gets it whole. A stream that failed is a panic in `Phone::work`.
+#[test]
+fn an_upload_moves_on_without_losing_answers() {
+    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, &[(0, 100_000)]));
+    let server = world.add_server(Path::default());
+    // The opening pays for the first connection only.
+    world.client.allowed = 1;
+    let posts = Posts::default();
+    let taken = posts.clone();
+    world.listen(server, move || {
+        let mut echo = Echo::new();
+        echo.posts = taken.clone();
+        Box::new(echo)
+    });
+    // Only what comes over the download's connection comes back: the server's side is compared.
+    world.client.tasks[0].is_echoed = false;
+    world.run(Duration::from_secs(60));
+    let arrived: Vec<u8> = posts.borrow().values().flatten().copied().collect();
+    let sent: Vec<u8> = (0..100_000_usize).map(|place| (place * 7) as u8).collect();
+    assert!(arrived == sent, "{} bytes arrived", arrived.len());
+    // The third one opens when the second has carried its share.
+    assert!(world.usage().connections > 2);
+}
+
+/// Enough for all that an upload of [`wearing`] may wait for.
+const TO_END: Duration = Duration::from_secs(200);
+
+/// Uploads of 2400 `POST`s each, one every 10 ms, over connections that carry 600 requests by our
+/// count. Only the first one is paid by an opening; `failing` of the next ones do not open. `share`:
+/// what the server takes over one. How many `POST`s arrived, and the most over one connection.
+fn wearing(
+    uploads: usize,
+    failing: usize,
+    share: usize,
+    until: Duration,
+) -> (World<Phone>, usize, usize) {
+    wearing_until_one_ends(uploads, failing, share, until, usize::MAX)
+}
+
+/// The same, and the server ends the first download after `ends_after` bytes.
+fn wearing_until_one_ends(
+    uploads: usize,
+    failing: usize,
+    share: usize,
+    until: Duration,
+    ends_after: usize,
+) -> (World<Phone>, usize, usize) {
+    let extra = "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22hMaxRequestTimes%22:600%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let tasks = vec![(0, 2_400_000); uploads];
+    let mut world = World::new(1, Phone::new(&transport, &tasks));
+    let server = world.add_server(Path::default());
+    world.client.allowed = 1;
+    world.client.failing_renewals = failing;
+    world.client.endures = true;
+    let taken = Rc::new(RefCell::new(Vec::<Heard>::new()));
+    let connections = taken.clone();
+    world.listen(server, move || {
+        let mut echo = Echo::new();
+        echo.share = share;
+        (echo.ends_after, echo.ends_first) = (ends_after, true);
+        connections.borrow_mut().push(echo.heard.clone());
+        Box::new(echo)
+    });
+    for task in &mut world.client.tasks {
+        task.is_echoed = false;
+    }
+    world.run(until);
+    let each: Vec<usize> = taken
+        .borrow()
+        .iter()
+        .map(|one| one.borrow().len())
+        .collect();
+    let most = each.iter().copied().max().unwrap_or(0);
+    (world, each.iter().sum(), most)
+}
+
+/// Uploads in pieces of 1000 bytes, one every 10 ms and each a `POST` of its own, to a server whose
+/// connections are made by `echo`, which gets their number. What arrived, by numbers, and how many
+/// requests each connection refused.
+fn pieces(
+    tasks: &[(u64, usize)],
+    requests: u32,
+    until: Duration,
+    echo: impl Fn(usize) -> Echo + 'static,
+) -> (World<Phone>, Posts, Vec<usize>) {
+    let extra = format!(
+        "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22hMaxRequestTimes%22:{requests}%7D%7D"
+    );
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, tasks));
+    let server = world.add_server(Path::default());
+    world.client.endures = true;
+    for task in &mut world.client.tasks {
+        task.is_echoed = false;
+    }
+    let posts = Posts::default();
+    let taken = posts.clone();
+    let refused = Rc::new(RefCell::new(Vec::<Rc<Cell<usize>>>::new()));
+    let connections = refused.clone();
+    world.listen(server, move || {
+        let mut echo = echo(connections.borrow().len());
+        echo.posts = taken.clone();
+        connections.borrow_mut().push(echo.refused.clone());
+        Box::new(echo)
+    });
+    world.run(until);
+    let refused = refused.borrow().iter().map(|one| one.get()).collect();
+    (world, posts, refused)
+}
+
+/// One upload of 300 pieces.
+fn in_pieces(echo: impl Fn(usize) -> Echo + 'static) -> (World<Phone>, Posts) {
+    let (world, posts, _) = pieces(&[(0, 300_000)], 600, Duration::from_secs(120), echo);
+    (world, posts)
+}
+
+/// Every piece is there, once and in its place.
+fn is_whole(posts: &Posts, pieces: u32) -> bool {
+    let posts = posts.borrow();
+    let all: Vec<u8> = posts.values().flatten().copied().collect();
+    posts.keys().copied().eq(0..pieces)
+        && posts.values().all(|body| body.len() == 1000)
+        && all
+            .iter()
+            .enumerate()
+            .all(|(place, got)| *got == (place * 7) as u8)
+}
+
+/// Nothing arrived twice, whatever became of the rest.
+fn is_nothing_doubled(posts: &Posts) -> bool {
+    posts.borrow().values().all(|body| body.len() <= 1000)
+}
+
+/// Several `POST`s are on their way when the server says that it takes no more.
+#[test]
+fn what_a_leaving_server_refused_goes_out_again() {
+    let (world, posts) = in_pieces(|_| Echo {
+        share: 100,
+        ..Echo::new()
+    });
+    assert!(!has_failed(&world));
+    assert!(is_whole(&posts, 300), "{:?}", posts.borrow().keys());
+    assert!((4..=6).contains(&world.usage().connections));
+}
+
+/// A second refusal of the same piece is the end.
+#[test]
+fn a_piece_goes_out_again_only_once() {
+    let (world, posts) = in_pieces(|number| Echo {
+        share: if number == 0 { 100 } else { 1 },
+        ..Echo::new()
+    });
+    assert!(has_failed(&world));
+    assert!(is_nothing_doubled(&posts));
+    assert!(posts.borrow().len() < 110, "{:?}", posts.borrow().keys());
+}
+
+/// Only `REFUSED_STREAM` says that nothing was done with it. In doubt the application sees an error.
+#[test]
+fn a_piece_that_may_have_arrived_does_not_go_out_again() {
+    let resets = (0..14).map(Fault::Reset);
+    for fault in resets.chain([Fault::End]) {
+        let (world, posts) = in_pieces(move |number| Echo {
+            fault: (number == 0).then_some((50, fault)),
+            ..Echo::new()
+        });
+        let is_refused = fault == Fault::Reset(7);
+        assert_eq!(has_failed(&world), !is_refused, "{fault:?}");
+        assert_eq!(is_whole(&posts, 300), is_refused, "{fault:?}");
+        assert!(is_nothing_doubled(&posts), "{fault:?}");
+    }
+}
+
+/// The newest 200 KiB are kept, and nothing waits for room: what the server refuses may be less than what
+/// has no answer yet, but not more than what is kept.
+#[test]
+fn what_is_kept_has_a_limit() {
+    const SIZE: usize = 2_000_000;
+    // A `POST` of 40 KB every so many milliseconds, 80 ms there and back.
+    // `late`: so many the server has refused before it says so.
+    for (pause, late, is_kept) in [(40, 0, true), (5, 8, false)] {
+        let extra =
+            format!("%7B%22scMaxEachPostBytes%22:40000,%22scMinPostsIntervalMs%22:{pause}%7D");
+        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+        let server = world.add_server(Path::default());
+        let posts = Posts::default();
+        let refused = Rc::new(Cell::new(0));
+        let (taken, count) = (posts.clone(), refused.clone());
+        world.listen(server, move || {
+            Box::new(Echo {
+                posts: taken.clone(),
+                refused: count.clone(),
+                window: 10_000_000,
+                share: 20,
+                late,
+                ..Echo::new()
+            })
+        });
+        world.client.endures = true;
+        world.client.tasks[0].is_echoed = false;
+        world.run(Duration::from_secs(60));
+        let arrived: usize = posts.borrow().values().map(Vec::len).sum();
+        let refused = refused.get();
+        assert_eq!(arrived == SIZE, is_kept, "{pause}: {arrived}, {refused}");
+        assert_eq!(has_failed(&world), !is_kept, "{pause}");
+        if !is_kept {
+            // Nothing of what was refused goes out when a part of it is lost: only the first
+            // connection took anything, and one of its requests was the download.
+            assert!(posts.borrow().len() <= 19, "{:?}", posts.borrow().keys());
+        }
+    }
+}
+
+/// The application may have written everything and ended its side before the server says what it has
+/// refused. It hears of it all the same: an error, not an ordinary end.
+#[test]
+fn what_is_lost_after_our_end_is_told() {
+    const SIZE: usize = 480_000;
+    let extra = "%7B%22scMaxEachPostBytes%22:40000,%22scMinPostsIntervalMs%22:5%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+    let server = world.add_server(Path::default());
+    let refused = Rc::new(Cell::new(0));
+    let (posts, count) = (Posts::default(), refused.clone());
+    let taken = posts.clone();
+    world.listen(server, move || {
+        Box::new(Echo {
+            posts: taken.clone(),
+            refused: count.clone(),
+            window: 10_000_000,
+            share: 2,
+            late: 8,
+            ..Echo::new()
+        })
+    });
+    world.client.endures = true;
+    world.client.lingers = true;
+    world.client.tasks[0].is_echoed = false;
+    world.run(Duration::from_secs(10));
+    assert!(refused.get() >= 8, "{}", refused.get());
+    assert!(posts.borrow().len() <= 1, "{:?}", posts.borrow().keys());
+    let task = &world.client.tasks[0];
+    let entry = world.client.streams.get(task.stream.unwrap()).unwrap();
+    // A failed stream takes nothing more, so this was before.
+    assert!(task.sent == SIZE && entry.pipes.up.is_ended());
+    assert!(has_failed(&world) && !entry.pipes.down.is_ended());
+}
+
+/// A `POST` with a copy and a large one without are refused together: then none goes out again.
+#[test]
+fn a_part_of_what_was_refused_does_not_go_out() {
+    let extra = "%7B%22scMaxEachPostBytes%22:250000,%22scMinPostsIntervalMs%22:40%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    // The other one only wakes the client, before the server's first word is there.
+    let mut world = World::new(1, Phone::new(&transport, &[(0, 1_000_000), (100, 1000)]));
+    let server = world.add_server(Path::default());
+    let refused = Rc::new(Cell::new(0));
+    let (arrived, count) = (Posts::default(), refused.clone());
+    let taken = arrived.clone();
+    world.listen(server, move || {
+        Box::new(Echo {
+            posts: taken.clone(),
+            refused: count.clone(),
+            window: 10_000_000,
+            share: 1,
+            ..Echo::new()
+        })
+    });
+    world.client.endures = true;
+    world.client.tasks[0].is_echoed = false;
+    world.client.tasks[0].pause_after = 50_000;
+    world.run(Duration::from_millis(90));
+    world.client.tasks[0].pause_after = usize::MAX;
+    world.run(Duration::from_secs(10));
+    assert!(refused.get() >= 3, "{}", refused.get());
+    assert!(has_failed(&world));
+    assert!(arrived.borrow().is_empty(), "{:?}", arrived.borrow().keys());
+}
+
+/// An upload does not slow down for the copies, however small the link wants its `POST`s.
+#[test]
+fn copies_do_not_hold_an_upload_back() {
+    for post in [50_000, 150_000, 210_000] {
+        let extra = format!("%7B%22scMaxEachPostBytes%22:{post}%7D");
+        let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, 3_000_000)]));
+        let server = world.add_server(Path::default());
+        let posts = Posts::default();
+        let taken = posts.clone();
+        world.listen(server, move || {
+            Box::new(Echo {
+                posts: taken.clone(),
+                is_mute: true,
+                ..Echo::new()
+            })
+        });
+        world.client.endures = true;
+        world.client.tasks[0].is_echoed = false;
+        world.run(Duration::from_secs(5));
+        let arrived: usize = posts.borrow().values().map(Vec::len).sum();
+        assert!(arrived > 12 * post, "{post}: {arrived}");
+    }
+}
+
+fn has_failed(world: &World<Phone>) -> bool {
+    has_ended_badly(world, 0)
+}
+
+/// Whether the upload ended with an error. One whose data all came back is gone.
+fn has_ended_badly(world: &World<Phone>, task: usize) -> bool {
+    let id = world.client.tasks[task].stream.unwrap();
+    let entry = world.client.streams.get(id);
+    entry.is_some_and(|entry| matches!(entry.state, StreamState::Failed(_)))
+}
+
+/// A new connection may fail once, or twice in a row: the old one goes on below the server's limit,
+/// and then the upload waits for the try after a minute.
+#[test]
+fn an_upload_outlives_failed_renewals() {
+    for failing in 0..3 {
+        let (world, posts, most) = wearing(1, failing, 1000, TO_END);
+        assert!(!has_failed(&world), "{failing}");
+        assert!(posts >= 2400, "{failing}: {posts}");
+        assert!(most < 1000, "{failing}: {most}");
+        assert!(world.usage().connections > 2, "{failing}");
+    }
+}
+
+/// Without any other connection an upload ends with an error when the server takes no more. A server
+/// without a limit gets all of it, and the upload never stands still for long.
+#[test]
+fn an_upload_that_gets_no_connection_does_not_end_in_silence() {
+    for (share, is_whole) in [(1000, false), (usize::MAX, true)] {
+        let (world, posts, _) = wearing(1, usize::MAX, share, TO_END);
+        assert_eq!(
+            (has_failed(&world), posts >= 2400),
+            (!is_whole, is_whole),
+            "{posts}"
+        );
+        assert_eq!(world.usage().connections, 1);
+        // At once, after 2 s, then once a minute, and once more at the end.
+        let renewals = world.client.renewals;
+        assert!((3..=6).contains(&renewals), "{renewals}");
+    }
+}
+
+/// Uploads that send one after another over a worn-out connection take turns, however far the server
+/// is, and one that ends does not hold up the others.
+#[test]
+fn uploads_over_a_worn_out_connection_take_turns() {
+    let (mut world, ..) = wearing(3, usize::MAX, usize::MAX, Duration::from_secs(20));
+    let received = |world: &World<Phone>| {
+        let tasks = world.client.tasks.iter();
+        tasks.map(|task| task.received).collect::<Vec<_>>()
+    };
+    let before = received(&world);
+    world.run(Duration::from_secs(60));
+    let middle = received(&world);
+    for (one, other) in middle.iter().zip(&before) {
+        // One after another every 80 ms or a little more.
+        assert!(
+            (100_000..180_000).contains(&(one - other)),
+            "{before:?}, {middle:?}"
+        );
+    }
+    let id = world.client.tasks[0].stream.unwrap();
+    world.client.streams.get_mut(id).unwrap().abandoned = true;
+    world.client.tasks[0].done = Some(Duration::from_secs(60));
+    world.run(Duration::from_secs(100));
+    let after = received(&world);
+    for number in 1..3 {
+        let more = after[number] - middle[number];
+        assert!((150_000..270_000).contains(&more), "{middle:?}, {after:?}");
+    }
+}
+
+/// The server ends one of them, and the application leaves it open: it is not in the way.
+#[test]
+fn an_upload_the_server_has_ended_gives_up_its_turn() {
+    let until = Duration::from_secs(60);
+    let (mut world, ..) = wearing_until_one_ends(3, usize::MAX, usize::MAX, until, 450_000);
+    let received = |world: &World<Phone>| {
+        let tasks = world.client.tasks.iter();
+        tasks.map(|task| task.received).collect::<Vec<_>>()
+    };
+    let middle = received(&world);
+    assert_eq!(
+        middle.iter().filter(|bytes| **bytes == 450_000).count(),
+        1,
+        "{middle:?}"
+    );
+    world.run(Duration::from_secs(100));
+    let after = received(&world);
+    for (more, before) in after
+        .iter()
+        .zip(&middle)
+        .filter(|(_, before)| **before != 450_000)
+    {
+        assert!(
+            (150_000..270_000).contains(&(more - before)),
+            "{middle:?}, {after:?}"
+        );
+    }
+}
+
+/// An upload that waits for a connection takes no more from the application than usual, and is gone at
+/// once when the application closes it.
+#[test]
+fn an_upload_that_waits_holds_little_and_lets_go() {
+    let (mut world, ..) = wearing(1, usize::MAX, 1000, Duration::from_secs(40));
+    let sent = world.client.tasks[0].sent;
+    world.run(Duration::from_secs(50));
+    let client = &mut world.client;
+    assert_eq!(client.tasks[0].sent, sent, "it goes on");
+    // The server has taken 999 `POST`s.
+    assert!((999_000..2_100_000).contains(&sent), "{sent}");
+    let id = client.tasks[0].stream.unwrap();
+    client.streams.get_mut(id).unwrap().abandoned = true;
+    client.tasks[0].done = Some(Duration::from_secs(50));
+    // What wakes the client next is the end of its try.
+    world.run(Duration::from_secs(75));
+    assert!(world.client.streams.get(id).is_none());
+}
+
+/// Uploads that share a worn-out connection share the next one too, and the tries.
+#[test]
+fn many_uploads_renew_together() {
+    let (world, posts, most) = wearing(32, 0, 1000, TO_END);
+    assert!(posts >= 32 * 2400, "{posts}");
+    assert!(most < 1000, "{most}");
+    let (renewals, least) = (world.client.renewals, 32 * 2400 / 600);
+    assert!(renewals <= least + 2, "{renewals}");
+    let (failing, ..) = wearing(32, usize::MAX, usize::MAX, TO_END);
+    let renewals = failing.client.renewals;
+    assert!(renewals <= 6, "{renewals}");
+}
+
+/// While one `POST` waits for its answer, those over other connections do not run far ahead: a
+/// server keeps only so many that came out of order.
+#[test]
+fn posts_do_not_run_ahead_of_one_without_an_answer() {
+    let extra = "%7B%22scMaxEachPostBytes%22:5000,%22xmux%22:%7B%22hMaxRequestTimes%22:3%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let mut world = World::new(1, Phone::new(&transport, &[(0, 300_000)]));
+    let server = world.add_server(Path::default());
+    let posts = Posts::default();
+    let taken = posts.clone();
+    let is_first = std::cell::Cell::new(true);
+    world.listen(server, move || {
+        let mut echo = Echo::new();
+        echo.posts = taken.clone();
+        echo.is_mute = is_first.replace(false);
+        Box::new(echo)
+    });
+    world.client.tasks[0].is_echoed = false;
+    world.client.endures = true;
+    world.run(Duration::from_secs(5));
+    let numbers: Vec<u32> = posts.borrow().keys().copied().collect();
+    assert!(world.usage().connections > 2, "{numbers:?}");
+    assert_eq!(numbers, (0..16).collect::<Vec<_>>());
+}
+
+/// Uploads that are over but still have their place do not send the next ones all to the other
+/// connection.
+#[test]
+fn finished_uploads_do_not_count() {
+    const LATER: usize = 200_000;
+    // Four on the first connection, the fifth opens the second. `gives`: what the first four still
+    // download when the others come.
+    for (gives, wanted) in [(0, [4, 4]), (3_000_000, [2, 6])] {
+        let mut tasks = vec![(0, 1_000); 5];
+        tasks.extend([(2_000, LATER); 8]);
+        let phone = Phone::new("type=xhttp&path=/p&mode=packet-up", &tasks);
+        let mut world = World::new(1, phone);
+        let server = world.add_server(Path {
+            rate: Some(1_000_000),
+            ..Path::default()
+        });
+        let taken = Rc::new(RefCell::new(Vec::<Posts>::new()));
+        let connections = taken.clone();
+        world.listen(server, move || {
+            let mut echo = Echo::new();
+            if connections.borrow().is_empty() {
+                echo.gives = gives;
+            }
+            connections.borrow_mut().push(echo.posts.clone());
+            Box::new(echo)
+        });
+        world.client.lingers = true;
+        for task in &mut world.client.tasks {
+            task.is_echoed = gives == 0;
+        }
+        world.run(Duration::from_secs(60));
+        let total = |posts: &Posts| posts.borrow().values().map(Vec::len).sum::<usize>();
+        let shares: Vec<usize> = taken.borrow().iter().map(total).collect();
+        assert_eq!(shares.iter().sum::<usize>(), 5_000 + 8 * LATER);
+        let later: Vec<usize> = shares.iter().map(|bytes| bytes / LATER).collect();
+        assert_eq!(later, wanted, "{gives}: {shares:?}");
+    }
+}
+
+/// Two answers nobody reads and then `later` small requests, on a line that is no limit.
+fn beside_unread(transport: &str, later: &[(u64, usize)]) -> World<Phone> {
+    let mut tasks = vec![(0, 5_500_000); 2];
+    tasks.extend(later);
+    let mut world = world(1, transport, near(Some(5_000_000)), &tasks);
+    for task in &mut world.client.tasks[..2] {
+        task.is_deaf = true;
+    }
+    world
+}
+
+/// How long the slowest of `tasks` took.
+fn slowest(tasks: &[Task]) -> Duration {
+    let took = tasks.iter().map(|task| task.done.unwrap() - task.at);
+    took.max().unwrap()
+}
+
+/// They get through on the same connection, and one that cannot have another does not ask for it
+/// again and again.
+#[test]
+fn requests_beside_unread_answers_need_no_other_connection() {
+    let tasks: Vec<_> = (0..10)
+        .map(|number| (70_000 + number * 1_000, 300))
+        .collect();
+    let one = format!("{STREAM_ONE}&extra=%7B%22xmux%22:%7B%22maxConnections%22:1%7D%7D");
+    for (transport, second, tries) in [
+        (STREAM_ONE, Second::Limited, 1),
+        (STREAM_ONE, Second::Never, 0),
+        (one.as_str(), Second::Limited, 0),
+        ("type=grpc&serviceName=p", Second::Limited, 0),
+    ] {
+        let mut world = beside_unread(transport, &tasks);
+        world.client.machine = machine(transport, second);
+        world.client.allowed = 1;
+        world.run(Duration::from_secs(90));
+        let took = slowest(&world.client.tasks[2..]);
+        assert!(took < Duration::from_millis(500), "{transport}: {took:?}");
+        assert_eq!(world.usage().connections, 1, "{transport}");
+        assert_eq!(world.client.refused, tries, "{transport}, {second:?}");
+    }
+}
+
+/// Nobody waits for the second connection, also when it takes long and comes to nothing.
+#[test]
+fn nobody_beside_unread_answers_waits_for_the_second_connection() {
+    let tasks = [70_000, 70_030, 72_000, 77_000, 85_000].map(|at| (at, 300));
+    let mut world = beside_unread(STREAM_ONE, &tasks);
+    world.client.is_first_only = true;
+    world.run(Duration::from_secs(90));
+    let took = slowest(&world.client.tasks[2..]);
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert_eq!(world.usage().connections, 2);
+}
+
+/// Once it is open, the next ones go there, and it does not matter to them what becomes of the old.
+#[test]
+fn the_next_requests_leave_unread_answers_alone() {
+    for is_silent in [false, true] {
+        let mut world = beside_unread(STREAM_ONE, &[(70_000, 300), (75_000, 300)]);
+        let taken = Rc::new(RefCell::new(Vec::<Heard>::new()));
+        let connections = taken.clone();
+        world.listen(ServerId(0), move || {
+            let echo = Echo::new();
+            connections.borrow_mut().push(echo.heard.clone());
+            Box::new(echo)
+        });
+        // How many pieces of requests each connection has got.
+        let pieces = || -> Vec<usize> {
+            let each = taken.borrow();
+            each.iter().map(|one| one.borrow().len()).collect()
+        };
+        world.run(Duration::from_secs(74));
+        let before = pieces();
+        assert_eq!((before.len(), before[1]), (2, 0));
+        if is_silent {
+            let old = world.client.dialed.keys().next().copied();
+            world.client.silent.extend(old);
+        }
+        world.run(Duration::from_secs(80));
+        let after = pieces();
+        assert!(
+            after[0] == before[0] && after[1] > 0,
+            "{before:?} {after:?}"
+        );
+        assert!(world.client.tasks[3].done.is_some());
+        assert_eq!(world.usage().connections, 2);
+    }
+}
+
+/// When the second one is full of them as well, there is no third.
+#[test]
+fn unread_answers_bring_one_more_connection_and_not_two() {
+    let mut later = vec![(70_000, 300)];
+    later.extend([(80_000, 5_500_000); 2]);
+    later.extend([(110_000, FILE); 4]);
+    let mut world = beside_unread(STREAM_ONE, &later);
+    for task in &mut world.client.tasks[3..5] {
+        task.is_deaf = true;
+    }
+    world.run(Duration::from_secs(140));
+    let late = &world.client.tasks[5..];
+    assert!(late.iter().all(|task| task.done.is_some()));
+    assert_eq!(world.usage().connections, 2);
+}
+
+/// The pause between two `POST`s does not limit a long upload to half of what the link allows,
+/// unless the link itself names a pause.
+#[test]
+fn the_pause_follows_the_size_of_the_post() {
+    const SIZE: usize = 20_000_000;
+    let run = |extra: &str| {
+        let transport = format!("type=xhttp&path=/p&mode=packet-up{extra}");
+        let mut world = World::new(1, Phone::new(&transport, &[(0, SIZE)]));
+        let server = world.add_server(Path {
+            delay: Duration::from_millis(2),
+            ..Path::default()
+        });
+        let posts = Posts::default();
+        let taken = posts.clone();
+        world.listen(server, move || {
+            let mut echo = Echo::new();
+            echo.posts = taken.clone();
+            // It never gives more: enough for the whole upload.
+            echo.window = 32 * 1024 * 1024;
+            Box::new(echo)
+        });
+        world.client.tasks[0].is_echoed = false;
+        // 39 `POST`s with 30 ms between them would take longer.
+        world.run(Duration::from_millis(1_000));
+        let sizes: Vec<usize> = posts.borrow().values().map(Vec::len).collect();
+        assert!(sizes.iter().all(|size| *size < 600_000), "{sizes:?}");
+        sizes.iter().sum::<usize>()
+    };
+    assert_eq!(run(""), SIZE);
+    let named = "&extra=%7B%22scMinPostsIntervalMs%22%3A31%7D";
+    assert!(run(named) < SIZE);
+}
+
+/// One stream of a multiplexer on one connection, as a [`Layer`].
+struct Alone {
+    machine: Box<dyn Multiplexer>,
+    streams: Streams,
+    links: Links,
+    stream: StreamId,
+}
+
+impl Alone {
+    fn new(transport: &str) -> Self {
+        let mut streams = Streams::default();
+        Self {
+            machine: machine(transport, Second::Crowded),
+            stream: streams.add(),
+            streams,
+            links: Links::default(),
+        }
+    }
+}
+
+impl Layer for Alone {
+    fn advance(
+        &mut self,
+        env: &mut Env<'_>,
+        app: &mut Duplex,
+        wire: &mut Duplex,
+    ) -> Result<(), DialError> {
+        let entry = self.streams.get_mut(self.stream).unwrap();
+        std::mem::swap(&mut entry.pipes, app);
+        if self.links.is_empty() {
+            // The request goes out before anything comes: a server does not answer sooner.
+            self.machine
+                .advance(env, &mut self.streams, &mut self.links);
+            let link = self.links.get_mut(LinkId(0)).unwrap();
+            link.state = LinkState::Open { alpn: None };
+            self.machine
+                .advance(env, &mut self.streams, &mut self.links);
+            let link = self.links.get_mut(LinkId(0)).unwrap();
+            while let Some(part) = link.pipes.up.pop() {
+                wire.up.push(part);
+            }
+        }
+        // Another connection, after a goodbye on the first, never opens.
+        if let Some(link) = self.links.get_mut(LinkId(0)) {
+            std::mem::swap(&mut link.pipes, wire);
+        }
+        self.machine
+            .advance(env, &mut self.streams, &mut self.links);
+        if let Some(link) = self.links.get_mut(LinkId(0)) {
+            std::mem::swap(&mut link.pipes, wire);
+        }
+        let entry = self.streams.get_mut(self.stream).unwrap();
+        std::mem::swap(&mut entry.pipes, app);
+        match &entry.state {
+            StreamState::Failed(error) => Err(error.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        self.machine.wake_at()
+    }
+}
+
+/// A whole answer to the first request: settings, headers, a ping, data and the end.
+fn whole_answer(data: &[u8]) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    let mut encoder = Encoder::new();
+    let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    frame(&mut out, 4, 0, 0, &[0, 4, 0, 1, 0, 0, 0, 3, 0, 0, 0, 100]);
+    let head = [field(":status", "200"), field("content-type", "text/plain")];
+    frame(&mut out, 1, 4, 1, &encoder.encode(&head));
+    frame(&mut out, 6, 0, 0, &[7; 8]);
+    let (one, two) = data.split_at(data.len() / 2);
+    frame(&mut out, 0, 0, 1, one);
+    frame(&mut out, 8, 0, 0, &[0, 0, 4, 0]);
+    frame(&mut out, 0, 0, 1, two);
+    let end = [field("grpc-status", "0")];
+    frame(&mut out, 1, 5, 1, &encoder.encode(&end));
+    out.to_vec()
+}
+
+#[test]
+fn whatever_the_server_sends_ends() {
+    for transport in MODES {
+        let data: &[u8] = if transport.contains("grpc") {
+            b"\0\0\0\0\x0d\x0a\x0bhalf a word\0\0\0\0\0"
+        } else {
+            b"half a word"
+        };
+        let answer = whole_answer(data);
+        let ended = play(0, &mut Alone::new(transport), b"question", &answer);
+        assert_eq!(ended, End::Finished(11), "{transport}");
+        for seed in 1..3_000 {
+            play(seed, &mut Alone::new(transport), b"question", &answer);
+        }
+    }
+}
+
+/// A server that hangs up at once gets one connection from a request, not an endless row.
+#[test]
+fn a_goodbye_before_the_first_request_is_the_answer() {
+    let mut goodbye = BytesMut::new();
+    frame(&mut goodbye, 7, 0, 0, &[0; 8]);
+    for transport in MODES {
+        let mut machine = machine(transport, Second::Crowded);
+        let (mut streams, mut links) = (Streams::default(), Links::default());
+        let id = streams.add();
+        let mut random = SeededRandom(1);
+        let mut env = Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut random,
+        };
+        machine.advance(&mut env, &mut streams, &mut links);
+        for (_, link) in links.iter_mut() {
+            link.state = LinkState::Open { alpn: None };
+            link.pipes.down.push(goodbye.clone());
+        }
+        machine.advance(&mut env, &mut streams, &mut links);
+        let StreamState::Failed(error) = &streams.get_mut(id).unwrap().state else {
+            panic!("{transport}: still trying");
+        };
+        assert_eq!(error.reason, Reason::Closed, "{transport}");
+    }
+}
+
+/// The application goes on talking after the only connection fell silent, and nobody can pay for
+/// another. The upload stays with the one there is and in the end says what became of it.
+#[test]
+fn an_upload_seldom_asks_for_a_connection_nobody_pays_for() {
+    let mut machine = machine("type=xhttp&path=/p&mode=packet-up", Second::Limited);
+    let (mut streams, mut links) = (Streams::default(), Links::default());
+    let id = streams.add();
+    let mut random = SeededRandom(1);
+    let start = Instant::now();
+    let mut first = None;
+    let mut refused = 0;
+    for tenth in 0..600 {
+        let env = &mut Env {
+            now: start + Duration::from_millis(tenth * 100),
+            unix_time: Duration::ZERO,
+            random: &mut random,
+        };
+        let entry = streams.get_mut(id).unwrap();
+        if matches!(entry.state, StreamState::Failed(_)) {
+            break;
+        }
+        if tenth % 10 == 0 {
+            entry.pipes.up.push_slice(b"still here");
+        }
+        // As the driver does: again while a connection has news.
+        let mut moved = true;
+        while moved {
+            moved = false;
+            machine.advance(env, &mut streams, &mut links);
+            for (link, entry) in links.iter_mut() {
+                if entry.state == LinkState::Connecting && *first.get_or_insert(link) == link {
+                    entry.state = LinkState::Open {
+                        alpn: Some("h2".to_owned()),
+                    };
+                    // The server's settings are the last thing it says.
+                    let mut settings = BytesMut::new();
+                    frame(&mut settings, 4, 0, 0, &[]);
+                    entry.pipes.down.push(settings);
+                    moved = true;
+                } else if entry.state == LinkState::Connecting {
+                    let error = DialError::new(Stage::Connect, Reason::BudgetSpent, "");
+                    entry.state = LinkState::Failed(error);
+                    refused += 1;
+                    assert!(refused < 10, "asks without end");
+                    moved = true;
+                }
+                entry.pipes.up.skip(usize::MAX);
+            }
+        }
+    }
+    // At once and after 2 s; the next try would come a minute later.
+    assert_eq!(refused, 2);
+    let StreamState::Failed(error) = &streams.get_mut(id).unwrap().state else {
+        panic!("nobody told the application");
+    };
+    assert_eq!(error.reason, Reason::Timeout, "{error}");
+}
+
+#[test]
+fn a_refusal_says_what_it_was() {
+    let mut out = BytesMut::new();
+    let status = [(":status".to_owned(), "404".to_owned())];
+    frame(&mut out, 1, 5, 1, &Encoder::new().encode(&status));
+    for transport in MODES {
+        let End::Failed(error) = play(0, &mut Alone::new(transport), b"question", &out) else {
+            panic!("{transport}: accepted");
+        };
+        assert_eq!(error.stage, Stage::Transport);
+        assert_eq!(error.reason, Reason::HttpStatus(404), "{transport}");
+    }
+}
+
+/// The answer ends while the last `POST` waits for its own. That may still come and say whether the
+/// server took it. The reader waits for nothing.
+#[test]
+fn the_last_answer_tells_what_became_of_an_upload() {
+    let status = |status: &str| {
+        let mut out = BytesMut::new();
+        let field = (":status".to_owned(), status.to_owned());
+        frame(&mut out, 1, 5, 3, &Encoder::new().encode(&[field]));
+        out
+    };
+    let mut reset = BytesMut::new();
+    frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
+    for (what, answer, millis, more, expected) in [
+        ("nothing yet", BytesMut::new(), 1_900, 0, Upload::Asked),
+        ("taken", status("200"), 100, 0, Upload::Taken),
+        ("refused", status("500"), 100, 0, Upload::Cut),
+        ("reset", reset, 100, 0, Upload::Cut),
+        ("silence", BytesMut::new(), 2_000, 0, Upload::Cut),
+        ("more after the end", BytesMut::new(), 100, 1, Upload::Cut),
+        (
+            "more after all was taken",
+            status("200"),
+            100,
+            1,
+            Upload::Cut,
+        ),
+    ] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&[7; 1_000]);
+        let mut turn = |millis, says: &[u8], app: &mut Duplex| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, app, &mut wire).unwrap();
+            let entry = layer.streams.get(layer.stream).unwrap();
+            (entry.upload, entry.is_sending)
+        };
+        assert_eq!(turn(0, &[], &mut app), (Upload::Open, true), "{what}");
+        let ended = turn(1_000, &whole_answer(b"word"), &mut app);
+        assert_eq!(ended, (Upload::Asked, true), "{what}");
+        assert!(app.down.is_ended(), "{what}");
+        app.up.push_slice(&vec![7; more]);
+        let later = turn(1_000 + millis, &answer, &mut app);
+        assert_eq!(later, (expected, expected == Upload::Asked), "{what}");
+        assert!(app.up.is_empty(), "{what}");
+        // What is known stays so.
+        app.up.finish();
+        let last = turn(60_000, &[], &mut app).0;
+        let is_taken = expected == Upload::Taken;
+        assert_eq!(
+            last,
+            if is_taken { Upload::Taken } else { Upload::Cut },
+            "{what}"
+        );
+    }
+}
+
+/// A server refuses the rest of an upload once the target has left. That may come over another
+/// connection and overtake what the target has said: the reader still gets it, and the writer hears of
+/// the loss at once.
+#[test]
+fn a_refusal_does_not_overtake_the_answer() {
+    let whole = whole_answer(b"word");
+    // The headers are in the second frame, the first half of the data in the fourth.
+    let after = |frames: usize| {
+        (0..frames).fold(0, |at, _| {
+            let length = u32::from_be_bytes([0, whole[at], whole[at + 1], whole[at + 2]]);
+            at + 9 + length as usize
+        })
+    };
+    let mut refusal = BytesMut::new();
+    let status = [(":status".to_owned(), "500".to_owned())];
+    frame(&mut refusal, 1, 5, 3, &Encoder::new().encode(&status));
+    let mut reset = BytesMut::new();
+    frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
+    for (what, before, no, pause, rest, expected) in [
+        ("before the data", after(2), &refusal, 1_900, true, Ok(())),
+        ("amid the data", after(4), &refusal, 1_900, true, Ok(())),
+        ("a reset", after(2), &reset, 1_900, true, Ok(())),
+        ("and silence", after(2), &refusal, 2_000, false, Err(500)),
+        ("nothing at all", 0, &refusal, 0, false, Err(500)),
+    ] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&[7; 1_000]);
+        let forget = |layer: &mut Alone| {
+            layer.streams.get_mut(layer.stream).unwrap().upload = Upload::Open;
+        };
+        let mut turn = |layer: &mut Alone, millis, says: &[u8], app: &mut Duplex| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            let result = layer.advance(env, app, &mut wire);
+            let known = layer.streams.get(layer.stream).unwrap().known_upload();
+            (result, known, layer.wake_at())
+        };
+        turn(&mut layer, 0, &[], &mut app).0.unwrap();
+        turn(&mut layer, 100, &whole[..before], &mut app).0.unwrap();
+        while app.down.pop().is_some() {}
+        let mut last = turn(&mut layer, 200, no, &mut app);
+        assert_eq!(last.1, Some(Upload::Cut), "{what}");
+        if pause > 0 {
+            assert!(last.0.is_ok(), "{what}: {last:?}");
+            let wake = last.2.unwrap();
+            assert!(wake <= start + Duration::from_millis(2_200), "{what}");
+            // Nobody takes what is written now.
+            app.up.push_slice(b"more");
+            // While a second tunnel tries the same, the word of this one is put aside. It is said
+            // again with every turn, and at the end.
+            forget(&mut layer);
+            last = turn(&mut layer, 300, &[], &mut app);
+            assert_eq!(last.1, Some(Upload::Cut), "{what}");
+            forget(&mut layer);
+            let rest = if rest { &whole[before..] } else { &[] };
+            last = turn(&mut layer, 200 + pause, rest, &mut app);
+            assert!(app.up.is_empty(), "{what}");
+        }
+        let end = last.0.map_err(|error| error.reason);
+        assert_eq!(end, expected.map_err(Reason::HttpStatus), "{what}");
+        assert_eq!(app.down.is_ended(), expected.is_ok(), "{what}");
+        assert_eq!(last.1, Some(Upload::Cut), "{what}");
+    }
+}
+
+/// The application ends first. Its end waits until the server has taken all of it, but not for long:
+/// a server may answer late, and the stream fails if it refuses something after that.
+#[test]
+fn the_end_of_an_application_waits_for_the_last_answer() {
+    let mut taken = BytesMut::new();
+    let field = (":status".to_owned(), "200".to_owned());
+    frame(&mut taken, 1, 5, 3, &Encoder::new().encode(&[field]));
+    for (what, answer, millis, expected) in [
+        ("nothing yet", BytesMut::new(), 1_900, Upload::Asked),
+        ("taken", taken, 100, Upload::Taken),
+        ("silence", BytesMut::new(), 2_000, Upload::Untold),
+    ] {
+        let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&[7; 1_000]);
+        app.up.finish();
+        let mut turn = |millis, says: &[u8]| {
+            wire.down.push_slice(says);
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, &mut app, &mut wire).unwrap();
+            let entry = layer.streams.get(layer.stream).unwrap();
+            assert!(matches!(entry.state, StreamState::Open));
+            entry.upload
+        };
+        assert_eq!(turn(0, &[]), Upload::Asked, "{what}");
+        assert_eq!(turn(millis, &answer), expected, "{what}");
+    }
+}
+
+/// The server ends the answer and wants no more of the upload (RFC 9113, 8.1). The answer is whole with
+/// an ordinary end. What has not left by then is lost, and so is all that comes later; the other streams
+/// of the connection go on.
+#[test]
+fn an_upload_that_is_not_wanted_is_cut() {
+    // The transport, the streams of the upload and of the next answer.
+    for (transport, upload, next) in [
+        (MODES[0], 1, 3),
+        (MODES[1], 3, 5),
+        (MODES[3], 1, 3),
+        (MODES[4], 1, 3),
+    ] {
+        let is_grpc = transport.contains("grpc");
+        let framed = |data: &[u8]| {
+            if is_grpc {
+                super::super::grpc::message(data).to_vec()
+            } else {
+                data.to_vec()
+            }
+        };
+        let mut stop = whole_answer(&framed(b"the whole answer"));
+        let mut reset = BytesMut::new();
+        frame(&mut reset, 3, 0, upload, &[0; 4]);
+        stop.extend_from_slice(&reset);
+        // More than the server lets come before its first word.
+        for (size, is_early, before, after) in [
+            (1_000, false, Upload::Open, Upload::Taken),
+            (1_000, true, Upload::Untold, Upload::Taken),
+            (200_000, false, Upload::Open, Upload::Cut),
+            (200_000, true, Upload::Asked, Upload::Cut),
+        ] {
+            let what = format!("{transport}, {size} bytes, our end first: {is_early}");
+            let mut layer = Alone::new(transport);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let start = Instant::now();
+            let mut turn = |layer: &mut Alone, millis, says: &[u8], app: &mut Duplex| {
+                wire.down.push_slice(says);
+                let env = &mut Env {
+                    now: start + Duration::from_millis(millis),
+                    unix_time: Duration::ZERO,
+                    random: &mut SeededRandom(1),
+                };
+                layer.advance(env, app, &mut wire).unwrap();
+                wire.up.skip(usize::MAX);
+                layer.streams.get(layer.stream).unwrap().upload
+            };
+            app.up.push_slice(&vec![7; size]);
+            if is_early {
+                app.up.finish();
+            }
+            assert_eq!(turn(&mut layer, 0, &[], &mut app), before, "{what}");
+            if before == Upload::Asked {
+                let still = turn(&mut layer, 1_900, &[], &mut app);
+                assert_eq!(still, Upload::Asked, "{what}");
+                let later = turn(&mut layer, 2_000, &[], &mut app);
+                assert_eq!(later, Upload::Untold, "{what}");
+            }
+            assert_eq!(turn(&mut layer, 2_100, &stop, &mut app), after, "{what}");
+            let mut answer = Vec::new();
+            while let Some(part) = app.down.pop() {
+                answer.extend_from_slice(&part);
+            }
+            assert_eq!(answer, b"the whole answer", "{what}");
+            assert!(app.down.is_finished(), "{what}");
+            if !is_early {
+                // As with a last word of TLS inside.
+                app.up.push_slice(b"bye");
+                let late = turn(&mut layer, 2_200, &[], &mut app);
+                assert_eq!(late, Upload::Cut, "{what}");
+                assert!(app.up.is_empty(), "{what}");
+            }
+
+            let other = layer.streams.add();
+            let entry = layer.streams.get_mut(other).unwrap();
+            entry.pipes.up.push_slice(b"question");
+            turn(&mut layer, 2_300, &[], &mut app);
+            let mut says = BytesMut::new();
+            let status = [(":status".to_owned(), "200".to_owned())];
+            frame(&mut says, 1, 4, next, &Encoder::new().encode(&status));
+            frame(&mut says, 0, 0, next, &framed(b"fine"));
+            turn(&mut layer, 2_400, &says, &mut app);
+            let entry = layer.streams.get_mut(other).unwrap();
+            assert_eq!(entry.upload, Upload::Open, "{what}");
+            let answer = entry.pipes.down.pop().expect(&what);
+            assert_eq!(answer[..], *b"fine", "{what}");
+        }
+    }
+}
+
+/// The server's word that it wants no more of the upload comes a little later than the end of the
+/// answer. The application ended long ago and reads: its end waits for that word, but not for long.
+#[test]
+fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
+    for (transport, upload) in [(MODES[0], 1), (MODES[1], 3), (MODES[3], 1), (MODES[4], 1)] {
+        let answer = if transport.contains("grpc") {
+            super::super::grpc::message(b"answer").to_vec()
+        } else {
+            b"answer".to_vec()
+        };
+        let mut reset = BytesMut::new();
+        frame(&mut reset, 3, 0, upload, &[0; 4]);
+        for (what, says, millis, expected) in [
+            ("nothing yet", BytesMut::new(), 1_900, Upload::Awaited),
+            ("stopped", reset, 100, Upload::Cut),
+            ("silence", BytesMut::new(), 2_000, Upload::Untold),
+        ] {
+            let mut layer = Alone::new(transport);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let start = Instant::now();
+            app.up.push_slice(&vec![7; 200_000]);
+            app.up.finish();
+            let mut turn = |millis, says: &[u8]| {
+                wire.down.push_slice(says);
+                let env = &mut Env {
+                    now: start + Duration::from_millis(millis),
+                    unix_time: Duration::ZERO,
+                    random: &mut SeededRandom(1),
+                };
+                layer.advance(env, &mut app, &mut wire).unwrap();
+                wire.up.skip(usize::MAX);
+                layer.streams.get(layer.stream).unwrap().upload
+            };
+            assert_eq!(turn(0, &[]), Upload::Asked, "{transport}, {what}");
+            assert_eq!(turn(2_000, &[]), Upload::Untold, "{transport}, {what}");
+            let over = turn(5_000, &whole_answer(&answer));
+            assert_eq!(over, Upload::Awaited, "{transport}, {what}");
+            let later = turn(5_000 + millis, &says);
+            assert_eq!(later, expected, "{transport}, {what}");
+        }
+    }
+}
+
+/// Has a last word at the application's end, as some protocols do.
+#[derive(Default)]
+struct Polite {
+    is_over: bool,
+}
+
+impl Layer for Polite {
+    fn advance(
+        &mut self,
+        _env: &mut Env<'_>,
+        app: &mut Duplex,
+        wire: &mut Duplex,
+    ) -> Result<(), DialError> {
+        while wire.up.room() > 0
+            && let Some(part) = app.up.pop()
+        {
+            wire.up.push(part);
+        }
+        wire.down.forward(&mut app.down);
+        if app.up.is_finished() && !std::mem::replace(&mut self.is_over, true) {
+            wire.up.push_slice(b"bye");
+            wire.up.finish();
+        }
+        Ok(())
+    }
+}
+
+/// Serves one connection with `echo`, and pauses before every read. After its first bytes the server
+/// reads nothing until `goes_on` says after how much of it the answer ends.
+async fn serve(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut echo: Echo,
+    pause: Duration,
+    mut goes_on: Option<oneshot::Receiver<usize>>,
+) {
+    let mut wire = Duplex::default();
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        let env = &mut Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        echo.advance(env, &mut wire).unwrap();
+        while let Some(part) = wire.down.pop() {
+            stream.write_all(&part).await.unwrap();
+        }
+        if echo.out.is_empty() {
+            if echo.greeted
+                && let Some(goes_on) = goes_on.take()
+            {
+                echo.ends_after = goes_on.await.unwrap();
+            }
+            tokio::time::sleep(pause).await;
+            let count = stream.read(&mut buffer).await.unwrap_or(0);
+            if count == 0 {
+                return std::future::pending().await;
+            }
+            wire.up.push_slice(&buffer[..count]);
+        }
+    }
+}
+
+/// The server ends the session in the middle of an upload, after an answer. The application gets the
+/// whole answer, and an error after it or where it asks about its own data. An upload that the server
+/// took to its end is no error.
+#[tokio::test]
+async fn an_upload_cut_by_the_end_of_the_session_is_an_error_for_somebody() {
+    for (what, size, ends_after, is_mute, is_whole) in [
+        ("all taken", 1_000, 1_000, false, true),
+        ("cut", 3_000_000, 100_000, false, false),
+        ("the last piece is not answered", 1_000, 1_000, true, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap().into();
+        let platform = Platform::new(Arc::new(SystemDialer));
+        let connector = Arc::new(Connector::new(server, &Security::None, &platform).unwrap());
+        let mut echo = Echo::new();
+        (echo.ends_after, echo.is_mute) = (ends_after, is_mute);
+        let application = async {
+            let machine = machine("type=xhttp&path=/p&mode=packet-up", Second::Crowded);
+            let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+            let shared = Shared::new(machine);
+            let stream = shared.open(&connector, Alpn::Default, &opening).await;
+            let stream = LayerStream::new(Box::<Polite>::default(), stream.unwrap())
+                .parting(Parting::new(false, true));
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let reading = async {
+                let mut got = Vec::new();
+                let end = reader.read_to_end(&mut got).await;
+                (got, end, Instant::now())
+            };
+            let writing = async {
+                writer.write_all(&vec![7; size]).await?;
+                writer.flush().await
+            };
+            let ((got, end, ended_at), written) = tokio::join!(reading, writing);
+            assert!(got.len() >= ends_after && got.iter().all(|byte| *byte == 7));
+            let flushed = writer.flush().await;
+            let shut = writer.shutdown().await;
+            assert_eq!(shut.is_ok(), is_whole, "{what}: {shut:?}");
+            assert_eq!(flushed.is_ok(), is_whole, "{what}: {flushed:?}");
+            assert!(
+                (written.is_ok() && end.is_ok()) || !is_whole,
+                "{what}: {written:?}, {end:?}"
+            );
+            for error in [shut, end.map(drop)].into_iter().filter_map(Result::err) {
+                let error = error.to_string();
+                assert!(error.contains("whole upload"), "{what}: {error}");
+            }
+            // The answer did not wait for the word about the upload.
+            assert!(!is_mute || ended_at.elapsed() > Duration::from_secs(1));
+        };
+        let serving = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve(stream, echo, Duration::ZERO, None).await;
+        };
+        tokio::select! {
+            () = serving => unreachable!("it serves until the end"),
+            result = tokio::time::timeout(Duration::from_secs(20), application) => {
+                result.expect(what);
+            }
+        }
+    }
+}
+
+/// A multiplexer whose only connection leads to `wire`.
+struct OverOne {
+    machine: Box<dyn Multiplexer>,
+    links: Links,
+    wire: DuplexStream,
+    writing: BytesMut,
+}
+
+impl OverOne {
+    /// And the server's side of it.
+    fn new(transport: &str) -> (Self, DuplexStream) {
+        let (wire, server) = tokio::io::duplex(16 * 1024);
+        let one = Self {
+            machine: machine(transport, Second::Crowded),
+            links: Links::default(),
+            wire,
+            writing: BytesMut::new(),
+        };
+        (one, server)
+    }
+}
+
+impl Muxed for OverOne {
+    fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, cx: &mut Context<'_>) -> bool {
+        self.machine.advance(env, streams, &mut self.links);
+        // Another connection never opens.
+        let Some(link) = self.links.get_mut(LinkId(0)) else {
+            return false;
+        };
+        let mut moved = false;
+        if link.state == LinkState::Connecting {
+            let alpn = Some("h2".to_owned());
+            link.state = LinkState::Open { alpn };
+            moved = true;
+        }
+        loop {
+            if self.writing.is_empty() {
+                let Some(part) = link.pipes.up.pop() else {
+                    break;
+                };
+                self.writing = part;
+            }
+            let Poll::Ready(count) = Pin::new(&mut self.wire).poll_write(cx, &self.writing) else {
+                break;
+            };
+            let _ = self.writing.split_to(count.unwrap());
+            moved = true;
+        }
+        let mut buffer = [0; 4096];
+        while link.pipes.down.room() > 0 {
+            let mut part = ReadBuf::new(&mut buffer);
+            let Poll::Ready(read) = Pin::new(&mut self.wire).poll_read(cx, &mut part) else {
+                break;
+            };
+            read.unwrap();
+            assert!(!part.filled().is_empty(), "the server is there to the end");
+            link.pipes.down.push_slice(part.filled());
+            moved = true;
+        }
+        moved
+    }
+}
+
+/// An application writes more than the target takes before somebody reads its answer, ends, and reads
+/// only then. Its end does not wait for ever, whatever is still here: with the machine, or with the
+/// driver, which has no room for it there. Nothing is thrown away: the rest goes out while the
+/// application reads, and only a loss is an error, after the whole answer.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
+    let mut wrong = Vec::new();
+    for transport in &MODES[..4] {
+        for limit in [150_000, usize::MAX] {
+            for is_cut in [false, true] {
+                // Only there does nothing leave before the server lets it in.
+                if is_cut && *transport != MODES[2] {
+                    continue;
+                }
+                let what = format!("{transport}, {limit} bytes at most, cut: {is_cut}");
+                let (one, server) = OverOne::new(transport);
+                let (go_on, goes_on) = oneshot::channel();
+                let application = async {
+                    let mut application = Application::new(one);
+                    let sent = application.fill(limit).await;
+                    assert!(sent == limit || limit == usize::MAX, "{what}: {sent}");
+                    let ended = application.end().await;
+                    if !matches!(ended, Ok(took) if took.as_millis().abs_diff(2_000) < 100) {
+                        wrong.push(format!("{what}, {sent} bytes: {ended:?}"));
+                        return;
+                    }
+                    // Once is enough.
+                    assert_eq!(application.end().await, Ok(Duration::ZERO), "{what}");
+                    let answer = if is_cut { 50_000 } else { sent };
+                    go_on.send(answer).unwrap();
+                    let (got, end) = application.read().await;
+                    assert!(got.iter().all(|byte| *byte == 7), "{what}");
+                    if is_cut {
+                        assert!((answer..sent).contains(&got.len()), "{what}: {}", got.len());
+                        assert!(end.unwrap_err().contains("whole upload"), "{what}");
+                    } else {
+                        assert_eq!((got.len(), end), (sent, Ok(())), "{what}");
+                    }
+                };
+                tokio::select! {
+                    () = serve(server, Echo::new(), Duration::ZERO, Some(goes_on)) => unreachable!(),
+                    () = application => {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// An application leaves after its end, with much of its upload still here: that goes on while it moves,
+/// also in pieces, and the stream does not stay for ever.
+#[tokio::test(start_paused = true)]
+async fn an_upload_outlives_its_application() {
+    const SIZE: usize = 120_000;
+    for transport in &MODES[..4] {
+        for goes_on in [true, false] {
+            let what = format!("{transport}, the server goes on: {goes_on}");
+            let (one, server) = OverOne::new(transport);
+            let (go_on, waits) = oneshot::channel();
+            let echo = Echo::new();
+            let taken = echo.taken.clone();
+            let application = async {
+                let mut application = Application::new(one);
+                assert_eq!(application.fill(SIZE).await, SIZE, "{what}");
+                let took = application.end().await.expect(&what);
+                assert!(took < Duration::from_millis(2_100), "{what}: {took:?}");
+                let _kept = if goes_on {
+                    go_on.send(usize::MAX).unwrap();
+                    None
+                } else {
+                    Some(go_on)
+                };
+                let stayed = application.leave().await.as_millis();
+                if goes_on {
+                    assert_eq!(taken.get(), SIZE, "{what}");
+                    assert!(stayed < 10_500, "{what}: {stayed} ms");
+                } else {
+                    assert!((9_900..30_100).contains(&stayed), "{what}: {stayed} ms");
+                }
+            };
+            tokio::select! {
+                () = serve(server, echo, Duration::ZERO, Some(waits)) => unreachable!(),
+                () = application => {}
+            }
+        }
+    }
+}
+
+/// As long as the data moves, the end waits for it.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_an_application_waits_while_its_data_moves() {
+    let (one, server) = OverOne::new(MODES[2]);
+    let application = async {
+        let mut application = Application::new(one);
+        assert_eq!(application.fill(400_000).await, 400_000);
+        application.end().await
+    };
+    let pause = Duration::from_millis(1_500);
+    tokio::select! {
+        () = serve(server, Echo::new(), pause, None) => unreachable!(),
+        ended = application => assert!(ended.unwrap() > Duration::from_secs(10), "{ended:?}"),
+    }
+}
+
+/// Some servers drop the rest of the answer at the end of a gRPC request. Xray's does it over XHTTP, too,
+/// a second later.
+#[test]
+fn a_request_ends_after_a_quiet_answer() {
+    let word = b"\0\0\0\0\x06\x0a\x04word";
+    ends_after_a_quiet_answer("type=grpc&serviceName=p", word);
+    ends_after_a_quiet_answer(STREAM_ONE, b"word");
+    ends_after_a_quiet_answer(MODES[1], b"word");
+}
+
+/// The frames in it: kind, flags, stream and payload.
+fn frames(mut data: &[u8]) -> Vec<(u8, u8, u32, &[u8])> {
+    let mut frames = Vec::new();
+    while let [_, high, low, kind, flags, a, b, c, d, rest @ ..] = data {
+        let (payload, rest) = rest.split_at(usize::from(u16::from_be_bytes([*high, *low])));
+        frames.push((*kind, *flags, u32::from_be_bytes([*a, *b, *c, *d]), payload));
+        data = rest;
+    }
+    frames
+}
+
+/// The application gives up before any answer, and its beginning could have been sent twice. Its stream
+/// stays for a while, but costs no turns without a reason: a time in the past would be one after another.
+#[test]
+fn a_stream_without_an_application_does_not_turn_in_circles() {
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        let mut layer = Alone::new(transport);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        let mut random = SeededRandom(1);
+        app.up.push_slice(b"question");
+        let entry = layer.streams.get_mut(layer.stream).unwrap();
+        entry.replay = Some(BytesMut::from(&b"question"[..]));
+        let mut env = Env {
+            now: start,
+            unix_time: Duration::ZERO,
+            random: &mut random,
+        };
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+        app.up.finish();
+        let Alone {
+            machine,
+            streams,
+            links,
+            stream,
+        } = &mut layer;
+        let entry = streams.get_mut(*stream).unwrap();
+        assert!(entry.replay.is_some(), "{transport}");
+        std::mem::swap(&mut entry.pipes, &mut app);
+        entry.abandoned = true;
+        std::mem::swap(&mut links.get_mut(LinkId(0)).unwrap().pipes, &mut wire);
+        let mut news = BytesMut::new();
+        frame(&mut news, 4, 0, 0, &[]);
+        let mut turns = 0;
+        while streams.get(*stream).is_some() {
+            turns += 1;
+            assert!(turns < 100, "{transport}");
+            // The server is well and answers every `PING`, but the target says nothing.
+            links
+                .get_mut(LinkId(0))
+                .unwrap()
+                .pipes
+                .down
+                .push(news.split());
+            machine.advance(&mut env, streams, links);
+            let mut sent = BytesMut::new();
+            while let Some(part) = links.get_mut(LinkId(0)).unwrap().pipes.up.pop() {
+                sent.extend_from_slice(&part);
+            }
+            let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            for (kind, flags, _, payload) in
+                frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent))
+            {
+                if kind == 6 && flags == 0 {
+                    frame(&mut news, 6, 1, 0, payload);
+                }
+            }
+            if news.is_empty() && streams.get(*stream).is_some() {
+                let next = machine.wake_at().unwrap();
+                assert!(next > env.now, "{transport}: turn {turns}");
+                env.now = next;
+            }
+        }
+        assert!(env.now <= start + Duration::from_secs(31), "{transport}");
+    }
+}
+
+/// The application ends and leaves before the end is told, and before the server has passed anything on.
+/// The end goes out at once. The request is given up only when the target says something to it,
+/// or after a long silence: a server may drop what it still has together with the request. An answer to
+/// what came earlier says nothing about the end, and does not keep an upload that has stopped.
+#[test]
+fn what_an_application_sent_last_outlives_it() {
+    for (transport, id) in [(MODES[0], 1), (MODES[1], 3), (MODES[3], 1), (MODES[4], 1)] {
+        let word = if transport.contains("grpc") {
+            super::super::grpc::message(b"word").to_vec()
+        } else {
+            b"word".to_vec()
+        };
+        let mut unfinished = BytesMut::new();
+        // Without the frame that ends the response.
+        for (kind, flags, stream, payload) in &frames(&whole_answer(&word))[..6] {
+            frame(&mut unfinished, *kind, *flags, *stream, payload);
+        }
+        let mut more = BytesMut::new();
+        frame(&mut more, 0, 0, 1, &word);
+        // How much is asked, whether the answer has begun before, and when it goes on.
+        for (what, size, is_ended, is_begun, says, last) in [
+            ("an answer", 8, true, false, vec![3_100], 3_100),
+            ("an answer at once", 8, true, false, vec![1_100], 2_100),
+            ("silence", 8, true, false, vec![], 10_100),
+            ("an answer before", 8, true, true, vec![], 10_100),
+            ("no end before", 8, false, false, vec![], 100),
+            (
+                "a target that only talks",
+                100_000,
+                true,
+                true,
+                (100..=10_100).step_by(1_000).collect(),
+                10_100,
+            ),
+        ] {
+            let mut layer = Alone::new(transport);
+            let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+            let start = Instant::now();
+            app.up.push_slice(&vec![7; size]);
+            if is_ended {
+                app.up.finish();
+            }
+            let mut env = Env {
+                now: start,
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(&mut env, &mut app, &mut wire).unwrap();
+            if is_begun {
+                wire.down.push_slice(&unfinished);
+                layer.advance(&mut env, &mut app, &mut wire).unwrap();
+            }
+            // The line takes all that the server's window lets out: nothing moves after that.
+            while size > 8 && !wire.up.is_empty() {
+                while wire.up.pop().is_some() {}
+                layer.advance(&mut env, &mut app, &mut wire).unwrap();
+            }
+            let Alone {
+                machine,
+                streams,
+                links,
+                stream,
+            } = &mut layer;
+            let entry = streams.get_mut(*stream).unwrap();
+            std::mem::swap(&mut entry.pipes, &mut app);
+            entry.abandoned = true;
+            links.get_mut(LinkId(0)).unwrap().pipes = wire;
+            // The server itself is well, and answers every `PING`.
+            let mut news = BytesMut::new();
+            frame(&mut news, 4, 0, 0, &[]);
+            let mut ends = Vec::new();
+            let mut turn = |millis| {
+                let pipes = &mut links.get_mut(LinkId(0)).unwrap().pipes;
+                pipes.down.push(news.split());
+                if says.contains(&millis) {
+                    pipes
+                        .down
+                        .push_slice(if is_begun { &more } else { &unfinished });
+                }
+                env.now = start + Duration::from_millis(millis);
+                machine.advance(&mut env, streams, links);
+                let mut sent = BytesMut::new();
+                while let Some(part) = links.get_mut(LinkId(0)).unwrap().pipes.up.pop() {
+                    sent.extend_from_slice(&part);
+                }
+                // The first ones stand behind the greeting of the client.
+                let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                for (kind, flags, one, payload) in
+                    frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent))
+                {
+                    if kind == 6 && flags == 0 {
+                        frame(&mut news, 6, 1, 0, payload);
+                    }
+                    if one == id && (kind == 3 || kind == 0 && flags & 1 == 1) {
+                        ends.push(kind);
+                    }
+                }
+                (ends.clone(), streams.get(*stream).is_some())
+            };
+            let what = format!("{transport}, {what}");
+            // The server's window is smaller than the longest question.
+            let told = if is_ended && size == 8 {
+                vec![0]
+            } else {
+                vec![]
+            };
+            for millis in (100..last).step_by(1_000) {
+                assert_eq!(turn(millis), (told.clone(), true), "{what}, {millis}");
+            }
+            let given_up = [told, vec![3]].concat();
+            assert_eq!(turn(last), (given_up, false), "{what}");
+        }
+    }
+}
+
+/// Applications that have said all they had, over one connection to a server that is silent but well.
+struct Crowd {
+    layer: Alone,
+    ids: Vec<StreamId>,
+    start: Instant,
+    /// Answers to our `PING`s.
+    news: BytesMut,
+}
+
+impl Crowd {
+    fn new(count: usize, size: usize) -> Self {
+        Self::over(STREAM_ONE, count, size)
+    }
+
+    fn over(transport: &str, count: usize, size: usize) -> Self {
+        // As many at a time as the server lets in.
+        let transport =
+            format!("{transport}&extra=%7B%22xmux%22:%7B%22hMaxRequestTimes%22:9000%7D%7D");
+        let mut layer = Alone::new(&transport);
+        let mut news = BytesMut::new();
+        frame(&mut news, 4, 0, 0, &[0, 3, 0, 0, 4, 0]);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        wire.down.push(news.split());
+        let start = Instant::now();
+        let mut env = Env {
+            now: start,
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+        let ids: Vec<StreamId> = (0..count).map(|_| layer.streams.add()).collect();
+        for id in &ids {
+            let up = &mut layer.streams.get_mut(*id).unwrap().pipes.up;
+            up.push_slice(&vec![7; size]);
+            up.finish();
+        }
+        let mut crowd = Self {
+            layer,
+            ids,
+            start,
+            news,
+        };
+        crowd.turn(0);
+        crowd
+    }
+
+    /// The line takes everything. How many requests ended, and how many were given up.
+    fn turn(&mut self, millis: u64) -> (usize, usize) {
+        let (mut ended, mut given_up) = (0, 0);
+        let mut env = Env {
+            now: self.start + Duration::from_millis(millis),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        loop {
+            let Alone {
+                machine,
+                streams,
+                links,
+                ..
+            } = &mut self.layer;
+            let pipes = &mut links.get_mut(LinkId(0)).unwrap().pipes;
+            pipes.down.push(self.news.split());
+            machine.advance(&mut env, streams, links);
+            let mut sent = BytesMut::new();
+            while let Some(part) = links.get_mut(LinkId(0)).unwrap().pipes.up.pop() {
+                sent.extend_from_slice(&part);
+            }
+            if sent.is_empty() {
+                return (ended, given_up);
+            }
+            for (kind, flags, _, payload) in frames(&sent) {
+                match kind {
+                    0 => ended += usize::from(flags & 1),
+                    3 => given_up += 1,
+                    6 if flags == 0 => frame(&mut self.news, 6, 1, 0, payload),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn leave(&mut self, which: std::ops::Range<usize>) {
+        for id in &self.ids[which] {
+            self.layer.streams.get_mut(*id).unwrap().abandoned = true;
+        }
+    }
+
+    fn stays(&self, number: usize) -> bool {
+        self.layer.streams.get(self.ids[number]).is_some()
+    }
+
+    fn left(&self) -> usize {
+        (0..self.ids.len()).filter(|one| self.stays(*one)).count()
+    }
+}
+
+/// A page is closed, and all its requests at once.
+#[test]
+fn a_hundred_applications_leave_at_once_and_lose_nothing() {
+    let mut crowd = Crowd::new(100, 8);
+    crowd.leave(0..100);
+    for millis in (100..9_000).step_by(500) {
+        let (_, given_up) = crowd.turn(millis);
+        assert_eq!((given_up, crowd.left()), (0, 100), "{millis}");
+    }
+    // The server never says a word.
+    assert_eq!(crowd.turn(11_000), (0, 100));
+    assert_eq!(crowd.left(), 0);
+}
+
+/// Then those go that have told their end, the first of them first, whenever they began.
+#[test]
+fn few_streams_stay_after_their_application() {
+    let mut crowd = Crowd::new(300, 8);
+    crowd.leave(100..300);
+    crowd.turn(100);
+    assert_eq!(crowd.left(), 300);
+    crowd.leave(0..100);
+    assert_eq!(crowd.turn(1_100).1, 44);
+    assert_eq!(crowd.left(), 256);
+    assert!((0..100).all(|number| crowd.stays(number)));
+}
+
+/// With `packet-up` the machine itself holds more than the pipe does.
+#[test]
+fn packets_without_an_application_hold_little_memory() {
+    const SIZE: usize = 400_000;
+    let mut crowd = Crowd::over(MODES[2], 60, SIZE);
+    crowd.leave(0..60);
+    assert_eq!(crowd.turn(100).0, 0);
+    // Some of it has left, and of some there is a copy to send again.
+    let left = crowd.left();
+    assert!((8..=8 * 1024 * 1024 / SIZE + 5).contains(&left), "{left}");
+    assert!(crowd.stays(59));
+}
+
+/// The server takes nothing, so every stream holds what its pipe does.
+#[test]
+fn streams_without_an_application_hold_little_memory() {
+    const PIPE: usize = 64 * 1024;
+    let mut crowd = Crowd::new(200, PIPE);
+    crowd.leave(0..100);
+    // As many as a page has.
+    assert_eq!(crowd.turn(100), (0, 0));
+    assert_eq!(crowd.left(), 200);
+    crowd.leave(100..200);
+    // Resets and not ends: the target must not take a part for the whole.
+    let (ended, given_up) = crowd.turn(200);
+    assert_eq!((ended, given_up), (0, 200 - crowd.left()));
+    let held = crowd
+        .ids
+        .iter()
+        .filter_map(|id| crowd.layer.streams.get(*id));
+    let held: usize = held.map(|entry| entry.pipes.up.len()).sum();
+    assert!(
+        (7 * 1024 * 1024..=8 * 1024 * 1024).contains(&held),
+        "{held}"
+    );
+    // The oldest are gone.
+    assert!((100..200).all(|number| crowd.stays(number)));
+}
+
+fn ends_after_a_quiet_answer(transport: &str, word: &[u8]) {
+    let mut layer = Alone::new(transport);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut ends = |millis, app: &mut Duplex, answer: &[u8]| {
+        wire.down.push_slice(answer);
+        let env = &mut Env {
+            now: start + Duration::from_millis(millis),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        layer.advance(env, app, &mut wire).unwrap();
+        let mut sent = BytesMut::new();
+        while let Some(part) = wire.up.pop() {
+            sent.extend_from_slice(&part);
+        }
+        let mut frames = sent
+            .strip_prefix(&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..])
+            .unwrap_or(&sent);
+        let mut is_ended = false;
+        while let [_, high, low, kind, flags, _, _, _, _, rest @ ..] = frames {
+            is_ended |= *kind == 0 && flags & 1 != 0;
+            frames = &rest[usize::from(u16::from_be_bytes([*high, *low]))..];
+        }
+        (
+            is_ended,
+            layer
+                .wake_at()
+                .is_some_and(|at| at <= start + Duration::from_millis(millis + 2_000)),
+        )
+    };
+    app.up.push_slice(b"question");
+    app.up.finish();
+    assert_eq!(ends(0, &mut app, b""), (false, true));
+    let mut answer = BytesMut::new();
+    let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let head = Encoder::new().encode(&[field(":status", "200")]);
+    frame(&mut answer, 4, 0, 0, &[]);
+    frame(&mut answer, 1, 4, 1, &head);
+    frame(&mut answer, 0, 0, 1, word);
+    assert_eq!(ends(1_500, &mut app, &answer), (false, true));
+    assert_eq!(app.down.pop().unwrap()[..], *b"word");
+    // Taking it is a sign of life as well.
+    assert_eq!(ends(1_600, &mut app, b""), (false, true));
+    assert!(!ends(3_500, &mut app, b"").0);
+    assert!(ends(3_600, &mut app, b"").0);
+}
+
+const STREAM_ONE: &str = MODES[0];
+/// More than the window the server gives a connection. There and back is 60 ms below, so one
+/// connection carries at most 1.09 MB/s.
+const FILE: usize = 200_000;
+
+fn uploads(world: &mut World<Phone>) -> u64 {
+    world.run(Duration::from_secs(120));
+    assert!(world.client.tasks.iter().all(|task| task.done.is_some()));
+    world.usage().connections
+}
+
+fn near(rate: Option<u64>) -> Path {
+    Path {
+        delay: Duration::from_millis(30),
+        rate,
+        ..Path::default()
+    }
+}
+
+/// The server's window is 1/16 of what Xray gives, and so are the lines: these are 30 and
+/// 100 Mbit/s. There the line is the limit, and a second connection would only take from the first.
+#[test]
+fn a_second_connection_comes_only_where_the_window_is_the_limit() {
+    for (rate, at, wanted) in [
+        (Some(234_000), 61_000, 1),
+        (Some(780_000), 61_000, 1),
+        (None, 61_000, 2),
+        // One more handshake would leave none for a network that falls silent.
+        (None, 2_000, 1),
+    ] {
+        for second in [Second::Limited, Second::Crowded] {
+            let mut tasks = vec![(0, 300)];
+            tasks.extend([(at, FILE); 8]);
+            let mut world = world(1, STREAM_ONE, near(rate), &tasks);
+            world.client.machine = machine(STREAM_ONE, second);
+            assert_eq!(uploads(&mut world), wanted, "{rate:?}, {at}, {second:?}");
+        }
+    }
+}
+
+/// Jitter and losses neither make a slow line look like a full window nor hide that the
+/// connection is one. Lines of 5, 10 and 100 Mbit/s, scaled like the window; the same networks
+/// without a second connection show which connections were opened for other reasons. Where jitter
+/// makes the round trip so long that the window does hold the line back, one more is right.
+#[test]
+fn a_bad_network_does_not_bring_a_second_connection() {
+    let mut wrong = Vec::new();
+    for rate in [39_000, 78_000, 780_000] {
+        for (jitter, loss) in [(30, 0), (100, 0), (0, 20), (0, 50), (30, 20), (100, 50)] {
+            // Each way adds half the jitter on average.
+            let on_the_way = rate * (60 + jitter) / 1000;
+            let is_window_the_limit = on_the_way > 65_535;
+            for seed in 0..10 {
+                let path = Path {
+                    jitter: Duration::from_millis(jitter),
+                    loss,
+                    ..near(Some(rate))
+                };
+                let connections = [Second::Never, Second::Limited].map(|second| {
+                    let mut tasks = vec![(0, 300)];
+                    tasks.extend([(61_000, FILE / 2); 8]);
+                    let mut world = world(seed, STREAM_ONE, path.clone(), &tasks);
+                    world.client.machine = machine(STREAM_ONE, second);
+                    world.run(Duration::from_secs(400));
+                    world.usage().connections
+                });
+                let more = connections[1].checked_sub(connections[0]);
+                if more != Some(0) && !(is_window_the_limit && more == Some(1)) {
+                    wrong.push((rate, jitter, loss, seed, connections));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 180: {wrong:?}", wrong.len());
+}
+
+/// The same uploads that open a second connection otherwise.
+#[test]
+fn the_second_connection_can_be_turned_off() {
+    let mut tasks = vec![(0, 300)];
+    tasks.extend([(61_000, FILE); 8]);
+    tasks.extend([(65_000, FILE); 8]);
+    let mut world = world(1, STREAM_ONE, near(None), &tasks);
+    world.client.machine = machine(STREAM_ONE, Second::Never);
+    assert_eq!(uploads(&mut world), 1);
+}
+
+#[test]
+fn a_crowd_at_the_start_opens_two_connections_and_few_requests_one() {
+    let rate = Some(234_000);
+    for (count, second, wanted) in [
+        (8, Second::Crowded, 2),
+        (12, Second::Crowded, 2),
+        (4, Second::Crowded, 1),
+        (8, Second::Limited, 1),
+    ] {
+        let mut world = world(1, STREAM_ONE, near(rate), &vec![(0, 300); count]);
+        world.client.machine = machine(STREAM_ONE, second);
+        assert_eq!(uploads(&mut world), wanted, "{count}, {second:?}");
+    }
+    // The link knows better.
+    let transport = format!("{STREAM_ONE}&extra=%7B%22xmux%22:%7B%22maxConcurrency%22:20%7D%7D");
+    let mut world = world(1, &transport, near(rate), &[(0, 300); 8]);
+    assert_eq!(uploads(&mut world), 1);
+}
+
+/// The second connection is refused: everybody goes on over the first, and nobody tries again.
+#[test]
+fn a_refused_second_connection_is_no_loss() {
+    let mut tasks = vec![(0, FILE); 8];
+    tasks.extend([(5_000, FILE); 8]);
+    let mut world = world(1, STREAM_ONE, near(None), &tasks);
+    world.client.allowed = 1;
+    assert_eq!(uploads(&mut world), 1);
+}
+
+/// It goes away when nobody needs it, and the first one stays.
+#[test]
+fn an_unused_second_connection_is_closed() {
+    let mut world = world(1, STREAM_ONE, near(None), &[(0, 300); 8]);
+    world.run(Duration::from_secs(50));
+    assert_eq!(world.client.connections.len(), 2);
+    world.run(Duration::from_secs(70));
+    assert_eq!(world.client.connections.len(), 1);
+}
+
+/// All packets disappear for `pause` seconds while eight requests wait for a slow target and
+/// more come every second. How many of the requests end without an answer, and how many
+/// connections there were.
+fn lost_in_a_pause(seed: u64, transport: &str, pause: u64) -> (usize, u64) {
+    let mut tasks = vec![(0, 1_000)];
+    tasks.extend((0..8).map(|number| (9_900 + number * 10, 40_000)));
+    tasks.extend((0..pause.min(20)).map(|number| (10_500 + number * 1_000, 500)));
+    let path = Path {
+        rate: Some(400_000),
+        ..Path::default()
+    };
+    let mut world = world(seed, transport, path, &tasks);
+    world.client.machine = machine(transport, Second::Never);
+    world.client.endures = true;
+    world.run(Duration::from_secs(10));
+    world.net().set_offline(true);
+    world.run(Duration::from_secs(10 + pause));
+    world.net().set_offline(false);
+    world.run(Duration::from_secs(10 + pause * 3 + 60));
+    let lost = world.client.tasks.iter().filter(|task| task.done.is_none());
+    (lost.count(), world.usage().connections)
+}
+
+/// A lift or a tunnel: the network is gone and comes back with the same address.
+#[test]
+fn a_network_that_comes_back_brings_the_requests_back() {
+    for transport in MODES {
+        // After 20 s those who came first have failed: `a_long_time_away_takes_one_more_try`.
+        for pause in [5, 10, 12, 15] {
+            let (lost, connections): (Vec<usize>, Vec<u64>) = (0..5)
+                .map(|seed| lost_in_a_pause(seed, transport, pause))
+                .unzip();
+            println!(
+                "{transport}: pause {pause} s, lost of a run's requests: {lost:?}, \
+                 connections: {connections:?}"
+            );
+            assert_eq!(lost.iter().sum::<usize>(), 0, "{transport}, {pause} s");
+            // The one there was, a new try every eight seconds, and one more afterwards if more
+            // requests wait than one connection takes.
+            let most = 2 + pause.div_ceil(8);
+            let is_modest = connections.iter().all(|count| *count <= most);
+            assert!(is_modest, "{transport}, {pause} s: {connections:?}");
+        }
+    }
+}
+
+/// Clients that lost the network at one moment do not try again at one moment, and what each
+/// of them does repeats from its seed.
+#[test]
+fn clients_do_not_come_back_all_at_once() {
+    for transport in MODES {
+        let second_try = |seed| {
+            let tasks = [(0, 1_000), (6_000, 1_000)];
+            let mut world = world(seed, transport, Path::default(), &tasks);
+            world.client.machine = machine(transport, Second::Never);
+            world.client.endures = true;
+            world.run(Duration::from_secs(5));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(20));
+            let start = world.client.start.unwrap();
+            let mut dialed: Vec<_> = world.client.dialed.values().map(|at| *at - start).collect();
+            dialed.sort_unstable();
+            assert!(dialed.len() >= 3, "{transport}: {dialed:?}");
+            dialed[2] - dialed[1]
+        };
+        let tries: Vec<_> = (0..8).map(second_try).collect();
+        let different: std::collections::BTreeSet<_> = tries.iter().collect();
+        assert!(different.len() >= 7, "{transport}: {tries:?}");
+        for wait in &tries {
+            let is_modest = (8_000..=9_000).contains(&wait.as_millis());
+            assert!(is_modest, "{transport}: {tries:?}");
+        }
+        assert_eq!(second_try(3), tries[3], "{transport}");
+    }
+}
+
+/// Who waits through a long time without a network does not keep dialing.
+#[test]
+fn a_long_time_away_takes_one_more_try() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (6_000, 1_000), (7_000, 1_000), (12_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        world.client.endures = true;
+        world.run(Duration::from_secs(5));
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(90));
+        // The one there was, one for the first who came, and one more.
+        assert_eq!(world.usage().connections, 3, "{transport}");
+        assert_eq!(failed(&mut world), 3, "{transport}");
+    }
+}
+
+/// Whatever is left alone would have done nothing: with a turn for every tunnel every time the same
+/// packets go out at the same moments. Silent tunnels, uploads that wait for the server's window,
+/// lost requests, a network that goes away and one that changes, and downloads that end while their
+/// uploads still run.
+#[test]
+fn silent_tunnels_miss_nothing() {
+    let bad = Path {
+        loss: 30,
+        loss_run: 300,
+        jitter: Duration::from_millis(30),
+        rate: Some(400_000),
+        ..Path::default()
+    };
+    for transport in MODES {
+        for seed in 0..18 {
+            let run = |is_thorough| {
+                let mut tasks: Vec<_> = (0..30).map(|number| (number * 40, 2_000)).collect();
+                tasks.extend([(1_500, 200_000), (1_500, 90_000), (1_600, 1_000)]);
+                tasks.extend([(1_990, 1_000), (2_400, 1_000), (30_000, 60_000)]);
+                let path = if seed % 2 == 0 {
+                    Path::default()
+                } else {
+                    bad.clone()
+                };
+                let mut world = World::new(seed, Phone::new(transport, &tasks));
+                let server = world.add_server(path);
+                world.listen(server, move || {
+                    let mut echo = Echo::new();
+                    if seed >= 12 {
+                        echo.ends_after = 30_000;
+                    }
+                    Box::new(echo)
+                });
+                world.client.is_thorough = is_thorough;
+                world.client.replays = seed % 3 > 0;
+                world.client.endures = true;
+                for (number, task) in world.client.tasks[..30].iter_mut().enumerate() {
+                    if number % 5 > 0 {
+                        task.pause_after = 1_000;
+                    }
+                }
+                if seed % 4 > 1 {
+                    world.client.silence_at = Duration::from_secs(2);
+                    world.client.is_told = seed % 4 == 3;
+                }
+                world.run(Duration::from_secs(8));
+                for task in &mut world.client.tasks[..10] {
+                    task.pause_after = usize::MAX;
+                }
+                world.net().set_offline(seed % 5 == 4);
+                world.run(Duration::from_secs(20));
+                world.net().set_offline(false);
+                world.run(Duration::from_secs(90));
+                if seed == 12 {
+                    // A good network: nobody is left with an upload that nobody takes.
+                    let sent = world.client.tasks[30..].iter();
+                    assert!(
+                        sent.clone().all(|task| task.sent == task.size),
+                        "{transport}"
+                    );
+                    let left = world.client.streams.iter_mut();
+                    let left: usize = left.map(|(_, entry)| entry.pipes.up.len()).sum();
+                    assert_eq!(left, 0, "{transport}");
+                }
+                let tasks = world.client.tasks.iter();
+                let ends: Vec<_> = tasks.map(|task| (task.received, task.done)).collect();
+                (world.net().trace().digest(), ends)
+            };
+            assert_eq!(run(false), run(true), "{transport}, seed {seed}");
+        }
+    }
+}
+
+/// How many turns tunnels get while one carries a megabyte beside `silent` others.
+fn turns_beside(transport: &str, silent: usize) -> usize {
+    let mut tasks = vec![(0, 2_000); silent];
+    tasks.push((5_000, 1_000_000));
+    let mut world = world(1, transport, Path::default(), &tasks);
+    for task in &mut world.client.tasks[..silent] {
+        task.pause_after = 1_000;
+    }
+    world.run(Duration::from_millis(4_900));
+    let answered = world.client.tasks[..silent].iter();
+    assert!(answered.clone().all(|task| task.received == 1_000));
+    let before = TURNS.with(std::cell::Cell::get);
+    world.run(Duration::from_secs(30));
+    assert!(world.client.tasks[silent].done.is_some(), "{transport}");
+    TURNS.with(std::cell::Cell::get) - before
+}
+
+/// What a frame costs does not grow with the number of tunnels that have nothing to do.
+#[test]
+fn silent_tunnels_cost_nothing() {
+    for transport in MODES {
+        let (few, many) = (turns_beside(transport, 10), turns_beside(transport, 1_000));
+        // The dice fall in another way, but there are a hundred times as many tunnels.
+        assert!(many < few * 3 / 2, "{transport}: {few}, then {many}");
+    }
+}
+
+/// Uploads use the whole window of the connection up. Nothing but the window comes back to those who
+/// wait for it, and that belongs to no tunnel.
+#[test]
+fn who_waits_for_the_window_is_not_forgotten() {
+    for transport in MODES {
+        let mut tasks = vec![(0, 300_000); 6];
+        tasks.extend([(300, 1_000), (400, 20_000)]);
+        let path = Path {
+            rate: Some(400_000),
+            ..Path::default()
+        };
+        let mut world = world(1, transport, path, &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        world.run(Duration::from_secs(60));
+        for (number, task) in world.client.tasks.iter().enumerate() {
+            assert!(
+                task.done.is_some(),
+                "{transport}, task {number}: {}",
+                task.received
+            );
+        }
+    }
+}
+
+fn failed(world: &mut World<Phone>) -> usize {
+    let streams = world.client.streams.iter_mut();
+    let failed = streams.filter(|(_, entry)| matches!(entry.state, StreamState::Failed(_)));
+    failed.count()
+}
+
+/// The application says how long requests wait on a connection that fell silent under them.
+#[test]
+fn a_silent_connection_is_given_up_when_the_application_says() {
+    assert_eq!(Limits::default().silence, Duration::from_secs(30));
+    for transport in MODES {
+        for silence in [30, 60] {
+            let tasks = [(0, 1_000), (600, 1_000)];
+            let mut world = world(1, transport, Path::default(), &tasks);
+            let limits = Limits {
+                second: Second::Never,
+                silence: Duration::from_secs(silence),
+                ..Limits::default()
+            };
+            world.client.machine = machine_with(transport, &limits);
+            world.client.endures = true;
+            world.run(Duration::from_millis(610));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(silence - 1));
+            assert_eq!(failed(&mut world), 0, "{transport}, {silence} s");
+            world.run(Duration::from_secs(silence + 2));
+            assert_eq!(failed(&mut world), 1, "{transport}, {silence} s");
+        }
+    }
+}
+
+/// Nobody asks for anything else while a large upload, or a few bytes on a stream that is open already,
+/// go nowhere.
+#[test]
+fn an_upload_learns_soon_that_its_connection_is_dead() {
+    for transport in MODES {
+        for (size, pause_after) in [(3_000_000, usize::MAX), (2_000, 1_000)] {
+            let tasks = [(0, 1_000), (9_500, size)];
+            let path = Path {
+                rate: Some(400_000),
+                ..Path::default()
+            };
+            let mut world = world(1, transport, path, &tasks);
+            world.client.machine = machine(transport, Second::Never);
+            world.client.endures = true;
+            world.client.silence_at = Duration::from_secs(10);
+            world.client.tasks[1].pause_after = pause_after;
+            world.run(Duration::from_millis(9_990));
+            world.client.tasks[1].pause_after = usize::MAX;
+            world.run(Duration::from_secs(39));
+            assert_eq!(failed(&mut world), 0, "{transport}, {size}");
+            world.run(Duration::from_secs(46));
+            assert_eq!(failed(&mut world), 1, "{transport}, {size}");
+        }
+    }
+}
+
+/// More wait than a connection takes: those left without a place do not begin their own tries.
+/// There are as many as the application allows.
+#[test]
+fn a_crowd_shares_the_tries_as_well() {
+    assert_eq!(Limits::default().tries, 1);
+    for transport in MODES {
+        for (seed, tries) in [(0, 0), (1, 1), (2, 1), (3, 1), (4, 2), (5, 2)] {
+            let mut tasks = vec![(0, 1_000)];
+            tasks.extend((0..200).map(|number| (6_000 + number * 5, 1_000)));
+            let mut world = world(seed, transport, Path::default(), &tasks);
+            let limits = Limits {
+                second: Second::Never,
+                tries,
+                ..Limits::default()
+            };
+            world.client.machine = machine_with(transport, &limits);
+            world.client.endures = true;
+            world.run(Duration::from_secs(5));
+            world.net().set_offline(true);
+            // As many as the crowd needs; none of them has failed yet.
+            world.run(Duration::from_secs(13));
+            let before = world.usage().connections;
+            world.run(Duration::from_secs(65));
+            let after = world.usage().connections;
+            assert_eq!(after - before, u64::from(tries), "{transport}, seed {seed}");
+            assert_eq!(failed(&mut world), 200, "{transport}, seed {seed}");
+        }
+    }
+}
+
+/// The tries are over and nothing was heard, but the network is back: who comes now gets through.
+#[test]
+fn a_new_request_gets_through_when_the_tries_are_over() {
+    for transport in MODES {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend([(6_000, 1_000); 40]);
+        tasks.push((100_000, 1_000));
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        world.client.endures = true;
+        world.run(Duration::from_secs(5));
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(95));
+        world.net().set_offline(false);
+        world.run(Duration::from_secs(110));
+        assert!(world.client.tasks[41].done.is_some(), "{transport}");
+    }
+}
+
+/// Turns the network off for `away` again and again, with a request every three seconds. Says how
+/// many connections every time took.
+fn connections_of_pauses(seed: u64, transport: &str, away: u64, times: u64) -> Vec<u64> {
+    const APART: u64 = 30_000;
+    let tasks: Vec<_> = (0..times * APART / 3_000)
+        .map(|number| (number * 3_000, 1_000))
+        .collect();
+    let mut world = world(seed, transport, Path::default(), &tasks);
+    world.client.machine = machine(transport, Second::Never);
+    world.client.endures = true;
+    let mut counts = Vec::new();
+    for time in 0..times {
+        let before = world.usage().connections;
+        world.run(Duration::from_millis(time * APART + 5_000));
+        world.net().set_offline(true);
+        world.run(Duration::from_millis(time * APART + 5_000 + away));
+        world.net().set_offline(false);
+        world.run(Duration::from_millis((time + 1) * APART));
+        counts.push(world.usage().connections - before);
+    }
+    counts
+}
+
+#[test]
+fn many_short_pauses_do_not_add_up() {
+    for transport in MODES {
+        for seed in 0..5 {
+            let counts = connections_of_pauses(seed, transport, 8_500, 12);
+            // The first time there is also the first connection of all.
+            let most = counts[1..].iter().max().unwrap();
+            assert!(*most <= 3, "{transport}, seed {seed}: {counts:?}");
+            let half = |part: &[u64]| part.iter().sum::<u64>();
+            let (early, late) = (half(&counts[..6]), half(&counts[6..]));
+            // The pauses are rolled, so one half may take a little more than the other.
+            assert!(late <= early + 3, "{transport}, seed {seed}: {counts:?}");
+        }
+    }
+}
+
+/// Once the server has answered, the next time without a network has its try again.
+#[test]
+fn an_answer_gives_the_try_back() {
+    for transport in MODES {
+        let tasks = [(0, 1_000), (6_000, 1_000), (40_000, 1_000), (46_000, 1_000)];
+        let mut world = world(1, transport, Path::default(), &tasks);
+        world.client.machine = machine(transport, Second::Never);
+        for from in [5, 45] {
+            world.run(Duration::from_secs(from));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(from + 14));
+            world.net().set_offline(false);
+            world.run(Duration::from_secs(from + 33));
+        }
+        // Without another try a request fails, and that is a panic.
+        let done = world.client.tasks.iter().filter(|task| task.done.is_some());
+        assert_eq!(done.count(), 4, "{transport}");
+    }
+}
+
+/// What has gone out on a connection is not taken to the next one by a new try to connect: the
+/// server may have it.
+#[test]
+fn a_new_try_takes_only_what_was_never_sent() {
+    for transport in MODES {
+        for seed in 0..5 {
+            // Some are on their way when the network goes, the others come later.
+            let mut tasks = vec![(0, 300)];
+            tasks.extend((0..10).map(|number| (4_950 + number * 10, 300)));
+            tasks.extend((0..10).map(|number| (6_000 + number * 900, 300)));
+            let heard = Heard::default();
+            let mut world = World::new(seed, Phone::new(transport, &tasks));
+            world.client.machine = machine(transport, Second::Never);
+            world.client.endures = true;
+            let server = world.add_server(Path::default());
+            let hears = heard.clone();
+            world.listen(server, move || {
+                let mut echo = Echo::new();
+                echo.heard = hears.clone();
+                Box::new(echo)
+            });
+            world.run(Duration::from_secs(5));
+            world.net().set_offline(true);
+            world.run(Duration::from_secs(25));
+            world.net().set_offline(false);
+            world.run(Duration::from_secs(60));
+            assert!(world.usage().connections > 2, "{transport}");
+            // The last byte of a request is its own.
+            let heard = heard.borrow();
+            for (number, task) in world.client.tasks.iter().enumerate() {
+                let last = (299 * 7 + number) as u8;
+                let times = heard.iter().filter(|byte| **byte == last).count();
+                let is_done = task.done.is_some();
+                assert!(
+                    times <= 1,
+                    "{transport}, seed {seed}: {number} came {times} times"
+                );
+                assert!(times == 1 || !is_done, "{transport}, seed {seed}: {number}");
+            }
+        }
+    }
+}
+
+/// The network comes back with another address while a request waits for a connection that was
+/// begun without a network. The request does not wait for that one to give up.
+#[test]
+fn a_change_of_network_frees_the_requests_that_wait_for_a_connection() {
+    for transport in MODES {
+        let mut world = world(1, transport, Path::default(), &[(0, 1_000), (6_000, 1_000)]);
+        world.client.silence_at = Duration::from_millis(10_010);
+        world.client.is_told = true;
+        world.run(Duration::from_secs(5));
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(10));
+        assert_eq!(world.usage().connections, 2, "{transport}");
+        world.net().set_offline(false);
+        world.run(Duration::from_secs(20));
+        let done = world.client.tasks[1].done.expect(transport);
+        assert!(
+            done < Duration::from_millis(10_500),
+            "{transport}: {done:?}"
+        );
+        assert_eq!(world.usage().connections, 3, "{transport}");
+    }
+}
+
+/// A server that never answered is not asked over and over.
+#[test]
+fn a_server_that_is_not_there_is_reported_after_one_try() {
+    for transport in MODES {
+        let mut world = world(1, transport, Path::default(), &[(0, 1_000), (5_000, 1_000)]);
+        world.client.endures = true;
+        world.net().set_offline(true);
+        world.run(Duration::from_secs(9));
+        assert_eq!(world.usage().connections, 1, "{transport}");
+        for (_, entry) in world.client.streams.iter_mut() {
+            assert!(matches!(entry.state, StreamState::Failed(_)), "{transport}");
+        }
+    }
+}
+
+/// With the usual settings a network that goes away costs few connections, however long it stays
+/// away. The bounds hold for these requests: an application that keeps asking while there is no
+/// network begins more.
+#[test]
+fn a_network_that_goes_away_costs_few_connections() {
+    let good = Path {
+        rate: Some(400_000),
+        ..Path::default()
+    };
+    let bad = Path {
+        loss: 30,
+        loss_run: 300,
+        reorder: 20,
+        jitter: Duration::from_millis(30),
+        ..good.clone()
+    };
+    let wave = |number: u64| (10_500 + number * 20, 500);
+    let small = (0..8).map(wave).collect::<Vec<_>>();
+    let large = (0..12).map(wave).collect();
+    // Eight wait for an answer when the network goes, and one more comes every second.
+    let mut stream: Vec<_> = (0..8).map(|n| (9_900 + n * 10, 40_000)).collect();
+    stream.extend((0..20).map(|n| (10_500 + n * 1_000, 500)));
+    // With the first one, which was there before.
+    for (requests, most) in [(small, 3), (large, 3), (stream, 4)] {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend(&requests);
+        for path in [&good, &bad] {
+            for pause in [0, 3, 5, 8, 10, 12, 15, 20, 25, 30, u64::MAX] {
+                for transport in MODES {
+                    for seed in 0..8 {
+                        let mut world = world(seed, transport, path.clone(), &tasks);
+                        world.client.machine = machine(transport, Second::Never);
+                        world.client.endures = true;
+                        world.run(Duration::from_secs(10));
+                        world.net().set_offline(pause > 0);
+                        if pause < u64::MAX {
+                            world.run(Duration::from_secs(10 + pause));
+                            world.net().set_offline(false);
+                        }
+                        world.run(Duration::from_secs(140));
+                        let count = world.usage().connections;
+                        assert!(
+                            count <= most,
+                            "{transport}, seed {seed}, {} requests, loss {}, {pause} s: {count}",
+                            requests.len(),
+                            path.loss
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A server that is gone for good is knocked at while requests keep coming: by one connection at a
+/// time for all of them, so their number does not follow that of the requests.
+#[test]
+fn knocking_at_a_server_that_is_gone_has_a_rate() {
+    let knock = Limits {
+        knock: true,
+        ..Limits::default()
+    };
+    for each_second in [1, 4] {
+        let mut tasks = vec![(0, 1_000)];
+        tasks.extend((0..180 * each_second).map(|n| (10_500 + n * 1_000 / each_second, 500)));
+        for transport in MODES {
+            for seed in 0..4 {
+                let mut world = world(seed, transport, Path::default(), &tasks);
+                world.client.machine = machine_with(transport, &knock);
+                world.client.endures = true;
+                world.run(Duration::from_secs(10));
+                world.net().set_offline(true);
+                let mut before = world.usage().connections;
+                for minute in 1..=3 {
+                    world.run(Duration::from_secs(10 + 60 * minute));
+                    let now = world.usage().connections;
+                    assert!(
+                        now - before <= 7,
+                        "{transport}, seed {seed}, minute {minute}: {}",
+                        now - before
+                    );
+                    before = now;
+                }
+            }
+        }
+    }
+}

@@ -46,14 +46,23 @@ after the whole answer; that end may come up to 2 s later, only then. The local 
 drops the rest of the upload without a word. An application that drops the stream without `flush` or `shutdown` hears
 of no loss, as with TCP. What it sent before `shutdown` still leaves after it has dropped the stream: the request is
 given up when the target answers, but not sooner than 2 s after the end, or after 10 s in which none of it moves, and
-after 30 s whatever moves. A line that takes nothing while something waits for it counts as moving. At most 256 such
-streams of a transport stay, and with at most 8 MiB that have not left. With more streams, those that have told their
-end go first; with more bytes, the oldest that still has some, and what it has is lost: the server gets a reset, not
-an end, and QUIC drops the rest of that stream, too. One that has told its end is not reset over HTTP/3: what QUIC
-has taken still goes out. That is up to 4 MiB for a connection and is not counted here. Over Trojan and Shadowsocks
-all this holds only for an application that stays for 2 s of silence after its `shutdown` and goes on reading: until
-then these protocols have not told the end themselves, and a stream dropped earlier is given up at once. There the
-end may be told after 4 s of silence.
+after 30 s whatever moves. If the application had sent nothing for 2 s and its upload does not move later than 1 s
+after it has gone, that is a cancelled download: the request is given up once 256 KiB more of the answer have been
+thrown away. A target that reads slowly has that long, and not 2 s, to take from the server what is left of the
+upload, and nobody hears of the loss. A line that takes nothing while something waits for it counts as moving, and the
+time begins again when it has taken the last of it. Over HTTP/3 what the server's QUIC has not confirmed counts as
+moving, too: QUIC takes much more than has left, and giving the request up would overtake it. Where no other
+connection opens for a new stream, one that has told its end is given up to make room, but only if the one who waits
+gets the place at once. So not on a connection that has been silent for more than 1 s or whose server has lowered its
+limit, and over HTTP/3 hardly ever: there only the server gives a place back. At most 256 such streams of a transport
+stay, and with at most 8 MiB that have not left. With more streams, those that have told their end go first, and over
+HTTP/3 those of them whose data has arrived; with more bytes, the oldest that still has some, and what it has is lost:
+the server gets a reset, not an end, and QUIC drops the rest of that stream, too. One that has told its end is not
+reset over HTTP/3: what QUIC has taken still goes out, but the server may drop it, for the request is given up before.
+That is up to 4 MiB for a connection and is not counted here. Over Trojan and Shadowsocks all this holds only for an
+application that stays for 2 s of silence after its `shutdown` and goes on reading: until then these protocols have
+not told the end themselves, and a stream dropped earlier is given up at once. There the end may be told after 4 s of
+silence.
 
 Twice a whole answer over XHTTP with REALITY came without its end, and the stream hung. In 10 000 cut uploads on
 24.12.2026 that did not come back, and what the reason was is not known.
@@ -78,6 +87,15 @@ server's word if some of the data is still here, but `shutdown` does not wait lo
 does not read to the end after `shutdown` does not hear of the loss. If all of it had left, nobody tells how much the
 target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have no such word from the server at all.
 
+If the connection breaks after a whole answer, an upload counts as cut only if some of it had not left. Over HTTP/3
+that is what QUIC had not taken, over HTTP/2 what still waited in the connection's queue. What had left the queue for
+TLS or the system, the last piece included, is lost without a word, so a `stream-up`, `stream-one`, `http` or gRPC
+upload over HTTP/2 may look whole after such a break. Over HTTP/3 it may, too: after the break nothing tells whether
+the server got what QUIC had taken, the end included, and nobody hears of that loss. An upload looks whole as well if
+the application wrote a little more, up to 16 KiB, between the answer and the break: that passes for a goodbye. With
+`packet-up` it does not: a `POST` without an answer is a loss, whichever the version of HTTP, and so is one that was
+answered before all of it had left.
+
 ### A cut upload
 
 Many applications stop reading at the first error of either half, so the writer's error does not come before the answer.
@@ -95,14 +113,15 @@ only then may wait 30 s if the answer is there early; it can still read the answ
 for the next write, for `shutdown`, or for the reader in place of the ordinary end. Otherwise the reader gets an
 ordinary end after the whole answer, unless `shutdown` had succeeded before the loss was known or the connection broke.
 Once the end has been read, `flush` returns the error, up to 2 s later as above. Over Hysteria and TUIC it always
-succeeds, and only a write or `shutdown` tells of the loss.
+succeeds, and only a write or `shutdown` tells of the loss, or the reader if `shutdown` had succeeded before.
 
-Where the protocol tells that the server had taken everything when it ended (AnyTLS, HTTP/2, gRPC and XHTTP), up to 16
-KiB written after that, before the end was read, is no loss: TLS says goodbye that way. The same holds over Hysteria and
-TUIC after the whole answer when the connection has ended. Nobody gets it, and all calls succeed. Right over TCP or TLS
-and over WebSocket nobody tells, and a goodbye to a connection that is gone is an error like any other. Once the end has
-been read, a write fails, though the first one may still succeed where the server's end does not say whether it reads
-on.
+Where the protocol tells that the server had taken everything when it ended (AnyTLS, HTTP/2, gRPC and XHTTP), up to
+16 KiB written after that, before the end was read, is no loss: TLS says goodbye that way. The same holds over
+Hysteria and TUIC after the whole answer when the connection has ended. Nobody gets it, and all calls succeed. If an
+HTTP connection breaks before the end of the answer has come through, nobody tells what had arrived until then, and a
+goodbye after that is a loss. Right over TCP or TLS and over WebSocket nobody tells, and a goodbye to a connection
+that is gone is an error like any other. Once the end has been read, a write fails, though the first one may still
+succeed where the server's end does not say whether it reads on.
 
 ### Over HTTP/3
 
@@ -195,17 +214,23 @@ in the background, and nobody waits for it. What runs stays where it is, so the 
 until the network changes, it also opens when a fifth request joins four on the only connection.
 
 - Answers an application does not read stay in memory and hold their part of the connection's window, 6 MiB each at
-  most of 15. The others live on the rest. With more than 9 MiB unread the next request
-  opens a second connection in the background, on the terms below, and does not wait for it: beside two such answers
-  a small one still gets through. Later ones go to the new connection. A third such answer stops all others on its
-  connection, the request that opened the second one too, until something is read.
+  most of 15. The others live on the rest. The memory behind them may be up to four times as much, if the server
+  cuts them into pieces of 4 KiB on purpose; smaller ones are copied while they wait. With more than 9 MiB unread the
+  next request opens a second connection in the background, on the terms below, and does not wait for it:
+  beside two such answers a small one still gets through. Later ones go to the new connection. A third such answer
+  stops all others on its connection, the request that opened the second one too, until something is read. Over HTTP/3 it is the same, but
+  QUIC does not say how much waits there: two answers count that an application has not kept up with for a second.
 - New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
   not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
   still downloads counts.
 - Only if the last handshake is a minute old. A network that falls silent takes both connections with it, and the
   handshake after that should be the second within a minute, not the third.
 - Not for 10 minutes after a refused or silent connection. A refused second one does the first no harm.
-- Unused for 60 s it is closed.
+- Unused for 60 s it is closed, but one that unread answers brought only after 300 s, like any other: the next request
+  may come later than in a minute, and would open one more.
+- Over HTTP/3 a connection without requests does not last that long: nothing keeps it alive, so QUIC ends it after 30 s
+  without a packet, or sooner if the server says so. The one opened beside unread answers is no exception, so a request
+  that comes later may open one more.
 
 Eight files of 512 KB up, again and again, on a connection older than a minute, no limit of the line, 60 ms, the
 slowest file (median of 40):
@@ -293,8 +318,8 @@ Besides the names of their formats, links of these protocols are understood with
   the certificate, which is checked.
 - AnyTLS: `security=none` still means TLS, without which the password's hash would be there to read.
 
-Two names with different values are an error, with two exceptions. The names that switch the certificate check off
-(`insecure`, `allowInsecure`, over TCP also `verify_cert_off`): any one of them is enough. And for Hysteria `mport`
+Two names with different values are an error, with two exceptions. Over TCP any one of the names that switch the
+certificate check off is enough (`insecure`, `allowInsecure`, `verify_cert_off`). And for Hysteria `mport`
 replaces the port of the address. `sub_tag` and names that begin with `x_` are notes of converters and change nothing.
 
 ## What the application must tell
@@ -320,6 +345,15 @@ patience: with another it is another number.
 No call helps when the own address and the interface stay and the connections are dead all the same: a change
 of NAT, another network with the same address, any change under a VPN. There is nothing to tell then, and the
 rules for silent connections below are all there is.
+
+## A server without UDP
+
+`zray run` answers a SOCKS client's request for UDP before it asks the server. If the server then says that it relays
+none, the client's TCP connection is closed, which ends its UDP (RFC 1928, 7), and a line in stderr tells why. Only
+Hysteria 2 and servers of Hysteria 1 and TUIC that take no QUIC datagrams say so (TUIC with `udp_relay_mode=quic` needs
+none). A server of Hysteria 1 that refuses every session, and one of VLESS, VMess, Trojan, Shadowsocks, AnyTLS or TUIC
+with UDP switched off, look like a network that loses the packets. With several links the next one is not asked. UDP to
+one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision`, loses only its own packets.
 
 ## Silent connections (HTTP/2)
 
@@ -385,10 +419,16 @@ rules for silent connections below are all there is.
 - While the server has not confirmed all we sent, 10 s of its silence bring a `PING`, one for the same data. Without
   it an upload on a connection that died waited for the usual `PING`: 60 s in the simulator, 345 s over gRPC. Now
   it gets its error after about 30 s (`Limits::silence`, never less than 25 s), plus the time the data on its way
-  needs at the measured rate, at most 45 s.
+  needs at the measured rate, at most 45 s. If answers of the last minute have shown the rate, it may be more, up to
+  90 s of silence in all: a living line of 12 KB/s behind a megabyte was silent for up to 59 s between two lumps. The
+  rate is what the line did lately, a pause that is over included. One that lasts does not make a line slow, so a
+  server that is gone while the line was fast is still given up after about 30 s, but one that goes within seconds of
+  such a pause, or while the line is slow, after up to 90 s. An application that writes a little at a time looks like a
+  slow line. Known limit: when another connection has heard the server meanwhile, none of this counts, and a living
+  slow one may be given up 15 s after the question.
   Over gRPC it is one of the two `PING`s that a server is sure to bear until it sends data. When they are used up,
   data that does not leave the system counts as the question, and if all has left, only the next keepalive tells:
-  then the error still takes up to 345 s.
+  then the error still takes up to 345 s, and up to 45 s more for the data on its way.
   Data that the system takes after a second of silence counts as a sign of life only from the second time on, a second
   or more after the first: the room may have been there all along. Linux took half a megabyte 25 s after the server
   was gone, and an upload with `Limits::silence` of 30 s got its error after 55 s. A line that is only slow takes again.
@@ -401,7 +441,8 @@ rules for silent connections below are all there is.
   again only after 33 s; with 35 s it was all.
   Known limit: a living server may say nothing for longer than that. Six uploads shared a fast line that suddenly got
   slow, six times: at 25 KB/s for each, behind a queue of 30 s, 6 of 6 came whole with 30 s and 4 with 20 s; at half of
-  that, behind a queue of 60 s, 2 with 30 s and none with 20 s. There the server was silent for up to 52 s.
+  that, behind a queue of 60 s, 2 with 30 s and none with 20 s. There the server was silent for up to 52 s. That was
+  before the rate of the last minute counted.
   The rule about data that the system takes never came into play on these lines: that it may break a living upload is
   known only from the tests of the state machine.
   Measured against real servers: a large upload whose packets begin to disappear got its error after 25 to 26 s with
@@ -456,3 +497,9 @@ rules for silent connections below are all there is.
   more while a request waits for its target. The numbers (5 minutes, 2 strikes)
   are the defaults in gRPC's public keepalive guide (grpc.io/docs/guides/keepalive and `doc/keepalive.md`);
   no reference server was tried.
+- A request that waits for one connection asks the others, too, but leaves an unused one the second of those two
+  `PING`s for a request of its own. When both are used up and it was silent for 30 s, a new connection is opened
+  instead: nobody could tell whether the network has forgotten the old one, and a body that must not be sent twice
+  would wait about 60 s to find out. If the server refuses the new one, the old one gets the request after all. If
+  nobody answers the new one, it does not: the request fails with that. After a shorter silence, and on a connection
+  that other streams use, a request still goes out without a question once the two are used up.

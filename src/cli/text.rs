@@ -24,8 +24,8 @@ zray run -links FILE [-index N] [-listen IP:PORT] [-user U -password P] [-allow-
 Starts a local SOCKS5 and HTTP proxy that sends everything through one share link at a
 time, and keeps it running until it is interrupted. It begins with the first link of the
 file, and does not start if it cannot use that one; others it cannot use are left out.
-When that server refuses, or does not answer for 8 s, the next ones are tried, and the
-first that answers is used from then on.
+When the server in use refuses, or does not answer for 8 s, others are tried. One that
+answers takes its place: at once after a refusal, later if the silence lasts.
 
   -links FILE             links, one per line, or a base64 subscription
   -index N                use this link only, from 0

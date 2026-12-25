@@ -92,6 +92,7 @@ impl ControllerFactory for Recovering {
         Box::new(Guarded {
             inner: self.0.clone().build(now, current_mtu),
             flight: Shared::default(),
+            trace: std::env::var_os("CC_TRACE").map(|_| Trace::new(now)),
         })
     }
 }
@@ -99,6 +100,57 @@ impl ControllerFactory for Recovering {
 struct Guarded {
     inner: Box<dyn Controller>,
     flight: Shared,
+    trace: Option<Trace>,
+}
+
+/// For the lab: one line in 200 ms while acknowledgements come, and one for every loss that makes the
+/// window smaller.
+#[derive(Clone)]
+struct Trace {
+    began: Instant,
+    last: Option<Instant>,
+    acked: u64,
+    lost: u64,
+    losses: u64,
+    round_trip: Duration,
+    usual: Duration,
+    least: Duration,
+}
+
+impl Trace {
+    fn new(now: Instant) -> Self {
+        Self {
+            began: now,
+            last: None,
+            acked: 0,
+            lost: 0,
+            losses: 0,
+            round_trip: Duration::ZERO,
+            usual: Duration::ZERO,
+            least: Duration::ZERO,
+        }
+    }
+
+    #[allow(clippy::print_stderr)]
+    fn print(&mut self, now: Instant, why: &str, inner: &dyn Controller, flight: &Shared) {
+        self.last = Some(now);
+        let metrics = inner.metrics();
+        eprintln!(
+            "CC {:p} at_ms={} {why} window={} in_flight={} ssthresh={:?} rtt={:?} srtt={:?} min_rtt={:?} \
+             acked={} lost={} losses={}",
+            Arc::as_ptr(flight),
+            now.saturating_duration_since(self.began).as_millis(),
+            inner.window(),
+            with(flight, |flight| flight.bytes),
+            metrics.ssthresh,
+            self.round_trip,
+            self.usual,
+            self.least,
+            self.acked,
+            self.lost,
+            self.losses,
+        );
+    }
 }
 
 impl Controller for Guarded {
@@ -132,6 +184,12 @@ impl Controller for Guarded {
         with(&self.flight, |flight| {
             flight.round_trip = measured.max((flight.round_trip * 7 + measured) / 8);
         });
+        if let Some(trace) = &mut self.trace {
+            trace.acked += bytes;
+            trace.round_trip = measured;
+            trace.usual = rtt.get();
+            trace.least = rtt.min();
+        }
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
@@ -150,6 +208,14 @@ impl Controller for Guarded {
             // a lost probe of the packet size, which quinn does not report.
             flight.unanswered_since = None;
         });
+        if let Some(trace) = &mut self.trace
+            && trace
+                .last
+                .is_none_or(|last| now >= last + Duration::from_millis(200))
+        {
+            let why = if app_limited { "ack,limited" } else { "ack" };
+            trace.print(now, why, &*self.inner, &self.flight);
+        }
     }
 
     fn on_congestion_event(
@@ -159,6 +225,7 @@ impl Controller for Guarded {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        let before = self.inner.window();
         self.inner
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
         let window = self.inner.window();
@@ -169,6 +236,18 @@ impl Controller for Guarded {
                 flight.room = 0;
             }
         });
+        if let Some(trace) = &mut self.trace {
+            trace.lost += lost_bytes;
+            trace.losses += 1;
+            if window < before {
+                let why = if is_persistent_congestion {
+                    "persistent"
+                } else {
+                    "loss"
+                };
+                trace.print(now, why, &*self.inner, &self.flight);
+            }
+        }
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -191,6 +270,7 @@ impl Controller for Guarded {
         Box::new(Self {
             inner: self.inner.clone_box(),
             flight: self.flight.clone(),
+            trace: self.trace.clone(),
         })
     }
 

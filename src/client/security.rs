@@ -70,10 +70,11 @@ pub struct Limits {
     /// How long an HTTP/2 or gRPC connection may be silent while requests wait on it and nothing
     /// says that the network works. Then it is closed, and they fail. Longer than the default,
     /// they live through longer pauses of the network, but on a connection that is dead for good
-    /// they learn it that much later. Once another connection hears the server, or the application
-    /// says that the network changed, it is 15 s, and never less than that after a question. More
-    /// than a day counts as a day. Over HTTP/3 it is always 30 s, after which QUIC itself ends a
-    /// connection.
+    /// they learn it that much later. An upload adds the time that what is on its way needs, 45 s
+    /// at most. Where the line was measured as slow within the last minute, that may be more, up to
+    /// 90 s of silence in all. Once another connection hears the server, or the application says
+    /// that the network changed, it is 15 s, and never less than that after a question. More than a
+    /// day counts as a day. Over HTTP/3 it is always 30 s, after which QUIC itself ends a connection.
     pub silence: Duration,
 }
 

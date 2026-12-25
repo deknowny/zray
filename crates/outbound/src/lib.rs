@@ -49,6 +49,9 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
 
     /// Why the server takes nothing more of the upload, if that is known. A write tells it only when the
     /// answer has been read; whoever reads on after an error of the writer need not wait.
+    ///
+    /// That says nothing of the answer. If the end of a whole one is still to be read, there may be an
+    /// error here now and `None` later: ask again then.
     fn upload_error(&self) -> Option<std::io::Error> {
         None
     }

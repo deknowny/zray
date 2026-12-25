@@ -1,0 +1,22 @@
+[package]
+name = "zray-tuic-tokio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "TUIC v5 as a zray outbound: the sans-IO client and QUIC on tokio sockets"
+
+# A separate crate: zray-tuic stays free of IO.
+
+[dependencies]
+zray-tuic = { path = "../tuic" }
+# The ClientHello and the first flight of Chrome over QUIC.
+zray-quic-chrome = { path = "../quic-chrome" }
+# Runs the client: connections, streams and UDP sessions.
+zray-quic-tokio = { path = "../quic-tokio" }
+zray-quic = { path = "../quic", features = ["tokio"] }
+zray-machine = { path = "../machine" }
+# The contract this crate implements, and the host's sockets and resolver.
+zray-outbound = { path = "../outbound" }
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }

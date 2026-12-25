@@ -43,6 +43,17 @@ impl ProxiedStream {
         }
     }
 
+    /// A stream that is open already.
+    #[cfg(test)]
+    pub(crate) const fn of(connection: Arc<Connection>, id: StreamId) -> Self {
+        Self {
+            connection,
+            id,
+            opening: None,
+            target_by: None,
+        }
+    }
+
     /// Waits until the server has shown that it still lives. False: try another connection.
     pub(crate) async fn alive(&self) -> Result<bool, DialError> {
         poll_fn(|cx| self.connection.poll_alive(self.id, cx)).await

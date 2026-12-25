@@ -164,6 +164,31 @@ fn certificate_checks_are_off_only_when_the_link_says_so() {
     assert!(insecure("allowInsecure=1"));
 }
 
+/// A link that says both yes and no gives no permission.
+#[test]
+fn links_over_quic_do_not_contradict_themselves_about_the_certificate() {
+    for link in [
+        "hysteria://example.com:443?auth=a&upmbps=1&downmbps=1".to_owned(),
+        "hy2://a@example.com:443?sni=a.example".to_owned(),
+        format!("tuic://{USER}:a@example.com:443?sni=a.example"),
+    ] {
+        let unverified = |query: &str| {
+            let link = Link::parse(&format!("{link}{query}"));
+            link.map(|link| link.unverified)
+        };
+        for query in ["", "&insecure=0&allowInsecure=false", "&insecure="] {
+            assert_eq!(unverified(query), Ok(false), "{query}");
+        }
+        for query in ["&allowInsecure=1", "&insecure=1&allowInsecure=true"] {
+            assert_eq!(unverified(query), Ok(true), "{query}");
+        }
+        for query in ["&insecure=0&allowInsecure=1", "&insecure=1&allowInsecure=0"] {
+            let error = LinkError::bad("allowInsecure", "");
+            assert_eq!(unverified(query), Err(error), "{query}");
+        }
+    }
+}
+
 #[test]
 fn vmess_json_with_tls_false_has_no_tls() {
     use base64::Engine;

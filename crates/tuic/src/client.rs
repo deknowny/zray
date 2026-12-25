@@ -62,6 +62,7 @@ pub struct Client<S> {
     reassembler: Reassembler,
     beat_at: Option<Instant>,
     has_answered: bool,
+    relays_udp: bool,
 }
 
 struct Tcp<S> {
@@ -121,6 +122,7 @@ impl<S: Copy + Ord> Client<S> {
             reassembler: Reassembler::default(),
             beat_at: None,
             has_answered: false,
+            relays_udp: true,
         }
     }
 
@@ -143,6 +145,13 @@ impl<S: Copy + Ord> Client<S> {
     #[must_use]
     pub const fn has_answered(&self) -> bool {
         self.has_answered
+    }
+
+    /// False: packets were to travel in datagrams, and the server takes none. Known after the
+    /// first [`Client::advance`] that follows the login.
+    #[must_use]
+    pub const fn relays_udp(&self) -> bool {
+        self.relays_udp
     }
 
     /// Starts a TCP connection to `target`. The application may write at once.
@@ -224,6 +233,7 @@ impl<S: Copy + Ord> Client<S> {
         if !self.logged_in {
             return;
         }
+        self.relays_udp = self.udp_mode == UdpMode::Streams || quic.max_datagram_size().is_some();
         while !self.waiting.is_empty()
             && let Some(stream) = quic.open_uni()
         {
@@ -497,6 +507,7 @@ mod tests {
         incoming: VecDeque<Bytes>,
         /// The server takes no more.
         is_stuck: bool,
+        takes_no_datagrams: bool,
     }
 
     impl Fake {
@@ -566,7 +577,7 @@ mod tests {
 
     impl Quic for Fake {
         fn max_datagram_size(&mut self) -> Option<usize> {
-            Some(100)
+            (!self.takes_no_datagrams).then_some(100)
         }
 
         fn send_datagram(&mut self, datagram: Bytes) {
@@ -886,6 +897,22 @@ mod tests {
             bed.at(0, true);
             let commands = bed.quic.commands();
             assert_eq!(commands[before..], [command::dissociate(second.0 as u16)]);
+        }
+    }
+
+    /// Packets would vanish without a word.
+    #[test]
+    fn without_datagrams_udp_needs_the_mode_with_streams() {
+        for (mode, takes_none, relays) in [
+            (UdpMode::Datagrams, false, true),
+            (UdpMode::Datagrams, true, false),
+            (UdpMode::Streams, true, true),
+        ] {
+            let mut bed = Bed::new(mode);
+            bed.quic.takes_no_datagrams = takes_none;
+            bed.client.log_in(&[2; 32]);
+            bed.at(0, true);
+            assert_eq!(bed.client.relays_udp(), relays, "{mode:?}, {takes_none}");
         }
     }
 

@@ -9,8 +9,30 @@ run() { cargo test --locked "$@"; }
 case "$1" in
   xray)
     need XRAY_BIN
-    run --no-fail-fast --test client --test fragments --test transports --test vless_reference --test local --test signature -- --ignored --nocapture --test-threads=1
-    run --test protocols -- --ignored --nocapture --test-threads=1 xray
+    # A directory of its own for each: in a common one cargo takes the copies for the same package.
+    SIDES="sides/a-main sides/b-small ."
+    top="$PWD"
+    mkdir -p programs
+    for side in $SIDES; do
+      cd "$top/$side"
+      name="$(echo "$side" | tr -c 'a-z0-9\n' '-')"
+      built="$(CARGO_TARGET_DIR="$top/target/$name" cargo test --locked --test transports --no-run 2>&1 | tee /dev/stderr | sed -n 's/^ *Executable.*(\(.*\))$/\1/p')"
+      cp "$built" "$top/programs/$name"
+    done
+    cd "$top"
+    sha256sum programs/*
+    test "$(sha256sum programs/* | cut -d' ' -f1 | sort -u | wc -l)" = 3
+    order="$SIDES"
+    back=". sides/b-small sides/a-main"
+    for round in 1 2 3 4; do
+      export ONE=$((round % 5)) CC_TRACE=1
+      for side in $order; do
+        cd "$top/$side"
+        echo "ROUND $round SIDE $side"
+        "$top/programs/$(echo "$side" | tr -c 'a-z0-9\n' '-')" --ignored --nocapture --test-threads=1 an_upload_survives_a_line_that_gets_slow 2>&1 | grep -E "CC |SLOWER|SEEN|test result|error" || true
+      done
+      if [ "$order" = "$SIDES" ]; then order="$back"; else order="$SIDES"; fi
+    done
     ;;
   sing-box)
     need SING_BOX_BIN

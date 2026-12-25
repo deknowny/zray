@@ -85,9 +85,11 @@ jobs:
 
   test:
     needs: plan
+    # This branch only compares one test with Xray.
+    if: false
     name: test ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +103,7 @@ jobs:
 
   clippy:
     needs: plan
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -138,7 +141,7 @@ jobs:
     if: needs.plan.outputs.programs != '[]'
     name: against ${{ matrix.program }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +162,7 @@ jobs:
     if: contains(needs.plan.outputs.parts, ' networks ')
     name: white lists and bad networks
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

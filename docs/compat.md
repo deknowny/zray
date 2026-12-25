@@ -138,17 +138,18 @@ All steps pass, with these remarks:
   If the server ends the stream in the middle of an upload, the answer is whole and the writer gets an error after
   it; the reader does if the application had ended before. See [a cut upload](transports.md#a-cut-upload). How much
   of what had left the target read, nobody tells: such an upload looks like a whole one.
-- Over Shadowsocks, Trojan, gRPC and XHTTP's `stream-one` and `stream-up` our end is told after 2 s of silence.
-  Xray's server ends the connection a second after it hears the end, so an answer that begins 3 s after the question
-  or later is lost there, and so is the rest of one that pauses that long. With sing-box and mihomo it arrives. The
-  price of the 2 s: a target that waits for our end answers that much later with sing-box. With Xray's server its
-  answer never comes, over VMess, which tells the end at once, neither.
-- What stays of it with Xray's server over `stream-one` and `stream-up`, on a line of 300 ms there and back that loses 1 % of its packets, 100
-  requests at once: of 4000 answers to applications that ended before them none was empty and 1 was cut (44 were empty when the
-  end was told at once); of 1000 that paused for 1.5 s in the middle 14 were cut (11, and 22 empty). In a run before that 2 of 4000
-  were empty. A pause that lasts longer than 2 s, the time of a lost packet included, still ends the answer. **A cut answer looks
-  whole**: the server ends it like any other. An application that ended first sees the end of its answer up to 1 s later, and
-  2.4 s later from a server that keeps such sessions for 4 s.
+- Over Shadowsocks, Trojan, gRPC and XHTTP's `stream-one` and `stream-up` our end is told after 2 s of silence. Xray's
+  server ends the connection a second after it hears the end, so an answer that begins 3 s after the question or later
+  is lost there, and so is the rest of one that pauses that long. With sing-box and mihomo it arrives. The price of the
+  2 s: a target that waits for our end answers that much later with sing-box. With Xray's server its answer never comes,
+  over VMess, which tells the end at once, neither.
+- What stays of it with Xray's server over `stream-one` and `stream-up`, on a line of 300 ms there and back that loses 1
+  % of its packets, 100 requests at once: of 4000 answers to applications that ended before them none was empty and 1
+  was cut (44 were empty when the end was told at once); of 1000 that paused for 1.5 s in the middle 14 were cut (11,
+  and 22 empty). In a run before that 2 of 4000 were empty. A pause that lasts longer than 2 s, the time of a lost
+  packet included, still ends the answer. **A cut answer looks whole**: the server ends it like any other. An
+  application that ended first sees the end of its answer up to 1 s later, and 2.4 s later from a server that keeps such
+  sessions for 4 s.
 - **An upload that is never answered** arrives whole, but the application sees an error, not an ordinary end, over
   VLESS, Shadowsocks, Trojan and TUIC. Programs that send and do not wait for an answer, such as some that ship
   logs, will notice. The server does not tell whether the target took everything and closed or could not be
@@ -207,7 +208,7 @@ loses every 15th datagram, port hopping, and three refusals.
   `proxy: auth` either way. A wrong XPlus password looks like UDP that does not get through.
 - A UDP session that the server refuses is an error with the server's words for whoever sends or receives; one that it
   ends later is an ordinary end for the receiver, after the datagrams that came before. The server that ends a session
-  before any answer to it gives no reason, and that looks like an ordinary end, too.
+  before any answer to it gives no reason, and that is a refusal without words, an error for both.
 - Both follow a client that hops: one stream lived through 35 s of hops every 10 s, from new sockets to other ports,
   and no answer took longer than 35 ms on a path of 30 ms.
 

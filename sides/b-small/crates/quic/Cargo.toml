@@ -1,0 +1,39 @@
+[package]
+name = "zray-quic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "A sans-IO QUIC client for zray: quinn-proto with TLS 1.3 on rock"
+
+# A separate crate: the QUIC stack is pulled only by hosts that need Hysteria2 or HTTP/3.
+
+[features]
+default = ["tokio"]
+# UDP sockets on tokio under the machine.
+tokio = ["dep:tokio"]
+# A server for the fuzzer that sees the secrets of the handshake. Never in a product.
+fuzzing = []
+# The server of our own tests for the tests of other crates. Never in a product.
+testing = []
+
+[dependencies]
+# Time, randomness and typed errors shared by all machines.
+zray-machine = { path = "../machine" }
+# TLS 1.3 building blocks on rock: key schedule, key shares, certificate verification. The
+# handshake parsers live in its client module, hence "tokio"; nothing here uses the runtime.
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }
+# QUIC itself: loss recovery, streams, datagrams, migration. Default features off: no rustls,
+# no ring; src/tls.rs and src/keys.rs implement its crypto traits on rock.
+quinn-proto = { version = "0.11.19", default-features = false }
+# The same rock as zray-browser-tls: AES and ChaCha20 for packet and header protection.
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+
+tokio = { version = "1.52.3", default-features = false, features = ["net", "rt", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", default-features = false, features = ["macros", "net", "rt-multi-thread", "time"] }
+zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio", "webpki-roots"] }
+hex = "0.4.3"
