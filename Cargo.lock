@@ -1297,6 +1297,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "zray-server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rock",
+ "serde_json",
+ "thiserror",
+ "zray-machine",
+]
+
+[[package]]
+name = "zray-server-tokio"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "zray-machine",
+ "zray-server",
+]
+
+[[package]]
 name = "zray-simnet"
 version = "0.1.0"
 dependencies = [

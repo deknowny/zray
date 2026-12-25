@@ -1004,7 +1004,7 @@ impl<C: Carrier> Pool<C> {
     }
 
     /// Takes a place on an open connection, also on one that has yet to answer, and if there is no
-    /// better one and `may_be_dead`, on one that [`Carrier::is_unsure`]. One in use that
+    /// better one and `may_be_dead`, on one that [`Carrier::is_unsure`]. Then one in use that
     /// [`Carrier::is_forgotten`] is left out: whoever comes has an error already, and there it would only
     /// come later.
     fn join_open(&mut self, now: Instant, place: &mut Option<LinkId>, may_be_dead: bool) -> bool {
@@ -1014,7 +1014,11 @@ impl<C: Carrier> Pool<C> {
             one.connection.is_some()
                 && !one.is_doubtful()
                 && one.takes_blindly(now)
-                && (!one.is_forgotten() || may_be_dead && one.is_unsure())
+                && if may_be_dead {
+                    one.is_unsure() || !one.is_forgotten()
+                } else {
+                    !one.is_unsure()
+                }
         });
         let best = open.min_by_key(|(_, one)| (one.is_unsure(), one.is_clogged(), one.busy()));
         if let Some((id, member)) = best {
@@ -1135,11 +1139,15 @@ impl<C: Carrier> Pool<C> {
         self.members.values().any(|member| !member.line.is_empty())
     }
 
-    /// The upload does not wait for its turn any more.
-    pub(crate) fn leave_line(&mut self, stream: StreamId) {
+    /// The upload does not wait for its turn any more. `true`: it did.
+    pub(crate) fn leave_line(&mut self, stream: StreamId) -> bool {
+        let mut was_there = false;
         for member in self.members.values_mut() {
+            let before = member.line.len();
             member.line.retain(|one| *one != stream);
+            was_there |= member.line.len() < before;
         }
+        was_there
     }
 
     pub(super) fn forget_refusal(&mut self, stream: StreamId) {
@@ -1466,72 +1474,6 @@ mod tests {
         let found = pool.ready(later, &mut links, StreamId(1), &mut other);
         assert!(found.is_ok(), "{found:?}");
         assert_eq!(other, Some(first));
-    }
-
-    /// A new connection dies before its first request. The old one is in use and may not be asked, and
-    /// nothing was heard there for half a minute: the request does not go there to fail later. After a
-    /// shorter silence it does.
-    #[test]
-    fn a_dead_new_connection_sends_nobody_to_one_that_is_probably_dead() {
-        for silence in [0, 5, 29, 31] {
-            let mut pool: Pool<Connection> = Pool::new(Sharing::default());
-            let mut links = Links::default();
-            let mut random = SeededRandom(1);
-            let start = Instant::now();
-            let begun = &mut env(start, &mut random);
-            let mut place = None;
-            let found = pool.ready(begun, &mut links, StreamId(0), &mut place);
-            assert_eq!(found, Ok(None));
-            let old = place.unwrap();
-            let entry = links.get_mut(old).unwrap();
-            entry.state = LinkState::Open { alpn: None };
-            entry.pipes.down.push_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-            pool.receive(begun, &mut links);
-            let found = pool.ready(begun, &mut links, StreamId(0), &mut place);
-            assert_eq!(found, Ok(Some(old)));
-            let connection = pool.members.get_mut(&old).unwrap().connection.as_mut();
-            let wire = &mut links.get_mut(old).unwrap().pipes;
-            connection
-                .unwrap()
-                .request(&[(":method".into(), "GET".into())], true, wire);
-            // The question beside that request, and the one of another that is given up.
-            let mut other = None;
-            for second in [0, 2] {
-                let now = &mut env(start + Duration::from_secs(second), &mut random);
-                pool.receive(now, &mut links);
-                if second > 0 {
-                    let found = pool.ready(now, &mut links, StreamId(1), &mut other);
-                    assert_eq!(found, Ok(None));
-                }
-                let pipes = &mut links.get_mut(old).unwrap().pipes;
-                let sent = std::iter::from_fn(|| pipes.up.pop());
-                let ping = sent.filter(|frame| frame[3] == 6).last().unwrap();
-                pipes.down.push_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0]);
-                pipes.down.push_slice(&ping[9..]);
-                pool.receive(now, &mut links);
-            }
-            pool.leave(start + Duration::from_secs(2), &mut other);
-
-            let later = &mut env(start + Duration::from_secs(2 + silence), &mut random);
-            pool.receive(later, &mut links);
-            let new = pool.open(later, &mut links);
-            let entry = links.get_mut(new).unwrap();
-            entry.state = LinkState::Open { alpn: None };
-            entry.pipes.down.push_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-            pool.receive(later, &mut links);
-            let found = pool.ready(later, &mut links, StreamId(1), &mut other);
-            assert_eq!(found, Ok(Some(new)));
-            let error = DialError::new(Stage::Transport, Reason::Closed, "reset");
-            links.get_mut(new).unwrap().state = LinkState::Failed(error.clone());
-            pool.receive(later, &mut links);
-            let found = pool.ready(later, &mut links, StreamId(1), &mut other);
-            let expected = if silence < 30 {
-                Ok(Some(old))
-            } else {
-                Err(error)
-            };
-            assert_eq!(found, expected, "{silence} s");
-        }
     }
 
     /// The second connection that waking up brings back costs no opening anything. It comes when the

@@ -1,0 +1,19 @@
+[package]
+name = "zray-server-tokio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Sockets, clocks and names for the server machines of zray-server"
+
+[dependencies]
+zray-server = { path = "../server" }
+zray-machine = { path = "../machine" }
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.18", default-features = false, features = ["std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+tokio = { version = "1.52.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

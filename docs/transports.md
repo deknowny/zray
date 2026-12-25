@@ -35,13 +35,6 @@ longer for one, a loss included, such an upload is cut, and the application gets
 that was about 1 in 80 over HTTP/3, on slower lines it is more. `stream-up` and
 `stream-one` have no such pauses.
 
-A known limit: over HTTP/3 most such uploads are cut when a fast line suddenly gets slow. In a test the line fell
-to 700 KB/s after 20 MB and held a queue of 2 s, 1.4 MB. 9 of 176 uploads arrived whole in four runs, and 20 of 20 in
-a fifth on another machine. Where the queue was measured, all that were cut had filled it: more was on its way than
-the slow line could hold, up to 4 826 datagrams were lost, and the next `POST` came too late. Those that arrived had
-at most 1.35 MB waiting and lost nothing after the change. Wherever the test could tell, the application got an error.
-Over HTTP/2 every upload arrived.
-
 When the server ends the download, the session is over and takes no more `POST`s. The application reads the whole
 answer. If some of its own data had not left by then, or the server refuses the last `POST`s or does not answer them
 within 2 s, that is an error: see [a cut upload](#a-cut-upload). So `shutdown` may take 2 s longer than the answer.
@@ -81,10 +74,8 @@ Twice a whole answer over XHTTP with REALITY came without its end, and the strea
 
 A server that refuses a `POST` in the middle of the download has often lost the target, and over several connections
 that word may come before the end of the answer. The reader gets what still comes, and the writer its error after
-that. If nothing comes for 2 s, the reader gets the refusal as an error. It is the same if the server has not begun to
-answer yet, and if a connection breaks that carried only `POST`s. If a request is tried again over a second
-connection and both tries lose the upload, the writer may hear of it only when the second one ends: 2 s after the last
-that came over it.
+that. If nothing comes for 2 s, the reader gets the refusal as an error. Before the server has answered the first
+request, a refused `POST` ends the stream at once.
 
 That the server took a `POST` does not mean that the target got it: some servers answer as soon as they have it, and
 keep up to some twenty megabytes that wait for the target. If the target leaves then, everything has been answered,
@@ -533,8 +524,8 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
   would wait about 60 s to find out. If the server refuses the new one, the old one gets the request after all. If
   nobody answers the new one, it does not: the request fails with that. After a shorter silence, and on a connection
   that other streams use, a request still goes out without a question once the two are used up. Only when its
-  own connection did not open, or died before the request, it does not go to one that other streams use and that was
-  silent for 30 s: something should have been heard there by then, and the application gets the reason at once.
+  own connection did not open it does not go to one that other streams use and that was silent for 30 s: something
+  should have been heard there by then, and the application gets the reason at once.
 - A known limit: a stream whose application has gone gives its place on a full connection to a new request even if
   there is another connection that nobody uses and that was silent for 30 s, and what the server has not passed on of
   its upload may be lost without a word. The other way round the new request could be lost: the full connection is

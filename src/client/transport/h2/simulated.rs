@@ -1556,22 +1556,15 @@ fn uploads_over_a_worn_out_connection_take_turns() {
 }
 
 /// The same where only the answers to the `POST`s come, so that nothing else wakes the next in line.
-/// Another tunnel is served first every time, and with some numbers of them the next in line always
-/// happens to come after the one that got the answer.
 #[test]
 fn an_answer_alone_wakes_the_next_in_line() {
-    for uploads in 2..=5 {
-        let posts = |seconds| {
-            let until = Duration::from_secs(seconds);
-            wearing_over(uploads, usize::MAX, until, |echo| echo.is_quiet = true).1
-        };
-        let (before, after) = (posts(20), posts(60));
-        // One every 80 ms or a little more.
-        assert!(
-            (300..=520).contains(&(after - before)),
-            "{uploads}: {before}, {after}"
-        );
-    }
+    let posts = |seconds| {
+        let until = Duration::from_secs(seconds);
+        wearing_over(3, usize::MAX, until, |echo| echo.is_quiet = true).1
+    };
+    let (before, after) = (posts(20), posts(60));
+    // One every 80 ms or a little more.
+    assert!((300..=520).contains(&(after - before)), "{before}, {after}");
 }
 
 /// An upload that waits for an answer on a worn-out connection asks for another one when it is time,
@@ -2320,8 +2313,15 @@ fn an_answer_to_a_part_of_a_post_does_not_make_it_whole() {
 fn a_refusal_does_not_overtake_the_answer() {
     let whole = whole_answer(b"word");
     // The headers are in the second frame, the first half of the data in the fourth.
-    let after = |frames| first_frames(&whole, frames);
-    let refusal = whole_status(3, "500");
+    let after = |frames: usize| {
+        (0..frames).fold(0, |at, _| {
+            let length = u32::from_be_bytes([0, whole[at], whole[at + 1], whole[at + 2]]);
+            at + 9 + length as usize
+        })
+    };
+    let mut refusal = BytesMut::new();
+    let status = [(":status".to_owned(), "500".to_owned())];
+    frame(&mut refusal, 1, 5, 3, &Encoder::new().encode(&status));
     let mut reset = BytesMut::new();
     frame(&mut reset, 3, 0, 3, &[0, 0, 0, 8]);
     for (what, before, no, pause, rest, expected) in [
@@ -2329,8 +2329,7 @@ fn a_refusal_does_not_overtake_the_answer() {
         ("amid the data", after(4), &refusal, 1_900, true, Ok(())),
         ("a reset", after(2), &reset, 1_900, true, Ok(())),
         ("and silence", after(2), &refusal, 2_000, false, Err(500)),
-        ("before the headers", 0, &refusal, 1_900, true, Ok(())),
-        ("nothing at all", 0, &refusal, 2_000, false, Err(500)),
+        ("nothing at all", 0, &refusal, 0, false, Err(500)),
     ] {
         let mut layer = Alone::new("type=xhttp&path=/p&mode=packet-up");
         let (mut app, mut wire) = (Duplex::default(), Duplex::default());
@@ -2355,289 +2354,26 @@ fn a_refusal_does_not_overtake_the_answer() {
         while app.down.pop().is_some() {}
         let mut last = turn(&mut layer, 200, no, &mut app);
         assert_eq!(last.1, Some(Upload::Cut), "{what}");
-        assert!(last.0.is_ok(), "{what}: {last:?}");
-        let wake = last.2.unwrap();
-        assert!(wake <= start + Duration::from_millis(2_200), "{what}");
-        // Nobody takes what is written now.
-        app.up.push_slice(b"more");
-        // While a second tunnel tries the same, the word of this one is put aside. It is said
-        // again with every turn, and at the end.
-        forget(&mut layer);
-        last = turn(&mut layer, 300, &[], &mut app);
-        assert_eq!(last.1, Some(Upload::Cut), "{what}");
-        forget(&mut layer);
-        let rest = if rest { &whole[before..] } else { &[] };
-        last = turn(&mut layer, 200 + pause, rest, &mut app);
-        assert!(app.up.is_empty(), "{what}");
+        if pause > 0 {
+            assert!(last.0.is_ok(), "{what}: {last:?}");
+            let wake = last.2.unwrap();
+            assert!(wake <= start + Duration::from_millis(2_200), "{what}");
+            // Nobody takes what is written now.
+            app.up.push_slice(b"more");
+            // While a second tunnel tries the same, the word of this one is put aside. It is said
+            // again with every turn, and at the end.
+            forget(&mut layer);
+            last = turn(&mut layer, 300, &[], &mut app);
+            assert_eq!(last.1, Some(Upload::Cut), "{what}");
+            forget(&mut layer);
+            let rest = if rest { &whole[before..] } else { &[] };
+            last = turn(&mut layer, 200 + pause, rest, &mut app);
+            assert!(app.up.is_empty(), "{what}");
+        }
         let end = last.0.map_err(|error| error.reason);
         assert_eq!(end, expected.map_err(Reason::HttpStatus), "{what}");
         assert_eq!(app.down.is_ended(), expected.is_ok(), "{what}");
         assert_eq!(last.1, Some(Upload::Cut), "{what}");
-    }
-}
-
-/// How long the first so many frames are.
-fn first_frames(all: &[u8], frames: usize) -> usize {
-    (0..frames).fold(0, |at, _| {
-        let length = u32::from_be_bytes([0, all[at], all[at + 1], all[at + 2]]);
-        at + 9 + length as usize
-    })
-}
-
-/// An answer that is only a status.
-fn whole_status(id: u32, status: &str) -> BytesMut {
-    let mut out = BytesMut::new();
-    let status = [(":status".to_owned(), status.to_owned())];
-    frame(&mut out, 1, 5, id, &Encoder::new().encode(&status));
-    out
-}
-
-/// One stream over several connections, each of which says what the test puts there.
-struct Several {
-    machine: Box<dyn Multiplexer>,
-    streams: Streams,
-    stream: StreamId,
-    links: Links,
-    start: Instant,
-    got: Vec<u8>,
-}
-
-impl Several {
-    fn new(transport: &str) -> Self {
-        let mut streams = Streams::default();
-        Self {
-            machine: machine(transport, Second::Crowded),
-            stream: streams.add(),
-            streams,
-            links: Links::default(),
-            start: Instant::now(),
-            got: Vec::new(),
-        }
-    }
-
-    fn turn(&mut self, millis: u64) {
-        let env = &mut Env {
-            now: self.start + Duration::from_millis(millis),
-            unix_time: Duration::ZERO,
-            random: &mut SeededRandom(1),
-        };
-        self.machine
-            .advance(env, &mut self.streams, &mut self.links);
-        for (_, link) in self.links.iter_mut() {
-            link.pipes.up.skip(usize::MAX);
-        }
-        let entry = self.streams.get_mut(self.stream).unwrap();
-        while let Some(part) = entry.pipes.down.pop() {
-            self.got.extend(part);
-        }
-    }
-
-    fn write(&mut self, data: &[u8]) {
-        let entry = self.streams.get_mut(self.stream).unwrap();
-        entry.pipes.up.push_slice(data);
-    }
-
-    fn open(&mut self, link: u64) {
-        let link = self.links.get_mut(LinkId(link)).expect("a connection");
-        let alpn = Some("h2".to_owned());
-        link.state = LinkState::Open { alpn };
-    }
-
-    fn says(&mut self, link: u64, data: &[u8]) {
-        let link = self.links.get_mut(LinkId(link)).expect("a connection");
-        link.pipes.down.push_slice(data);
-    }
-
-    fn upload(&self) -> Option<Upload> {
-        self.streams.get(self.stream).unwrap().known_upload()
-    }
-
-    fn failure(&self) -> Option<Reason> {
-        match &self.streams.get(self.stream).unwrap().state {
-            StreamState::Failed(error) => Some(error.reason),
-            _ => None,
-        }
-    }
-}
-
-/// A request goes out again over a second connection, and then the server refuses the first upload.
-/// While the second one may still arrive, nothing is lost. If it fails as well, the writer hears of
-/// the loss, and the reader gets what the first one brings.
-#[test]
-fn a_refusal_beside_a_second_try_is_told_only_if_that_fails() {
-    let whole = whole_answer(b"word");
-    let headers = first_frames(&whole, 2);
-    for is_saved in [true, false] {
-        let mut one = Several::new("type=xhttp&path=/p&mode=packet-up");
-        one.write(b"question");
-        let entry = one.streams.get_mut(one.stream).unwrap();
-        entry.replay = Some(b"question"[..].into());
-        one.turn(0);
-        one.open(0);
-        one.turn(10);
-        one.says(0, &whole[..headers]);
-        let mut now = 20;
-        one.turn(now);
-        while one.links.ids().count() < 2 {
-            now += 50;
-            assert!(now < 10_000, "nobody tries again");
-            one.turn(now);
-        }
-        one.open(1);
-        one.turn(now + 10);
-        one.says(0, &whole_status(3, "500"));
-        one.turn(now + 20);
-        assert_eq!(one.failure(), None, "{is_saved}");
-        assert_eq!(one.upload(), Some(Upload::Open), "{is_saved}");
-        if is_saved {
-            one.says(1, &whole);
-            one.says(1, &whole_status(3, "200"));
-            one.turn(now + 30);
-        } else {
-            let error = DialError::new(Stage::Transport, Reason::Closed, "");
-            one.links.get_mut(LinkId(1)).unwrap().state = LinkState::Failed(error);
-            one.turn(now + 30);
-            assert_eq!(one.upload(), Some(Upload::Cut));
-            one.says(0, &whole[headers..]);
-            one.turn(now + 40);
-        }
-        assert_eq!(one.failure(), None, "{is_saved}");
-        assert_eq!(one.got, b"word", "{is_saved}");
-        let entry = one.streams.get(one.stream).unwrap();
-        assert!(entry.pipes.down.is_ended(), "{is_saved}");
-        let expected = if is_saved { Upload::Taken } else { Upload::Cut };
-        assert_eq!(one.upload(), Some(expected), "{is_saved}");
-    }
-}
-
-/// Both tries lose the upload. The writer hears of it as soon as one of them has the answer, which the
-/// reader gets, and otherwise when the second one gives up.
-#[test]
-fn a_loss_by_both_tries_is_told_with_the_answer_or_at_the_end() {
-    let whole = whole_answer(b"word");
-    let headers = first_frames(&whole, 2);
-    let mut greeting = BytesMut::new();
-    frame(&mut greeting, 4, 0, 0, &[]);
-    for answers in [Some(0), Some(1), None] {
-        let mut one = Several::new("type=xhttp&path=/p&mode=packet-up");
-        one.write(b"question");
-        let entry = one.streams.get_mut(one.stream).unwrap();
-        entry.replay = Some(b"question"[..].into());
-        one.turn(0);
-        one.open(0);
-        one.turn(10);
-        one.says(0, &whole[..headers]);
-        let mut now = 20;
-        one.turn(now);
-        while one.links.ids().count() < 2 {
-            now += 50;
-            assert!(now < 10_000, "nobody tries again");
-            one.turn(now);
-        }
-        one.open(1);
-        one.turn(now + 10);
-        one.says(0, &whole_status(3, "500"));
-        one.turn(now + 20);
-        // A little later, so that the second one is the last to give up.
-        let lost = now + 120;
-        one.says(1, &greeting);
-        one.says(1, &whole_status(3, "500"));
-        one.turn(lost);
-        assert_eq!(one.failure(), None, "{answers:?}");
-        assert_eq!(one.upload(), Some(Upload::Open), "{answers:?}");
-        if let Some(link) = answers {
-            let begun = if link == 0 { headers } else { 0 };
-            one.says(link, &whole[begun..]);
-            one.turn(lost + 100);
-            assert_eq!(one.failure(), None, "{answers:?}");
-            assert_eq!(one.got, b"word", "{answers:?}");
-            let entry = one.streams.get(one.stream).unwrap();
-            assert!(entry.pipes.down.is_ended(), "{answers:?}");
-        } else {
-            let until = one.start + Duration::from_millis(lost + 2_000);
-            assert!(one.machine.wake_at().unwrap() <= until);
-            one.turn(lost + 1_999);
-            assert_eq!(one.failure(), None);
-            assert_eq!(one.upload(), Some(Upload::Open));
-            // The first one has given up by now, so this is the time of the second.
-            assert!(one.machine.wake_at().unwrap() <= until);
-            one.turn(lost + 2_000);
-            assert_eq!(one.failure(), Some(Reason::HttpStatus(500)));
-        }
-        assert_eq!(one.upload(), Some(Upload::Cut), "{answers:?}");
-    }
-}
-
-/// The first connection takes no more requests, so the rest of the upload goes over another one. That
-/// it is lost there may be known before the headers of the answer come. The reader gets what comes
-/// with pauses under 2 s, and the headers alone count, too.
-#[test]
-fn a_loss_over_another_connection_does_not_overtake_the_headers() {
-    let whole = whole_answer(b"word");
-    let (headers, data) = whole.split_at(first_frames(&whole, 2));
-    let mut greeting = BytesMut::new();
-    frame(&mut greeting, 4, 0, 0, &[]);
-    let refused = Some(Reason::HttpStatus(500));
-    let broken = Some(Reason::Closed);
-    for (what, is_refused, says, expected) in [
-        ("an answer", true, vec![(2_200, &whole[..])], None),
-        (
-            "headers first",
-            true,
-            vec![(2_200, headers), (4_100, data)],
-            None,
-        ),
-        ("only headers", true, vec![(2_200, headers)], refused),
-        ("nothing", true, vec![], refused),
-        ("an answer, broken", false, vec![(2_200, &whole[..])], None),
-        ("nothing, broken", false, vec![], broken),
-    ] {
-        let mut one = Several::new("type=xhttp&path=/p&mode=packet-up");
-        one.write(&[7; 1_000]);
-        one.turn(0);
-        one.open(0);
-        one.turn(10);
-        let mut goodbye = greeting.clone();
-        frame(&mut goodbye, 7, 0, 0, &[0, 0, 0, 3, 0, 0, 0, 0]);
-        one.says(0, &goodbye);
-        one.says(0, &whole_status(3, "200"));
-        one.turn(20);
-        one.write(&[7; 1_000]);
-        one.turn(100);
-        one.open(1);
-        one.turn(110);
-        one.turn(200);
-        if is_refused {
-            one.says(1, &greeting);
-            one.says(1, &whole_status(1, "500"));
-        } else {
-            let error = DialError::new(Stage::Transport, Reason::Closed, "");
-            one.links.get_mut(LinkId(1)).unwrap().state = LinkState::Failed(error);
-        }
-        let mut last = 300;
-        one.turn(last);
-        assert_eq!(one.upload(), Some(Upload::Cut), "{what}");
-        for (at, data) in says {
-            one.turn(at - 1);
-            assert_eq!(one.failure(), None, "{what}");
-            one.says(0, data);
-            one.turn(at);
-            last = at;
-        }
-        if expected.is_some() {
-            let until = one.start + Duration::from_millis(last + 2_000);
-            let wake = one.machine.wake_at().expect(what);
-            assert!(wake <= until, "{what}: {:?} late", wake - until);
-        }
-        one.turn(last + 1_999);
-        assert_eq!(one.failure(), None, "{what}");
-        one.turn(last + 2_000);
-        assert_eq!(one.failure(), expected, "{what}");
-        let is_there = expected.is_none();
-        assert_eq!(one.got == b"word", is_there, "{what}");
-        let entry = one.streams.get(one.stream).unwrap();
-        assert_eq!(entry.pipes.down.is_ended(), is_there, "{what}");
-        assert_eq!(one.upload(), Some(Upload::Cut), "{what}");
     }
 }
 

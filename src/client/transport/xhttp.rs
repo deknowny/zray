@@ -690,7 +690,7 @@ struct PacketUp {
     over_since: Option<Instant>,
     /// Since when all of the application's data has left, its end included.
     left_at: Option<Instant>,
-    /// See [`PacketUp::let_go`].
+    /// An answer has come, or this one has given up its `POST`s or its place in the line.
     has_made_room: bool,
     number: u64,
     next_at: Option<Instant>,
@@ -816,18 +816,17 @@ impl PacketUp {
                 broken.filter(|_| has_more).map_or(Ok(()), Err)
             })
         {
-            // Over several connections, and over HTTP/3 always, answers come in any order: even the
-            // headers of the download may still be on their way.
+            // A server that refuses the first request as well does not know us.
+            if !scene.is_answered(download)? {
+                return Err(error);
+            }
             self.lost = Some((scene.env.now, error));
             self.forget_posts(scene);
-            scene.pool.leave_line(scene.stream);
+            self.has_made_room |= scene.pool.leave_line(scene.stream);
             entry.replay = None;
             entry.is_sending = false;
         }
         if self.lost.is_some() {
-            if self.received_at.is_none() && scene.is_answered(download)? {
-                self.received_at = Some(scene.env.now);
-            }
             return Ok(self.await_answer(scene.env.now, entry)? || received);
         }
         entry.pipes.up.forward(&mut self.waiting);
@@ -869,16 +868,10 @@ impl PacketUp {
         let sending = self.sending.take().map(|(_, post, _)| post);
         let unanswered = std::mem::take(&mut self.unanswered);
         for post in unanswered.into_values().chain(sending) {
-            self.let_go(scene, post.request);
+            self.has_made_room = true;
+            scene.forget(post.request);
         }
         self.refused.clear();
-    }
-
-    /// Ends a `POST`. The next in line may have waited for that. Leaving the line is no such news: who
-    /// stands in front of a free one has gone already.
-    fn let_go<C: Carrier>(&mut self, scene: &mut Scene<'_, '_, C>, post: Request) {
-        scene.forget(post);
-        self.has_made_room = true;
     }
 
     /// While the server has not ended the download. The application's end waits until all has left,
@@ -931,7 +924,7 @@ impl PacketUp {
         let now = scene.env.now;
         let until = *self.over_since.get_or_insert(now) + LAST_ANSWERS;
         // Others may wait for its turn or for the answer to its last `POST`.
-        scene.pool.leave_line(scene.stream);
+        self.has_made_room |= scene.pool.leave_line(scene.stream);
         let skipped = entry.pipes.up.skip(entry.pipes.up.len()) > 0;
         let is_left = self.waiting.skip(self.waiting.len()) > 0;
         if entry.upload == Upload::Cut {
@@ -964,10 +957,10 @@ impl PacketUp {
             && scene.pool.is_refused(post.request.link, post.request.id)
             && let Some(kept) = post.kept.take()
         {
-            let request = post.request;
+            scene.forget(post.request);
             self.refused.insert(*number, kept);
             self.sending = None;
-            self.let_go(scene, request);
+            self.has_made_room = true;
         }
         // All of it is out, or nobody takes the rest.
         if let Some((number, post, rest)) = self
@@ -998,8 +991,9 @@ impl PacketUp {
                     continue;
                 }
             }
+            scene.forget(request);
             self.unanswered.remove(&number);
-            self.let_go(scene, request);
+            self.has_made_room = true;
         }
         Ok(())
     }

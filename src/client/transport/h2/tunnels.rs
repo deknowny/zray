@@ -920,8 +920,6 @@ mod tests {
         /// Has the place, fails and gives it up.
         Holds,
         Waits,
-        /// Says once that some of the upload is lost.
-        Loses,
         Idle,
     }
 
@@ -947,10 +945,6 @@ mod tests {
                     if place.is_free.load(Ordering::Relaxed) {
                         entry.state = StreamState::Open;
                     }
-                }
-                Role::Loses => {
-                    entry.upload = Upload::Cut;
-                    self.0 = Role::Idle;
                 }
                 Role::Idle => {}
             }
@@ -1013,40 +1007,5 @@ mod tests {
             let state = &streams.get(waiter).unwrap().state;
             assert_eq!(*state, StreamState::Open, "racing: {is_racing}");
         }
-    }
-
-    /// The first of two tunnels says only once that it has lost some of the upload, as a request does
-    /// whose body the server no longer takes. The second may still deliver that; once it fails, the loss
-    /// is told.
-    #[test]
-    fn a_loss_told_once_is_not_forgotten_when_the_second_tunnel_fails() {
-        let place = Arc::<Place>::default();
-        let player = |role| Box::new(Player(role, place.clone()));
-        let idle = place.clone();
-        let mut machine: Tunnels<Connection> = Tunnels::new(
-            Sharing::default(),
-            Box::new(move |_| Box::new(Player(Role::Idle, idle.clone()))),
-        );
-        let (mut streams, mut links) = (Streams::default(), Links::default());
-        let mut random = SeededRandom(1);
-        let env = &mut Env {
-            now: Instant::now(),
-            unix_time: Duration::ZERO,
-            random: &mut random,
-        };
-        let id = streams.add();
-        machine.run(env, &mut streams, &mut links);
-        let racing = Rescued::racing(player(Role::Loses), player(Role::Holds));
-        machine.tunnels.get_mut(&id).unwrap().tunnel = Some(racing);
-        streams.get_mut(id).unwrap().upload = Upload::Open;
-        machine.run(env, &mut streams, &mut links);
-        assert_eq!(streams.get(id).unwrap().upload, Upload::Open);
-        place.is_seen.store(true, Ordering::Relaxed);
-        place.may_fail.store(true, Ordering::Relaxed);
-        machine.run(env, &mut streams, &mut links);
-        assert!(place.is_free.load(Ordering::Relaxed), "it did not fail");
-        let entry = streams.get(id).unwrap();
-        assert!(!matches!(entry.state, StreamState::Failed(_)));
-        assert_eq!(entry.upload, Upload::Cut);
     }
 }

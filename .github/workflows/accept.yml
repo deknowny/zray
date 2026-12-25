@@ -1,0 +1,29 @@
+# The lab for VLESS servers (lab/accept.py) on Linux: does it work and does it end? Only on a push to
+# run/accept*. What the reference program does stays out of the public log.
+name: accept
+
+on:
+  push:
+    branches: ["run/accept*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: accept-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: python3 ci/tools.py xray
+      - run: python3 -I lab/accept.py --xray "$XRAY_BIN" --twice
+      - run: cargo build --locked --release -p zray-server-tokio --example lab
+      # Our server asks the system for names.
+      - run: printf '127.0.0.1 v4.example\n::1 v6.example\n' | sudo tee -a /etc/hosts > /dev/null
+      - run: python3 -I lab/accept.py --ours target/release/examples/lab --show

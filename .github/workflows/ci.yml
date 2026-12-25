@@ -7,7 +7,7 @@ name: CI
 on:
   push:
     # The excluded ones start only the workflow of their name.
-    branches: [main, "run/**", "!run/servers*", "!run/soak*", "!run/browser-watch*"]
+    branches: [main, "run/**", "!run/servers*", "!run/soak*", "!run/browser-watch*", "!run/accept*"]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -194,7 +194,7 @@ jobs:
           .tools/cargo-fuzz build --target x86_64-unknown-linux-gnu
           # The log is public, and a crash prints the input that causes it: only the place and
           # the reason are shown.
-          for target in link client packets hysteria2 http3 quic_tls; do
+          for target in link client packets hysteria2 http3 quic_tls server; do
             echo "== $target"
             if ! .tools/cargo-fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=8192 -timeout=5 > fuzz.log 2>&1; then
               echo "::error::$target failed"

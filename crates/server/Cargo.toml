@@ -1,0 +1,20 @@
+[package]
+name = "zray-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "The accepting side of VLESS as sans-IO state machines, written from the protocol's public description"
+
+[dependencies]
+# Pipes, targets and what else the machines of zray share.
+zray-machine = { path = "../machine" }
+# SHA-256 over the saved list of users: a damaged file must not let anybody in.
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
+# Data travel between layers without copying.
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }
+# Requests to the control socket and replies.
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+# Typed errors only (AGENTS.md).
+thiserror = { version = "2.0.18", default-features = false, features = ["std"] }

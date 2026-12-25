@@ -8,7 +8,7 @@ repository = "https://github.com/deknowny/zray"
 publish = false
 
 [workspace]
-members = [".", "crates/browser-tls", "crates/hysteria1", "crates/hysteria1-tokio", "crates/hysteria2", "crates/hysteria2-tokio", "crates/http3", "crates/machine", "crates/opener", "crates/outbound", "crates/pilot", "crates/pilot-lab", "crates/quic", "crates/quic-chrome", "crates/quic-tokio", "crates/simnet", "crates/tuic", "crates/tuic-tokio"]
+members = [".", "crates/browser-tls", "crates/hysteria1", "crates/hysteria1-tokio", "crates/hysteria2", "crates/hysteria2-tokio", "crates/http3", "crates/machine", "crates/opener", "crates/outbound", "crates/pilot", "crates/pilot-lab", "crates/quic", "crates/quic-chrome", "crates/quic-tokio", "crates/server", "crates/server-tokio", "crates/simnet", "crates/tuic", "crates/tuic-tokio"]
 exclude = ["fuzz"]
 
 [features]
