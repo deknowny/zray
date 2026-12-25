@@ -482,8 +482,8 @@ impl<Q: QuicStreams + Liveness + Send + 'static> QuicMultiplexer<Q> for Tunnels<
         self.leave_network(now);
     }
 
-    fn revive(&mut self, _now: Instant) {
-        self.wake_up();
+    fn revive(&mut self, now: Instant) {
+        self.wake_up(now);
     }
 
     fn close_code(&self) -> u32 {

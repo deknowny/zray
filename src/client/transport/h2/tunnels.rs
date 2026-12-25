@@ -42,12 +42,10 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
     /// The request whose response carries the download, once it is sent.
     fn request(&self) -> Option<Request>;
 
-    /// Its next turn looks for a connection for a request. An upload whose own connection still takes a
-    /// few beyond its share is one of them: somebody who left may then go for nothing, but no more until
-    /// the free place is taken.
-    fn wants_place(&self, _now: Instant) -> bool {
-        self.request().is_none()
-    }
+    /// The connection that its next request waits for. An upload whose own connection still takes a few
+    /// beyond its share names one, too: somebody who left may then go for nothing, but no more until the
+    /// free place is taken.
+    fn waits_for(&self, now: Instant) -> Option<LinkId>;
 
     /// The application has ended and gone. `true`: this tunnel tells the end now and wants more turns,
     /// see [`Leaving`].
@@ -273,6 +271,14 @@ pub(crate) struct Request {
 }
 
 impl<C: Carrier> Scene<'_, '_, C> {
+    /// See [`Pool::ready`].
+    pub(crate) fn ready(
+        &mut self,
+        place: &mut Option<LinkId>,
+    ) -> Result<Option<LinkId>, DialError> {
+        self.pool.ready(self.env, self.links, self.stream, place)
+    }
+
     /// Sends a request on a connection that is [`Pool::ready`].
     pub(crate) fn request(&mut self, link: LinkId, fields: &[Field], is_last: bool) -> Request {
         self.pool.count(link);
@@ -333,6 +339,13 @@ impl<C: Carrier> Scene<'_, '_, C> {
         self.pool
             .get(self.links, request.link)
             .is_some_and(|(connection, _)| connection.has_unsent(request.id))
+    }
+
+    /// Some of the body is on the connection and waits for the line.
+    fn is_in_line(&mut self, request: Request) -> bool {
+        self.pool
+            .get(self.links, request.link)
+            .is_some_and(|(connection, wire)| connection.is_in_line(request.id, wire))
     }
 
     /// The whole body went out, and the server has not confirmed it yet.
@@ -516,12 +529,6 @@ impl<C: Carrier> Tunnels<C> {
 
     /// One round over everything that has something to do.
     pub(crate) fn run(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
-        // Before anything new goes into the wires.
-        let held = if self.leaving.is_empty() {
-            BTreeSet::new()
-        } else {
-            self.pool.held(links)
-        };
         self.pool.receive(env, links);
         let mut ready = streams.take_touched();
         for id in &ready {
@@ -562,7 +569,7 @@ impl<C: Carrier> Tunnels<C> {
             }
         }
         for id in &order {
-            if self.has_left(*id, &held, env, streams, links) {
+            if self.has_left(*id, env, streams, links) {
                 self.remove(*id, env, links);
                 streams.remove(*id);
             }
@@ -643,7 +650,8 @@ impl<C: Carrier> Tunnels<C> {
                 tunnel.close(scene);
                 entry.state = StreamState::Failed(error);
                 slot.tunnel = None;
-                false
+                // What it held may be what another waits for.
+                true
             }
         }
     }
@@ -699,21 +707,19 @@ impl<C: Carrier> Tunnels<C> {
     /// There is no other connection to be had, so those of [`Leaving`] whose end is told give their places
     /// to those who wait, first the ones that lose nothing.
     fn make_way(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut C::Lines) {
-        if self.leaving.is_empty() {
-            return;
-        }
-        let stranded = self.pool.stranded(env.now);
-        if stranded == 0 {
+        if self.leaving.is_empty() || !self.pool.is_full(env.now) {
             return;
         }
         let now = env.now;
-        let is_waiting = |id: &&StreamId| {
+        let is_stranded = |id: &&StreamId| {
             let slot = self.tunnels.get(*id).filter(|slot| slot.leaving.is_none());
             let tunnel = slot.and_then(|slot| slot.tunnel.as_ref());
-            tunnel.is_some_and(|tunnel| tunnel.wants_place(now))
+            let takes = |link| self.pool.takes(now, link);
+            tunnel
+                .is_some_and(|one| one.waits_for(now, |link| self.pool.has_not_opened(link), takes))
         };
-        let waiting = self.restless.iter().filter(is_waiting).count();
-        for _ in 0..stranded.min(waiting) {
+        let count = self.restless.iter().filter(is_stranded).count();
+        for _ in 0..count {
             let rank = |id: &StreamId| {
                 let slot = self.tunnels.get(id)?;
                 let one = slot.leaving.as_ref()?;
@@ -759,12 +765,10 @@ impl<C: Carrier> Tunnels<C> {
             .copied()
     }
 
-    /// Whether a stream that [leaves](Tunnels::leave) needs nothing more. `held`: the connections
-    /// whose line had not taken everything before this turn.
+    /// Whether a stream that [leaves](Tunnels::leave) needs nothing more.
     fn has_left(
         &mut self,
         id: StreamId,
-        held: &BTreeSet<LinkId>,
         env: &mut Env<'_>,
         streams: &mut Streams,
         links: &mut C::Lines,
@@ -796,10 +800,10 @@ impl<C: Carrier> Tunnels<C> {
         leaving.is_unconfirmed = tunnel.any_upload(&mut |one| scene.is_unconfirmed(one));
         let has_moved = versions.0 != leaving.versions.0;
         let is_held = tunnel.any_upload(&mut |one| {
-            let is_held = leaving.out_at.map_or_else(
-                || held.contains(&one.link),
-                |all| Pool::<C>::line(scene.links, one.link).0 < all,
-            );
+            let is_held = match leaving.out_at {
+                Some(all) => Pool::<C>::line(scene.links, one.link).0 < all,
+                None => scene.is_in_line(one),
+            };
             is_held || scene.has_unsent(one)
         });
         // Nobody knows when the line took the last of it, so the time begins now.
@@ -814,9 +818,6 @@ impl<C: Carrier> Tunnels<C> {
             leaving.told_at = Some(now);
             leaving.since = now;
             leaving.is_held |= waiting > 0;
-        } else if has_moved {
-            leaving.is_held |=
-                tunnel.any_upload(&mut |one| Pool::<C>::line(scene.links, one.link).1 > 0);
         }
         if is_moving {
             leaving.since = now;
@@ -863,6 +864,7 @@ impl<C: Carrier> Tunnels<C> {
         };
         self.restless.remove(&id);
         self.leaving.remove(&id);
+        self.pool.forget_refusal(id);
         if let Some(at) = slot.wake_at {
             self.wakes.remove(&(at, id));
         }
@@ -884,13 +886,126 @@ impl<C: Carrier> Tunnels<C> {
     }
 
     /// The process slept.
-    pub(crate) fn wake_up(&mut self) {
-        self.pool.revive();
+    pub(crate) fn wake_up(&mut self, now: Instant) {
+        self.pool.revive(now);
         self.is_stirred = true;
     }
 
     pub(crate) fn next_wake(&self) -> Option<Instant> {
         let tunnel = self.wakes.first().map(|(at, _)| *at);
         tunnel.into_iter().chain(self.pool.wake_at()).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use zray_machine::{Links, SeededRandom};
+
+    use super::super::connection::Connection;
+    use super::*;
+
+    /// What the tunnels of the test know of each other.
+    #[derive(Default)]
+    struct Place {
+        is_free: AtomicBool,
+        /// The one that waits has had its look in this round.
+        is_seen: AtomicBool,
+        may_fail: AtomicBool,
+    }
+
+    enum Role {
+        /// Has the place, fails and gives it up.
+        Holds,
+        Waits,
+        Idle,
+    }
+
+    struct Player(Role, Arc<Place>);
+
+    impl Tunnel<Connection> for Player {
+        fn advance(
+            &mut self,
+            _scene: &mut Scene<'_, '_, Connection>,
+            entry: &mut StreamEntry,
+        ) -> Result<bool, DialError> {
+            let place = &self.1;
+            match self.0 {
+                Role::Holds => {
+                    let is_time = place.is_seen.load(Ordering::Relaxed)
+                        && place.may_fail.load(Ordering::Relaxed);
+                    if is_time {
+                        return Err(DialError::new(Stage::Transport, Reason::Closed, "a test"));
+                    }
+                }
+                Role::Waits => {
+                    place.is_seen.store(true, Ordering::Relaxed);
+                    if place.is_free.load(Ordering::Relaxed) {
+                        entry.state = StreamState::Open;
+                    }
+                }
+                Role::Idle => {}
+            }
+            Ok(false)
+        }
+
+        fn close(&mut self, _scene: &mut Scene<'_, '_, Connection>) {
+            if matches!(self.0, Role::Holds) {
+                self.1.is_free.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn request(&self) -> Option<Request> {
+            None
+        }
+
+        fn waits_for(&self, _now: Instant) -> Option<LinkId> {
+            None
+        }
+    }
+
+    /// Whoever waits for what a failed tunnel held gets it in the same round, even if it had its turn
+    /// before: over QUIC nothing else may happen for a while. Also if the failed one was the first of
+    /// two for its stream.
+    #[test]
+    fn what_a_failed_tunnel_held_goes_to_the_next_at_once() {
+        for is_racing in [false, true] {
+            let place = Arc::<Place>::default();
+            let player = |role| Box::new(Player(role, place.clone()));
+            let idle = place.clone();
+            let mut machine: Tunnels<Connection> = Tunnels::new(
+                Sharing::default(),
+                Box::new(move |_| Box::new(Player(Role::Idle, idle.clone()))),
+            );
+            let (mut streams, mut links) = (Streams::default(), Links::default());
+            let mut random = SeededRandom(1);
+            let env = &mut Env {
+                now: Instant::now(),
+                unix_time: Duration::ZERO,
+                random: &mut random,
+            };
+            let (holder, waiter) = (streams.add(), streams.add());
+            machine.run(env, &mut streams, &mut links);
+            let held = if is_racing {
+                Rescued::racing(player(Role::Holds), player(Role::Idle))
+            } else {
+                Rescued::new(player(Role::Holds))
+            };
+            machine.tunnels.get_mut(&holder).unwrap().tunnel = Some(held);
+            let waiting = Rescued::new(player(Role::Waits));
+            machine.tunnels.get_mut(&waiter).unwrap().tunnel = Some(waiting);
+            place.may_fail.store(true, Ordering::Relaxed);
+            // They take turns to be the first, and the one that waits has to be.
+            let rounds = (0..4).find(|_| {
+                place.is_seen.store(false, Ordering::Relaxed);
+                machine.run(env, &mut streams, &mut links);
+                place.is_free.load(Ordering::Relaxed)
+            });
+            assert!(rounds.is_some(), "it did not fail");
+            let state = &streams.get(waiter).unwrap().state;
+            assert_eq!(*state, StreamState::Open, "racing: {is_racing}");
+        }
     }
 }

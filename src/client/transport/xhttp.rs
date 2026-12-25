@@ -52,8 +52,6 @@ const MAX_STUCK: Duration = Duration::from_secs(90);
 /// may have got everything, answered and ended, and its end was faster. As long the application's own
 /// end waits for them.
 const LAST_ANSWERS: Duration = Duration::from_secs(2);
-/// How soon uploads that send one after another look again.
-const NEXT_IN_LINE: Duration = Duration::from_millis(5);
 /// Upload data in one request's headers. In base64 and with everything else it stays under the
 /// 8 KiB of headers that servers take by default.
 const MAX_IN_HEADERS: usize = 3 * 1024;
@@ -154,6 +152,7 @@ fn tunnels<C: Carrier>(
                 lost: None,
                 over_since: None,
                 left_at: None,
+                has_made_room: false,
                 number: 0,
                 next_at: None,
                 wake_at: None,
@@ -561,7 +560,7 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
         let (download, upload) = match self.requests {
             Some(requests) => requests,
             None => {
-                let Some(link) = scene.pool.ready(scene.env, scene.links, &mut self.place)? else {
+                let Some(link) = scene.ready(&mut self.place)? else {
                     return Ok(false);
                 };
                 entry.state = StreamState::Open;
@@ -604,6 +603,10 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
 
     fn request(&self) -> Option<Request> {
         self.requests.map(|(download, _)| download)
+    }
+
+    fn waits_for(&self, _now: Instant) -> Option<LinkId> {
+        self.place.filter(|_| self.requests.is_none())
     }
 
     fn leave(&mut self) -> bool {
@@ -687,6 +690,8 @@ struct PacketUp {
     over_since: Option<Instant>,
     /// Since when all of the application's data has left, its end included.
     left_at: Option<Instant>,
+    /// See [`PacketUp::let_go`].
+    has_made_room: bool,
     number: u64,
     next_at: Option<Instant>,
     wake_at: Option<Instant>,
@@ -698,10 +703,93 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         scene: &mut Scene<'_, '_, C>,
         entry: &mut StreamEntry,
     ) -> Result<bool, DialError> {
+        let moved = self.exchange(scene, entry)?;
+        // Whoever stands in line for that may have had its look in this round already.
+        Ok(std::mem::take(&mut self.has_made_room) && scene.pool.has_line() || moved)
+    }
+
+    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
+        self.forget_posts(scene);
+        if let Some(download) = self.download.take() {
+            scene.forget(download);
+        }
+        scene.pool.leave_line(scene.stream);
+        for place in self.former_places.drain(..) {
+            scene.pool.leave(scene.env.now, &mut Some(place));
+        }
+        scene.pool.leave(scene.env.now, &mut self.upload_place);
+        if let Some(place) = self.place.filter(|_| self.is_resting) {
+            scene.pool.rest(place, false);
+        }
+        scene.pool.leave(scene.env.now, &mut self.place);
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        self.wake_at
+    }
+
+    fn is_restless(&self) -> bool {
+        self.has_unsent()
+    }
+
+    fn request(&self) -> Option<Request> {
+        // With a part of the upload lost, headers alone do not make this the better of two tunnels.
+        self.download.filter(|_| self.lost.is_none())
+    }
+
+    fn leave(&mut self) -> bool {
+        true
+    }
+
+    fn upload(&self) -> Option<Request> {
+        let is_over = !self.has_unsent() && self.unanswered.is_empty();
+        self.download.filter(|_| is_over)
+    }
+
+    fn waits_for(&self, now: Instant) -> Option<LinkId> {
+        if self.download.is_none() {
+            return self.place;
+        }
+        let has_new = !self.waiting.is_empty() && self.ahead() < MAX_AHEAD;
+        let has_next = !self.refused.is_empty() || has_new;
+        let is_free = self.lost.is_none() && self.sending.is_none();
+        let is_time = self.next_at.is_none_or(|at| at <= now);
+        self.upload_place.filter(|_| is_free && has_next && is_time)
+    }
+
+    fn any_upload(&self, is_so: &mut dyn FnMut(Request) -> bool) -> bool {
+        let sending = self.sending.iter().map(|(_, post, _)| post);
+        let mut posts = self.unanswered.values().chain(sending);
+        posts.any(|post| is_so(post.request))
+    }
+
+    fn kept(&self) -> usize {
+        let sending = self.sending.as_ref();
+        let posts = self
+            .unanswered
+            .values()
+            .chain(sending.map(|(_, post, _)| post));
+        let copies = posts.filter_map(|post| post.kept.as_ref());
+        self.waiting.len()
+            + sending.map_or(0, |(_, _, body)| body.len())
+            + copies
+                .chain(self.refused.values())
+                .map(Bytes::len)
+                .sum::<usize>()
+    }
+}
+
+impl PacketUp {
+    /// Whether anything moved.
+    fn exchange<C: Carrier>(
+        &mut self,
+        scene: &mut Scene<'_, '_, C>,
+        entry: &mut StreamEntry,
+    ) -> Result<bool, DialError> {
         let download = match self.download {
             Some(download) => download,
             None => {
-                let Some(link) = scene.pool.ready(scene.env, scene.links, &mut self.place)? else {
+                let Some(link) = scene.ready(&mut self.place)? else {
                     return Ok(false);
                 };
                 entry.state = StreamState::Open;
@@ -765,75 +853,6 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         Ok(sent || received)
     }
 
-    fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
-        self.forget_posts(scene);
-        if let Some(download) = self.download.take() {
-            scene.forget(download);
-        }
-        scene.pool.leave_line(scene.stream);
-        for place in self.former_places.drain(..) {
-            scene.pool.leave(scene.env.now, &mut Some(place));
-        }
-        scene.pool.leave(scene.env.now, &mut self.upload_place);
-        if let Some(place) = self.place.filter(|_| self.is_resting) {
-            scene.pool.rest(place, false);
-        }
-        scene.pool.leave(scene.env.now, &mut self.place);
-    }
-
-    fn wake_at(&self) -> Option<Instant> {
-        self.wake_at
-    }
-
-    fn is_restless(&self) -> bool {
-        self.has_unsent()
-    }
-
-    fn request(&self) -> Option<Request> {
-        // With a part of the upload lost, headers alone do not make this the better of two tunnels.
-        self.download.filter(|_| self.lost.is_none())
-    }
-
-    fn leave(&mut self) -> bool {
-        true
-    }
-
-    fn upload(&self) -> Option<Request> {
-        let is_over = !self.has_unsent() && self.unanswered.is_empty();
-        self.download.filter(|_| is_over)
-    }
-
-    fn wants_place(&self, now: Instant) -> bool {
-        let has_new = !self.waiting.is_empty() && self.ahead() < MAX_AHEAD;
-        let has_next = !self.refused.is_empty() || has_new;
-        let is_free = self.lost.is_none() && self.sending.is_none();
-        let is_time = self.next_at.is_none_or(|at| at <= now);
-        self.download.is_none() || is_free && has_next && is_time
-    }
-
-    fn any_upload(&self, is_so: &mut dyn FnMut(Request) -> bool) -> bool {
-        let sending = self.sending.iter().map(|(_, post, _)| post);
-        let mut posts = self.unanswered.values().chain(sending);
-        posts.any(|post| is_so(post.request))
-    }
-
-    fn kept(&self) -> usize {
-        let sending = self.sending.as_ref();
-        let posts = self
-            .unanswered
-            .values()
-            .chain(sending.map(|(_, post, _)| post));
-        let copies = posts.filter_map(|post| post.kept.as_ref());
-        self.waiting.len()
-            + sending.map_or(0, |(_, _, body)| body.len())
-            + copies
-                .chain(self.refused.values())
-                .map(Bytes::len)
-                .sum::<usize>()
-    }
-}
-
-impl PacketUp {
     /// Something that was taken from the application has yet to leave.
     fn has_unsent(&self) -> bool {
         !self.waiting.is_empty() || self.sending.is_some() || !self.refused.is_empty()
@@ -849,9 +868,16 @@ impl PacketUp {
         let sending = self.sending.take().map(|(_, post, _)| post);
         let unanswered = std::mem::take(&mut self.unanswered);
         for post in unanswered.into_values().chain(sending) {
-            scene.forget(post.request);
+            self.let_go(scene, post.request);
         }
         self.refused.clear();
+    }
+
+    /// Ends a `POST`. The next in line may have waited for that. Leaving the line is no such news: who
+    /// stands in front of a free one has gone already.
+    fn let_go<C: Carrier>(&mut self, scene: &mut Scene<'_, '_, C>, post: Request) {
+        scene.forget(post);
+        self.has_made_room = true;
     }
 
     /// While the server has not ended the download. The application's end waits until all has left,
@@ -937,9 +963,10 @@ impl PacketUp {
             && scene.pool.is_refused(post.request.link, post.request.id)
             && let Some(kept) = post.kept.take()
         {
-            scene.forget(post.request);
+            let request = post.request;
             self.refused.insert(*number, kept);
             self.sending = None;
+            self.let_go(scene, request);
         }
         // All of it is out, or nobody takes the rest.
         if let Some((number, post, rest)) = self
@@ -970,8 +997,8 @@ impl PacketUp {
                     continue;
                 }
             }
-            scene.forget(request);
             self.unanswered.remove(&number);
+            self.let_go(scene, request);
         }
         Ok(())
     }
@@ -1116,10 +1143,6 @@ impl PacketUp {
         }
         if is_open {
             self.stuck_since = None;
-            if old.is_none() && pool.is_next(scene.stream) {
-                // It may have had its look in this round before the last answer was taken.
-                self.wake_at = Some(now + NEXT_IN_LINE);
-            }
         }
         let stuck_until = self.stuck_since.unwrap_or(now) + MAX_STUCK;
         let failed = self
@@ -1133,6 +1156,9 @@ impl PacketUp {
             if !is_open {
                 self.stuck_since.get_or_insert(now);
                 self.wake_at = Some(at.min(stuck_until));
+            } else if old.is_none() {
+                // Its turn may come much later than another connection.
+                self.wake_at = Some(at);
             }
             return Ok(old);
         }
@@ -1143,7 +1169,12 @@ impl PacketUp {
                 self.stuck_since = None;
                 Ok(found)
             }
-            Err(_) if is_open => Ok(old),
+            Err(_) if is_open => {
+                if old.is_none() {
+                    self.wake_at = scene.pool.renews_at(now);
+                }
+                Ok(old)
+            }
             Err(_) if now < stuck_until => {
                 self.stuck_since.get_or_insert(now);
                 let next = scene.pool.renews_at(now);

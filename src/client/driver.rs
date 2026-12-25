@@ -26,7 +26,7 @@ use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
 
 use super::harmless::{MAX_START, is_harmless};
 use super::parting::{Ours, Parting};
-use super::security::{Alpn, Connector, SecureStream};
+use super::security::{Alpn, Connector, SecureStream, wrong_protocol};
 
 /// The operating system's randomness.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1597,7 +1597,17 @@ impl MuxTask {
         let (connector, alpn) = (self.connector.clone(), self.alpn);
         let step = Box::pin(async move {
             match &opening {
-                Some(opening) => connector.connect(alpn, opening).await,
+                Some(opening) => {
+                    let connection = connector.connect(alpn, opening).await?;
+                    // The machine finds the same and gives the connection up, but cannot tell the
+                    // opening. One that can do without a protocol takes any, the others are HTTP/2.
+                    if alpn != Alpn::DefaultOrNone
+                        && let Some(error) = wrong_protocol(connection.alpn.as_deref(), "h2")
+                    {
+                        opening.report(Progress::AttemptFailed(error));
+                    }
+                    Ok(connection)
+                }
                 None => Err(DialError::new(
                     Stage::Connect,
                     Reason::BudgetSpent,
@@ -2537,6 +2547,45 @@ mod tests {
         let stream = shared.open(&connector, Alpn::Default, &opening).await;
         assert!(stream.is_ok());
         assert_eq!(opening.spent(), 0);
+    }
+
+    /// Begins one more connection when told that the process slept.
+    #[derive(Default)]
+    struct RenewsOnSignal {
+        inner: OneEach,
+        is_told: bool,
+    }
+
+    impl Multiplexer for RenewsOnSignal {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            if std::mem::take(&mut self.is_told) {
+                links.renew();
+            }
+        }
+
+        fn revive(&mut self, _now: Instant) {
+            self.is_told = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_begun_after_waking_up_needs_nobody_to_pay() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(RenewsOnSignal::default()));
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let _stream = shared
+            .open(&connector(&listener), Alpn::Default, &opening)
+            .await
+            .unwrap();
+        let _first = listener.accept().await.unwrap();
+        // The only opening has nothing left.
+        assert_eq!(opening.spent(), 1);
+        shared.revive();
+        let limit = Duration::from_secs(5);
+        let second = tokio::time::timeout(limit, listener.accept()).await;
+        assert!(second.expect("one more connection").is_ok());
+        assert_eq!(opening.spent(), 1);
     }
 
     /// A transport with frames that notes how much came at once.
