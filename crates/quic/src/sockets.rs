@@ -229,6 +229,40 @@ mod tests {
         assert_eq!(sockets.receive().await, (1, "late".into()));
     }
 
+    /// quinn-proto keeps what came out of order in the memory it came in, and counts no more than the packet. If
+    /// many datagrams shared a buffer, a byte of one of them would hold all of it.
+    #[tokio::test]
+    async fn a_datagram_has_memory_of_its_own() {
+        // The middle one of three can grow once the others are gone if there is more behind it.
+        let is_alone = |mut three: Vec<BytesMut>| {
+            let mut middle = three.swap_remove(1);
+            drop(three);
+            !middle.try_reclaim(1)
+        };
+        let mut shared = BytesMut::from(&[0; 300][..]);
+        let three = vec![shared.split_to(100), shared.split_to(100), shared];
+        assert!(!is_alone(three), "this test would not see it");
+
+        let (mut sockets, server, seen) = moved(LINGER, 1).await;
+        let (mut waited, mut found) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            server.send_to(&[0; 100], seen[0]).await.unwrap();
+            waited.push(sockets.receive().await.1);
+            server.send_to(&[0; 100], seen[0]).await.unwrap();
+            // It may still count as readable from the last time; a try that finds nothing ends that.
+            found.push(loop {
+                let socket = &sockets.current.as_ref().unwrap().1;
+                socket.readable().await.unwrap();
+                if let Some((_, datagram)) = sockets.try_receive() {
+                    break datagram;
+                }
+            });
+        }
+        drop(sockets);
+        assert!(is_alone(waited));
+        assert!(is_alone(found));
+    }
+
     #[tokio::test]
     async fn old_sockets_are_few_and_close_while_nothing_happens() {
         let (mut sockets, _server, _) = moved(Duration::from_millis(100), 6).await;

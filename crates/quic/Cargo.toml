@@ -26,6 +26,8 @@ zray-machine = { path = "../machine" }
 zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }
 # QUIC itself: loss recovery, streams, datagrams, migration. Default features off: no rustls,
 # no ring; src/tls.rs and src/keys.rs implement its crypto traits on rock.
+# What came out of order it keeps in the memory of its datagram, and it counts no more than that: every
+# datagram we give it has a buffer of its own, see src/sockets.rs.
 quinn-proto = { version = "0.11.19", default-features = false }
 # The same rock as zray-browser-tls: AES and ChaCha20 for packet and header protection.
 rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
