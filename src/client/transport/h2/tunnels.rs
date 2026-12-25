@@ -9,7 +9,7 @@ use zray_machine::{
     Streams, Upload,
 };
 
-use super::super::carrier::{Carrier, Reply};
+use super::super::carrier::{Carrier, Reach, Reply};
 use super::Field;
 use super::connection::value;
 use super::pool::{Pool, Sharing};
@@ -42,6 +42,12 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
     /// Waits for a connection that opens without a request of its own on it, so nothing else gives it a
     /// turn. All of the upload may have left long before.
     fn awaits_connection(&self) -> bool {
+        false
+    }
+
+    /// The request is out on a connection that was silent before. Nothing of the application's data has been
+    /// taken, and none is until the server says something.
+    fn is_on_trial(&self) -> bool {
         false
     }
 
@@ -147,6 +153,17 @@ pub(crate) struct Scene<'a, 'e, C: Carrier> {
 /// application that reads only after its end, and a target that takes no more until somebody reads.
 const LAST_DATA: Duration = Duration::from_secs(2);
 
+/// Why some of an upload is still here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rest {
+    /// The connection cannot tell.
+    Unknown,
+    /// It stands in line, maybe behind others, or has moved just now where the driver does not see it.
+    Moving,
+    /// The server lets nothing more in. If it is known since when it has all that came before: then.
+    Held(Option<Instant>),
+}
+
 /// Follows an upload that is the body of one request, for [`StreamEntry::upload`]. If the server ends
 /// the response and wants no more, what has not left is lost. Of what has, nobody says how much the
 /// target read.
@@ -155,22 +172,33 @@ pub(crate) struct Following {
     ended_at: Option<Instant>,
     /// The same of the response. The server's word that it wants no more may come a little later.
     over_at: Option<Instant>,
+    /// When the upload last had a reason to stand other than the server.
+    moved_at: Option<Instant>,
+    /// It has stood still for too long. What is left may still go out, and then nothing is lost.
+    is_given_up: bool,
     wake_at: Option<Instant>,
 }
 
 impl Following {
-    /// `is_lost`: something of the application's will not go out any more. `has_left`: all has. After
-    /// the response was looked at.
+    /// `is_lost`: something of the application's will not go out any more. `has_left`: all has.
+    /// `rest`: see [`Scene::rest`]. After the response was looked at.
     pub(crate) fn follow(
         &mut self,
         now: Instant,
         entry: &mut StreamEntry,
         is_lost: bool,
         has_left: bool,
+        rest: Rest,
     ) {
         self.wake_at = None;
+        match rest {
+            Rest::Moving => self.moved_at = Some(now),
+            Rest::Held(since) => self.moved_at = self.moved_at.max(since),
+            Rest::Unknown => {}
+        }
+        let was_given_up = std::mem::take(&mut self.is_given_up);
         let has_ended = entry.pipes.up.is_ended();
-        entry.upload = if is_lost || entry.upload == Upload::Cut {
+        entry.upload = if is_lost || entry.upload == Upload::Cut && !was_given_up {
             Upload::Cut
         } else if has_left && entry.pipes.down.is_ended() {
             Upload::Taken
@@ -181,7 +209,12 @@ impl Following {
             if entry.pipes.down.is_ended() {
                 self.over_at.get_or_insert(now);
             }
-            let theirs = self.over_at.map(|over_at| over_at + LAST_DATA);
+            let theirs = self.over_at.map(|over_at| {
+                let since = self
+                    .moved_at
+                    .map_or(over_at, |moved_at| moved_at.max(over_at));
+                since + LAST_DATA
+            });
             if has_left {
                 Upload::Untold
             } else if now < ours {
@@ -190,6 +223,15 @@ impl Following {
             } else if let Some(theirs) = theirs.filter(|theirs| now < *theirs) {
                 self.wake_at = Some(theirs);
                 Upload::Awaited
+            } else if (matches!(rest, Rest::Held(Some(_)))
+                || matches!(rest, Rest::Held(None)) && entry.pipes.up.is_empty())
+                && self.over_at.is_some()
+            {
+                // What waits in the pipe the driver follows itself, as long as nobody knows more. A rest
+                // that was taken from there it does not see: that is lost once it has stood still for as
+                // long.
+                self.is_given_up = true;
+                Upload::Cut
             } else {
                 Upload::Untold
             }
@@ -294,14 +336,53 @@ impl<C: Carrier> Scene<'_, '_, C> {
     /// Sends a request on a connection that is [`Pool::ready`].
     pub(crate) fn request(&mut self, link: LinkId, fields: &[Field], is_last: bool) -> Request {
         self.pool.count(link);
+        let tries = self.pool.tries();
+        let asks_along = self.pool.may_hold_answers();
         let id = self
             .pool
             .get(self.links, link)
             .map_or(0, |(connection, wire)| {
-                connection.request(fields, is_last, wire)
+                if tries {
+                    connection.try_request(fields, is_last, asks_along, wire)
+                } else {
+                    connection.request(fields, is_last, wire)
+                }
             });
         self.owners.insert((link, id), self.stream);
         Request { link, id }
+    }
+
+    /// Whether the next request there is [on trial](Tunnel::is_on_trial): then what [`Carrier::words`] says
+    /// now.
+    pub(crate) fn begin_trial(&mut self, link: LinkId) -> Option<u64> {
+        if !self.pool.tries() {
+            return None;
+        }
+        let (connection, _) = self.pool.get(self.links, link)?;
+        connection.is_quiet().then(|| connection.words())
+    }
+
+    /// Whether the server has still said nothing since [`Scene::begin_trial`]. An error: the connection takes
+    /// no more, and the request was all that was sent.
+    pub(crate) fn is_on_trial(&mut self, request: Request, words: u64) -> Result<bool, DialError> {
+        if let Some(error) = self.pool.failure(request.link) {
+            return Err(error);
+        }
+        let Some((connection, _)) = self.pool.get(self.links, request.link) else {
+            return Ok(true);
+        };
+        if connection.is_leaving() {
+            return Err(DialError::new(
+                Stage::Transport,
+                Reason::Closed,
+                "the server is leaving",
+            ));
+        }
+        let is_silent = connection.words() == words;
+        match connection.reply(request.id).and_then(|reply| reply.broken) {
+            Some(error) => Err(error.clone()),
+            None => Ok(is_silent),
+        }
     }
 
     /// Sends a frame of the request's body. What the server no longer takes is thrown away,
@@ -351,6 +432,35 @@ impl<C: Carrier> Scene<'_, '_, C> {
         self.pool
             .get(self.links, request.link)
             .is_some_and(|(connection, _)| connection.has_unsent(request.id))
+    }
+
+    /// What an upload waits for if some of it is left. `has_moved`: some went out just now. `has_left`: all
+    /// has.
+    pub(crate) fn rest(
+        &mut self,
+        request: Request,
+        has_moved: bool,
+        has_left: bool,
+        entry: &StreamEntry,
+    ) -> Rest {
+        let pipes = &entry.pipes;
+        if !C::KNOWS_LINE {
+            return Rest::Unknown;
+        }
+        if self.is_in_line(request) || has_moved && pipes.up.is_empty() {
+            return Rest::Moving;
+        }
+        // Only then a rest may be a loss, and somebody has to be there to hear of it.
+        let is_over = pipes.up.is_ended() && pipes.down.is_ended() && !entry.abandoned;
+        if has_left || !is_over {
+            return Rest::Held(None);
+        }
+        let line = self.pool.get(self.links, request.link);
+        match line.map(|(connection, wire)| connection.reach(request.id, wire)) {
+            Some(Reach::Underway) => Rest::Moving,
+            Some(Reach::There(at)) => Rest::Held(Some(at)),
+            Some(Reach::Unknown) | None => Rest::Held(None),
+        }
     }
 
     /// Some of the body is on the connection and waits for the line.

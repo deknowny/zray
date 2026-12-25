@@ -3,8 +3,10 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -13,6 +15,52 @@ use tokio::time::Sleep;
 use super::driver::{SystemRandom, env_now};
 use super::fragment::{Cutter, Step};
 use super::settings::Fragment;
+
+const IS_PHONE: bool = cfg!(any(target_os = "ios", target_os = "android"));
+
+/// What the system does to find out that the server is gone, where the transport asks nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Watch {
+    /// Silence before the keepalive of TCP. Not on phones, whose radio it would wake.
+    keep_alive: Option<Duration>,
+    /// How long data may wait for the server's system, on Linux and Android. That is also how long a
+    /// server may leave its window shut.
+    unanswered: Duration,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            keep_alive: (!IS_PHONE).then_some(Duration::from_secs(45)),
+            unanswered: Duration::from_secs(90),
+        }
+    }
+}
+
+impl Watch {
+    /// What the application has set stays. A system that refuses has a connection all the same.
+    fn set(&self, tcp: &TcpStream) {
+        let socket = SockRef::from(tcp);
+        if let Some(time) = self.keep_alive
+            && matches!(socket.keepalive(), Ok(false))
+        {
+            let keep_alive = TcpKeepalive::new().with_time(time);
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
+            let keep_alive = keep_alive.with_interval(time);
+            if let Err(error) = socket.set_tcp_keepalive(&keep_alive) {
+                tracing::debug!(%error, "no keepalive of TCP");
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if matches!(socket.tcp_user_timeout(), Ok(None))
+            && let Err(error) = socket.set_tcp_user_timeout(Some(self.unanswered))
+        {
+            tracing::debug!(%error, "no limit for data without an answer");
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = self.unanswered;
+    }
+}
 
 /// Dropped in a pause it sends nothing more.
 #[derive(Debug)]
@@ -37,7 +85,11 @@ impl Socket {
         tcp: TcpStream,
         fragments: &[Fragment],
         sent: Option<oneshot::Sender<()>>,
+        watch: Option<&Watch>,
     ) -> io::Result<Self> {
+        if let Some(watch) = watch {
+            watch.set(&tcp);
+        }
         let cutting = if fragments.is_empty() {
             None
         } else {
@@ -142,8 +194,6 @@ impl AsyncWrite for Socket {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{Instant, timeout};
@@ -164,12 +214,83 @@ mod tests {
         }]
     }
 
-    async fn pair(fragments: &[Fragment]) -> (Socket, TcpStream) {
+    async fn connected() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let ours = TcpStream::connect(listener.local_addr().unwrap());
         let (ours, theirs) = tokio::join!(ours, listener.accept());
-        let socket = Socket::new(ours.unwrap(), fragments, None).unwrap();
-        (socket, theirs.unwrap().0)
+        (ours.unwrap(), theirs.unwrap().0)
+    }
+
+    async fn pair(fragments: &[Fragment]) -> (Socket, TcpStream) {
+        let (ours, theirs) = connected().await;
+        (Socket::new(ours, fragments, None, None).unwrap(), theirs)
+    }
+
+    #[tokio::test]
+    async fn only_a_watched_socket_has_the_keepalive_and_the_applications_own_stays() {
+        let is_kept = |socket: &Socket| SockRef::from(&socket.tcp).keepalive().unwrap();
+        let (plain, _theirs) = pair(&[]).await;
+        assert!(!is_kept(&plain));
+
+        let watch = Watch::default();
+        let (ours, _theirs) = connected().await;
+        let watched = Socket::new(ours, &[], None, Some(&watch)).unwrap();
+        assert_eq!(is_kept(&watched), !IS_PHONE);
+
+        let (ours, _theirs) = connected().await;
+        let own = TcpKeepalive::new().with_time(Duration::from_secs(7));
+        SockRef::from(&ours).set_tcp_keepalive(&own).unwrap();
+        let own = Socket::new(ours, &[], None, Some(&watch)).unwrap();
+        #[cfg(unix)]
+        {
+            let time = |socket: &Socket| SockRef::from(&socket.tcp).tcp_keepalive_time().unwrap();
+            assert_eq!(time(&watched).as_secs(), 45);
+            assert_eq!(time(&own).as_secs(), 7);
+        }
+        assert!(is_kept(&own));
+    }
+
+    /// Sends 32 MiB to a server that reads nothing for `pause` and then everything. How much the server got,
+    /// and whether all could be sent.
+    #[cfg(target_os = "linux")]
+    async fn to_a_server_that_pauses(watch: Watch, pause: Duration) -> (usize, bool) {
+        const SIZE: usize = 32 << 20;
+        let (ours, mut theirs) = connected().await;
+        let mut ours = Socket::new(ours, &[], None, Some(&watch)).unwrap();
+        let sending = async move {
+            let data: Vec<u8> = (0..SIZE).map(|at| (at % 251) as u8).collect();
+            ours.write_all(&data).await.is_ok() && ours.shutdown().await.is_ok()
+        };
+        let reading = async move {
+            tokio::time::sleep(pause).await;
+            let mut came = Vec::new();
+            let _ = theirs.read_to_end(&mut came).await;
+            let is_ours = |(at, byte): (usize, &u8)| *byte == (at % 251) as u8;
+            assert!(came.iter().enumerate().all(is_ours));
+            came.len()
+        };
+        let (is_sent, came) = tokio::join!(sending, reading);
+        assert!(came <= SIZE);
+        (came, is_sent && came == SIZE)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_server_that_reads_nothing_for_a_minute_keeps_its_connection() {
+        let (came, is_whole) =
+            to_a_server_that_pauses(Watch::default(), Duration::from_secs(60)).await;
+        assert!(is_whole, "{came}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_server_that_reads_nothing_for_longer_than_the_limit_loses_it() {
+        let watch = Watch {
+            unanswered: Duration::from_secs(2),
+            ..Watch::default()
+        };
+        let (came, is_whole) = to_a_server_that_pauses(watch, Duration::from_secs(10)).await;
+        assert!(!is_whole, "{came}");
     }
 
     #[tokio::test]

@@ -97,6 +97,14 @@ fn run<'a, M: Muxed>(inner: &'a Mutex<Inner<M>>, cx: &mut Context<'_>) -> MutexG
     }
 }
 
+async fn idle<M: Muxed>(inner: &Mutex<Inner<M>>, time: Duration) {
+    let begun = Instant::now();
+    while begun.elapsed() < time {
+        drop(run(inner, &mut Context::from_waker(Waker::noop())));
+        tokio::time::sleep(TICK).await;
+    }
+}
+
 impl<M: Muxed> AsyncRead for Direct<M> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -235,6 +243,33 @@ impl<M: Muxed + 'static> Application<M> {
         assert!(left >= size, "the layer has only {left} bytes");
     }
 
+    /// Reads until it has `least` bytes.
+    pub(super) async fn read_some(&mut self, least: usize) -> usize {
+        let (mut got, mut part) = (0, [0; 4096]);
+        while got < least {
+            let read = timeout(PATIENCE, self.0.read(&mut part)).await;
+            let count = read.expect("no answer").unwrap();
+            assert!(count > 0, "an end after {got} bytes");
+            got += count;
+        }
+        got
+    }
+
+    /// Writes all of it, in as few pieces as are taken.
+    pub(super) async fn write(&mut self, data: &[u8]) {
+        let writing = timeout(PATIENCE, self.0.write_all(data)).await;
+        writing.expect("no room").unwrap();
+    }
+
+    /// Another upload on the same machine, all of it at once. Nobody reads its answer.
+    pub(super) fn beside(&self, size: usize) {
+        let streams = &mut self.1.lock().unwrap().streams;
+        let id = streams.add();
+        let up = &mut streams.get_mut(id).unwrap().pipes.up;
+        up.push_slice(&vec![7; size]);
+        up.finish();
+    }
+
     /// How long its end takes. `Err`: longer than anybody waits.
     pub(super) async fn end(&mut self) -> Result<Duration, &'static str> {
         let begun = Instant::now();
@@ -252,6 +287,18 @@ impl<M: Muxed + 'static> Application<M> {
             Err(_) => Err("no end".to_owned()),
         };
         (got, end)
+    }
+
+    /// Does nothing for so long. The machine goes on, as it does in a task of its own.
+    pub(super) async fn idle(&self, time: Duration) {
+        idle(&self.1, time).await;
+    }
+
+    /// Leaves, and the machine goes on for so long after it has let the stream go.
+    pub(super) async fn leave_for(self, time: Duration) {
+        let inner = self.1.clone();
+        self.leave().await;
+        idle(&inner, time).await;
     }
 
     /// Leaves. How long the machine keeps the stream after that.

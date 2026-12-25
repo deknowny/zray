@@ -1777,16 +1777,18 @@ mod tests {
             break;
         }
         near.shutdown().await.unwrap();
-        tokio::time::sleep(PATIENCE / 2).await;
-        says.say(b"more", false);
+        // More than the system takes later, if it takes any: some of it always waits for the client.
+        let more = vec![7; 1_000_000];
+        says.say(&more, false);
         tokio::time::sleep(PATIENCE * 2).await;
         let reading = tokio::spawn(async move {
             let mut got = Vec::new();
             near.read_to_end(&mut got).await.map(|_| got)
         });
-        tokio::time::sleep(PATIENCE / 2).await;
-        says.say(b" and the end", true);
-        answer.extend(b"more and the end");
+        tokio::time::sleep(PATIENCE / 10).await;
+        says.say(b"the end", true);
+        answer.extend(more);
+        answer.extend(b"the end");
         let got = reading.await.unwrap().unwrap();
         // The answer to the request for the connection is before it.
         assert!(got.ends_with(&answer), "{} of {}", got.len(), answer.len());
@@ -1959,6 +1961,61 @@ mod tests {
         application.shutdown().await.unwrap();
         relay.await.unwrap().unwrap();
         // An ordinary end, no reset.
+        assert_eq!(application.read(&mut [0; 16]).await.unwrap(), 0);
+    }
+
+    /// Says its answer and takes nothing after it, as over a WebSocket that the server has closed.
+    struct Closed(&'static [u8]);
+
+    impl AsyncRead for Closed {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buffer.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Closed {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::other("closed")))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Closed {}
+
+    /// The goodbye is refused then, and the application still gets the whole answer and an ordinary end.
+    #[tokio::test]
+    async fn a_goodbye_that_is_refused_resets_nothing() {
+        let (mut application, client) = pair().await;
+        let relay = tokio::spawn(relay(
+            client,
+            Box::new(Closed(b"the answer")),
+            Some(Vec::new()),
+        ));
+        // Before the answer is read, so a reset would take it away.
+        application.write_all(&[7; 24]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut answer = Vec::new();
+        application.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.ends_with(b"\r\n\r\nthe answer"));
+        application.write_all(&[7; 24]).await.unwrap();
+        application.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
         assert_eq!(application.read(&mut [0; 16]).await.unwrap(), 0);
     }
 

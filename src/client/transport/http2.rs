@@ -96,8 +96,9 @@ impl<C: Carrier> Tunnel<C> for OneRequest {
         let received = scene.receive_into(request, &mut entry.pipes.down)?;
         let has_left = entry.pipes.up.is_empty() && !scene.has_unsent(request);
         let ended = self.body.end(scene, request, &mut entry.pipes);
-        self.following
-            .follow(scene.env.now, entry, is_lost, has_left);
+        let rest = scene.rest(request, sent, has_left, entry);
+        let now = scene.env.now;
+        self.following.follow(now, entry, is_lost, has_left, rest);
         Ok(sent || received || ended)
     }
 

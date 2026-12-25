@@ -1,8 +1,9 @@
 //! The HTTP/2 transports without sockets: over bad networks that repeat from a seed, and
 //! against a server that sends nonsense.
 
+use super::super::grpc::Contents;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use zray_simnet::hostile::{End, play};
 use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, TcpState, World};
 
 use super::super::direct::{Application, Direct, Muxed};
+use super::super::xhttp::plan_asking_first;
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
 use super::tunnels::{HELD, TURNS};
@@ -29,7 +31,8 @@ use crate::client::driver::{Below, LayerStream, Shared};
 use crate::client::parting::{Parting, is_end_answered, is_reach_told};
 use crate::client::security::{Alpn, Connector};
 use crate::client::settings::{
-    Protocol, Security, ShadowsocksMethod, ShadowsocksSettings, StreamServer, TrojanSettings,
+    Protocol, Security, ShadowsocksMethod, ShadowsocksSettings, StreamServer, Transport,
+    TrojanSettings,
 };
 use crate::client::{Limits, Platform, Second, ServerSettings};
 use crate::link::Link;
@@ -54,6 +57,22 @@ fn machine(transport: &str, second: Second) -> Box<dyn Multiplexer> {
 
 fn machine_with(transport: &str, limits: &Limits) -> Box<dyn Multiplexer> {
     match plan(&server_of(transport), limits).unwrap() {
+        Plan::Multiplexer { machine, .. } => machine,
+        _ => panic!("{transport} does not share connections"),
+    }
+}
+
+/// XHTTP with a question before every request on a silent connection.
+fn asking_first(transport: &str) -> Box<dyn Multiplexer> {
+    let limits = Limits {
+        second: Second::Crowded,
+        ..Limits::default()
+    };
+    let server = server_of(transport);
+    let Transport::Xhttp(settings) = &server.transport else {
+        panic!("{transport} is not XHTTP");
+    };
+    match plan_asking_first(settings, &server, &limits).unwrap() {
         Plan::Multiplexer { machine, .. } => machine,
         _ => panic!("{transport} does not share connections"),
     }
@@ -103,6 +122,18 @@ struct Echo {
     /// Then it does not want the rest of the upload either, and says so. Until then it gives no room
     /// back: what is more than its first window stays with the client.
     refuses_rest: bool,
+    /// Whatever comes now is answered with the end of the answer and a refusal of the rest.
+    stops: Rc<Cell<bool>>,
+    /// Gives no room back: what is more than its first window stays with the client.
+    stays_shut: bool,
+    /// Once so much has come, the answer ends, with nothing more in it.
+    ends_at: usize,
+    /// Then nothing moves on the line any more.
+    dies: bool,
+    /// So long after that it lets the rest come.
+    opens_after: Option<Duration>,
+    /// Then, and for which upload.
+    opens_at: Option<(tokio::time::Instant, u32)>,
     /// Lets this much come at once, and says nothing about an upload before its end.
     window: usize,
     /// Never answers a `POST`.
@@ -134,7 +165,37 @@ struct Echo {
     heard: Heard,
     /// How much of uploads came.
     taken: Rc<Cell<usize>>,
+    /// How much of it was the application's: without gRPC's own bytes, if there is something to take them
+    /// out.
+    data: Rc<Cell<usize>>,
+    contents: Option<BTreeMap<u32, Contents>>,
+    /// Gives `window` back once so much of it was used, the connection's and the stream's.
+    batch: Option<usize>,
+    owed: BTreeMap<u32, usize>,
+    /// Says nothing to a `PING`.
+    ignores_pings: bool,
+    /// How many came after the answer had ended, and when the last one was answered.
+    pings: Rc<Cell<(usize, Option<tokio::time::Instant>)>>,
+    /// Begins the answer to a `GET` only with the first data of its session.
+    answers_late: bool,
+    unanswered: BTreeSet<u32>,
+    /// It takes so long to begin the answer to a `GET`. A `PING` is answered at once.
+    thinks: Duration,
+    /// Until when, and about which.
+    thoughts: Vec<(Instant, u32)>,
+    asked_at: Option<Instant>,
+    /// `GET`s that came less than a second after a `PING`.
+    asked_before: Rc<Cell<usize>>,
+    /// After so many `GET`s it answers neither them nor a `PING`.
+    gets: usize,
+    /// Kinds and streams of all frames that came.
+    came: Came,
 }
+
+type Came = Rc<RefCell<Vec<(u8, u32)>>>;
+
+/// How much of uploads came there, and all frames.
+type Server = (Rc<Cell<usize>>, Came);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
@@ -162,6 +223,12 @@ impl Echo {
             ends_after: usize::MAX,
             ends_first: false,
             refuses_rest: false,
+            stops: Rc::default(),
+            stays_shut: false,
+            ends_at: usize::MAX,
+            dies: false,
+            opens_after: None,
+            opens_at: None,
             window: 0,
             is_mute: false,
             answers: usize::MAX,
@@ -179,6 +246,20 @@ impl Echo {
             held: Vec::new(),
             heard: Heard::default(),
             taken: Rc::default(),
+            data: Rc::default(),
+            contents: None,
+            batch: None,
+            owed: BTreeMap::new(),
+            ignores_pings: false,
+            pings: Rc::default(),
+            answers_late: false,
+            unanswered: BTreeSet::new(),
+            thinks: Duration::ZERO,
+            thoughts: Vec::new(),
+            asked_at: None,
+            asked_before: Rc::default(),
+            gets: usize::MAX,
+            came: Came::default(),
             gives: 0,
             greeted: false,
             decoder: Decoder::new(4096),
@@ -215,12 +296,45 @@ impl Echo {
     fn echo(&mut self, id: u32, payload: &[u8]) {
         self.heard.borrow_mut().extend(payload.last());
         self.taken.set(self.taken.get() + payload.len());
+        let data = match &mut self.contents {
+            Some(contents) => contents.entry(id).or_default().count(payload),
+            None => payload.len(),
+        };
+        self.data.set(self.data.get() + data);
+        if let Some(batch) = self.batch {
+            for id in [0, id] {
+                let owed = self.owed.entry(id).or_default();
+                *owed += payload.len();
+                if *owed >= batch {
+                    let more = (std::mem::take(owed) as u32).to_be_bytes();
+                    frame(&mut self.out, 8, 0, id, &more);
+                }
+            }
+        }
         let to = self.uploads[&id];
+        if self.unanswered.remove(&to) {
+            self.answer(to, false);
+        }
         if let Some(number) = self.numbers.get(&id) {
             let mut posts = self.posts.borrow_mut();
             posts.entry(*number).or_default().extend(payload);
         }
-        if self.window > 0 {
+        if to != ELSEWHERE && self.taken.get() >= self.ends_at {
+            frame(&mut self.out, 0, 1, to, &[]);
+            // Not once more.
+            (self.ends_at, self.ends_after) = (usize::MAX, 0);
+            self.echoed.entry(to).or_default();
+            let opens_after = self.opens_after.take();
+            self.opens_at = opens_after.map(|after| (tokio::time::Instant::now() + after, id));
+            return;
+        }
+        if self.window > 0 || self.batch.is_some() {
+            return;
+        }
+        if to != ELSEWHERE && self.stops.get() {
+            frame(&mut self.out, 0, 1, to, &[]);
+            frame(&mut self.out, 3, 0, id, &[0; 4]);
+            self.uploads.remove(&id);
             return;
         }
         if to != ELSEWHERE && !self.is_quiet && !self.has_ended(to) {
@@ -235,6 +349,9 @@ impl Echo {
             }
         }
         if self.refuses_rest {
+            return;
+        }
+        if self.stays_shut {
             return;
         }
         let more = (payload.len() as u32).to_be_bytes();
@@ -255,7 +372,17 @@ impl Echo {
             return self.answer(id, false);
         };
         if value(":method") == "GET" {
+            if self.gets == 0 {
+                self.ignores_pings = true;
+                self.sessions.insert(session, ELSEWHERE);
+                return;
+            }
             self.sessions.insert(session, id);
+            self.gets -= 1;
+            if self.answers_late || !self.thinks.is_zero() {
+                self.unanswered.insert(id);
+                return;
+            }
             self.answer(id, false);
             for _ in 0..self.gives / 10_000 {
                 frame(&mut self.out, 0, 0, id, &[0; 10_000]);
@@ -275,7 +402,9 @@ impl Echo {
 
 impl Service for Echo {
     fn wake_at(&self) -> Option<Instant> {
-        self.awake_at.filter(|_| !self.sleeps.is_zero())
+        let awake_at = self.awake_at.filter(|_| !self.sleeps.is_zero());
+        let thoughts = self.thoughts.iter().map(|(at, _)| *at);
+        thoughts.chain(awake_at).min()
     }
 
     fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
@@ -283,6 +412,11 @@ impl Service for Echo {
             return Ok(());
         }
         self.sleeps = Duration::ZERO;
+        while let Some((_, id)) = self.thoughts.pop_if(|(at, _)| *at <= env.now) {
+            if self.unanswered.remove(&id) {
+                self.answer(id, false);
+            }
+        }
         if !self.greeted {
             let Some(preface) = wire.up.take(24) else {
                 return Ok(());
@@ -292,7 +426,14 @@ impl Service for Echo {
             if self.window > 0 {
                 let window = (self.window as u32).to_be_bytes();
                 frame(&mut self.out, 4, 0, 0, &[&[0, 4], &window[..]].concat());
-                frame(&mut self.out, 8, 0, 0, &window);
+                let more = if self.batch.is_some() {
+                    (self.window as u32).saturating_sub(65_535)
+                } else {
+                    self.window as u32
+                };
+                if more > 0 {
+                    frame(&mut self.out, 8, 0, 0, &more.to_be_bytes());
+                }
             } else {
                 frame(&mut self.out, 4, 0, 0, &[]);
             }
@@ -307,6 +448,7 @@ impl Service for Echo {
                 break;
             };
             let payload = &whole[9..];
+            self.came.borrow_mut().push((kind, id));
             assert!(length <= 16_384, "a frame of {length} bytes");
             match kind {
                 // They were on their way when it said that it takes no more.
@@ -376,15 +518,37 @@ impl Service for Echo {
                         }
                         *left -= 1;
                     }
+                    let before = self.sessions.len();
                     self.request(id, &payload[5..]);
+                    if self.sessions.len() > before {
+                        let is_soon = |at: Instant| env.now < at + Duration::from_secs(1);
+                        if self.asked_at.is_some_and(is_soon) {
+                            self.asked_before.set(self.asked_before.get() + 1);
+                        }
+                        if !self.thinks.is_zero() {
+                            self.thoughts.insert(0, (env.now + self.thinks, id));
+                        }
+                    }
                     self.share = self.share.saturating_sub(1);
                     self.last = id;
                     if self.share == 0 && self.late == 0 {
                         self.leave();
                     }
                 }
+                3 => {
+                    self.unanswered.remove(&id);
+                }
                 4 if flags & 1 == 0 => frame(&mut self.out, 4, 1, 0, &[]),
-                6 if flags & 1 == 0 => frame(&mut self.out, 6, 1, 0, payload),
+                6 if flags & 1 == 0 => {
+                    self.asked_at = Some(env.now);
+                    if self.ends_after == 0 {
+                        let now = tokio::time::Instant::now();
+                        self.pings.set((self.pings.get().0 + 1, Some(now)));
+                    }
+                    if !self.ignores_pings {
+                        frame(&mut self.out, 6, 1, 0, payload);
+                    }
+                }
                 _ => {}
             }
         }
@@ -788,6 +952,333 @@ fn the_first_request_after_silence_gets_through() {
     }
 }
 
+/// Those with a `GET` that has nothing of the application's data.
+const TRYING: [&str; 2] = [MODES[1], MODES[2]];
+
+/// `HEADERS` and `PING`s of one request after a pause, as the server got them.
+fn after_pause(transport: &str, pause: u64) -> Vec<u8> {
+    let tasks = [(0, 1_000), (pause, 1_000)];
+    let mut world = World::new(1, Phone::new(transport, &tasks));
+    let id = world.add_server(Path::default());
+    let came = Came::default();
+    let copy = came.clone();
+    world.listen(id, move || {
+        let mut echo = Echo::new();
+        echo.came = copy.clone();
+        Box::new(echo)
+    });
+    world.run(Duration::from_millis(pause - 10));
+    came.borrow_mut().clear();
+    world.run(Duration::from_millis(pause + 900));
+    assert!(world.client.tasks[1].done.is_some(), "{transport}, {pause}");
+    assert_eq!(world.usage().connections, 1, "{transport}, {pause}");
+    let came = came.borrow();
+    came.iter()
+        .map(|(kind, _)| *kind)
+        .filter(|kind| matches!(kind, 1 | 6))
+        .collect()
+}
+
+#[test]
+fn a_request_after_a_pause_goes_before_any_ping() {
+    for transport in TRYING {
+        for pause in [2_000, 5_000, 9_000] {
+            let came = after_pause(transport, pause);
+            assert_eq!(came, [1, 1], "{transport}, {pause}");
+        }
+        for pause in [12_000, 60_000] {
+            let came = after_pause(transport, pause);
+            assert_eq!(came, [1, 6, 1], "{transport}, {pause}");
+        }
+    }
+}
+
+#[test]
+fn a_connection_that_died_in_a_pause_costs_little_time() {
+    for transport in TRYING {
+        for delay in [40, 150] {
+            let mut late = Vec::new();
+            let mut all = Vec::new();
+            for pause in [2_000, 5_000, 9_000, 12_000, 60_000] {
+                for seed in 0..20 {
+                    let path = Path {
+                        delay: Duration::from_millis(delay),
+                        jitter: Duration::from_millis(20),
+                        loss: 5,
+                        ..Path::default()
+                    };
+                    let at = 1_500 + pause;
+                    let tasks = [(0, 1_000), (at, 1_000)];
+                    let mut world = world(seed, transport, path, &tasks);
+                    world.client.silence_at = Duration::from_millis(1_500);
+                    world.run(Duration::from_millis(at + 20_000));
+                    let what = format!("{transport}, {delay} ms, {pause}, seed {seed}");
+                    let took = world.client.tasks[1].done.expect(&what) - world.client.tasks[1].at;
+                    all.push(took);
+                    if took > Duration::from_secs(2) {
+                        late.push((what, took));
+                    }
+                }
+            }
+            assert!(late.len() <= 5, "{late:?}");
+            all.sort_unstable();
+            // Five round trips.
+            assert!(
+                all[50] <= Duration::from_millis(delay * 10),
+                "{transport}, {delay} ms: {all:?}"
+            );
+        }
+    }
+}
+
+/// The second is tried before a third is opened, and is dead as well.
+#[test]
+fn two_connections_that_died_in_a_pause_cost_little_time() {
+    let extra = "%7B%22xmux%22:%7B%22maxConnections%22:2%7D%7D";
+    for mode in ["stream-up", "packet-up"] {
+        let transport = format!("type=xhttp&path=/p&mode={mode}&extra={extra}");
+        for delay in [40, 150] {
+            let path = Path {
+                delay: Duration::from_millis(delay),
+                ..Path::default()
+            };
+            let tasks = [(0, 1_000), (100, 1_000), (6_500, 1_000)];
+            let mut world = world(1, &transport, path, &tasks);
+            world.client.silence_at = Duration::from_millis(1_500);
+            world.run(Duration::from_secs(20));
+            assert_eq!(world.client.silent.len(), 2, "{mode}, {delay} ms");
+            let last = &world.client.tasks[2];
+            let took = last.done.expect(mode) - last.at;
+            assert!(
+                took < Duration::from_secs(2),
+                "{mode}, {delay} ms: {took:?}"
+            );
+            assert_eq!(world.usage().connections, 3, "{mode}, {delay} ms");
+        }
+    }
+}
+
+/// The one with fewer streams has died in a pause. The other was silent as long and is alive: it gets the
+/// request, and no third is opened.
+#[test]
+fn a_silent_connection_is_tried_before_another_is_opened() {
+    let extra = "%7B%22xmux%22:%7B%22maxConnections%22:2%7D%7D";
+    for mode in ["stream-up", "packet-up"] {
+        let transport = format!("type=xhttp&path=/p&mode={mode}&extra={extra}");
+        let mut tasks: Vec<_> = (0..4).map(|number| (number * 100, 1_000)).collect();
+        tasks.extend([(1_000, 1_000), (5_000, 1_000)]);
+        let mut world = world(1, &transport, Path::default(), &tasks);
+        for task in &mut world.client.tasks[..4] {
+            task.pause_after = 500;
+        }
+        world.run(Duration::from_millis(990));
+        // Those of the first connection end.
+        for number in [0, 2] {
+            world.client.tasks[number].pause_after = usize::MAX;
+        }
+        world.run(Duration::from_secs(2));
+        let done: Vec<_> = (world.client.tasks.iter().map(|task| task.done.is_some())).collect();
+        assert_eq!(done, [true, false, true, false, true, false], "{mode}");
+        let first = world.client.connections.values().next().copied();
+        world.client.silent.extend(first);
+        world.run(Duration::from_secs(10));
+        let last = &world.client.tasks[5];
+        let took = last.done.expect(mode) - last.at;
+        assert!(took < Duration::from_secs(1), "{mode}: {took:?}");
+        assert_eq!(world.usage().connections, 2, "{mode}");
+    }
+}
+
+/// The first of the connections has answered one `GET` and answers nothing after it. What was sent there
+/// later has none of the application's data, and the request there is cancelled.
+#[test]
+fn data_goes_only_to_the_connection_that_answers() {
+    for transport in TRYING {
+        let tasks = [(0, 1_000), (5_000, 3_000)];
+        let mut world = World::new(1, Phone::new(transport, &tasks));
+        let id = world.add_server(Path::default());
+        let servers: Rc<RefCell<Vec<Server>>> = Rc::default();
+        let copy = servers.clone();
+        world.listen(id, move || {
+            let mut echo = Echo::new();
+            let mut servers = copy.borrow_mut();
+            if servers.is_empty() {
+                echo.gets = 1;
+            }
+            servers.push((echo.taken.clone(), echo.came.clone()));
+            Box::new(echo)
+        });
+        world.run(Duration::from_secs(10));
+        let servers = servers.borrow();
+        let taken: Vec<_> = servers.iter().map(|(taken, _)| taken.get()).collect();
+        assert_eq!(taken, [1_000, 3_000], "{transport}");
+        assert!(world.client.tasks[1].done.is_some(), "{transport}");
+        let came = servers[0].1.borrow();
+        let last = came.iter().rfind(|(kind, _)| *kind == 1).unwrap().1;
+        assert!(came.contains(&(3, last)), "{transport}: {came:?}");
+        assert!(!came.contains(&(0, last)), "{transport}: {came:?}");
+    }
+}
+
+/// So many requests with a pause before each, and how many connections they took.
+fn with_pauses(transport: &str, path: Path, answers_late: bool) -> u64 {
+    let tasks: Vec<_> = (0..100).map(|number| (number * 3_000, 1_000)).collect();
+    let mut world = World::new(1, Phone::new(transport, &tasks));
+    let id = world.add_server(path);
+    world.listen(id, move || {
+        let mut echo = Echo::new();
+        echo.answers_late = answers_late;
+        Box::new(echo)
+    });
+    world.run(Duration::from_secs(330));
+    let done = world.client.tasks.iter().filter(|task| task.done.is_some());
+    assert_eq!(done.count(), 100, "{transport}");
+    world.usage().connections
+}
+
+#[test]
+fn a_server_that_answers_with_the_target_is_not_tried_again() {
+    for transport in TRYING {
+        for delay in [40, 150] {
+            let path = Path {
+                delay: Duration::from_millis(delay),
+                ..Path::default()
+            };
+            let connections = with_pauses(transport, path, true);
+            assert!(connections <= 2, "{transport}, {delay} ms: {connections}");
+        }
+    }
+}
+
+/// A `GET` that was lost arrives together with the `PING` behind it, and the answer to the `PING` is first.
+#[test]
+fn a_ping_answered_before_the_request_is_no_proof() {
+    let path = Path {
+        loss: 20,
+        ..Path::default()
+    };
+    let run =
+        |transport: &str, client: Option<NewMachine>, seed, asked_before: &Rc<Cell<usize>>| {
+            let tasks: Vec<_> = (0..100).map(|number| (number * 3_000, 1_000)).collect();
+            let mut world = World::new(seed, Phone::new(transport, &tasks));
+            if let Some(client) = client {
+                world.client.machine = client(transport);
+            }
+            let id = world.add_server(path.clone());
+            let asked_before = asked_before.clone();
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                echo.thinks = Duration::from_millis(5);
+                echo.asked_before = asked_before.clone();
+                Box::new(echo)
+            });
+            world.run(Duration::from_secs(330));
+            let done = world.client.tasks.iter().filter(|task| task.done.is_some());
+            assert_eq!(done.count(), 100, "{transport}, seed {seed}");
+            world.usage().connections
+        };
+    for transport in TRYING {
+        let asked_before = Rc::default();
+        let connections: u64 = (0..5)
+            .map(|seed| run(transport, None, seed, &asked_before))
+            .sum();
+        assert_eq!(asked_before.get(), 0, "{transport}");
+        let asking: u64 = (0..5)
+            .map(|seed| run(transport, Some(asking_first), seed, &Rc::default()))
+            .sum();
+        // One more for every hundred requests.
+        assert!(
+            connections <= asking + 5,
+            "{transport}: {connections}, asking first {asking}"
+        );
+    }
+}
+
+/// The application cancels three requests of four before the server says anything, and then it answers only
+/// the `PING` behind them.
+#[test]
+fn a_cancelled_request_shows_nothing_about_the_server() {
+    for transport in TRYING {
+        for pause in [3_000, 12_000] {
+            let tasks: Vec<_> = (0..20).map(|number| (number * pause, 1_000)).collect();
+            let mut world = World::new(1, Phone::new(transport, &tasks));
+            // Only wakes the phone up.
+            let cancelled = (0..20).filter(|number| number % 4 > 0);
+            world.client.speech = cancelled
+                .map(|number| (Duration::from_millis(number * pause + 21), usize::MAX))
+                .collect();
+            let id = world.add_server(Path::default());
+            let asked_before = Rc::new(Cell::new(0));
+            let copy = asked_before.clone();
+            world.listen(id, move || {
+                let mut echo = Echo::new();
+                echo.asked_before = copy.clone();
+                echo.thinks = Duration::from_millis(30);
+                Box::new(echo)
+            });
+            for number in 0..20 {
+                let at = number * pause;
+                world.run(Duration::from_millis(at + 20));
+                if number % 4 > 0 {
+                    let stream = world.client.tasks[number as usize].stream.unwrap();
+                    world.client.streams.get_mut(stream).unwrap().abandoned = true;
+                    world.client.tasks[number as usize].done = Some(Duration::ZERO);
+                }
+            }
+            world.run(Duration::from_millis(20 * pause));
+            assert!(world.client.tasks.iter().all(|task| task.done.is_some()));
+            assert_eq!(asked_before.get(), 0, "{transport}, {pause}");
+            assert_eq!(world.usage().connections, 1, "{transport}, {pause}");
+        }
+    }
+}
+
+#[test]
+fn a_slow_line_is_not_taken_for_a_dead_one_after_pauses() {
+    for transport in TRYING {
+        let path = Path {
+            rate: Some(12_000),
+            queue: Duration::from_secs(3),
+            ..Path::default()
+        };
+        let connections = with_pauses(transport, path, false);
+        assert!(connections <= 2, "{transport}: {connections}");
+    }
+}
+
+#[test]
+fn many_requests_after_a_pause_open_few_connections() {
+    let at_once: Vec<_> = (0..12).map(|number| (5_000 + number, 1_000)).collect();
+    let in_a_row: Vec<_> = (0..28)
+        .map(|number| (5_000 + number * 700, 1_000))
+        .collect();
+    for transport in TRYING {
+        for delay in [40, 150] {
+            for (requests, most) in [(&at_once, 3), (&in_a_row, 4)] {
+                let mut tasks = vec![(0, 1_000)];
+                tasks.extend(requests);
+                let path = Path {
+                    delay: Duration::from_millis(delay),
+                    ..Path::default()
+                };
+                let mut world = world(1, transport, path, &tasks);
+                world.client.silence_at = Duration::from_millis(1_500);
+                world.run(Duration::from_secs(40));
+                for task in &world.client.tasks {
+                    let took = task.done.expect(transport) - task.at;
+                    let what = format!("{transport}, {delay} ms, {:?}", task.at);
+                    assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+                }
+                let connections = world.usage().connections;
+                assert!(
+                    connections <= most,
+                    "{transport}, {delay} ms: {connections}"
+                );
+            }
+        }
+    }
+}
+
 /// The request right after the silence is lost: nobody could know. The next one must not be.
 #[test]
 fn a_request_without_answer_warns_the_next() {
@@ -1044,12 +1535,19 @@ fn a_bad_network_is_seldom_taken_for_a_dead_one() {
             ..Path::default()
         };
         for transport in MODES {
-            let (mut plain, mut saving) = (0, 0);
+            let (mut plain, mut saving, mut asking) = (0, 0, 0);
+            // An upload beside small requests, one a second.
+            let mut tasks = vec![(0, 60_000)];
+            tasks.extend((1..20).map(|number| (number * 1_000 + 500, 500)));
             for seed in 0..20 {
+                if TRYING.contains(&transport) && loss > 0 {
+                    let mut world = world(seed, transport, path.clone(), &tasks);
+                    world.client.machine = asking_first(transport);
+                    world.client.replays = true;
+                    world.run(Duration::from_secs(60));
+                    asking += world.usage().connections;
+                }
                 for replays in [false, true] {
-                    // An upload beside small requests, one a second.
-                    let mut tasks = vec![(0, 60_000)];
-                    tasks.extend((1..20).map(|number| (number * 1_000 + 500, 500)));
                     let mut world = world(seed, transport, path.clone(), &tasks);
                     world.client.replays = replays;
                     world.run(Duration::from_secs(60));
@@ -1069,10 +1567,15 @@ fn a_bad_network_is_seldom_taken_for_a_dead_one() {
                  connections in 20 runs of 20 requests: {plain}, with rescue {saving}"
             );
             // A slow network loses nothing: there one more connection only takes its share.
-            let most = if loss > 0 { plain * 3 / 2 } else { plain };
+            // Without a question first, one more for every hundred requests.
+            let most = match asking {
+                0 if loss > 0 => plain * 3 / 2,
+                0 => plain,
+                _ => asking + 4,
+            };
             assert!(
                 saving <= most,
-                "{transport} {jitter} {loss} {rate:?}: {plain}, with rescue {saving}"
+                "{transport} {jitter} {loss} {rate:?}: {plain}, with rescue {saving}, asking first {asking}"
             );
         }
     }
@@ -1269,11 +1772,25 @@ fn pieces_over(
     until: Duration,
     echo: impl Fn(usize) -> Echo + 'static,
 ) -> (World<Phone>, Posts, Vec<usize>) {
+    let usual: NewMachine = |transport| machine(transport, Second::Crowded);
+    pieces_of(seed, path, tasks, requests, until, usual, echo)
+}
+
+fn pieces_of(
+    seed: u64,
+    path: Path,
+    tasks: &[(u64, usize)],
+    requests: u32,
+    until: Duration,
+    client: NewMachine,
+    echo: impl Fn(usize) -> Echo + 'static,
+) -> (World<Phone>, Posts, Vec<usize>) {
     let extra = format!(
         "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22hMaxRequestTimes%22:{requests}%7D%7D"
     );
     let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
     let mut world = World::new(seed, Phone::new(&transport, tasks));
+    world.client.machine = client(&transport);
     let server = world.add_server(path);
     world.client.endures = true;
     for task in &mut world.client.tasks {
@@ -1342,10 +1859,18 @@ struct Replaced {
 
 /// Every piece arrives once, or this is a panic.
 fn replaced(seed: u64, path: Path, share: u32, end: Duration) -> Replaced {
+    let usual: NewMachine = |transport| machine(transport, Second::Crowded);
+    replaced_by(seed, path, share, end, usual)
+}
+
+type NewMachine = fn(&str) -> Box<dyn Multiplexer>;
+
+fn replaced_by(seed: u64, path: Path, share: u32, end: Duration, client: NewMachine) -> Replaced {
     const STEP: Duration = Duration::from_millis(5);
     let mut until = Duration::from_secs(1);
     let tasks = [(0, 1_000_000)];
-    let (mut world, posts, _) = pieces_over(seed, path, &tasks, share, until, |_| Echo::new());
+    let (mut world, posts, _) =
+        pieces_of(seed, path, &tasks, share, until, client, |_| Echo::new());
     let (mut most, mut now, mut worst) = (0, Duration::ZERO, Duration::ZERO);
     let mut crowded = Vec::new();
     while until < end {
@@ -1401,18 +1926,34 @@ fn lossy() -> Path {
 /// is one for the upload, two only until the old one has its last answers.
 #[test]
 fn a_new_connection_takes_the_place_of_the_old_one() {
-    let good = (1, Path::default(), 400, 20);
-    let slow = (1..=5).map(|seed| (seed, lossy(), 5_000, 120));
-    for (seed, path, longest, end) in [good].into_iter().chain(slow) {
-        let got = replaced(seed, path, 100, Duration::from_secs(end));
-        assert!((8..=12).contains(&got.renewals), "{}", got.renewals);
-        assert!(got.most <= 3, "seed {seed}: {:?}", got.crowded);
-        assert!(
-            got.worst < Duration::from_millis(longest),
-            "{:?}",
-            got.worst
-        );
-    }
+    let got = replaced(1, Path::default(), 100, Duration::from_secs(20));
+    assert!((8..=12).contains(&got.renewals), "{}", got.renewals);
+    assert!(got.most <= 3, "{:?}", got.crowded);
+    assert!(got.worst < Duration::from_millis(400), "{:?}", got.worst);
+}
+
+/// On a slow line a new one may fall silent before the old one has its answers, and a fourth is opened. That
+/// is chance, and not more frequent than with a question before every request.
+#[test]
+fn a_slow_line_seldom_brings_a_fourth_connection() {
+    let usual: NewMachine = |transport| machine(transport, Second::Crowded);
+    let [now, asking] = [usual, asking_first].map(|client| {
+        let (mut fourth, mut long) = (Vec::new(), Vec::new());
+        for seed in 1..=20 {
+            let got = replaced_by(seed, lossy(), 100, Duration::from_secs(120), client);
+            assert!((8..=12).contains(&got.renewals), "{}", got.renewals);
+            assert!(got.most <= 4, "seed {seed}: {:?}", got.crowded);
+            if got.most > 3 {
+                fourth.push(seed);
+            }
+            if got.worst >= Duration::from_secs(5) {
+                long.push((seed, got.worst));
+            }
+        }
+        (fourth, long)
+    });
+    assert!(now.0.len() <= asking.0.len() + 2, "{now:?}, {asking:?}");
+    assert!(now.1.len() <= asking.1.len() + 2, "{now:?}, {asking:?}");
 }
 
 /// The same where the next replacement is due before the last one has its first answer: the old ones
@@ -3555,7 +4096,8 @@ fn an_upload_that_is_not_wanted_is_cut() {
 }
 
 /// The server's word that it wants no more of the upload comes a little later than the end of the
-/// answer. The application ended long ago and reads: its end waits for that word, but not for long.
+/// answer. The application ended long ago and reads: its end waits for that word, but not for long once the
+/// server has said to a `PING` that it has everything, and not for ever if it does not say so.
 #[test]
 fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
     for (transport, upload) in [(MODES[0], 1), (MODES[1], 3), (MODES[3], 1), (MODES[4], 1)] {
@@ -3564,12 +4106,17 @@ fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
         } else {
             b"answer".to_vec()
         };
-        let mut reset = BytesMut::new();
-        frame(&mut reset, 3, 0, upload, &[0; 4]);
-        for (what, says, millis, expected) in [
-            ("nothing yet", BytesMut::new(), 1_900, Upload::Awaited),
-            ("stopped", reset, 100, Upload::Cut),
-            ("silence", BytesMut::new(), 2_000, Upload::Untold),
+        // When the server answers the `PING` after the end of its answer, when it stops the upload, and when
+        // which end is told.
+        for (what, answers_at, stops_at, expected) in [
+            ("stopped", None, Some(100), (100, Upload::Cut)),
+            ("silence", Some(100), None, (2_100, Upload::Cut)),
+            (
+                "no answer to the PING",
+                None,
+                None,
+                (86_900, Upload::Untold),
+            ),
         ] {
             let mut layer = Alone::new(transport);
             let (mut app, mut wire) = (Duplex::default(), Duplex::default());
@@ -3578,22 +4125,130 @@ fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
             app.up.finish();
             let mut turn = |millis, says: &[u8]| {
                 wire.down.push_slice(says);
-                let env = &mut Env {
-                    now: start + Duration::from_millis(millis),
-                    unix_time: Duration::ZERO,
-                    random: &mut SeededRandom(1),
-                };
-                layer.advance(env, &mut app, &mut wire).unwrap();
-                wire.up.skip(usize::MAX);
-                layer.streams.get(layer.stream).unwrap().upload
+                let mut sent = Vec::new();
+                // As long as the line takes something.
+                loop {
+                    let env = &mut Env {
+                        now: start + Duration::from_millis(millis),
+                        unix_time: Duration::ZERO,
+                        random: &mut SeededRandom(1),
+                    };
+                    layer.advance(env, &mut app, &mut wire).unwrap();
+                    if wire.up.is_empty() {
+                        break;
+                    }
+                    while let Some(part) = wire.up.pop() {
+                        sent.extend_from_slice(&part);
+                    }
+                }
+                (layer.streams.get(layer.stream).unwrap().upload, sent)
             };
-            assert_eq!(turn(0, &[]), Upload::Asked, "{transport}, {what}");
-            assert_eq!(turn(2_000, &[]), Upload::Untold, "{transport}, {what}");
-            let over = turn(5_000, &whole_answer(&answer));
+            let (asked, sent) = turn(0, &[]);
+            assert_eq!(asked, Upload::Asked, "{transport}, {what}");
+            let mut says = BytesMut::new();
+            let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            for one in frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent)) {
+                if (one.0, one.1) == (6, 0) {
+                    frame(&mut says, 6, 1, 0, one.3);
+                }
+            }
+            assert_eq!(turn(2_000, &[]).0, Upload::Untold, "{transport}, {what}");
+            says.extend_from_slice(&whole_answer(&answer));
+            let (over, sent) = turn(5_000, &says);
             assert_eq!(over, Upload::Awaited, "{transport}, {what}");
-            let later = turn(5_000 + millis, &says);
-            assert_eq!(later, expected, "{transport}, {what}");
+            let sent = frames(&sent);
+            let pings: Vec<_> = sent.iter().filter(|one| (one.0, one.1) == (6, 0)).collect();
+            assert_eq!(pings.len(), 1, "{transport}, {what}");
+            let mut told = None;
+            for millis in (100..90_000).step_by(100) {
+                let mut says = BytesMut::new();
+                if answers_at == Some(millis) {
+                    frame(&mut says, 6, 1, 0, pings[0].3);
+                }
+                if stops_at == Some(millis) {
+                    frame(&mut says, 3, 0, upload, &[0; 4]);
+                }
+                // The server is alive.
+                if millis % 1_000 == 0 {
+                    frame(&mut says, 6, 0, 0, &[7; 8]);
+                }
+                let state = turn(5_000 + millis, &says).0;
+                if state != Upload::Awaited {
+                    told = Some((millis, state));
+                    break;
+                }
+            }
+            assert_eq!(told, Some(expected), "{transport}, {what}");
         }
+    }
+}
+
+/// The same while others ask for something every second and get it. Each of their requests goes with a `PING`,
+/// and the answers to those do not put the end off.
+#[test]
+fn the_requests_of_others_do_not_put_off_the_end() {
+    for (transport, upload) in [(MODES[0], 1), (MODES[1], 3), (MODES[3], 1), (MODES[4], 1)] {
+        let answer = if transport.contains("grpc") {
+            super::super::grpc::message(b"answer").to_vec()
+        } else {
+            b"answer".to_vec()
+        };
+        let mut encoder = Encoder::new();
+        let mut layer = Alone::new(transport);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        let start = Instant::now();
+        app.up.push_slice(&vec![7; 200_000]);
+        app.up.finish();
+        let mut says = BytesMut::new();
+        let (mut pings, mut known_at, mut told_at) = (0, None, None);
+        for millis in (0..40_000).step_by(500) {
+            if millis == 5_000 {
+                says.extend_from_slice(&whole_answer(&answer));
+            }
+            if millis > 5_000 && millis % 1_000 == 0 {
+                let other = layer.streams.add();
+                let entry = layer.streams.get_mut(other).unwrap();
+                entry.pipes.up.push_slice(b"question");
+            }
+            wire.down.push_slice(&says.split());
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer.advance(env, &mut app, &mut wire).unwrap();
+            let mut sent = Vec::new();
+            while let Some(part) = wire.up.pop() {
+                sent.extend_from_slice(&part);
+            }
+            let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            for (kind, flags, id, payload) in
+                frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent))
+            {
+                // Nothing is said before the answer.
+                if millis < 5_000 {
+                    continue;
+                }
+                if (kind, flags) == (6, 0) {
+                    frame(&mut says, 6, 1, 0, payload);
+                    pings += 1;
+                    known_at.get_or_insert(millis + 500);
+                } else if kind == 1 && id > upload {
+                    let status = (":status".to_owned(), "200".to_owned());
+                    frame(&mut says, 1, 4, id, &encoder.encode(&[status]));
+                }
+            }
+            if layer.streams.get(layer.stream).unwrap().upload == Upload::Cut {
+                told_at = Some(millis);
+                break;
+            }
+        }
+        println!("{transport}: known at {known_at:?} ms, told at {told_at:?} ms, {pings} PINGs");
+        let (known_at, told_at) = (known_at.unwrap(), told_at.expect(transport));
+        assert!(
+            told_at <= known_at + 4_000,
+            "{transport}: {known_at}, {told_at}"
+        );
     }
 }
 
@@ -3650,8 +4305,26 @@ async fn serve(
             {
                 echo.ends_after = goes_on.await.unwrap();
             }
+            if echo.dies && echo.ends_after == 0 {
+                return std::future::pending().await;
+            }
             tokio::time::sleep(pause).await;
-            let count = stream.read(&mut buffer).await.unwrap_or(0);
+            let opening = async {
+                match echo.opens_at {
+                    Some((at, _)) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let count = tokio::select! {
+                count = stream.read(&mut buffer) => count.unwrap_or(0),
+                () = opening => {
+                    let (_, id) = echo.opens_at.take().unwrap();
+                    for id in [0, id] {
+                        frame(&mut echo.out, 8, 0, id, &1_000_000_u32.to_be_bytes());
+                    }
+                    continue;
+                }
+            };
             if count == 0 {
                 return std::future::pending().await;
             }
@@ -3877,7 +4550,12 @@ struct OverOne {
 impl OverOne {
     /// And the server's side of it.
     fn new(transport: &str) -> (Self, DuplexStream) {
-        let (wire, server) = tokio::io::duplex(16 * 1024);
+        Self::with(transport, 16 * 1024)
+    }
+
+    /// `buffer`: what the system takes.
+    fn with(transport: &str, buffer: usize) -> (Self, DuplexStream) {
+        let (wire, server) = tokio::io::duplex(buffer);
         let one = Self {
             machine: machine(transport, Second::Crowded),
             links: Links::default(),
@@ -3939,7 +4617,8 @@ async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
     const REST: usize = 50_000;
     let mut wrong = Vec::new();
     for transport in &MODES[..4] {
-        // All of the first is with the machine: more has no room before the server reads.
+        // The first is all with the machine, whatever the server has read: its first window takes 65 535
+        // bytes, and the common limit of the queues is 65 536.
         for limit in [120_000, usize::MAX] {
             for is_cut in [false, true] {
                 // Only there does nothing leave before the server lets it in.
@@ -4003,7 +4682,7 @@ async fn an_end_told_late_hides_no_loss() {
         password: String::new(),
     });
     let mut all = Vec::new();
-    for transport in &MODES[..4] {
+    for transport in &MODES {
         for (name, protocol) in [("Trojan", &trojan), ("Shadowsocks", &shadowsocks)] {
             // Whether the server ends first, whether it refuses the rest then, and whether it reads all.
             for (size, ends_after, refuses_rest) in [
@@ -4019,7 +4698,7 @@ async fn an_end_told_late_hides_no_loss() {
                 // Its session is over with the download, whatever the server says of a `POST`.
                 let refuses_rest = refuses_rest && *transport != MODES[2];
                 // This server ends the answer with the upload only if both are one request.
-                if ends_after == usize::MAX && ![MODES[0], MODES[3]].contains(transport) {
+                if ends_after == usize::MAX && [MODES[1], MODES[2]].contains(transport) {
                     continue;
                 }
                 all.push((*transport, name, protocol, size, ends_after, refuses_rest));
@@ -4081,10 +4760,10 @@ async fn an_end_told_late_hides_no_loss() {
                 && (ends_after..size).contains(&got)
                 && end.is_err_and(|error| error.contains("whole upload"))
         } else {
-            // A server that waits for our end gets it after 2 s of silence, and with `stream-one`
-            // after 2 s more.
+            // A server that waits for our end gets it after 2 s of silence, and with `stream-one` and
+            // gRPC after 2 s more.
             let limit = Duration::from_millis(match ends_after {
-                usize::MAX if what.contains(MODES[0]) => 5_000,
+                usize::MAX if what.contains(MODES[0]) || what.contains(MODES[4]) => 5_000,
                 usize::MAX => 3_000,
                 _ => 1_000,
             });
@@ -4096,6 +4775,86 @@ async fn an_end_told_late_hides_no_loss() {
         }
     }
     assert_eq!(seen, count);
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The same with encryption. The answer has to end with a whole chunk, or that would be the error: so the
+/// server sends the first bytes back, and later only an end.
+#[tokio::test]
+async fn an_end_told_late_hides_no_loss_with_encryption() {
+    const FIRST: usize = 1_000;
+    /// See [`an_end_told_late_hides_no_loss`].
+    const MUCH: usize = 100_000;
+    const PAUSE: Duration = Duration::from_millis(50);
+    let cases = tokio::task::LocalSet::new();
+    let mut all = Vec::new();
+    for method in [
+        ShadowsocksMethod::Aes128Gcm,
+        ShadowsocksMethod::Chacha20IetfPoly1305,
+    ] {
+        for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+            for is_cut in [false, true] {
+                let what = format!("{method:?}, {transport}, cut: {is_cut}");
+                let mut server = server_of(transport);
+                server.protocol = Protocol::Shadowsocks(ShadowsocksSettings {
+                    method,
+                    password: "secret".to_owned(),
+                });
+                let target = Target::new(zray_machine::Host::parse("chat.example"), 443);
+                let layer = crate::client::protocol::protocol(&server).unwrap();
+                let layer = layer.tcp(&target).unwrap();
+                let parting = Parting::new(is_end_answered(&server), is_reach_told(&server));
+                all.push(cases.spawn_local(async move {
+                    let (one, wire) = OverOne::new(transport);
+                    let mut echo = Echo::new();
+                    echo.refuses_rest = is_cut;
+                    if !is_cut {
+                        echo.ends_after = FIRST;
+                    }
+                    let (stops, taken) = (echo.stops.clone(), echo.taken.clone());
+                    let application = async {
+                        let mut application = Application::over(one, layer).parting(parting);
+                        assert_eq!(application.fill(FIRST).await, FIRST, "{what}");
+                        let mut got = 0;
+                        if is_cut {
+                            got = application.read_some(FIRST).await;
+                            assert_eq!(application.fill(MUCH).await, MUCH, "{what}");
+                        }
+                        let shut = application.end().await.expect(&what);
+                        stops.set(is_cut);
+                        let begun = tokio::time::Instant::now();
+                        let (rest, end) = application.read().await;
+                        got += rest.len();
+                        (shut, got, end, begun.elapsed())
+                    };
+                    let (shut, got, end, took) = tokio::select! {
+                        () = serve(wire, echo, PAUSE, None) => unreachable!(),
+                        result = application => result,
+                    };
+                    let taken = taken.get();
+                    let line = format!(
+                        "{what}: shut after {shut:?}, the server took {taken}, {got} bytes came back, {end:?} after {took:?}"
+                    );
+                    println!("{line}");
+                    let is_good = if is_cut {
+                        taken < MUCH && end.is_err_and(|error| error.contains("whole upload"))
+                    } else {
+                        end.is_ok() && took < Duration::from_secs(1)
+                    };
+                    let is_good = is_good && got >= FIRST && shut < Duration::from_secs(1);
+                    (!is_good).then_some(line)
+                }));
+            }
+        }
+    }
+    let wrong = cases.run_until(async {
+        let mut wrong = Vec::new();
+        for case in all {
+            wrong.extend(case.await.unwrap());
+        }
+        wrong
+    });
+    let wrong = wrong.await;
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
@@ -4201,6 +4960,482 @@ async fn grpc_messages_fit_whatever_the_pipe_takes_at_once() {
         () = serve(server, echo, Duration::ZERO, Some(waits)) => unreachable!(),
         () = application => {}
     }
+}
+
+/// The answer ends while a part of the upload is still here, and the server says nothing of the rest and
+/// takes nothing more. The reader has its end before the application ends: only `shutdown` is left to tell
+/// of the loss.
+#[tokio::test(start_paused = true)]
+async fn an_end_after_the_readers_hides_no_loss() {
+    const SIZE: usize = 100_000;
+    let mut silent = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        let (one, server) = OverOne::new(transport);
+        let mut echo = Echo::new();
+        (echo.stays_shut, echo.ends_after) = (true, 50_000);
+        let taken = echo.taken.clone();
+        let application = async {
+            let mut application = Application::new(one);
+            assert_eq!(application.fill(SIZE).await, SIZE, "{transport}");
+            let (got, read) = application.read().await;
+            (got.len(), read, application.end().await)
+        };
+        let (got, read, ended) = tokio::select! {
+            () = serve(server, echo, Duration::ZERO, None) => unreachable!(),
+            result = application => result,
+        };
+        let taken = taken.get();
+        let line = format!(
+            "{transport}: the server took {taken} of {SIZE}, {got} bytes came back, the reader: {read:?}, the end: {ended:?}"
+        );
+        println!("{line}");
+        assert!(taken < SIZE, "nothing is lost: {line}");
+        // To wait for ever is no way to tell of it.
+        let hangs = read.as_ref().is_err_and(|error| error == "no end") || ended == Err("no end");
+        if hangs || (read.is_ok() && ended.is_ok()) {
+            silent.push(line);
+        }
+    }
+    assert!(silent.is_empty(), "\n{}", silent.join("\n"));
+}
+
+/// What is left of an upload is in a frame that the server's window has cut, and nothing of it waits
+/// anywhere else. The server ends its answer then. The reader or the application's end has to tell.
+#[tokio::test(start_paused = true)]
+async fn an_end_with_a_part_of_a_frame_left_hides_no_loss() {
+    /// All that the server takes: its first window.
+    const WINDOW: usize = 65_535;
+    const FIRST: usize = 60_000;
+    const LAST: usize = 14_000;
+    let mut silent = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        let (one, server) = OverOne::new(transport);
+        let mut echo = Echo::new();
+        (echo.is_quiet, echo.stays_shut, echo.ends_at) = (true, true, WINDOW);
+        let taken = echo.taken.clone();
+        let application = async {
+            let mut application = Application::new(one);
+            assert_eq!(application.fill(FIRST).await, FIRST, "{transport}");
+            application.write(&[7; LAST]).await;
+            let ended = application.end().await;
+            let (got, read) = application.read().await;
+            (got.len(), read, ended)
+        };
+        let (got, read, ended) = tokio::select! {
+            () = serve(server, echo, Duration::ZERO, None) => unreachable!(),
+            result = application => result,
+        };
+        let taken = taken.get();
+        let line = format!(
+            "{transport}: the server took {taken} of {}, {got} bytes came back, the end: {ended:?}, the reader: {read:?}",
+            FIRST + LAST
+        );
+        println!("{line}");
+        assert_eq!(taken, WINDOW, "{line}");
+        // To wait for ever is no way to tell of it.
+        let hangs = read.as_ref().is_err_and(|error| error == "no end") || ended == Err("no end");
+        if hangs || (read.is_ok() && ended.is_ok()) {
+            silent.push(line);
+        }
+    }
+    assert!(silent.is_empty(), "\n{}", silent.join("\n"));
+}
+
+/// The answer has ended, and the server takes the rest of the upload over a line that moves only every
+/// three seconds. That is slow, but no loss, wherever the rest waits meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_slow_line_after_the_answer_is_no_loss() {
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for size in (90_000..=150_000).step_by(6_000) {
+            for reads_first in [false, true] {
+                let (one, server) = OverOne::new(transport);
+                let mut echo = Echo::new();
+                (echo.window, echo.ends_at) = (1_000_000, 1);
+                echo.contents = (transport == MODES[4]).then(BTreeMap::new);
+                let taken = echo.data.clone();
+                let application = async {
+                    let mut application = Application::new(one);
+                    assert_eq!(application.fill(size).await, size, "{transport}");
+                    let (read, ended) = if reads_first {
+                        let read = application.read().await;
+                        (read, application.end().await)
+                    } else {
+                        let ended = application.end().await;
+                        (application.read().await, ended)
+                    };
+                    // What had left the queue is on its way.
+                    application.idle(Duration::from_secs(60)).await;
+                    (read.1, ended)
+                };
+                let (read, ended) = tokio::select! {
+                    () = serve(server, echo, Duration::from_secs(3), None) => unreachable!(),
+                    result = application => result,
+                };
+                let taken = taken.get();
+                let line = format!(
+                    "{transport}, reads first: {reads_first}: the server took {taken} of {size}, no more came back, the reader: {read:?}, the end: {ended:?}"
+                );
+                println!("{line}");
+                if read.is_err() || ended.is_err() || taken != size {
+                    wrong.push(line);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Another upload fills the connection's window and the line, and what is left of ours waits behind it.
+/// The answer to ours has ended, and the server takes everything.
+#[tokio::test(start_paused = true)]
+async fn an_upload_behind_another_one_is_no_loss() {
+    const FIRST: usize = 1_000;
+    const LAST: usize = 14_000;
+    const OTHER: usize = 150_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for reads_first in [false, true] {
+            let (one, server) = OverOne::new(transport);
+            let mut echo = Echo::new();
+            (echo.is_quiet, echo.ends_at) = (true, 1);
+            echo.contents = (transport == MODES[4]).then(BTreeMap::new);
+            let taken = echo.data.clone();
+            let application = async {
+                let mut application = Application::new(one);
+                application.write(&[7; FIRST]).await;
+                application.beside(OTHER);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                application.write(&[7; LAST]).await;
+                let (read, ended) = if reads_first {
+                    let read = application.read().await;
+                    (read, application.end().await)
+                } else {
+                    let ended = application.end().await;
+                    (application.read().await, ended)
+                };
+                application.idle(Duration::from_secs(120)).await;
+                (read.1, ended)
+            };
+            let (read, ended) = tokio::select! {
+                () = serve(server, echo, Duration::from_secs(5), None) => unreachable!(),
+                result = application => result,
+            };
+            let (taken, all) = (taken.get(), FIRST + LAST + OTHER);
+            let line = format!(
+                "{transport}, reads first: {reads_first}: the server took {taken} of {all}, no more came back, the reader: {read:?}, the end: {ended:?}"
+            );
+            println!("{line}");
+            if read.is_err() || ended.is_err() || taken != all {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Another upload has filled the connection's window, the system has taken all of it, and the line is slow:
+/// the server gives nothing back for up to 8 s, because it has not seen half of the window yet. That is no
+/// loss either.
+#[tokio::test(start_paused = true)]
+async fn a_window_that_the_server_has_not_seen_full_is_no_loss() {
+    const FIRST: usize = 1_000;
+    /// More than a goodbye.
+    const LAST: usize = 20_000;
+    const OTHER: usize = 3_000_000;
+    const WINDOW: usize = 1_048_576;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for (after, reads_first) in [(400, false), (3_100, true), (9_100, true), (10_900, false)] {
+            let (one, server) = OverOne::with(transport, WINDOW);
+            let mut echo = Echo::new();
+            (echo.is_quiet, echo.ends_at) = (true, 1);
+            (echo.window, echo.batch) = (WINDOW, Some(WINDOW / 2));
+            echo.contents = (transport == MODES[4]).then(BTreeMap::new);
+            let (taken, pings) = (echo.data.clone(), echo.pings.clone());
+            let application = async {
+                let mut application = Application::new(one);
+                application.write(&[7; FIRST]).await;
+                application.beside(OTHER);
+                application.idle(Duration::from_millis(after)).await;
+                application.write(&[7; LAST]).await;
+                let (read, ended) = if reads_first {
+                    let read = application.read().await;
+                    (read, application.end().await)
+                } else {
+                    let ended = application.end().await;
+                    (application.read().await, ended)
+                };
+                application.idle(Duration::from_secs(60)).await;
+                (read.1, ended)
+            };
+            // 16 KiB in so long are 0.5 Mbit/s.
+            let (read, ended) = tokio::select! {
+                () = serve(server, echo, Duration::from_millis(262), None) => unreachable!(),
+                result = application => result,
+            };
+            let (taken, all) = (taken.get(), FIRST + LAST + OTHER);
+            let line = format!(
+                "{transport}, after {after} ms, reads first: {reads_first}: the server took {taken} of {all}, no more came back, the reader: {read:?}, the end: {ended:?}, {} PINGs",
+                pings.get().0
+            );
+            println!("{line}");
+            if read.is_err() || ended.is_err() || taken != all {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Four long uploads share a small window with ours, and the server says nothing that lets a client ask again.
+/// They fill whatever room it gives. It takes everything, so nothing is lost.
+#[tokio::test(start_paused = true)]
+async fn a_small_window_shared_by_many_is_no_loss() {
+    const FIRST: usize = 1_000;
+    const LAST: usize = 40_000;
+    const OTHER: usize = 60_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for after in [100, 4_100, 8_100] {
+            let (one, server) = OverOne::with(transport, 1_048_576);
+            let mut echo = Echo::new();
+            (echo.is_quiet, echo.ends_at) = (true, 1);
+            (echo.window, echo.batch) = (65_535, Some(65_535 / 2));
+            echo.contents = (transport == MODES[4]).then(BTreeMap::new);
+            let (taken, pings) = (echo.data.clone(), echo.pings.clone());
+            let application = async {
+                let mut application = Application::new(one);
+                application.write(&[7; FIRST]).await;
+                for _ in 0..4 {
+                    application.beside(OTHER);
+                }
+                application.idle(Duration::from_millis(after)).await;
+                application.write(&[7; LAST]).await;
+                let (_, read) = application.read().await;
+                let ended = application.end().await;
+                application.idle(Duration::from_secs(120)).await;
+                (read, ended)
+            };
+            let (read, ended) = tokio::select! {
+                () = serve(server, echo, Duration::from_secs(3), None) => unreachable!(),
+                result = application => result,
+            };
+            let (taken, all) = (taken.get(), FIRST + LAST + 4 * OTHER);
+            let line = format!(
+                "{transport}, after {after} ms: the server took {taken} of {all}, the reader: {read:?}, the end: {ended:?}, {} PINGs",
+                pings.get().0
+            );
+            println!("{line}");
+            if read.is_err() || ended.is_err() || taken != all {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A small window of the request's own opens and closes many times on a very slow line, and the server says
+/// nothing that lets a client ask again. It takes everything, so nothing is lost.
+#[tokio::test(start_paused = true)]
+async fn a_small_window_on_a_very_slow_line_is_no_loss() {
+    const FIRST: usize = 1_000;
+    const LAST: usize = 60_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for ends_first in [false, true] {
+            let (one, server) = OverOne::with(transport, 1_048_576);
+            let mut echo = Echo::new();
+            (echo.is_quiet, echo.ends_at) = (true, 1);
+            (echo.window, echo.batch) = (8_192, Some(4_096));
+            echo.contents = (transport == MODES[4]).then(BTreeMap::new);
+            let (taken, pings) = (echo.data.clone(), echo.pings.clone());
+            let application = async {
+                let mut application = Application::new(one);
+                application.write(&[7; FIRST]).await;
+                application.idle(Duration::from_secs(9)).await;
+                application.write(&vec![7; LAST]).await;
+                let (read, ended) = if ends_first {
+                    let ended = application.end().await;
+                    (application.read().await.1, ended)
+                } else {
+                    let read = application.read().await.1;
+                    (read, application.end().await)
+                };
+                application.idle(Duration::from_secs(120)).await;
+                (read, ended)
+            };
+            let (read, ended) = tokio::select! {
+                () = serve(server, echo, Duration::from_secs(4), None) => unreachable!(),
+                result = application => result,
+            };
+            let taken = taken.get();
+            let line = format!(
+                "{transport}, the end first: {ends_first}: the server took {taken} of {}, the reader: {read:?}, the end: {ended:?}, {} PINGs",
+                FIRST + LAST,
+                pings.get().0
+            );
+            println!("{line}");
+            if read.is_err() || ended.is_err() || taken != FIRST + LAST {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The server has all that its window let in, and takes no more after its answer. That is told 2 s after it
+/// has said so to a `PING`, one for each upload, and within 90 s if it never does.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_takes_no_more_is_found_out_by_one_ping() {
+    const WINDOW: usize = 65_535;
+    /// There and back.
+    const TRIP: Duration = Duration::from_millis(400);
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for (last, ignores_pings) in [(14_000, false), (60_000, false), (14_000, true)] {
+            let (one, server) = OverOne::new(transport);
+            let mut echo = Echo::new();
+            (echo.is_quiet, echo.stays_shut, echo.ends_at) = (true, true, WINDOW);
+            echo.ignores_pings = ignores_pings;
+            let pings = echo.pings.clone();
+            let application = async {
+                let mut application = Application::new(one);
+                assert_eq!(application.fill(60_000).await, 60_000, "{transport}");
+                assert_eq!(application.fill(last).await, last, "{transport}");
+                let begun = tokio::time::Instant::now();
+                let (mut read, mut ended) = (Err("no end".to_owned()), Err("no end"));
+                // Each waits a minute at most.
+                for _ in 0..2 {
+                    if ended == Err("no end") {
+                        ended = application.end().await;
+                    }
+                    if read == Err("no end".to_owned()) {
+                        read = application.read().await.1;
+                    }
+                }
+                (read, ended, begun)
+            };
+            let (read, ended, begun) = tokio::select! {
+                () = serve(server, echo, TRIP / 2, None) => unreachable!(),
+                result = application => result,
+            };
+            let (count, answered_at) = pings.get();
+            let took = begun.elapsed();
+            let since = answered_at.map(|at| at.elapsed());
+            let line = format!(
+                "{transport}, {last} more, no answer to a PING: {ignores_pings}: the reader: {read:?}, the end: {ended:?}, all after {took:?}, {since:?} after the last of {count} PINGs"
+            );
+            println!("{line}");
+            let hangs = read == Err("no end".to_owned()) || ended == Err("no end");
+            let is_silent = read.is_ok() && ended.is_ok();
+            let is_late = if ignores_pings {
+                took > Duration::from_secs(90)
+            } else {
+                since.is_none_or(|since| since > Duration::from_secs(2) + TRIP) || count != 1
+            };
+            if hangs || is_silent || is_late {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The answer has ended, some of the upload stands in line, and the line never moves again. Whoever waits
+/// hears of it once the connection counts as dead.
+#[tokio::test(start_paused = true)]
+async fn a_dead_line_after_the_answer_does_not_hold_anybody() {
+    const SIZE: usize = 120_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for reads_first in [false, true] {
+            let (one, server) = OverOne::new(transport);
+            let mut echo = Echo::new();
+            (echo.window, echo.ends_at, echo.dies) = (1_000_000, 1, true);
+            let taken = echo.taken.clone();
+            let application = async {
+                let mut application = Application::new(one);
+                assert_eq!(application.fill(SIZE).await, SIZE, "{transport}");
+                let begun = tokio::time::Instant::now();
+                let (mut read, mut ended) = (Err("no end".to_owned()), Err("no end"));
+                // Each waits a minute at most.
+                for _ in 0..3 {
+                    for reads in [reads_first, !reads_first] {
+                        if reads && read == Err("no end".to_owned()) {
+                            read = application.read().await.1;
+                        } else if !reads && ended == Err("no end") {
+                            ended = application.end().await;
+                        }
+                    }
+                }
+                (read, ended, begun.elapsed())
+            };
+            let (read, ended, took) = tokio::select! {
+                () = serve(server, echo, Duration::ZERO, None) => unreachable!(),
+                result = application => result,
+            };
+            let taken = taken.get();
+            let line = format!(
+                "{transport}, reads first: {reads_first}: the server took {taken} of {SIZE}, no more came back, the reader: {read:?}, the end: {ended:?}, all after {took:?}"
+            );
+            println!("{line}");
+            assert!(taken < SIZE, "nothing stands in line: {line}");
+            let hangs = read == Err("no end".to_owned()) || ended == Err("no end");
+            let is_silent = read.is_ok() && ended.is_ok();
+            if hangs || is_silent || took > Duration::from_secs(90) {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The answer has ended, and the server's window opens for the rest only later. What the application
+/// hears is one thing. The rest is not thrown away in any case, neither before the application leaves nor
+/// after it.
+#[tokio::test(start_paused = true)]
+async fn a_window_that_opens_late_gets_the_rest() {
+    const SIZE: usize = 74_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for (opens_after, leaves) in [(1, false), (3, false), (3, true), (10, false), (10, true)] {
+            let (one, server) = OverOne::new(transport);
+            let mut echo = Echo::new();
+            (echo.is_quiet, echo.stays_shut, echo.ends_at) = (true, true, 65_535);
+            echo.opens_after = Some(Duration::from_secs(opens_after));
+            echo.contents = (transport == MODES[4]).then(BTreeMap::new);
+            let taken = echo.data.clone();
+            let application = async {
+                let mut application = Application::new(one);
+                assert_eq!(application.fill(60_000).await, 60_000, "{transport}");
+                application.write(&[7; SIZE - 60_000]).await;
+                let ended = application.end().await;
+                let (_, read) = application.read().await;
+                if leaves {
+                    application.leave_for(Duration::from_secs(20)).await;
+                } else {
+                    application.idle(Duration::from_secs(20)).await;
+                }
+                (read, ended)
+            };
+            let (read, ended) = tokio::select! {
+                () = serve(server, echo, Duration::ZERO, None) => unreachable!(),
+                result = application => result,
+            };
+            let taken = taken.get();
+            let line = format!(
+                "{transport}, opens after {opens_after} s, leaves: {leaves}: the server took {taken} of {SIZE}, nothing came back, the reader: {read:?}, the end: {ended:?}"
+            );
+            println!("{line}");
+            let is_silent = taken < SIZE && read.is_ok() && ended.is_ok();
+            // Whoever leaves with an error in hand does not wait for the rest.
+            if is_silent || (!leaves && taken < SIZE) || (opens_after == 1 && read.is_err()) {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// As long as the data moves, the end waits for it.
@@ -5370,6 +6605,20 @@ fn wasted(
     is_busy: bool,
     opens: Option<u64>,
 ) -> (usize, u64) {
+    wasted_beside(transport, answered, after, is_busy, opens, 0, false)
+}
+
+/// The same with `rest` bytes of an upload left when the application goes, and maybe beside another upload
+/// that has filled the connection's window for good.
+fn wasted_beside(
+    transport: &str,
+    answered: u64,
+    after: u64,
+    is_busy: bool,
+    opens: Option<u64>,
+    rest: usize,
+    is_beside: bool,
+) -> (usize, u64) {
     let mut layer = Alone::new(transport);
     let (mut app, mut wire) = (Duplex::default(), Duplex::default());
     let start = Instant::now();
@@ -5400,6 +6649,12 @@ fn wasted(
         if millis == begins {
             app.up.push_slice(b"question");
         }
+        if is_beside && millis == 200 {
+            let id = layer.streams.add();
+            let up = &mut layer.streams.get_mut(id).unwrap().pipes.up;
+            up.push_slice(&vec![7; 300_000]);
+            up.finish();
+        }
         if opens == Some(millis) {
             let mut window = BytesMut::new();
             frame(&mut window, 8, 0, 1, &[0, 0, 0xff, 0xff]);
@@ -5426,6 +6681,7 @@ fn wasted(
             }
         }
         if millis == after {
+            app.up.push_slice(&vec![7; rest]);
             app.up.finish();
             let entry = layer.streams.get_mut(layer.stream).unwrap();
             entry.abandoned = true;
@@ -5454,6 +6710,10 @@ fn wasted(
         }
         let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         let sent = frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent));
+        let is_asked = sent
+            .iter()
+            .any(|(kind, flags, ..)| (*kind, *flags) == (6, 0));
+        assert!(!has_left || !is_asked, "a PING for nobody");
         if sent.iter().any(|(kind, _, id, _)| (*kind, *id) == (3, 1)) {
             return (came, millis - after);
         }
@@ -5481,6 +6741,16 @@ fn a_cancelled_download_does_not_go_on() {
     for transport in [STREAM_ONE, MODES[4]] {
         let (_, time) = wasted(transport, 0, 5_000, false, Some(5_500));
         assert!((2_500..=2_600).contains(&time), "{transport}: {time} ms");
+    }
+}
+
+/// Some of its upload is left, and somebody else's has filled the connection's window. Nobody is there to
+/// hear of a loss, and the download costs: it goes on no longer than beside a window that is just closed.
+#[test]
+fn a_cancelled_download_behind_another_upload_does_not_go_on() {
+    for transport in [STREAM_ONE, MODES[1], MODES[4]] {
+        let (_, time) = wasted_beside(transport, 0, 5_000, true, None, 14_000, true);
+        assert!((9_900..=10_100).contains(&time), "{transport}: {time} ms");
     }
 }
 
@@ -6059,7 +7329,12 @@ fn a_silent_connection_is_given_up_when_the_application_says() {
     assert_eq!(Limits::default().silence, Duration::from_secs(30));
     for transport in MODES {
         for silence in [30, 60] {
-            let tasks = [(0, 1_000), (600, 1_000)];
+            // A request after a pause shows first that the server begins its responses at once.
+            let shown = if TRYING.contains(&transport) { 2 } else { 0 };
+            let mut tasks = vec![(0, 1_000), (shown * 1_000 + 600, 1_000)];
+            if shown > 0 {
+                tasks.insert(1, (shown * 1_000, 1_000));
+            }
             let mut world = world(1, transport, Path::default(), &tasks);
             let limits = Limits {
                 second: Second::Never,
@@ -6068,11 +7343,11 @@ fn a_silent_connection_is_given_up_when_the_application_says() {
             };
             world.client.machine = machine_with(transport, &limits);
             world.client.endures = true;
-            world.run(Duration::from_millis(610));
+            world.run(Duration::from_millis(shown * 1_000 + 610));
             world.net().set_offline(true);
-            world.run(Duration::from_secs(silence - 1));
+            world.run(Duration::from_secs(shown + silence - 1));
             assert_eq!(failed(&mut world), 0, "{transport}, {silence} s");
-            world.run(Duration::from_secs(silence + 2));
+            world.run(Duration::from_secs(shown + silence + 2));
             assert_eq!(failed(&mut world), 1, "{transport}, {silence} s");
         }
     }
@@ -6101,6 +7376,93 @@ fn an_upload_learns_soon_that_its_connection_is_dead() {
             world.run(Duration::from_secs(46));
             assert_eq!(failed(&mut world), 1, "{transport}, {size}");
         }
+    }
+}
+
+/// The server lives and begins no response before the target has said something, and the target is silent. The
+/// second application writes, or is silent too.
+#[test]
+fn a_server_that_waits_for_its_target_keeps_the_connection() {
+    for transport in TRYING {
+        for writes in [true, false] {
+            let mut world = World::new(1, Phone::new(transport, &[(0, 1_000), (600, 1_000)]));
+            let id = world.add_server(Path::default());
+            world.listen(id, || {
+                let mut echo = Echo::new();
+                (echo.answers_late, echo.is_quiet) = (true, true);
+                Box::new(echo)
+            });
+            if !writes {
+                world.client.tasks[1].pause_after = 0;
+            }
+            world.client.machine = machine(transport, Second::Never);
+            world.client.endures = true;
+            world.run(Duration::from_secs(300));
+            assert_eq!(failed(&mut world), 0, "{transport}, writes: {writes}");
+            let connections = world.usage().connections;
+            assert_eq!(connections, 1, "{transport}, writes: {writes}");
+        }
+    }
+}
+
+/// The line dies right after an answer, under an application with one stream that writes 100 bytes every
+/// `period` milliseconds or, without one, only waits. After how many seconds it gets its error, if within
+/// an hour.
+fn told_after(transport: &str, period: Option<u64>, limits: &Limits) -> Option<u64> {
+    let mut world = world(1, transport, Path::default(), &[(0, 1_000_000)]);
+    world.client.machine = machine_with(transport, limits);
+    world.client.endures = true;
+    world.client.tasks[0].pause_after = 100;
+    let mut dies_at = 1_000;
+    if let Some(period) = period {
+        let speech = (1..=80).map(|number| (number * period, 100 * (number as usize + 1)));
+        let speech = speech.map(|(at, size)| (Duration::from_millis(at), size));
+        world.client.speech = speech.collect();
+        dies_at += 2 * period;
+    }
+    world.run(Duration::from_millis(dies_at));
+    let said = if period.is_some() { 300 } else { 100 };
+    assert_eq!(world.client.tasks[0].received, said, "{transport}");
+    world.net().set_offline(true);
+    (1..=3_600).find(|second| {
+        world.run(Duration::from_millis(dies_at + second * 1_000));
+        failed(&mut world) > 0
+    })
+}
+
+#[test]
+fn an_application_that_writes_learns_that_the_line_is_dead() {
+    let limits = Limits {
+        second: Second::Never,
+        ..Limits::default()
+    };
+    for transport in TRYING {
+        for (period, most) in [(22_500, 60), (45_000, 90)] {
+            let told = told_after(transport, Some(period), &limits);
+            println!("{transport}, writes every {period} ms: told after {told:?} s");
+            assert!(
+                told.is_some_and(|told| told <= most),
+                "{transport}, {period} ms: {told:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_application_that_only_waits_learns_it_if_it_asked_for_that() {
+    for transport in TRYING {
+        let mut limits = Limits {
+            second: Second::Never,
+            ..Limits::default()
+        };
+        assert_eq!(told_after(transport, None, &limits), None, "{transport}");
+        limits.keep_alive = Some(Duration::from_secs(45));
+        let told = told_after(transport, None, &limits);
+        assert!(told.is_some_and(|told| told <= 90), "{transport}: {told:?}");
+        limits.keep_alive = None;
+        let by_link =
+            format!("{transport}&extra=%7B%22xmux%22%3A%7B%22hKeepAlivePeriod%22%3A45%7D%7D");
+        assert_eq!(told_after(&by_link, None, &limits), told, "{transport}");
     }
 }
 

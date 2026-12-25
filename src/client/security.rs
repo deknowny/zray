@@ -17,7 +17,7 @@ use zray_outbound::{
 };
 
 use super::settings::{Fragment, Security};
-use super::socket::Socket;
+use super::socket::{Socket, Watch};
 use super::{Platform, pins};
 use crate::reality::{self, BrowserChoice};
 
@@ -78,6 +78,11 @@ pub struct Limits {
     /// question, and never less than that. More than a day counts as a day. Over HTTP/3 it is always
     /// 30 s, after which QUIC itself ends a connection.
     pub silence: Duration,
+    /// Silence before a `PING` while an application waits on XHTTP `packet-up` or `stream-up` over HTTP/2, a
+    /// second at least. Without it, as by default, an application that only waits and sends nothing may never
+    /// learn that the line is dead: see "Silent connections" in `docs/transports.md`. `hKeepAlivePeriod` of a
+    /// link goes before it.
+    pub keep_alive: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -91,6 +96,7 @@ impl Default for Limits {
             tries: 1,
             knock: false,
             silence: Duration::from_secs(30),
+            keep_alive: None,
         }
     }
 }
@@ -211,6 +217,7 @@ pub struct Connector {
     limits: Limits,
     layer: Layer,
     fragments: Vec<Fragment>,
+    watch: Option<Watch>,
     /// What may be sent to the server, the link's own first; none without TLS.
     hellos: Vec<Hello>,
     /// What the connections of this server learnt about hellos, and those of all servers.
@@ -380,6 +387,7 @@ impl Connector {
             limits: platform.limits,
             layer,
             fragments: Vec::new(),
+            watch: None,
             hellos,
             link_notes: Mutex::default(),
             without_alpn: AtomicBool::new(false),
@@ -395,6 +403,13 @@ impl Connector {
     #[must_use]
     pub fn with_fragments(mut self, fragments: Vec<Fragment>) -> Self {
         self.fragments = fragments;
+        self
+    }
+
+    /// Lets the system look after every connection.
+    #[must_use]
+    pub const fn with_watch(mut self, watch: Option<Watch>) -> Self {
+        self.watch = watch;
         self
     }
 
@@ -573,7 +588,7 @@ impl Connector {
                         (Some(told), Some(sent))
                     };
                     let step = Box::pin(async move {
-                        let socket = Socket::new(tcp, &self.fragments, told)
+                        let socket = Socket::new(tcp, &self.fragments, told, self.watch.as_ref())
                             .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
                         let short = self.is_short(hello);
                         let is_known = alpn == Alpn::DefaultOrNone
@@ -591,7 +606,7 @@ impl Connector {
                         opening.begin(Instant::now())?;
                         let limit = opening.remaining(Instant::now(), self.limits.connect);
                         let tcp = connect_tcp(&*self.dialer, &self.server, limit).await?;
-                        let socket = Socket::new(tcp, &self.fragments, None)
+                        let socket = Socket::new(tcp, &self.fragments, None, self.watch.as_ref())
                             .map_err(|error| DialError::from_io(Stage::Connect, &error))?;
                         let connection = self.secure(socket, Alpn::Only(&[]), short).await?;
                         self.without_alpn
