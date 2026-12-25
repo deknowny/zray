@@ -107,8 +107,9 @@ pub trait Outbound: Send + Sync + Debug {
     fn network_changed(&self) {}
 
     /// The process was suspended and runs again: a shared connection checks whether it is still
-    /// alive, so that the next opening does not wait on a dead one. Starts no handshake. This is for
-    /// the return from the background, not for a change of network.
+    /// alive, so that the next opening does not wait on a dead one. Over HTTP/2 it may bring back a
+    /// second connection that uploads needed before: at most one handshake, and none within a minute
+    /// of the last. This is for the return from the background, not for a change of network.
     fn revive(&self) {}
 }
 

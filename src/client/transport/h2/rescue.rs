@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use zray_machine::{DialError, Pipe, StreamEntry, Upload};
+use zray_machine::{DialError, LinkId, Pipe, StreamEntry, Upload};
 
 use super::super::carrier::{Carrier, Pulse};
 use super::tunnels::{NewTunnel, Request, Scene, Tunnel};
@@ -79,6 +79,20 @@ impl<C: Carrier> Rescued<C> {
             looks: 0,
             wake_at: None,
         }
+    }
+
+    /// Both at once from the start.
+    #[cfg(test)]
+    pub(super) fn racing(first: Box<dyn Tunnel<C>>, second: Box<dyn Tunnel<C>>) -> Self {
+        let mut rescued = Self::new(first);
+        rescued.second = Some(Second {
+            tunnel: second,
+            entry: StreamEntry::default(),
+            unsent: Pipe::new(0),
+            has_lost: false,
+            was_answered: false,
+        });
+        rescued
     }
 
     pub(super) fn advance(
@@ -186,6 +200,8 @@ impl<C: Carrier> Rescued<C> {
                         return Err(error);
                     }
                     self.failed = Some(error);
+                    // What it held may be what another waits for.
+                    moved = true;
                 }
             }
             second.has_lost |= entry.upload == Upload::Cut;
@@ -252,11 +268,21 @@ impl<C: Carrier> Rescued<C> {
             || self.tunnel.is_restless()
     }
 
-    /// See [`Tunnel::wants_place`].
-    pub(super) fn wants_place(&self, now: Instant) -> bool {
-        let second = self.second.as_ref();
-        self.failed.is_none() && self.tunnel.wants_place(now)
-            || second.is_some_and(|second| second.tunnel.wants_place(now))
+    /// Whether it [waits for](Tunnel::waits_for) such a connection, and the one it has does not take the
+    /// request.
+    pub(super) fn waits_for(
+        &self,
+        now: Instant,
+        is_so: impl Fn(LinkId) -> bool,
+        takes: impl Fn(LinkId) -> bool,
+    ) -> bool {
+        let first = self.failed.is_none().then_some(&self.tunnel);
+        let second = self.second.as_ref().map(|second| &second.tunnel);
+        let mut both = first.into_iter().chain(second);
+        both.any(|tunnel| {
+            let has_other = tunnel.request().is_some_and(|one| takes(one.link));
+            !has_other && tunnel.waits_for(now).is_some_and(&is_so)
+        })
     }
 
     /// See [`Tunnel::leave`].

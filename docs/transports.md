@@ -35,6 +35,13 @@ longer for one, a loss included, such an upload is cut, and the application gets
 that was about 1 in 80 over HTTP/3, on slower lines it is more. `stream-up` and
 `stream-one` have no such pauses.
 
+A known limit: over HTTP/3 most such uploads are cut when a fast line suddenly gets slow. In a test the line fell
+to 700 KB/s after 20 MB and held a queue of 2 s, 1.4 MB. 9 of 176 uploads arrived whole in four runs, and 20 of 20 in
+a fifth on another machine. Where the queue was measured, all that were cut had filled it: more was on its way than
+the slow line could hold, up to 4 826 datagrams were lost, and the next `POST` came too late. Those that arrived had
+at most 1.35 MB waiting and lost nothing after the change. Wherever the test could tell, the application got an error.
+Over HTTP/2 every upload arrived.
+
 When the server ends the download, the session is over and takes no more `POST`s. The application reads the whole
 answer. If some of its own data had not left by then, or the server refuses the last `POST`s or does not answer them
 within 2 s, that is an error: see [a cut upload](#a-cut-upload). So `shutdown` may take 2 s longer than the answer.
@@ -49,28 +56,35 @@ given up when the target answers, but not sooner than 2 s after the end, or afte
 after 30 s whatever moves. If the application had sent nothing for 2 s and its upload does not move later than 1 s
 after it has gone, that is a cancelled download: the request is given up once 256 KiB more of the answer have been
 thrown away. A target that reads slowly has that long, and not 2 s, to take from the server what is left of the
-upload, and nobody hears of the loss. A line that takes nothing while something waits for it counts as moving, and the
-time begins again when it has taken the last of it. Over HTTP/3 what the server's QUIC has not confirmed counts as
-moving, too: QUIC takes much more than has left, and giving the request up would overtake it. Where no other
-connection opens for a new stream, one that has told its end is given up to make room, but only if the one who waits
-gets the place at once. So not on a connection that has been silent for more than 1 s or whose server has lowered its
-limit, and over HTTP/3 hardly ever: there only the server gives a place back. At most 256 such streams of a transport
-stay, and with at most 8 MiB that have not left. With more streams, those that have told their end go first, and over
-HTTP/3 those of them whose data has arrived; with more bytes, the oldest that still has some, and what it has is lost:
-the server gets a reset, not an end, and QUIC drops the rest of that stream, too. One that has told its end is not
-reset over HTTP/3: what QUIC has taken still goes out, but the server may drop it, for the request is given up before.
-That is up to 4 MiB for a connection and is not counted here. Over Trojan and Shadowsocks all this holds only for an
-application that stays for 2 s of silence after its `shutdown` and goes on reading: until then these protocols have
-not told the end themselves, and a stream dropped earlier is given up at once. There the end may be told after 4 s of
-silence.
+upload, and nobody hears of the loss. A line that takes nothing while some of the upload waits for it counts as
+moving, also if it travels in headers. What others send there does not, except over HTTP/2 while it fills the queue
+of 64 KiB for the line and the server's windows would let more of the upload out. Over HTTP/2 a
+closed window of the server does not count: after 10 s the rest is lost. Over HTTP/3 it holds the stream, too, for
+those 30 s at most, and only a request that the server gave no stream is given up after 10 s. The time begins again
+when the line has taken the last of it. Over HTTP/3
+what the server's QUIC has not confirmed counts as moving, too: QUIC takes much more than has left, and giving the
+request up would overtake it. When a connection fails to open and no other takes requests, one that has told its end
+is given up for each stream that waited for just that connection, if that makes a place where the stream can go at
+once. An upload may not need the place in the end, if its own connection takes a little more. No place is made on a
+connection that has been silent for more than 1 s or whose server has lowered its limit, and over HTTP/3 hardly ever:
+there only the server gives a place back. At most 256 such streams of a transport stay, and with at most 8 MiB that
+have not left. With more streams, those that have told their end go first, and over HTTP/3 those of them whose data
+has arrived; with more bytes, the oldest that still has some, and what it has is lost: the server gets a reset, not an
+end, and QUIC drops the rest of that stream, too. One that has told its end is not reset over HTTP/3: what QUIC has
+taken still goes out, but the server may drop it, for the request is given up before. That is up to 4 MiB for a
+connection and is not counted here. Over Trojan and Shadowsocks all this holds only for an application that stays for
+2 s of silence after its `shutdown` and goes on reading: until then these protocols have not told the end themselves,
+and a stream dropped earlier is given up at once. There the end may be told after 4 s of silence.
 
 Twice a whole answer over XHTTP with REALITY came without its end, and the stream hung. In 10 000 cut uploads on
 24.12.2026 that did not come back, and what the reason was is not known.
 
 A server that refuses a `POST` in the middle of the download has often lost the target, and over several connections
 that word may come before the end of the answer. The reader gets what still comes, and the writer its error after
-that. If nothing comes for 2 s, the reader gets the refusal as an error. Before the server has answered the first
-request, a refused `POST` ends the stream at once.
+that. If nothing comes for 2 s, the reader gets the refusal as an error. It is the same if the server has not begun to
+answer yet, and if a connection breaks that carried only `POST`s. If a request is tried again over a second
+connection and both tries lose the upload, the writer may hear of it only when the second one ends: 2 s after the last
+that came over it.
 
 That the server took a `POST` does not mean that the target got it: some servers answer as soon as they have it, and
 keep up to some twenty megabytes that wait for the target. If the target leaves then, everything has been answered,
@@ -165,6 +179,10 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   with the response that was already on its way.
 - gRPC tells the end of the application's data after the answer has been quiet for 2 s, or when the call is over.
   HTTP/2 can say it at once, but sing-box 1.8.8 then drops the rest of the answer.
+- A gRPC message that would fill a frame goes in two when the server's window ends inside it: what still fits goes at
+  once, the rest when the server gives more. That is on purpose. Chrome cuts its data frames by the windows of the stream
+  and of the connection in the same way (`SpdySession::CreateDataBuffer` in Chromium), and waiting for room for a whole
+  frame would leave a part of the window unused.
 - HTTPUpgrade asks without `Sec-WebSocket-Key` first: sing-box refuses a request that has it. A web server
   in front may refuse one that has not. After status 400 or 426 the opening asks once more with the key,
   on a new connection and within its budget, and the next connections send the key for 10 minutes.
@@ -227,7 +245,10 @@ until the network changes, it also opens when a fifth request joins four on the 
   handshake after that should be the second within a minute, not the third.
 - Not for 10 minutes after a refused or silent connection. A refused second one does the first no harm.
 - Unused for 60 s it is closed, but one that unread answers brought only after 300 s, like any other: the next request
-  may come later than in a minute, and would open one more.
+  may come later than in a minute, and would open one more. If uploads needed it on this network, `revive()` brings it
+  back when the server answers at once and the last handshake is a minute old, so that an application that wakes up
+  does not wait for it during its first uploads. At once is within 0.3 to 3 s, by the round trip: later the connection
+  counts as silent, and there is no second one for 10 minutes, as above. No opening pays for that handshake.
 - Over HTTP/3 a connection without requests does not last that long: nothing keeps it alive, so QUIC ends it after 30 s
   without a packet, or sooner if the server says so. The one opened beside unread answers is no exception, so a request
   that comes later may open one more.
@@ -333,7 +354,9 @@ The library does not watch the device. An application on a phone calls two funct
 - `revive()` when the process runs again after a suspension. It asks whether the connections are alive and
   does not replace `network_changed()`: if both happened, call both.
 
-A call by mistake is not free, though it starts no handshake itself. Over HTTP/2 new requests no longer wait
+A call by mistake is not free. `network_changed()` starts no handshake itself. `revive()` may start one, for the
+second connection above, and a server bears only two questions without a request between them: call it for a real
+suspension, not whenever the user comes back. After `network_changed()` over HTTP/2 new requests no longer wait
 for the open connections, so the next one may open another. Hysteria2 goes on from a new socket and gives up
 the connection if the server does not answer within 1 to 3 s, which on a bad network may end one that lived.
 
@@ -360,6 +383,13 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
 - A new request on a connection that was silent for a second waits for the answer to a `PING`, up to
   three round trips (300 ms to 3 s). After one and a half another connection is opened beside it, and the
   request takes whichever is ready first.
+- When a request's own connection does not open, it asks a silent one that still takes requests in the same way
+  before it fails. Not after a TCP connect without an answer or blocked UDP, but after any other reason: a refusal,
+  silence in the TLS handshake, a spent budget. It opens no other meanwhile. If no answer comes, the
+  application gets the reason why its own did not open, or a timeout if the time for the whole opening is over before
+  that. One that was asked twice already without any data since gets the request without a question, see the end of
+  this list. If that one is dead, the application gets its error later, as after any break, and it does not tell why
+  the new connection did not open: only an observer sees that, in `AttemptFailed`.
 - A request sent on a connection that had just answered may be lost with it. After a silence longer than the
   usual round trip, four times its variation (RFC 6298) and 150 ms for one lost packet (at most 4.5 s) it is sent
   again on another connection, if it may be (see below), and the response that brings data first counts. Headers alone do not: servers send them
@@ -424,8 +454,14 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
   rate is what the line did lately, a pause that is over included. One that lasts does not make a line slow, so a
   server that is gone while the line was fast is still given up after about 30 s, but one that goes within seconds of
   such a pause, or while the line is slow, after up to 90 s. An application that writes a little at a time looks like a
-  slow line. Known limit: when another connection has heard the server meanwhile, none of this counts, and a living
-  slow one may be given up 15 s after the question.
+  slow line. When another connection has heard the server meanwhile, it is 15 s after the question, plus the time of the
+  queue at the rate measured lately, up to the same 90 s of silence. Below 70 KB/s the queue is all that was sent and
+  not confirmed, also after the question: what was lost goes out again behind it. That is the rate at which a megabyte,
+  as much as servers let be on its way, takes those 15 s. A connection that is dead beside a living one is kept that
+  much longer, too, if its line was slow: on a line of 12 KB/s the error came about 90 s after the end of the network,
+  not 15 s. If the others heard nothing for long either, the connection has as long again from their first word on,
+  whatever the line, and that may end after those 90 s. Known limit: a line that has just turned slow is not measured as
+  slow yet. If its first silence lasts longer than those 15 s, the living connection is given up.
   Over gRPC it is one of the two `PING`s that a server is sure to bear until it sends data. When they are used up,
   data that does not leave the system counts as the question, and if all has left, only the next keepalive tells:
   then the error still takes up to 345 s, and up to 45 s more for the data on its way.
@@ -502,4 +538,10 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
   instead: nobody could tell whether the network has forgotten the old one, and a body that must not be sent twice
   would wait about 60 s to find out. If the server refuses the new one, the old one gets the request after all. If
   nobody answers the new one, it does not: the request fails with that. After a shorter silence, and on a connection
-  that other streams use, a request still goes out without a question once the two are used up.
+  that other streams use, a request still goes out without a question once the two are used up. Only when its
+  own connection did not open, or died before the request, it does not go to one that other streams use and that was
+  silent for 30 s: something should have been heard there by then, and the application gets the reason at once.
+- A known limit: a stream whose application has gone gives its place on a full connection to a new request even if
+  there is another connection that nobody uses and that was silent for 30 s, and what the server has not passed on of
+  its upload may be lost without a word. The other way round the new request could be lost: the full connection is
+  known to be alive, the silent one is not, and what must not be sent twice would not get a second chance.
