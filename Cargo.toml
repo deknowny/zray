@@ -93,3 +93,9 @@ serde = { version = "1.0.228", default-features = false, features = ["derive", "
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 rcgen = { version = "0.13.2", default-features = false, features = ["ring", "crypto"] }
+
+# The simulated networks of the tests carry gigabytes.
+[profile.dev.package.quinn-proto]
+opt-level = 2
+[profile.dev.package.rock]
+opt-level = 2

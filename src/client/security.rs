@@ -72,9 +72,11 @@ pub struct Limits {
     /// they live through longer pauses of the network, but on a connection that is dead for good
     /// they learn it that much later. An upload adds the time that what is on its way needs, 45 s
     /// at most. Where the line was measured as slow within the last minute, that may be more, up to
-    /// 90 s of silence in all. Once another connection hears the server, or the application says
-    /// that the network changed, it is 15 s, and never less than that after a question. More than a
-    /// day counts as a day. Over HTTP/3 it is always 30 s, after which QUIC itself ends a connection.
+    /// 90 s of silence in all. Once another connection hears the server it is 15 s after a question,
+    /// plus the same time for an upload if the line was measured, and longer if the others heard
+    /// nothing for long either. Once the application says that the network changed it is 15 s after a
+    /// question, and never less than that. More than a day counts as a day. Over HTTP/3 it is always
+    /// 30 s, after which QUIC itself ends a connection.
     pub silence: Duration,
 }
 

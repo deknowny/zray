@@ -1229,3 +1229,17 @@ async fn uploads_get_over_a_pause_of_the_network() {
     let (long, errors) = tokio::join!(long, many);
     assert!(long.is_empty() && errors.is_empty(), "{long:?} {errors:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs HYSTERIA_BIN"]
+async fn an_endless_upload_keeps_no_request_waiting() {
+    // Without a rate, and with one of 80 Mbit/s that the line can take.
+    for (parameters, line) in [("", 1e6), ("&upmbps=80", 2e7)] {
+        let server = Server::start("beside", "").await;
+        let road = pauses::Road::new(server.port, line).await;
+        let link = server.link(parameters);
+        let link = link.replace(&format!(":{}/", server.port), &format!(":{}/", road.port));
+        let errors = pauses::beside(dial(&link), tcp_echo().await).await;
+        assert!(errors.is_empty(), "{parameters}: {errors:?}");
+    }
+}

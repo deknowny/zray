@@ -630,3 +630,15 @@ async fn sing_box_gets_over_a_pause_of_the_network() {
     let errors = pauses::many("tuic of sing-box", client, way, echo, (40, pause)).await;
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUIC_SERVER_BIN"]
+async fn official_answers_requests_beside_an_endless_upload() {
+    let Some(server) = Server::start(Program::Official, "h3").await else {
+        return;
+    };
+    let road = pauses::Road::new(server.port, 1e6).await;
+    let client = Server::client_at(road.port, USER, PASSWORD, "");
+    let errors = pauses::beside(client, tcp_echo().await).await;
+    assert!(errors.is_empty(), "{errors:?}");
+}

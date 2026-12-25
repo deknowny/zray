@@ -1504,13 +1504,30 @@ fn a_slow_path_with_losses_is_not_started_afresh() {
     assert_eq!(resets, (0, 0));
 }
 
+/// What the client is told about its queue.
+#[derive(Clone, Copy, Debug)]
+enum Keep {
+    /// Nothing: quinn keeps 10 MB by itself.
+    Default,
+    Short(u64),
+    Room(u64),
+    /// So much and no room.
+    Most(u64),
+}
+
+impl Keep {
+    fn tell(self, client: &mut Quic) {
+        match self {
+            Self::Default => {}
+            Self::Short(most) => client.keep_queue_short(most),
+            Self::Room(most) => client.keep_room(most),
+            Self::Most(most) => client.keep_most(most),
+        }
+    }
+}
+
 /// Two uploads, the second written as soon as all of the first is taken. When each has come back.
-fn one_after_another(
-    seed: u64,
-    conditions: Conditions,
-    is_short: bool,
-    len: usize,
-) -> [Duration; 2] {
+fn one_after_another(seed: u64, conditions: Conditions, keep: Keep, len: usize) -> [Duration; 2] {
     let mut world = World::new(Setup {
         seed,
         conditions,
@@ -1518,10 +1535,7 @@ fn one_after_another(
         ..Setup::default()
     });
     world.connect();
-    if is_short {
-        // As much as quinn keeps by itself.
-        world.client.keep_queue_short(10_000_000);
-    }
+    keep.tell(&mut world.client);
     let (data, start) = (pattern(len), world.now);
     let streams = [(); 2].map(|()| world.client.open_bi().unwrap());
     let (mut sent, mut ends) = ([0; 2], [None; 2]);
@@ -1561,8 +1575,8 @@ fn with_a_short_queue_uploads_arrive_in_their_order() {
             narrow: Some((1_000_000, Duration::from_millis(longest))),
             ..Conditions::default()
         };
-        let long = one_after_another(1, conditions, false, 512 * 1024);
-        let short = one_after_another(1, conditions, true, 512 * 1024);
+        let long = one_after_another(1, conditions, Keep::Default, 512 * 1024);
+        let short = one_after_another(1, conditions, Keep::Short(10_000_000), 512 * 1024);
         println!("queue {longest} ms: long {long:?}, short {short:?}");
         assert!(short[0] < short[1].mul_f64(0.75), "{short:?}");
         assert!(short[1] < long[1].mul_f64(1.05), "{long:?}, {short:?}");
@@ -1572,7 +1586,7 @@ fn with_a_short_queue_uploads_arrive_in_their_order() {
 /// An acknowledgement always finds something to send. Lost packets make single runs differ by much,
 /// so there are many of them.
 #[test]
-fn a_short_queue_costs_no_speed() {
+fn neither_a_short_queue_nor_room_costs_speed() {
     let mut wrong = false;
     for (rate, delay, loss, len, seeds) in [
         (10_000_000, 10, 0, 5_000_000, 1),
@@ -1589,70 +1603,123 @@ fn a_short_queue_costs_no_speed() {
             narrow: Some((rate, Duration::from_millis(200))),
             ..Conditions::default()
         };
-        let [long, short] = [false, true].map(|is_short| {
-            let all = (0..seeds).map(|seed| one_after_another(seed, conditions, is_short, len)[1]);
+        let kinds = [
+            Keep::Default,
+            Keep::Short(10_000_000),
+            Keep::Room(10_000_000),
+        ];
+        let [long, short, room] = kinds.map(|keep| {
+            let all = (0..seeds).map(|seed| one_after_another(seed, conditions, keep, len)[1]);
             all.sum::<Duration>() / u32::try_from(seeds).unwrap()
         });
-        println!("{rate} B/s, {delay} ms, loss {loss}: long {long:?}, short {short:?}");
+        println!(
+            "{rate} B/s, {delay} ms, loss {loss}: long {long:?}, short {short:?}, room {room:?}"
+        );
         wrong |= short > long.mul_f64(if loss == 0 { 1.03 } else { 1.1 });
+        wrong |= room > long.mul_f64(1.02);
     }
     assert!(!wrong, "see the times above");
 }
 
-/// Beside an upload that never ends: how long small requests take, on a stream of their own and
-/// on one that stays, on average and at worst.
-fn beside_an_upload(
-    seed: u64,
-    conditions: Conditions,
-    is_short: bool,
+/// The network takes far more than may be unconfirmed, so that limit alone sets the speed. The room
+/// comes on top of it.
+#[test]
+fn room_is_not_taken_from_an_upload() {
+    const MOST: u64 = 1024 * 1024;
+    let conditions = Conditions {
+        delay: Duration::from_millis(150),
+        narrow: Some((100_000_000, Duration::from_millis(200))),
+        ..Conditions::default()
+    };
+    let kinds = [
+        Keep::Default,
+        Keep::Most(MOST),
+        Keep::Most(MOST * 7 / 8),
+        Keep::Room(MOST),
+    ];
+    let times = kinds.map(|keep| one_after_another(1, conditions, keep, 10_000_000)[1]);
+    println!("{times:?}");
+    let [free, most, less, room] = times;
+    assert!(free < most.mul_f64(0.7), "the limit does not matter here");
+    assert!(less > most.mul_f64(1.05), "less would not show");
+    assert!(room < most.mul_f64(1.02));
+}
+
+/// So long a small request waits for its answer in [`beside_uploads`]; then it counts as so long.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Beside uploads that never end: how long small requests take, on a stream of their own and
+/// on one that stays, so many of each, on average and at worst. For the time of `alone` there are
+/// only the uploads.
+fn beside_uploads(
+    setup: Setup,
+    keep: Keep,
+    (uploads, alone): (usize, Duration),
+    count: u32,
 ) -> [(Duration, Duration); 2] {
-    const COUNT: u32 = 40;
     let mut world = World::new(Setup {
-        seed,
-        conditions,
         congestion: Some(Arc::new(Recovering(Arc::new(CubicConfig::default())))),
-        ..Setup::default()
+        ..setup
     });
     world.connect();
-    if is_short {
-        // As much as quinn keeps by itself.
-        world.client.keep_queue_short(10_000_000);
-    }
-    let upload = world.client.open_bi().unwrap();
+    keep.tell(&mut world.client);
+    let uploads: Vec<_> = (0..uploads)
+        .map(|_| world.client.open_bi().unwrap())
+        .collect();
     let kept = world.client.open_bi().unwrap();
     let block = pattern(64 * 1024);
+    let go_on = |world: &mut World| {
+        for upload in &uploads {
+            while matches!(world.client.write(*upload, &block), Write::Accepted(_)) {}
+            while matches!(world.client.read(*upload, 64 * 1024), Read::Data(_)) {}
+        }
+    };
+    let start = world.now + alone;
+    while world.now < start {
+        go_on(&mut world);
+        world.step(start);
+    }
     [false, true].map(|is_kept| {
-        let (mut all, mut worst) = (Duration::ZERO, Duration::ZERO);
-        for _ in 0..COUNT {
+        let (mut all, mut worst, mut unanswered) = (Duration::ZERO, Duration::ZERO, 0);
+        // Of all requests of the stream that stays, of one request elsewhere.
+        let (mut asked, mut sent, mut got) = (0, 0, 0);
+        for _ in 0..count {
             let begun = world.now;
             let stream = if is_kept {
                 kept
             } else {
+                (asked, sent, got) = (0, 0, 0);
                 world.client.open_bi().unwrap()
             };
-            let (mut sent, mut got, mut took) = (0, 0, None);
+            asked += 300;
+            let mut took = None;
             while took.is_none() || world.now < begun + SECOND / 2 {
-                // The upload always has the first word.
-                while matches!(world.client.write(upload, &block), Write::Accepted(_)) {}
-                while matches!(world.client.read(upload, 64 * 1024), Read::Data(_)) {}
-                if sent < 300
-                    && let Write::Accepted(count) = world.client.write(stream, &block[sent..300])
+                // The uploads always have the first word.
+                go_on(&mut world);
+                if sent < asked
+                    && let Write::Accepted(count) = world.client.write(stream, &block[sent..asked])
                 {
                     sent += count;
                 }
                 while let Read::Data(bytes) = world.client.read(stream, 1_000) {
                     got += bytes.len();
                 }
-                if got == 300 && took.is_none() {
+                if got == asked && took.is_none() {
                     took = Some(world.now - begun);
                 }
-                let limit = begun + 60 * SECOND;
-                assert!(world.step(limit), "{}", world.state());
+                if !world.step(begun + PATIENCE) {
+                    break;
+                }
             }
-            all += took.unwrap();
-            worst = worst.max(took.unwrap());
+            unanswered += u32::from(took.is_none());
+            let took = took.unwrap_or(PATIENCE);
+            all += took;
+            worst = worst.max(took);
         }
-        (all / COUNT, worst)
+        if unanswered > 0 {
+            println!("{unanswered} of {count} without an answer, kept {is_kept}");
+        }
+        (all / count, worst)
     })
 }
 
@@ -1667,13 +1734,19 @@ fn a_short_queue_does_not_delay_small_requests() {
             ..Conditions::default()
         };
         // On average, and the worst of all.
-        let [long, short] = [false, true].map(|is_short| {
+        let [long, short] = [Keep::Default, Keep::Short(10_000_000)].map(|keep| {
             let mut sums = [(Duration::ZERO, Duration::ZERO); 2];
             for seed in 0..4 {
-                for (sum, one) in sums
-                    .iter_mut()
-                    .zip(beside_an_upload(seed, conditions, is_short))
-                {
+                for (sum, one) in sums.iter_mut().zip(beside_uploads(
+                    Setup {
+                        seed,
+                        conditions,
+                        ..Setup::default()
+                    },
+                    keep,
+                    (1, Duration::ZERO),
+                    40,
+                )) {
                     *sum = (sum.0 + one.0 / 4, sum.1.max(one.1));
                 }
             }
@@ -1749,4 +1822,248 @@ fn a_stop_after_our_end_leaves_the_answer_whole() {
     assert_eq!(answer, REFUSAL);
     assert!(world.run_until(5 * SECOND, |world| world.resets_seen() == 1));
     assert!(world.failure().is_none());
+}
+
+/// Small requests, each on a stream of its own: none is remembered when it is over.
+#[test]
+fn finished_streams_are_forgotten() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    world.client.keep_room(4 * 1024 * 1024);
+    let data = pattern(300);
+    for number in 0..2_000 {
+        let stream = world.client.open_bi().unwrap();
+        assert_eq!(world.client.write(stream, &data), Write::Accepted(300));
+        assert_eq!(world.client.remembered(), 1, "request {number}");
+        let is_finished = number % 2 == 0;
+        if is_finished {
+            world.client.finish(stream);
+        }
+        let (mut got, limit) = (0, world.now + 60 * SECOND);
+        // To the end, or all of the answer and then a reset.
+        while is_finished || got < 300 {
+            match world.client.read(stream, 1_000) {
+                Read::Data(bytes) => got += bytes.len(),
+                Read::Blocked => assert!(world.step(limit), "{}", world.state()),
+                Read::End => break,
+                Read::Reset => panic!("reset"),
+            }
+        }
+        assert_eq!(got, 300);
+        if !is_finished {
+            world.client.reset(stream, 0_u32.into());
+            world.client.stop(stream, 0_u32.into());
+        }
+        assert_eq!(world.client.remembered(), 0, "request {number}");
+    }
+}
+
+/// However little may be kept, a long upload goes on.
+#[test]
+fn a_small_limit_does_not_stop_an_upload() {
+    let mut world = World::new(Setup::default());
+    world.connect();
+    world.client.keep_queue_short(8 * 1024);
+    let (stream, data) = (world.client.open_bi().unwrap(), pattern(300_000));
+    let (mut sent, mut got, limit) = (0, 0, world.now + 600 * SECOND);
+    while got < data.len() {
+        while sent < data.len()
+            && let Write::Accepted(count) = world.client.write(stream, &data[sent..])
+        {
+            sent += count;
+        }
+        while let Read::Data(bytes) = world.client.read(stream, 64 * 1024) {
+            got += bytes.len();
+        }
+        assert!(got == data.len() || world.step(limit), "{sent} {got}");
+    }
+}
+
+/// The slowest of small requests beside so many uploads, over a network that takes more than may be
+/// kept: so many bytes per second, and what would wait for more than 200 ms is dropped.
+fn slowest_beside(
+    keep: Keep,
+    uploads: impl IntoIterator<Item = usize>,
+    alone: Duration,
+    (rate, takes): (u64, Option<u32>),
+) -> Duration {
+    let conditions = Conditions {
+        delay: Duration::from_millis(100),
+        narrow: Some((rate, Duration::from_millis(200))),
+        ..Conditions::default()
+    };
+    let mut slowest = Duration::ZERO;
+    for uploads in uploads {
+        let setup = Setup {
+            conditions,
+            takes,
+            ..Setup::default()
+        };
+        // The start is over after a few.
+        let count = if alone.is_zero() { 10 } else { 40 };
+        let times = beside_uploads(setup, keep, (uploads, alone), count);
+        println!(
+            "{keep:?}, {rate} B/s, server {takes:?}, {uploads} uploads for {alone:?}: on average and at worst {times:?}"
+        );
+        slowest = times
+            .iter()
+            .fold(slowest, |slowest, time| slowest.max(time.1));
+    }
+    slowest
+}
+
+const NARROW: (u64, Option<u32>) = (4_000_000, None);
+const UPLOADS: [usize; 5] = [1, 3, 8, 16, 64];
+
+#[test]
+fn a_short_queue_leaves_room_beside_uploads() {
+    for alone in [Duration::ZERO, 5 * SECOND] {
+        let keep = Keep::Short(512 * 1024);
+        assert!(slowest_beside(keep, UPLOADS, alone, NARROW) < SECOND);
+    }
+}
+
+#[test]
+fn room_is_left_beside_uploads() {
+    for alone in [Duration::ZERO, 5 * SECOND] {
+        let keep = Keep::Room(512 * 1024);
+        assert!(slowest_beside(keep, UPLOADS, alone, NARROW) < SECOND);
+    }
+}
+
+/// With as much as is kept in earnest, when all uploads begin at once.
+#[test]
+fn room_is_left_when_uploads_begin() {
+    let keep = Keep::Room(4 * 1024 * 1024);
+    let wide = (100_000_000, None);
+    assert!(slowest_beside(keep, UPLOADS, Duration::ZERO, wide) < SECOND);
+    // Here the uploads overfill the network itself, and requests are lost in it: with 3 uploads it
+    // took 1.22 s before there was any room, too. A quarter more is allowed.
+    let slowest = slowest_beside(keep, UPLOADS, Duration::ZERO, NARROW);
+    assert!(slowest < Duration::from_millis(1_520));
+}
+
+/// On a slow line: small streams fill the room, one more finds none, and then a long upload is
+/// refused at its lower limit. The small one hears of room as soon as there is some for it.
+#[test]
+fn a_refused_upload_does_not_delay_the_wake_of_a_small_stream() {
+    let mut world = World::new(Setup {
+        conditions: Conditions {
+            narrow: Some((100_000, 60 * SECOND)),
+            ..Conditions::default()
+        },
+        ..Setup::default()
+    });
+    let is_woken = |world: &World, stream| {
+        let mut events = world.events.iter();
+        events.any(|event| matches!(event, Event::Writable(id) if *id == stream))
+    };
+    world.connect();
+    world.client.keep_room(512 * 1024);
+    let block = pattern(64 * 1024);
+    let upload = world.client.open_bi().unwrap();
+    let start = world.now + 30 * SECOND;
+    while world.now < start {
+        while matches!(world.client.write(upload, &block), Write::Accepted(_)) {}
+        while matches!(world.client.read(upload, 64 * 1024), Read::Data(_)) {}
+        world.step(start);
+    }
+    let waits = loop {
+        let stream = world.client.open_bi().unwrap();
+        if world.client.write(stream, &block[..4_096]) == Write::Blocked {
+            break stream;
+        }
+    };
+    assert_eq!(world.client.write(upload, &block), Write::Blocked);
+    world.events.clear();
+    let begun = world.now;
+    while !is_woken(&world, waits) {
+        assert!(world.step(begun + 60 * SECOND), "{}", world.state());
+    }
+    let took = world.now - begun;
+    println!("a small stream is woken after {took:?}");
+    // The whole room takes 1.3 s here.
+    assert!(took < Duration::from_millis(300), "{took:?}");
+    // The upload is woken with it, refused again and then left in peace: its own limit is far off.
+    let end = world.now + SECOND / 2;
+    assert_eq!(world.client.write(upload, &block), Write::Blocked);
+    world.events.clear();
+    while world.step(end) {}
+    assert!(!is_woken(&world, upload));
+    // What a stream gives up makes room without a word from the network.
+    let mut last = world.client.open_bi().unwrap();
+    let waits = loop {
+        let stream = world.client.open_bi().unwrap();
+        if world.client.write(stream, &block[..4_096]) == Write::Blocked {
+            break stream;
+        }
+        last = stream;
+    };
+    assert_eq!(world.client.write(upload, &block), Write::Blocked);
+    world.events.clear();
+    world.client.reset(last, 0_u32.into());
+    world.settle();
+    assert!(is_woken(&world, waits));
+}
+
+/// A small stream that the server takes no more of is not a reason to wake uploads that wait for our
+/// own room: without news from the network everybody comes to rest.
+#[test]
+fn a_stream_the_server_holds_back_does_not_wake_the_others_for_ever() {
+    let mut world = World::new(Setup {
+        takes_each: Some(16 * 1024),
+        ..Setup::default()
+    });
+    world.connect();
+    world.client.keep_room(8 * 1024);
+    let block = pattern(64 * 1024);
+    let uploads = [(); 8].map(|()| world.client.open_bi().unwrap());
+    let start = world.now + 5 * SECOND;
+    while world.now < start {
+        for upload in uploads {
+            while matches!(world.client.write(upload, &block), Write::Accepted(_)) {}
+            while matches!(world.client.read(upload, 64 * 1024), Read::Data(_)) {}
+        }
+        world.step(start);
+    }
+    for upload in uploads {
+        while matches!(world.client.write(upload, &block), Write::Accepted(_)) {}
+    }
+    let held = world.client.open_bi().unwrap();
+    let mut taken = 0;
+    while let Write::Accepted(count) = world.client.write(held, &block) {
+        taken += count;
+    }
+    assert_eq!(taken, 16 * 1024, "the server's limit, not ours");
+    // Time stands still, nothing arrives; everybody tries again at every event.
+    let mut rounds = 0;
+    loop {
+        world.events.clear();
+        world.settle();
+        let is_woken = world
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Writable(_)));
+        if !is_woken {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 100, "no end");
+        for stream in uploads.into_iter().chain([held]) {
+            assert_eq!(world.client.write(stream, &block), Write::Blocked);
+        }
+    }
+    println!("at rest after {rounds} rounds");
+    assert!(rounds <= 3, "{rounds}");
+}
+
+/// Our room is no help where the server is the one that takes no more.
+#[test]
+#[ignore = "known: no small request is answered"]
+fn a_server_that_takes_little() {
+    let keep = Keep::Room(4 * 1024 * 1024);
+    let little = (4_000_000, Some(512 * 1024));
+    for alone in [Duration::ZERO, 5 * SECOND] {
+        assert!(slowest_beside(keep, UPLOADS, alone, little) < SECOND);
+    }
 }

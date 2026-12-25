@@ -130,7 +130,10 @@ impl Attempt {
                 deadline: Some(deadline),
                 pace: rate.pace(),
             };
-            Quic::new(config, env)
+            let mut quic = Quic::new(config, env)?;
+            // Or a long upload keeps every new stream waiting.
+            quic.keep_room(SEND_WINDOW);
+            Ok::<_, DialError>(quic)
         })?;
         let dialer = self.dialer.clone();
         Ok(Parts {

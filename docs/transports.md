@@ -229,6 +229,10 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   that: when the copy of a `POST` had to make room, or it is larger than all of it, its refusal is an error.
   So an upload still breaks off, with an error, when more than 200 KiB of it are on their way as the server's
   `GOAWAY` comes: with 300 ms there and back from about 0.7 MB/s on, with 100 ms from about 2 MB/s on.
+- Over Hysteria 1, Hysteria 2 and TUIC a new stream does not wait for a long upload on the same connection. All streams
+  share one limit on what the server has not confirmed yet, 4 MiB, and 128 KiB above it are only
+  for streams that have written little lately. HTTP/3 keeps no such room. It does not help where the server itself
+  takes less on the whole connection than the network holds: a new stream waits there as before.
 
 ## Several uploads at once (HTTP/2)
 
@@ -428,9 +432,9 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
   Without loss, also at 12 KB/s, it took none more.
 - While the first is still in doubt, the connection opened instead of it may be silent for 4.5 s: two silent
   connections mean a slow network rather than a dead one, and a third handshake would only make it slower.
-  The price: if both die within 15 s and nobody says that the network changed, a request goes on to a third
-  after 4.5 s, not after a fraction of a second. With 3 s a jammed 12 KB/s network got a third connection
-  in the simulator, with 4 s it did not.
+  The price: if both die while the first is in doubt (15 s, on a slow line with an upload up to 90 s) and
+  nobody says that the network changed, a request goes on to a third after 4.5 s, not after a fraction of a
+  second. With 3 s a jammed 12 KB/s network got a third connection in the simulator, with 4 s it did not.
 - Tried and left off: a second connection as soon as the only one is in use. In the simulator (80 ms there and
   back) a request right after a silent change of network took 0.24 s instead of 6.24 s, and eight uploads at
   once 1.2 s instead of 1.5 s, for one more handshake. But when both connections were in use at the change and
@@ -460,13 +464,30 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
 - While the server has not confirmed all we sent, 10 s of its silence bring a `PING`, one for the same data. Without
   it an upload on a connection that died waited for the usual `PING`: 60 s in the simulator, 345 s over gRPC. Now
   it gets its error after about 30 s (`Limits::silence`, never less than 25 s), plus the time the data on its way
-  needs at the measured rate, at most 45 s. If answers of the last minute have shown the rate, it may be more, up to
-  90 s of silence in all: a living line of 12 KB/s behind a megabyte was silent for up to 59 s between two lumps. The
-  rate is what the line did lately, a pause that is over included. One that lasts does not make a line slow, so a
-  server that is gone while the line was fast is still given up after about 30 s, but one that goes within seconds of
-  such a pause, or while the line is slow, after up to 90 s. An application that writes a little at a time looks like a
-  slow line. Known limit: when another connection has heard the server meanwhile, none of this counts, and a living
-  slow one may be given up 15 s after the question.
+  needs at the measured rate, at most 45 s. If answers of the last minute have shown the rate, it may be more, up to 90
+  s of silence in all: a living line of 12 KB/s behind a megabyte was silent for up to 59 s between two lumps. The rate
+  is what the line did lately, a pause that is over included. One that lasts does not make a line slow, so a server that
+  is gone while the line was fast is still given up after about 30 s, but one that goes within seconds of such a pause,
+  or while the line is slow, after up to 90 s. What counts is what was on its way at the server's last word, also if it
+  was sent after the `PING`, because what was lost goes out again behind it. Of what was sent into the silence before
+  the `PING` only that counts which the line would not have carried since, so an application that writes a little at a
+  time, and evenly, gets no more time. Known limit: one that wrote little and then much at once, any time before the
+  `PING`, looks like a slow line: after 1 KB a second, 45 KB keep a dead connection beside a living one for about 60 s
+  if they come right after the server's last word, and for 90 s if they come 40 s later. A target that reads slowly
+  looks like a slow line, unless the answer to a `PING` has shown lately that the server has it all. When another
+  connection has heard the server meanwhile, it is 15 s after the question, plus the same time for the queue, but never
+  longer than without the other connection, nor than 90 s after the last word. Known limit: if the question goes out q
+  seconds after that word, the queue has 75 - q seconds at most, so a living upload with a large burst after a rest may
+  be given up just before its answer. Without a rate from the last minute nothing is added. So a connection that is dead
+  beside a living one gets its error 16 to 25 s after the end of the network, depending on when the question goes out,
+  and later on a slow line: at 12 KB/s with 64 KB on their way about 5 s later, with 0.9 MB after about 90 s in all.
+  Where no `PING` is left the keepalive asks, after 45 s: under an application that writes 1 KB a second the error came
+  after 57 to 82 s. If the others heard nothing for long either, the connection has as long again from their first word
+  on, whatever the line, and that may end after those 90 s. Known limit: a line that has just turned slow is not
+  measured as slow yet. If its first silence lasts longer than those 15 s, the living connection is given up. Known
+  limit: a target that takes at once what has waited for it makes the line look fast. At 12 KB/s, beside new requests,
+  with packets lost for 5 or 10 s, 9 of 90 uploads broke, all of them without the time for the queue; when the target
+  had read nothing for 75 s before, it was 22 of 30.
   Over gRPC it is one of the two `PING`s that a server is sure to bear until it sends data. When they are used up,
   data that does not leave the system counts as the question, and if all has left, only the next keepalive tells:
   then the error still takes up to 345 s, and up to 45 s more for the data on its way.
