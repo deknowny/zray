@@ -52,7 +52,8 @@ impl HelloMutator for Marker {
 impl Marker {
     /// Puts the note into `hello`, whose X25519 key is `private`.
     fn mark(&self, hello: &mut [u8], private: &[u8; 32], unix_time: u64) -> Result<(), Error> {
-        let key = secret(hello, private, &self.server)?;
+        let mut key = Zeroizing::new([0; 32]);
+        secret(hello, private, &self.server, &mut key)?;
         let mut note = [0; 16];
         note[..3].copy_from_slice(&VERSION);
         // Four bytes last until 2106.
@@ -75,25 +76,29 @@ fn nonce(hello: &[u8]) -> [u8; 12] {
 }
 
 /// The secret that a hello shares with its server. `private` and `public` are the two ends' X25519
-/// keys, one of them the hello's.
+/// keys, one of them the hello's. It is written to `key`: moving a secret out of a `Result` would
+/// leave a copy behind.
 pub(super) fn secret(
     hello: &[u8],
     private: &[u8; 32],
     public: &PublicKeyBytes,
-) -> Result<Zeroizing<[u8; 32]>, Error> {
+    key: &mut [u8; 32],
+) -> Result<(), Error> {
     if hello.len() < TAG.end || hello[SESSION_ID_LENGTH] != 32 {
         return Err(Error::InvalidInput(
             "REALITY: a hello without a session ID of 32 bytes",
         ));
     }
-    let shared = x25519::PrivateKey::from_bytes(*private)
-        .agree(&x25519::PublicKey::from_bytes(*public.as_bytes()))
-        .map_err(|_| Error::InvalidInput("REALITY: the server's public key is not a usable one"))?;
-    let mut key = Zeroizing::new([0; 32]);
+    let shared = &x25519::PrivateKey::from_bytes(*private)
+        .agree(&x25519::PublicKey::from_bytes(*public.as_bytes()));
+    let Ok(shared) = shared else {
+        return Err(Error::InvalidInput(
+            "REALITY: the server's public key is not a usable one",
+        ));
+    };
     hkdf::extract::<Sha256>(&hello[SALT], shared.as_bytes())
-        .expand(&[b"REALITY"], &mut key[..])
-        .map_err(|_| Error::InvalidInput("REALITY: no key"))?;
-    Ok(key)
+        .expand(&[b"REALITY"], key)
+        .map_err(|_| Error::InvalidInput("REALITY: no key"))
 }
 
 #[cfg(test)]
@@ -108,7 +113,8 @@ mod tests {
 
     /// Reads the note as the server does, with its own private key and the hello's public one.
     fn read_note(hello: &[u8], client: &PublicKeyBytes) -> Option<[u8; 16]> {
-        let key = secret(hello, &SERVER, client).unwrap();
+        let mut key = [0; 32];
+        secret(hello, &SERVER, client, &mut key).unwrap();
         let mut note: [u8; 16] = hello[NOTE].try_into().unwrap();
         let tag = rock::aead::aes_gcm::Tag(hello[TAG].try_into().unwrap());
         let mut blank = hello.to_vec();

@@ -21,11 +21,11 @@ use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
 use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, TcpState, World};
 
-use super::super::direct::{Application, Muxed};
+use super::super::direct::{Application, Direct, Muxed};
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
 use super::tunnels::TURNS;
-use crate::client::driver::{LayerStream, Shared};
+use crate::client::driver::{Below, LayerStream, Shared};
 use crate::client::parting::Parting;
 use crate::client::security::{Alpn, Connector};
 use crate::client::settings::Security;
@@ -284,6 +284,7 @@ impl Service for Echo {
                 break;
             };
             let payload = &whole[9..];
+            assert!(length <= 16_384, "a frame of {length} bytes");
             match kind {
                 // They were on their way when it said that it takes no more.
                 0 | 1 if self.share == 0 && !self.uploads.contains_key(&id) => {
@@ -3245,20 +3246,26 @@ async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
 }
 
 /// An application leaves after its end, with much of its upload still here: that goes on while it moves,
-/// also in pieces, and the stream does not stay for ever.
+/// also in pieces, and the stream does not stay for ever. The same if the driver still had a part of it.
 #[tokio::test(start_paused = true)]
 async fn an_upload_outlives_its_application() {
     const SIZE: usize = 120_000;
     for transport in &MODES[..4] {
-        for goes_on in [true, false] {
-            let what = format!("{transport}, the server goes on: {goes_on}");
+        for (limit, goes_on) in [
+            (SIZE, true),
+            (SIZE, false),
+            (usize::MAX, true),
+            (usize::MAX, false),
+        ] {
+            let what = format!("{transport}, {limit} bytes at most, the server goes on: {goes_on}");
             let (one, server) = OverOne::new(transport);
             let (go_on, waits) = oneshot::channel();
             let echo = Echo::new();
             let taken = echo.taken.clone();
             let application = async {
                 let mut application = Application::new(one);
-                assert_eq!(application.fill(SIZE).await, SIZE, "{what}");
+                let sent = application.fill(limit).await;
+                assert!(sent == limit || limit == usize::MAX, "{what}: {sent}");
                 let took = application.end().await.expect(&what);
                 assert!(took < Duration::from_millis(2_100), "{what}: {took:?}");
                 let _kept = if goes_on {
@@ -3267,11 +3274,26 @@ async fn an_upload_outlives_its_application() {
                 } else {
                     Some(go_on)
                 };
-                let stayed = application.leave().await.as_millis();
+                // The line takes 16 KiB in a tick, and the time without movement begins after the last of it.
+                let left = tokio::time::Instant::now();
+                let arriving = async {
+                    while taken.get() < sent {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    left.elapsed()
+                };
+                let arriving = tokio::time::timeout(Duration::from_secs(60), arriving);
+                let (stayed, arrived) = tokio::join!(application.leave(), arriving);
                 if goes_on {
-                    assert_eq!(taken.get(), SIZE, "{what}");
-                    assert!(stayed < 10_500, "{what}: {stayed} ms");
+                    assert_eq!(taken.get(), sent, "{what}");
+                    let arrived = arrived.expect(&what);
+                    let latest = arrived + Duration::from_millis(10_500);
+                    assert!(
+                        stayed < latest,
+                        "{what}: {stayed:?}, all there after {arrived:?}"
+                    );
                 } else {
+                    let stayed = stayed.as_millis();
                     assert!((9_900..30_100).contains(&stayed), "{what}: {stayed} ms");
                 }
             };
@@ -3280,6 +3302,44 @@ async fn an_upload_outlives_its_application() {
                 () = application => {}
             }
         }
+    }
+}
+
+/// An end that is let through leaves more in the pipe than it has room for, and in larger parts than a
+/// message takes. The messages are the same as ever: each fits a frame, and all of them are whole.
+#[tokio::test(start_paused = true)]
+async fn grpc_messages_fit_whatever_the_pipe_takes_at_once() {
+    /// The most data in a message that fills a frame.
+    const PIECE: usize = 16_367;
+    let data: Vec<u8> = (0..=250).cycle().take(300_000).collect();
+    let (one, server) = OverOne::new(MODES[4]);
+    let (go_on, waits) = oneshot::channel();
+    let echo = Echo::new();
+    let taken = echo.taken.clone();
+    let application = async {
+        let mut stream = Direct::new(one);
+        let mut sent = 0;
+        let pause = Duration::from_secs(5);
+        while let Ok(count) = tokio::time::timeout(pause, stream.write(&data[sent..])).await {
+            sent += count.unwrap();
+        }
+        let rest = data.len() - sent;
+        assert!(rest > 4 * PIECE, "{rest} bytes are left");
+        stream.take_all();
+        assert_eq!(stream.write(&data[sent..]).await.unwrap(), rest);
+        stream.shutdown().await.unwrap();
+        go_on.send(usize::MAX).unwrap();
+        let mut got = Vec::new();
+        let reading = tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut got));
+        reading.await.expect("no end").unwrap();
+        assert!(got == data, "{} bytes came back", got.len());
+        // Each message costs 7 bytes or 8.
+        let overhead = taken.get() - data.len();
+        assert!(overhead >= 7 * data.len().div_ceil(PIECE), "{overhead}");
+    };
+    tokio::select! {
+        () = serve(server, echo, Duration::ZERO, Some(waits)) => unreachable!(),
+        () = application => {}
     }
 }
 

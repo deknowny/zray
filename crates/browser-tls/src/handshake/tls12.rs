@@ -6,7 +6,7 @@
 use super::{CertificateBody, Handshake, Moment, Parts, Step, chosen_alpn, out_of_order};
 use crate::Error;
 use crate::codec::{Reader, extensions, handshake_message, push_block8};
-use crate::crypto::{CipherSuite, DirectionKeys, HashAlg};
+use crate::crypto::{CipherSuite, DirectionKeys, HashAlg, SecretBytes};
 use crate::error::Alert;
 use crate::hello::offsets;
 use crate::keyshare::Share;
@@ -68,9 +68,9 @@ pub(super) struct State {
     has_status: bool,
     has_ticket: bool,
     /// Our key exchange value and the shared secret.
-    exchange: Option<(Vec<u8>, Vec<u8>)>,
+    exchange: Option<(Vec<u8>, SecretBytes)>,
     certificate_requested: bool,
-    master: Vec<u8>,
+    master: SecretBytes,
     server_keys: Option<DirectionKeys>,
 }
 
@@ -192,7 +192,7 @@ impl Handshake {
             has_ticket: false,
             exchange: None,
             certificate_requested: false,
-            master: Vec::new(),
+            master: SecretBytes::default(),
             server_keys: None,
         };
         let limits_records = template
@@ -370,7 +370,7 @@ impl Handshake {
             ocsp: certificate.ocsp.as_deref(),
             client_hello: &self.first_hello,
             server_hello: &[],
-            x25519_private: self.x25519_private,
+            x25519_private: self.x25519_private.as_deref().map(|key| &**key),
             unix_time: at.unix_time,
         })?;
         let ServerKey::Certificate(leaf) = key else {

@@ -10,6 +10,7 @@
 
 use rock::hmac;
 use rock::sha2::Sha512;
+use zeroize::Zeroizing;
 use zray_browser_tls::Error;
 use zray_browser_tls::verify::{ServerCertVerifier, ServerKey, VerifyContext};
 
@@ -33,11 +34,12 @@ impl ServerCertVerifier for Verifier {
         let private = context.x25519_private.ok_or(Error::InvalidInput(
             "REALITY: a hello without an X25519 key",
         ))?;
-        let secret = secret(context.client_hello, &private, &self.server)?;
+        let mut shared = Zeroizing::new([0; 32]);
+        secret(context.client_hello, private, &self.server, &mut shared)?;
         let (certificate, key) = context
             .chain
             .first()
-            .and_then(|certificate| Some((certificate, proven_key(certificate, &secret)?)))
+            .and_then(|certificate| Some((certificate, proven_key(certificate, &shared)?)))
             .ok_or_else(|| {
                 Error::Certificate(
                     "not the REALITY server but a website: pbk or sid is wrong, the clock is off, \
@@ -47,7 +49,7 @@ impl ServerCertVerifier for Verifier {
             })?;
         if let Some(signer) = &self.signature {
             let message = [&key[..], context.client_hello, context.server_hello].concat();
-            let digest = hmac::sign(&hmac::Key::<Sha512>::new(&secret[..]), &message);
+            let digest = hmac::sign(&hmac::Key::<Sha512>::new(&shared[..]), &message);
             if !first_extension(certificate)
                 .is_some_and(|signature| signer.has_signed(digest.as_bytes(), signature))
             {
@@ -159,8 +161,9 @@ mod tests {
     /// The signature a server puts under `key`.
     fn proof(key: &[u8]) -> Vec<u8> {
         let client = PrivateKey::from_bytes(CLIENT).public_key();
-        let secret = secret(&hello(), &SERVER, &client).unwrap();
-        hmac::sign(&hmac::Key::<Sha512>::new(&secret[..]), key)
+        let mut shared = [0; 32];
+        secret(&hello(), &SERVER, &client, &mut shared).unwrap();
+        hmac::sign(&hmac::Key::<Sha512>::new(&shared), key)
             .as_bytes()
             .to_vec()
     }
@@ -184,7 +187,7 @@ mod tests {
             ocsp: None,
             client_hello: &hello(),
             server_hello: &[2; 90],
-            x25519_private: private,
+            x25519_private: private.as_ref(),
             unix_time: Duration::ZERO,
         })
     }

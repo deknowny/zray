@@ -2,7 +2,7 @@
 //! the server answers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use zray_machine::quic::{Quic, Read};
@@ -18,6 +18,11 @@ pub const CLOSE_CODE: u32 = 0;
 
 /// How much of an answer is read at once while it is not complete.
 const ANSWER_READ: usize = 4 * 1024;
+
+/// How long the server may take nothing of an upload after it has ended its own side without an answer.
+/// Giving up throws the rest away, so this is longer than a pause of a phone's network; a connection that
+/// has died ends sooner, by QUIC's idle timeout.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// What the user gave.
 #[derive(Clone)]
@@ -64,6 +69,13 @@ struct Tcp<S> {
     /// The target has said something.
     has_target_spoken: bool,
     finished: bool,
+    /// The server has ended its side without a word from the target.
+    is_empty: bool,
+    /// So has the application, which its pipe may show only later.
+    has_app_ended: bool,
+    /// Both have, and a part of the upload waits for room. When to stop waiting; every byte that leaves
+    /// puts it off.
+    given_up_at: Option<Instant>,
 }
 
 struct Session<S> {
@@ -209,6 +221,9 @@ impl<S: Copy + Ord> Client<S> {
                 answered: false,
                 has_target_spoken: false,
                 finished: false,
+                is_empty: false,
+                has_app_ended: false,
+                given_up_at: None,
             };
             self.tcp.insert(id, tcp);
         } else if let Some(entry) = streams.get_mut(id) {
@@ -219,11 +234,25 @@ impl<S: Copy + Ord> Client<S> {
         id
     }
 
-    /// The server has thrown away a part of the upload and answered nothing: the stream has
-    /// failed, and a shutdown has to say so. True until the application drops the stream.
+    /// The application has ended its side of a stream. For whoever closes its pipe later than that;
+    /// otherwise the pipe says it.
+    pub fn finish(&mut self, id: StreamId, now: Instant) {
+        if let Some(tcp) = self.tcp.get_mut(&id) {
+            tcp.has_app_ended = true;
+            if tcp.is_empty && tcp.given_up_at.is_none() {
+                // The next turn shows whether anything is left.
+                tcp.given_up_at = Some(now + PATIENCE);
+            }
+        }
+    }
+
+    /// The server has answered nothing, and a part of the upload may be lost: a shutdown has to wait.
+    /// False again once QUIC has taken all of it. If the server has thrown some of it away, or takes
+    /// no more, the stream fails, and this stays true until the application drops it.
     #[must_use]
     pub fn doubts_end(&self, id: StreamId) -> bool {
-        self.refused.contains(&id)
+        let is_waiting = |tcp: &Tcp<S>| tcp.given_up_at.is_some();
+        self.refused.contains(&id) || self.tcp.get(&id).is_some_and(is_waiting)
     }
 
     /// How many bytes of a stream were taken from the application and wait for QUIC to take them.
@@ -302,11 +331,11 @@ impl<S: Copy + Ord> Client<S> {
                 streams.remove(*id);
                 return false;
             }
-            match tcp.advance(quic, entry) {
+            match tcp.advance(now, quic, entry) {
                 Ok(()) => true,
                 Err(error) => {
                     tcp.question.abandon(quic, tcp.finished);
-                    if tcp.is_refused() {
+                    if tcp.is_refused() || tcp.given_up_at.is_some() {
                         self.refused.insert(*id);
                     }
                     entry.state = StreamState::Failed(error);
@@ -334,6 +363,12 @@ impl<S: Copy + Ord> Client<S> {
             session.number = None;
         }
         Ok(())
+    }
+
+    /// When to call [`Client::advance`] although nothing has happened.
+    #[must_use]
+    pub fn wake_at(&self) -> Option<Instant> {
+        self.tcp.values().filter_map(|tcp| tcp.given_up_at).min()
     }
 
     fn greet<Q: Quic<Stream = S>>(&mut self, quic: &mut Q) -> Result<(), DialError> {
@@ -436,13 +471,16 @@ fn lost_upload() -> DialError {
 impl<S: Copy + Ord> Tcp<S> {
     fn advance<Q: Quic<Stream = S>>(
         &mut self,
+        now: Instant,
         quic: &mut Q,
         entry: &mut StreamEntry,
     ) -> Result<(), DialError> {
         let Some(stream) = self.question.open(quic) else {
             return Ok(());
         };
+        let before = (entry.pipes.up.removed(), self.question.unsent.len());
         self.send(quic, stream, entry);
+        let has_moved = before != (entry.pipes.up.removed(), self.question.unsent.len());
         if !self.answered {
             // The answer first; what follows it is already the target's.
             let take = message::take_answer_to_request;
@@ -455,7 +493,7 @@ impl<S: Copy + Ord> Tcp<S> {
             self.has_target_spoken = !rest.is_empty();
             entry.pipes.down.push_slice(&rest);
         }
-        while entry.pipes.down.room() > 0 && !entry.pipes.down.is_ended() {
+        while !self.is_empty && entry.pipes.down.room() > 0 && !entry.pipes.down.is_ended() {
             match quic.read(stream, entry.pipes.down.room()) {
                 Read::Data(data) => {
                     self.has_target_spoken = true;
@@ -464,7 +502,8 @@ impl<S: Copy + Ord> Tcp<S> {
                 Read::Blocked => break,
                 // The application may have ended already: then only reading tells it.
                 Read::End if self.is_refused() => return Err(lost_upload()),
-                Read::End => entry.pipes.down.finish(),
+                Read::End if self.has_target_spoken => entry.pipes.down.finish(),
+                Read::End => self.is_empty = true,
                 Read::Reset => {
                     let detail = "the server reset the stream";
                     return Err(DialError::new(Stage::Proxy, Reason::Closed, detail));
@@ -472,10 +511,42 @@ impl<S: Copy + Ord> Tcp<S> {
             }
         }
         // Lost after the end.
-        if entry.pipes.down.is_ended() && self.is_refused() {
+        if (self.is_empty || entry.pipes.down.is_ended()) && self.is_refused() {
             return Err(lost_upload());
         }
+        if self.is_empty {
+            self.end_empty(now, has_moved, entry)?;
+        }
         Ok(())
+    }
+
+    /// The server has ended without a word. An application that still sends hears of it at once, and the
+    /// upload goes on for as long as it likes. One that has ended may have been told that all is well,
+    /// so its reader gets the end only when nothing can get lost here any more.
+    fn end_empty(
+        &mut self,
+        now: Instant,
+        has_moved: bool,
+        entry: &mut StreamEntry,
+    ) -> Result<(), DialError> {
+        let has_left = entry.pipes.up.is_empty() && self.question.unsent.is_empty();
+        let has_app_ended = self.has_app_ended || entry.pipes.up.is_ended();
+        if has_left || !has_app_ended {
+            self.given_up_at = None;
+            entry.pipes.down.finish();
+            return Ok(());
+        }
+        match self.given_up_at {
+            Some(at) if !has_moved && now >= at => {
+                let detail = "the server ended without an answer and takes no more of the upload";
+                Err(DialError::new(Stage::Proxy, Reason::Timeout, detail))
+            }
+            Some(_) if !has_moved => Ok(()),
+            _ => {
+                self.given_up_at = Some(now + PATIENCE);
+                Ok(())
+            }
+        }
     }
 
     /// See [`Client::doubts_end`]. It counts once the server has ended its side.
@@ -525,6 +596,8 @@ mod tests {
         incoming: VecDeque<Bytes>,
         /// The server does not read any more.
         is_stopped: bool,
+        /// It has no room for more.
+        is_stuck: bool,
         takes_no_datagrams: bool,
     }
 
@@ -557,7 +630,7 @@ mod tests {
             if self.is_stopped {
                 return Err(Stopped);
             }
-            let count = data.len().min(7);
+            let count = if self.is_stuck { 0 } else { data.len().min(7) };
             let sent = self.sent.get_mut(&stream).ok_or(Stopped)?;
             sent.0.extend_from_slice(&data[..count]);
             Ok(count)
@@ -597,6 +670,7 @@ mod tests {
         quic: Fake,
         streams: Streams,
         client: Client<u32>,
+        now: Instant,
     }
 
     impl Bed {
@@ -608,6 +682,7 @@ mod tests {
                     auth: "a secret".to_owned(),
                     rates: OURS,
                 }),
+                now: Instant::now(),
             }
         }
 
@@ -648,11 +723,19 @@ mod tests {
         /// As often as it takes for what is written to leave.
         fn run(&mut self) -> Result<(), DialError> {
             for _ in 0..50 {
-                let now = Instant::now();
-                self.client
-                    .advance(now, &mut self.quic, &mut self.streams)?;
+                self.step()?;
             }
             Ok(())
+        }
+
+        fn step(&mut self) -> Result<(), DialError> {
+            let result = self
+                .client
+                .advance(self.now, &mut self.quic, &mut self.streams);
+            // Or its driver would come back at once, again and again.
+            let wake_at = self.client.wake_at();
+            assert!(wake_at.is_none_or(|at| at > self.now), "wakes in the past");
+            result
         }
 
         fn state(&mut self, id: StreamId) -> StreamState {
@@ -902,6 +985,138 @@ mod tests {
             bed.run().unwrap();
             assert!(!bed.client.doubts_end(id) && bed.client.tcp.is_empty());
         }
+    }
+
+    /// The server ends without a word while a part of the upload waits for room, before or after the
+    /// application does. The end of the application's pipe comes later.
+    fn ended_early(is_app_first: bool) -> (Bed, StreamId) {
+        let (mut bed, id) = Bed::connected();
+        bed.quic.is_stuck = true;
+        say(&mut bed, id, b"more than there is room for");
+        if is_app_first {
+            bed.client.finish(id, bed.now);
+            assert!(!bed.client.doubts_end(id), "the server may still answer");
+        }
+        bed.end();
+        assert_eq!(is_held(&mut bed, id), is_app_first);
+        if !is_app_first {
+            bed.client.finish(id, bed.now);
+        }
+        assert!(bed.client.doubts_end(id));
+        (bed, id)
+    }
+
+    /// The application sees neither an end nor an error.
+    fn is_held(bed: &mut Bed, id: StreamId) -> bool {
+        let entry = bed.streams.get_mut(id).unwrap();
+        !entry.pipes.down.is_ended() && entry.state == StreamState::Open
+    }
+
+    /// The target may only have nothing to say and read on, with pauses of any length.
+    #[test]
+    fn an_application_that_still_sends_sees_an_empty_end_at_once() {
+        let (mut bed, id) = Bed::connected();
+        bed.quic.is_stuck = true;
+        say(&mut bed, id, b"more than there is room for");
+        bed.end();
+        for _ in 0..3 {
+            assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+            assert_eq!(bed.state(id), StreamState::Open);
+            assert!(!bed.client.doubts_end(id));
+            assert_eq!(bed.client.wake_at(), None);
+            bed.now += PATIENCE * 2;
+            bed.run().unwrap();
+        }
+        assert!(bed.client.unsent(id) > 0);
+        bed.quic.is_stuck = false;
+        bed.run().unwrap();
+        assert_eq!(bed.client.unsent(id), 0);
+    }
+
+    /// Whoever ended first may have been told that all is well, so the reader has to hear of a loss. Who
+    /// saw the end before hears of it from the shutdown.
+    #[test]
+    fn a_loss_after_an_empty_answer_is_told() {
+        for is_app_first in [true, false] {
+            let (mut bed, id) = ended_early(is_app_first);
+            bed.quic.is_stopped = true;
+            bed.run().unwrap();
+            assert_eq!(bed.state(id), StreamState::Failed(lost_upload()));
+            let down = &bed.streams.get_mut(id).unwrap().pipes.down;
+            assert_eq!(down.is_ended(), !is_app_first);
+            assert!(bed.client.doubts_end(id));
+            assert_eq!(bed.client.wake_at(), None);
+        }
+    }
+
+    #[test]
+    fn nothing_is_in_doubt_when_the_whole_upload_has_left() {
+        for is_app_first in [true, false] {
+            let (mut bed, id) = ended_early(is_app_first);
+            bed.quic.is_stuck = false;
+            bed.run().unwrap();
+            assert_eq!(bed.state(id), StreamState::Open);
+            assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
+            assert!(!bed.client.doubts_end(id));
+            assert_eq!(bed.client.wake_at(), None);
+        }
+    }
+
+    /// A slow upload has all the time it needs, one that nobody takes has not.
+    #[test]
+    fn a_server_that_takes_no_more_does_not_hold_the_application_for_ever() {
+        for is_app_first in [true, false] {
+            let (mut bed, id) = ended_early(is_app_first);
+            for _ in 0..3 {
+                bed.now += PATIENCE - Duration::from_secs(1);
+                bed.quic.is_stuck = false;
+                bed.step().unwrap();
+                bed.quic.is_stuck = true;
+                bed.run().unwrap();
+                assert_eq!(bed.state(id), StreamState::Open);
+                assert!(bed.client.doubts_end(id));
+            }
+            assert_eq!(bed.client.wake_at(), Some(bed.now + PATIENCE));
+            bed.now += PATIENCE;
+            bed.run().unwrap();
+            let StreamState::Failed(error) = bed.state(id) else {
+                panic!("it waits for ever");
+            };
+            assert_eq!(error.reason, Reason::Timeout);
+            assert!(bed.client.doubts_end(id), "a shutdown hears of it");
+            assert_eq!(bed.client.wake_at(), None);
+        }
+    }
+
+    /// Most protocols show the end of the application in the pipe at once, and nobody calls `finish`.
+    #[test]
+    fn the_end_of_the_pipe_is_the_applications_end_too() {
+        let (mut bed, id) = Bed::connected();
+        bed.quic.is_stuck = true;
+        say(&mut bed, id, b"more than there is room for");
+        bed.streams.get_mut(id).unwrap().pipes.up.finish();
+        bed.end();
+        assert!(is_held(&mut bed, id));
+        assert!(bed.client.doubts_end(id));
+    }
+
+    /// QUIC forgets a stream that was read to its end, and would call it reset.
+    #[test]
+    fn a_stream_is_not_read_after_its_end() {
+        let (mut bed, id) = ended_early(true);
+        let answers = bed.quic.answers.entry(1).or_default();
+        answers.push_back(Read::Reset);
+        bed.run().unwrap();
+        assert!(is_held(&mut bed, id));
+    }
+
+    #[test]
+    fn ending_twice_gives_no_more_time() {
+        let (mut bed, id) = ended_early(false);
+        let until = bed.now + PATIENCE;
+        bed.now += Duration::from_secs(1);
+        bed.client.finish(id, bed.now);
+        assert_eq!(bed.client.wake_at(), Some(until));
     }
 
     #[test]

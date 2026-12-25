@@ -23,7 +23,7 @@ use zray_browser_tls::Error;
 use zray_browser_tls::codec::{
     Reader, extensions, handshake_message, push_block8, push_block16, push_block24, push_u16,
 };
-use zray_browser_tls::crypto::{CipherSuite, Schedule};
+use zray_browser_tls::crypto::{CipherSuite, Schedule, SecretBytes};
 use zray_browser_tls::handshake::message_hash;
 use zray_browser_tls::keyshare::Share;
 use zray_browser_tls::profile::{ext, group, scheme, suite};
@@ -72,7 +72,7 @@ struct ServerSession {
     transcript: Vec<u8>,
     outgoing: std::collections::VecDeque<(Vec<u8>, Option<Keys>)>,
     client_finished: Option<Vec<u8>>,
-    application: Option<(Vec<u8>, Vec<u8>)>,
+    application: Option<(SecretBytes, SecretBytes)>,
     done: bool,
 }
 

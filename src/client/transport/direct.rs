@@ -32,7 +32,8 @@ struct Inner<M> {
     tick: Pin<Box<Sleep>>,
 }
 
-pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>);
+/// And whether it has to [take all](Below::take_all).
+pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>, bool);
 
 impl<M> Drop for Direct<M> {
     fn drop(&mut self) {
@@ -46,12 +47,13 @@ impl<M> Drop for Direct<M> {
 impl<M: Muxed> Direct<M> {
     pub(super) fn new(muxed: M) -> Self {
         let mut streams = Streams::default();
-        Self(Arc::new(Mutex::new(Inner {
+        let inner = Inner {
             muxed,
             stream: streams.add(),
             streams,
             tick: Box::pin(tokio::time::sleep(TICK)),
-        })))
+        };
+        Self(Arc::new(Mutex::new(inner)), false)
     }
 
     fn run(&self, cx: &mut Context<'_>) -> MutexGuard<'_, Inner<M>> {
@@ -117,7 +119,11 @@ impl<M: Muxed> AsyncWrite for Direct<M> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.with(cx, |entry| {
-            let count = data.len().min(entry.pipes.up.room());
+            let count = if self.1 {
+                data.len()
+            } else {
+                data.len().min(entry.pipes.up.room())
+            };
             entry.pipes.up.push_slice(&data[..count]);
             if count == 0 && !data.is_empty() {
                 Poll::Pending
@@ -148,6 +154,16 @@ impl<M: Muxed> Below for Direct<M> {
         let inner = self.0.lock().unwrap();
         let entry = inner.streams.get(inner.stream).unwrap();
         entry.pipes.up.version() + entry.moves
+    }
+
+    fn take_all(&mut self) {
+        self.1 = true;
+    }
+
+    fn is_drained(&self) -> bool {
+        let inner = self.0.lock().unwrap();
+        let entry = inner.streams.get(inner.stream).unwrap();
+        entry.pipes.up.is_empty()
     }
 
     fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {

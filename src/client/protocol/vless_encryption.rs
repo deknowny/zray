@@ -177,20 +177,21 @@ impl ServerKey {
             }
             Self::MlKem(key) => {
                 let (ciphertext, secret) = key.encapsulate(&Zeroizing::new(env.bytes()));
-                Ok((ciphertext.to_vec(), Zeroizing::new(*secret.as_bytes())))
+                Ok((ciphertext.to_vec(), secret.as_bytes().to_vec().into()))
             }
         }
     }
 }
 
-type Secret = Zeroizing<[u8; 32]>;
+/// On the heap: a move out of a `Result` or into the next step then leaves no copy behind.
+type Secret = Zeroizing<Vec<u8>>;
 
 /// The new exchange's two secrets and the chain's last one.
-type United = Zeroizing<[u8; 96]>;
+type United = Zeroizing<Vec<u8>>;
 
 fn agree(ours: &x25519::PrivateKey, theirs: &x25519::PublicKey) -> Result<Secret, DialError> {
-    match ours.agree(theirs) {
-        Ok(secret) => Ok(Zeroizing::new(*secret.as_bytes())),
+    match &ours.agree(theirs) {
+        Ok(secret) => Ok(secret.as_bytes().to_vec().into()),
         Err(_) => Err(broken("an X25519 key that gives no secret")),
     }
 }
@@ -199,7 +200,8 @@ fn agree(ours: &x25519::PrivateKey, theirs: &x25519::PublicKey) -> Result<Secret
 #[derive(Clone)]
 struct Session {
     ticket: [u8; TICKET],
-    secrets: Zeroizing<[u8; 64]>,
+    /// Of its exchange, without the chain's last one.
+    secrets: Zeroizing<Vec<u8>>,
     until: Instant,
 }
 
@@ -207,7 +209,7 @@ fn broken(detail: &str) -> DialError {
     DialError::new(Stage::Proxy, Reason::Protocol, detail)
 }
 
-fn derive(context: &[u8], key: &[u8]) -> Secret {
+fn derive(context: &[u8], key: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0; 32]);
     blake3::derive_key(context, key, &mut *out);
     out
@@ -313,7 +315,7 @@ impl Settings {
     /// The headers' mask, where the look asks for one.
     fn headers(&self, united: &United, iv: &[u8; IV]) -> Option<Headers> {
         (self.look == Look::Random).then(|| Headers {
-            stream: mask(&**united, iv),
+            stream: mask(united, iv),
             header: [0; HEADER],
             have: 0,
             body: 0,
@@ -342,7 +344,7 @@ impl Settings {
                 tie.apply_keystream(&mut exchange[..HASH]);
             }
             out.extend_from_slice(&exchange);
-            let tie = mask(&*secret, &iv);
+            let tie = mask(&secret, &iv);
             last = Some((secret, tie));
         }
         match last {
@@ -602,10 +604,7 @@ fn lock(session: &Mutex<Option<Session>>) -> std::sync::MutexGuard<'_, Option<Se
 }
 
 fn unite(first: &[u8], secret: &Secret) -> United {
-    let mut united = Zeroizing::new([0; 96]);
-    united[..64].copy_from_slice(first);
-    united[64..].copy_from_slice(&**secret);
-    united
+    [first, secret].concat().into()
 }
 
 impl Encrypted {
@@ -636,7 +635,7 @@ impl Encrypted {
     fn ask(&mut self, env: &mut Env<'_>, wire: &mut Pipe) -> Result<(), DialError> {
         let mut out = BytesMut::new();
         let (iv, secret) = self.settings.chain(env, &mut out)?;
-        let mut key = self.settings.aead(&iv, &*secret);
+        let mut key = self.settings.aead(&iv, &secret);
         let (kem, kem_key) = mlkem::generate(&Zeroizing::new(env.bytes()));
         let x25519 = x25519::PrivateKey::from_bytes(env.bytes());
         let keys = [&kem_key.as_bytes()[..], x25519.public_key().as_bytes()].concat();
@@ -689,14 +688,14 @@ impl Encrypted {
     ) -> Result<(), DialError> {
         let mut out = BytesMut::new();
         let (iv, secret) = self.settings.chain(env, &mut out)?;
-        let mut key = self.settings.aead(&iv, &*secret);
+        let mut key = self.settings.aead(&iv, &secret);
         let length = (TICKET + TAG_LEN) as u16;
         key.seal_onto(&length.to_be_bytes(), &[], &mut out);
         let start = out.len();
         key.seal_onto(&session.ticket, &[], &mut out);
-        let united = unite(&*session.secrets, &secret);
+        let united = unite(&session.secrets, &secret);
         let mut sealer = Sealer {
-            key: self.settings.aead(&out[start..], &*united),
+            key: self.settings.aead(&out[start..], &united),
             headers: self.settings.headers(&united, &iv),
         };
         if !app.is_direct()
@@ -749,11 +748,9 @@ impl Encrypted {
                 let headers = self.settings.headers(&united, &ticket);
                 let lives = Duration::from_secs(u16::from_be_bytes([ticket[0], ticket[1]]).into());
                 if self.settings.resumes && lives > TICKET_MARGIN {
-                    let mut secrets = Zeroizing::new([0; 64]);
-                    secrets.copy_from_slice(&united[..64]);
                     *lock(&self.session) = Some(Session {
                         ticket,
-                        secrets,
+                        secrets: united[..64].to_vec().into(),
                         until: env.now + lives - TICKET_MARGIN,
                     });
                 }
@@ -775,7 +772,7 @@ impl Encrypted {
                 let mut iv = [0; IV];
                 iv.copy_from_slice(&data);
                 self.opener = Some(Opener::new(
-                    self.settings.aead(&iv, &*united),
+                    self.settings.aead(&iv, &united),
                     self.settings.headers(&united, &iv),
                 ));
                 Step::Records
@@ -797,20 +794,19 @@ impl Encrypted {
             .open(&ANSWER_NONCE, &[], data)
             .map_err(forged)?;
         let (ciphertext, theirs) = data.split_at(KEM_CIPHERTEXT);
-        let kem = asked.kem.decapsulate(ciphertext);
-        let kem = kem.map_err(|_| broken("a damaged ML-KEM ciphertext"))?;
+        let kem = &asked.kem.decapsulate(ciphertext);
+        let Ok(kem) = kem else {
+            return Err(broken("a damaged ML-KEM ciphertext"));
+        };
         let theirs = x25519::PublicKey::from_slice(theirs);
         let theirs = theirs.map_err(|_| broken("a damaged X25519 key"))?;
         let x25519 = agree(&asked.x25519, &theirs)?;
-        let mut both = Zeroizing::new([0; 64]);
-        both[..32].copy_from_slice(kem.as_bytes());
-        both[32..].copy_from_slice(&*x25519);
-        let united = unite(&*both, &asked.secret);
+        let united = United::new([&kem.as_bytes()[..], &x25519, &asked.secret].concat());
         self.sealer = Some(Sealer {
-            key: self.settings.aead(&asked.keys, &*united),
+            key: self.settings.aead(&asked.keys, &united),
             headers: self.settings.headers(&united, &asked.iv),
         });
-        let key = Box::new(self.settings.aead(data, &*united));
+        let key = Box::new(self.settings.aead(data, &united));
         Ok(Step::Ticket(key, united))
     }
 

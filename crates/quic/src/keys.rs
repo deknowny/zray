@@ -7,7 +7,8 @@ use rock::aead::aes_gcm::{self, Aes128Gcm, Aes256Gcm};
 use rock::aead::chacha20poly1305;
 use rock::aes::{Aes128, Aes256};
 use rock::chacha20;
-use zray_browser_tls::crypto::{CipherSuite, HashAlg};
+use zeroize::Zeroizing;
+use zray_browser_tls::crypto::{CipherSuite, HashAlg, SecretBytes};
 
 const TAG_LEN: usize = 16;
 /// The initial salt of QUIC v1 (RFC 9001 §5.2).
@@ -36,23 +37,24 @@ pub(crate) struct Packet {
 }
 
 impl Packet {
+    /// The key is built in place: moving it out of a `Result` would leave a copy behind.
     pub(crate) fn new(suite: CipherSuite, secret: &[u8]) -> Self {
         let hash = suite.hash();
         let key = hash.expand_label(secret, b"quic key", b"", suite.key_len());
         let iv = hash.expand_label(secret, b"quic iv", b"", 12);
         Self {
             aead: match suite {
-                CipherSuite::Aes128GcmSha256 => {
-                    Aead::Aes128(Aes128Gcm::from_slice(&key).expect("key_len of the suite"))
-                }
-                CipherSuite::Aes256GcmSha384 => {
-                    Aead::Aes256(Aes256Gcm::from_slice(&key).expect("key_len of the suite"))
-                }
-                CipherSuite::Chacha20Poly1305Sha256 => Aead::Chacha(
-                    chacha20poly1305::Key::copy_from_slice(&key).expect("key_len of the suite"),
-                ),
+                CipherSuite::Aes128GcmSha256 => Aead::Aes128(Aes128Gcm::new(
+                    key[..].try_into().expect("key_len of the suite"),
+                )),
+                CipherSuite::Aes256GcmSha384 => Aead::Aes256(Aes256Gcm::new(
+                    key[..].try_into().expect("key_len of the suite"),
+                )),
+                CipherSuite::Chacha20Poly1305Sha256 => Aead::Chacha(chacha20poly1305::Key::new(
+                    *<&[u8; 32]>::try_from(&key[..]).expect("key_len of the suite"),
+                )),
             },
-            iv: iv.try_into().expect("12 bytes asked for"),
+            iv: iv[..].try_into().expect("12 bytes asked for"),
         }
     }
 
@@ -144,7 +146,7 @@ impl PacketKey for Packet {
 pub(crate) enum Header {
     Aes128(Aes128),
     Aes256(Aes256),
-    Chacha([u8; 32]),
+    Chacha(Zeroizing<[u8; 32]>),
 }
 
 impl Header {
@@ -153,15 +155,15 @@ impl Header {
             .hash()
             .expand_label(secret, b"quic hp", b"", suite.key_len());
         match suite {
-            CipherSuite::Aes128GcmSha256 => {
-                Self::Aes128(Aes128::from_slice(&key).expect("key_len of the suite"))
-            }
-            CipherSuite::Aes256GcmSha384 => {
-                Self::Aes256(Aes256::from_slice(&key).expect("key_len of the suite"))
-            }
-            CipherSuite::Chacha20Poly1305Sha256 => {
-                Self::Chacha(key.try_into().expect("key_len of the suite"))
-            }
+            CipherSuite::Aes128GcmSha256 => Self::Aes128(Aes128::new(
+                key[..].try_into().expect("key_len of the suite"),
+            )),
+            CipherSuite::Aes256GcmSha384 => Self::Aes256(Aes256::new(
+                key[..].try_into().expect("key_len of the suite"),
+            )),
+            CipherSuite::Chacha20Poly1305Sha256 => Self::Chacha(Zeroizing::new(
+                *<&[u8; 32]>::try_from(&key[..]).expect("key_len of the suite"),
+            )),
         }
     }
 
@@ -177,7 +179,7 @@ impl Header {
             Self::Chacha(key) => {
                 let [c0, c1, c2, c3, nonce @ ..] = sample;
                 let block = chacha20::keystream_block(
-                    chacha20::Key::new(*key),
+                    chacha20::Key::new(**key),
                     u32::from_le_bytes([c0, c1, c2, c3]),
                     chacha20::Nonce::new(nonce),
                 );
@@ -246,12 +248,12 @@ pub(crate) fn packet_keys(
 }
 
 /// The traffic secret after a key update (RFC 9001 §6.1).
-pub(crate) fn next_secret(hash: HashAlg, secret: &[u8]) -> Vec<u8> {
+pub(crate) fn next_secret(hash: HashAlg, secret: &[u8]) -> SecretBytes {
     hash.expand_label(secret, b"quic ku", b"", hash.len())
 }
 
 /// Client and server secrets of Initial packets.
-pub(crate) fn initial_secrets(dst_cid: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn initial_secrets(dst_cid: &[u8]) -> (SecretBytes, SecretBytes) {
     let hash = HashAlg::Sha256;
     let initial = hash.extract(&INITIAL_SALT, dst_cid);
     (
@@ -321,11 +323,11 @@ mod tests {
     fn client_initial_of_rfc_9001() {
         let (client, server) = initial_secrets(&unhex("8394c8f03e515708"));
         assert_eq!(
-            client,
+            *client,
             unhex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
         );
         assert_eq!(
-            server,
+            *server,
             unhex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
         );
         let header = Header::new(CipherSuite::Aes128GcmSha256, &client);

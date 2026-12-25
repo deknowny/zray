@@ -99,16 +99,19 @@ impl Scheme {
         }
     }
 
-    /// Sends `data` as write number `write`: every chunk becomes a TLS record.
-    pub fn send(&self, env: &mut Env<'_>, write: u32, mut data: BytesMut, wire: &mut Pipe) {
+    /// Sends `data` as write number `write`: every chunk becomes a TLS record. Returns where in the pipe the
+    /// last chunk with some of it stops: only padding may follow.
+    pub fn send(&self, env: &mut Env<'_>, write: u32, mut data: BytesMut, wire: &mut Pipe) -> u64 {
+        let mut data_to = wire.added();
         for step in self.steps(write) {
             let size = match *step {
-                Step::Check if data.is_empty() => return,
+                Step::Check if data.is_empty() => return data_to,
                 Step::Check => continue,
                 Step::Piece(low, high) => env.range(low, high) as usize,
             };
             let mut piece = data.split_to(size.min(data.len()));
-            let padding = if piece.is_empty() {
+            let is_waste = piece.is_empty();
+            let padding = if is_waste {
                 size
             } else {
                 size.saturating_sub(piece.len() + HEADER)
@@ -118,8 +121,15 @@ impl Scheme {
                 piece.put_bytes(0, padding);
             }
             wire.push(piece);
+            if !is_waste {
+                data_to = wire.added();
+            }
         }
-        wire.push(data);
+        if !data.is_empty() {
+            wire.push(data);
+            data_to = wire.added();
+        }
+        data_to
     }
 }
 
@@ -162,6 +172,24 @@ mod tests {
         };
         scheme.send(&mut env, write, BytesMut::zeroed(length), &mut wire);
         std::iter::from_fn(|| wire.pop().map(|chunk| chunk.len())).collect()
+    }
+
+    /// Padding that waits behind the last data is no loss.
+    #[test]
+    fn it_tells_where_the_data_stops() {
+        let scheme = Scheme::parse(b"stop=5\n3=9-9,30-30").unwrap();
+        let mut env = Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(3),
+        };
+        for (length, waste) in [(9, HEADER + 30), (100, 0)] {
+            let mut wire = Pipe::new(usize::MAX);
+            wire.push_slice(b"before");
+            let data_to = scheme.send(&mut env, 3, BytesMut::zeroed(length), &mut wire);
+            assert_eq!(data_to, 6 + length as u64);
+            assert_eq!(wire.added(), data_to + waste as u64);
+        }
     }
 
     #[test]

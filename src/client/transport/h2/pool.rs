@@ -1012,7 +1012,6 @@ impl<C: Carrier> Pool<C> {
         // answer, not one that is unsure.
         let open = self.members.iter_mut().filter(|(_, one)| {
             one.connection.is_some()
-                && !one.is_doubtful()
                 && one.takes_blindly(now)
                 && (!one.is_forgotten() || may_be_dead && one.is_unsure())
         });
@@ -1639,6 +1638,255 @@ mod tests {
         assert!(pool.may_have_second(answered) && pool.has_reserve(answered));
         pool.relieve(now, &mut links);
         assert_eq!(pool.members.len(), 1, "one for another network");
+    }
+
+    /// A pool whose servers are played by hand. Times are in milliseconds.
+    struct Bench {
+        pool: Pool<Connection>,
+        links: Links,
+        random: SeededRandom,
+        start: Instant,
+    }
+
+    impl Bench {
+        fn new(sharing: Sharing) -> Self {
+            Self {
+                pool: Pool::new(sharing),
+                links: Links::default(),
+                random: SeededRandom(1),
+                start: Instant::now(),
+            }
+        }
+
+        fn receive(&mut self, at: u64) {
+            let now = self.start + Duration::from_millis(at);
+            let env = &mut env(now, &mut self.random);
+            self.pool.receive(env, &mut self.links);
+        }
+
+        fn ready(
+            &mut self,
+            at: u64,
+            stream: StreamId,
+            place: &mut Option<LinkId>,
+        ) -> Result<Option<LinkId>, DialError> {
+            let now = self.start + Duration::from_millis(at);
+            let env = &mut env(now, &mut self.random);
+            self.pool.ready(env, &mut self.links, stream, place)
+        }
+
+        /// A connection that is still opening.
+        fn begin(&mut self, at: u64) -> LinkId {
+            let now = self.start + Duration::from_millis(at);
+            let env = &mut env(now, &mut self.random);
+            self.pool.open(env, &mut self.links)
+        }
+
+        /// One whose server has greeted us.
+        fn open(&mut self, at: u64) -> LinkId {
+            let id = self.begin(at);
+            let entry = self.links.get_mut(id).unwrap();
+            entry.state = LinkState::Open { alpn: None };
+            entry.pipes.down.push_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            self.receive(at);
+            id
+        }
+
+        fn fail(&mut self, at: u64, id: LinkId, error: &DialError) {
+            self.links.get_mut(id).unwrap().state = LinkState::Failed(error.clone());
+            self.receive(at);
+        }
+
+        /// Somebody has a place there.
+        fn place(&mut self, id: LinkId) -> Option<LinkId> {
+            self.pool.members.get_mut(&id).unwrap().users += 1;
+            Some(id)
+        }
+
+        /// A request goes out there, and a `PING` with it.
+        fn request(&mut self, id: LinkId) {
+            let (connection, wire) = self.pool.get(&mut self.links, id).unwrap();
+            connection.request(&[(":method".into(), "GET".into())], true, wire);
+        }
+
+        /// The server answers the last `PING`.
+        fn answer(&mut self, at: u64, id: LinkId) {
+            let pipes = &mut self.links.get_mut(id).unwrap().pipes;
+            let sent = std::iter::from_fn(|| pipes.up.pop());
+            let ping = sent.filter(|frame| frame[3] == 6).last().unwrap();
+            pipes.down.push_slice(&[0, 0, 8, 6, 1, 0, 0, 0, 0]);
+            pipes.down.push_slice(&ping[9..]);
+            self.receive(at);
+        }
+
+        /// Somebody asks there and has the answer at once, and no request follows.
+        fn ask(&mut self, at: u64, id: LinkId) {
+            self.receive(at);
+            let (connection, wire) = self.pool.get(&mut self.links, id).unwrap();
+            assert_eq!(connection.check(wire), Health::Asked);
+            self.answer(at, id);
+        }
+    }
+
+    /// Whoever waits for a dead connection beside one in use goes there as soon as that has answered,
+    /// and nobody opens a third.
+    #[test]
+    fn a_used_connection_is_asked_beside_another_with_its_last_question() {
+        let mut bench = Bench::new(Sharing::default());
+        let used = bench.open(0);
+        bench.place(used);
+        bench.request(used);
+        bench.answer(0, used);
+        let dead = bench.open(0);
+
+        bench.receive(2_000);
+        let mut place = None;
+        assert_eq!(bench.ready(2_000, StreamId(1), &mut place), Ok(None));
+        assert_eq!(place, Some(dead));
+        bench.answer(2_050, used);
+        bench.receive(2_400);
+        let found = bench.ready(2_400, StreamId(1), &mut place);
+        assert_eq!(found, Ok(Some(used)));
+        assert_eq!(bench.pool.members.len(), 2);
+    }
+
+    /// A tunnel without traffic is silent between its keep-alives, and its two `PING`s are soon used up.
+    /// That is no reason for another handshake.
+    #[test]
+    fn a_silent_connection_in_use_takes_the_next_request() {
+        let mut bench = Bench::new(Sharing::default());
+        let used = bench.open(0);
+        bench.place(used);
+        bench.request(used);
+        bench.answer(0, used);
+        bench.ask(2_000, used);
+
+        bench.receive(40_000);
+        let mut place = None;
+        let found = bench.ready(40_000, StreamId(1), &mut place);
+        assert_eq!(found, Ok(Some(used)));
+        assert_eq!(bench.pool.members.len(), 1);
+    }
+
+    /// The last `PING` goes out after a long silence: until its answer is late, it is not a connection
+    /// that may not ask.
+    #[test]
+    fn the_answer_to_the_last_question_is_awaited_by_all() {
+        let mut bench = Bench::new(Sharing::default());
+        let link = bench.open(0);
+        bench.ask(2_000, link);
+
+        bench.receive(40_000);
+        let (mut first, mut second) = (None, None);
+        assert_eq!(bench.ready(40_000, StreamId(0), &mut first), Ok(None));
+        assert_eq!(bench.ready(40_000, StreamId(1), &mut second), Ok(None));
+        assert_eq!((first, second), (Some(link), Some(link)));
+        assert_eq!(bench.pool.members.len(), 1);
+        bench.answer(40_050, link);
+        for (stream, place) in [(0, &mut first), (1, &mut second)] {
+            let found = bench.ready(40_050, StreamId(stream), place);
+            assert_eq!(found, Ok(Some(link)));
+        }
+    }
+
+    /// Nobody has answered the new connection, so the network may be away: the request does not go blindly
+    /// to an old one that is probably dead too.
+    #[test]
+    fn a_network_that_does_not_answer_sends_nobody_to_a_forgotten_connection() {
+        let mut bench = Bench::new(Sharing {
+            tries: 0,
+            ..Sharing::default()
+        });
+        let old = bench.open(0);
+        bench.ask(2_000, old);
+        bench.ask(4_000, old);
+
+        bench.receive(40_000);
+        let mut place = None;
+        assert_eq!(bench.ready(40_000, StreamId(1), &mut place), Ok(None));
+        let new = place.unwrap();
+        assert_ne!(new, old);
+        let error = DialError::new(Stage::Connect, Reason::Timeout, "nobody answers");
+        bench.fail(41_000, new, &error);
+        let found = bench.ready(41_000, StreamId(1), &mut place);
+        assert_eq!(found, Err(error));
+    }
+
+    /// Its server has hung up before the first request. One that lives is better than one that opens,
+    /// and that is better than an error.
+    #[test]
+    fn a_dead_new_connection_leaves_the_others() {
+        for has_good in [true, false] {
+            let mut bench = Bench::new(Sharing::default());
+            let dead = bench.open(0);
+            let mut place = None;
+            let found = bench.ready(0, StreamId(1), &mut place);
+            assert_eq!(found, Ok(Some(dead)));
+            let good = has_good.then(|| bench.open(10));
+            let opening = bench.begin(10);
+            let error = DialError::new(Stage::Transport, Reason::Closed, "reset");
+            bench.fail(20, dead, &error);
+            assert_eq!(bench.ready(20, StreamId(1), &mut place), Ok(good));
+            assert_eq!(place, Some(good.unwrap_or(opening)));
+        }
+    }
+
+    /// The same when the only other one is unused and may not ask: the server has hung up on us just now,
+    /// and nobody has heard the other for half a minute.
+    #[test]
+    fn a_dead_new_connection_sends_nobody_to_a_forgotten_one() {
+        let mut bench = Bench::new(Sharing::default());
+        let old = bench.open(0);
+        bench.ask(2_000, old);
+        bench.ask(4_000, old);
+
+        let new = bench.open(40_000);
+        let mut place = None;
+        let found = bench.ready(40_000, StreamId(1), &mut place);
+        assert_eq!(found, Ok(Some(new)));
+        let error = DialError::new(Stage::Transport, Reason::Closed, "reset");
+        bench.fail(40_010, new, &error);
+        let found = bench.ready(40_010, StreamId(1), &mut place);
+        assert_eq!(found, Err(error));
+    }
+
+    /// The server refuses a new connection. Of the old ones, one that can be asked goes before one that
+    /// cannot, though more requests share it.
+    #[test]
+    fn a_refused_request_asks_before_it_goes_blindly() {
+        let mut bench = Bench::new(Sharing::default());
+        let used = bench.open(0);
+        bench.place(used);
+        bench.request(used);
+        bench.answer(0, used);
+        let forgotten = bench.open(0);
+        bench.ask(2_000, forgotten);
+        bench.ask(4_000, forgotten);
+
+        let new = bench.begin(40_000);
+        let mut place = bench.place(new);
+        let error = DialError::new(Stage::Connect, Reason::Refused, "no more");
+        bench.fail(40_000, new, &error);
+        assert_eq!(bench.ready(40_000, StreamId(1), &mut place), Ok(None));
+        assert_eq!(place, Some(used));
+    }
+
+    /// And one with room in its window goes before one that is full of unread answers.
+    #[test]
+    fn a_refused_request_leaves_unread_answers_alone() {
+        let mut bench = Bench::new(Sharing::default());
+        let clogged = bench.open(0);
+        let (connection, _) = bench.pool.get(&mut bench.links, clogged).unwrap();
+        connection.clog();
+        let used = bench.open(0);
+        bench.place(used);
+
+        let new = bench.begin(2_000);
+        let mut place = bench.place(new);
+        let error = DialError::new(Stage::Connect, Reason::Refused, "no more");
+        bench.fail(2_000, new, &error);
+        assert_eq!(bench.ready(2_000, StreamId(1), &mut place), Ok(None));
+        assert_eq!(place, Some(used));
     }
 
     #[test]

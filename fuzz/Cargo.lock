@@ -1074,6 +1074,7 @@ dependencies = [
  "ruzstd",
  "tokio",
  "webpki-roots",
+ "zeroize",
  "zray-machine",
 ]
 
@@ -1184,6 +1185,7 @@ dependencies = [
  "quinn-proto",
  "rock",
  "tokio",
+ "zeroize",
  "zray-browser-tls",
  "zray-machine",
 ]

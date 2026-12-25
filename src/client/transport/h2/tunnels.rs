@@ -72,15 +72,15 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
 
 /// How long a stream that nobody reads any more is kept while nothing of its upload moves. Its requests
 /// are given up after that, and a server may then drop what it has not passed on.
-const LINGER: Duration = Duration::from_secs(10);
+pub(crate) const LINGER: Duration = Duration::from_secs(10);
 /// And at most, whatever moves.
-const LONGEST_LINGER: Duration = Duration::from_secs(30);
+pub(crate) const LONGEST_LINGER: Duration = Duration::from_secs(30);
 /// How long a server gets to pass on what it has when the answer to it begins.
 const PASSING_ON: Duration = Duration::from_secs(2);
 /// More streams than that do not stay, and not with more bytes that have not left: this is memory for
 /// nobody. A browser that closes a page full of requests is far from both.
-const MOST_LEAVING: usize = 256;
-const MOST_UNSENT: usize = 8 * 1024 * 1024;
+pub(crate) const MOST_LEAVING: usize = 256;
+pub(crate) const MOST_UNSENT: usize = 8 * 1024 * 1024;
 
 /// Of an answer that nobody reads this much is let in, if the upload was over long before the
 /// application went. It is a download that somebody cancelled, and it goes on at full speed.

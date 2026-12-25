@@ -1,5 +1,7 @@
 //! The client as [`zray_quic_tokio`] runs it, and the mask as `zray_quic` wants it.
 
+use std::time::Instant;
+
 use bytes::BytesMut;
 use zray_hysteria1::client::{CLOSE_CODE, Client, Credentials};
 use zray_hysteria1::xplus::Xplus;
@@ -40,6 +42,10 @@ impl Protocol for Hysteria {
         self.client.doubts_end(stream)
     }
 
+    fn finish(&mut self, stream: StreamId, now: Instant) {
+        self.client.finish(stream, now);
+    }
+
     fn open_udp(&mut self) -> SessionId {
         self.client.open_udp()
     }
@@ -76,6 +82,10 @@ impl Protocol for Hysteria {
         self.client.accepted().map(|_| Accepted { udp })
     }
 
+    fn wake_at(&self) -> Option<Instant> {
+        self.client.wake_at()
+    }
+
     fn explain(&self, error: DialError) -> DialError {
         // Servers say no and close the connection at once: the close overtakes the words.
         if error.reason != Reason::Closed || !self.client.is_being_judged() {
@@ -104,7 +114,14 @@ impl PacketMask for Mask {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::time::Duration;
+
+    use bytes::Bytes;
     use zray_hysteria1::message::Rates;
+    use zray_machine::quic::{self, QuicStreams, Read, Stopped};
+    use zray_outbound::Host;
+    use zray_quic::{StreamId as Stream, VarInt};
 
     use super::*;
 
@@ -118,5 +135,91 @@ mod tests {
         let hysteria = Hysteria::new(Credentials { auth, rates }, Rate::default());
         let closed = DialError::new(Stage::Security, Reason::Closed, "closed");
         assert_eq!(hysteria.explain(closed.clone()), closed);
+    }
+
+    /// The streams of a server that lets the client in, reaches the target, takes nothing for it and ends
+    /// without a word.
+    #[derive(Default)]
+    struct Line {
+        opened: u32,
+        answers: BTreeMap<Stream, VecDeque<Read>>,
+    }
+
+    impl Line {
+        const TARGET: u32 = 2;
+
+        fn answer(&mut self, stream: u32, answers: impl Into<VecDeque<Read>>) {
+            let stream = VarInt::from_u32(stream).into();
+            self.answers.insert(stream, answers.into());
+        }
+    }
+
+    impl QuicStreams for Line {
+        type Stream = Stream;
+
+        fn open_bi(&mut self) -> Option<Stream> {
+            self.opened += 1;
+            Some(VarInt::from_u32(self.opened).into())
+        }
+        fn open_uni(&mut self) -> Option<Stream> {
+            self.open_bi()
+        }
+        fn accept_uni(&mut self) -> Option<Stream> {
+            None
+        }
+        fn read(&mut self, stream: Stream, _: usize) -> Read {
+            let answers = self.answers.get_mut(&stream);
+            answers
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(Read::Blocked)
+        }
+        fn write(&mut self, stream: Stream, data: &[u8]) -> Result<usize, Stopped> {
+            let is_stuck = stream == Stream::from(VarInt::from_u32(Self::TARGET));
+            Ok(if is_stuck { 0 } else { data.len() })
+        }
+        fn finish(&mut self, _: Stream) {}
+        fn reset(&mut self, _: Stream, _: u32) {}
+        fn stop(&mut self, _: Stream, _: u32) {}
+    }
+
+    impl quic::Quic for Line {
+        fn max_datagram_size(&mut self) -> Option<usize> {
+            None
+        }
+        fn send_datagram(&mut self, _: Bytes) {}
+        fn read_datagram(&mut self) -> Option<Bytes> {
+            None
+        }
+    }
+
+    /// The driver learns through this alone that the application has ended, and when to come back.
+    #[test]
+    fn the_driver_hears_when_an_upload_is_given_up() {
+        let mut line = Line::default();
+        // Yes, two rates and no words; then yes, no session and no words.
+        let login = [&[1_u8][..], &[0; 18]].concat();
+        let reached = [&[1_u8][..], &[0; 6]].concat();
+        line.answer(1, [Read::Data(login.into())]);
+        line.answer(Line::TARGET, [Read::Data(reached.into()), Read::End]);
+        let rates = Rates {
+            send: 1,
+            receive: 1,
+        };
+        let auth = "secret".to_owned();
+        let mut hysteria = Hysteria::new(Credentials { auth, rates }, Rate::default());
+        let mut streams = Streams::default();
+        let target = Target::new(Host::parse("target.invalid"), 80);
+        let id = hysteria.open_tcp(&mut streams, target);
+        let now = Instant::now();
+        hysteria
+            .client
+            .advance(now, &mut line, &mut streams)
+            .unwrap();
+        assert!(streams.get(id).unwrap().pipes.down.is_finished());
+        assert_eq!(hysteria.wake_at(), None);
+        assert!(!hysteria.doubts_end(id));
+        hysteria.finish(id, now);
+        assert!(hysteria.doubts_end(id));
+        assert_eq!(hysteria.wake_at(), Some(now + Duration::from_secs(300)));
     }
 }

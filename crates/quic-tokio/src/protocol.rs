@@ -24,10 +24,14 @@ pub trait Protocol: Send + 'static {
 
     /// The server has ended the stream, and whether that was a failure shows only after our side's
     /// end: a shutdown waits until the stream fails, which the protocol has to see to. It stays
-    /// true until the stream is dropped. Where our end is told late the protocol cannot know that
-    /// the application has ended: without [`Protocol::answers_after_the_end`] only a stream that
-    /// has failed already may be in doubt.
+    /// true until the stream is dropped, or until it has turned out that nothing was lost. Where our
+    /// end is told late (without [`Protocol::answers_after_the_end`]) the pipe does not show that the
+    /// application has ended, only [`Protocol::finish`] does.
     fn doubts_end(&self, stream: StreamId) -> bool;
+
+    /// The application has ended its side; the pipe may show that only later. Told once, and not
+    /// after the connection is over.
+    fn finish(&mut self, _stream: StreamId, _now: Instant) {}
 
     fn open_udp(&mut self) -> SessionId;
     /// The datagrams of a session.
