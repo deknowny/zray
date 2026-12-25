@@ -102,6 +102,10 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     fn is_drained(&self) -> bool {
         true
     }
+    /// See [`Layer::is_closed`].
+    fn is_closed(&self) -> bool {
+        false
+    }
     /// What became of the upload if the server has ended the stream. Waits while the server may
     /// still say so, see [`Upload`].
     fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
@@ -197,9 +201,16 @@ impl<S: Below> Below for LayerStream<S> {
         self.app.up.version() + self.wire.moves()
     }
 
+    fn is_closed(&self) -> bool {
+        self.layer.is_closed() || self.wire.io.is_closed()
+    }
+
     // No `take_all`: only a UDP session stands on one of these, and its end is never let through.
 
     fn poll_upload(&self, cx: &mut Context<'_>) -> Poll<Upload> {
+        if self.layer.has_lost() {
+            return Poll::Ready(Upload::Cut);
+        }
         self.wire.io.poll_upload(cx)
     }
 
@@ -575,6 +586,9 @@ pub struct LayerStream<S> {
     parting: Option<Parting>,
     /// The server took all the application wrote and ended the stream before the application did.
     is_taken: bool,
+    /// The server had closed the connection before the application ended, and all it had written was with
+    /// the stream below by then. What the layer still says at the end is nobody's loss.
+    is_closed_before: bool,
     /// The application's own end went through, and the server had not said whether it took all, or some
     /// of it was still here.
     is_in_doubt: bool,
@@ -632,6 +646,7 @@ impl<S: Below> LayerStream<S> {
             waiting: None,
             parting: None,
             is_taken: false,
+            is_closed_before: false,
             is_in_doubt: false,
             is_whole: false,
             late: 0,
@@ -731,7 +746,12 @@ impl<S: Below> LayerStream<S> {
                 while self.wire.pipes.down.pop().is_some() {}
                 self.wire.pump(cx)
             } else {
+                let known = (self.layer.is_closed(), self.layer.has_lost());
                 let result = self.layer.advance(env, &mut self.app, &mut self.wire.pipes);
+                if known != (self.layer.is_closed(), self.layer.has_lost()) {
+                    // One half has found it, and it is the other that has to hear of it.
+                    self.wakers.wake_by_ref();
+                }
                 if self.app.down.len() > unread
                     && let Some(parting) = &mut self.parting
                 {
@@ -863,8 +883,7 @@ impl<S: Below> LayerStream<S> {
 
     /// Before something is written, or the application ends: see `is_whole`.
     fn note_whole(&mut self) {
-        let is_empty = self.app.up.is_empty() && self.wire.is_flushed();
-        self.is_whole |= is_empty
+        self.is_whole |= self.has_passed_on()
             && !self.app.up.is_ended()
             && matches!(self.poll_told(), Poll::Ready(Upload::Taken));
     }
@@ -881,6 +900,13 @@ impl<S: Below> LayerStream<S> {
         self.refusal().or_else(|| {
             matches!(self.poll_told(), Poll::Ready(Upload::Cut)).then(|| cut().into_io())
         })
+    }
+
+    /// Why nothing that is written now arrives. After a server's close what was written before it is no
+    /// loss, so only a write asks this.
+    fn write_error(&self) -> Option<io::Error> {
+        self.loss()
+            .or_else(|| Below::is_closed(self).then(|| cut().into_io()))
     }
 
     /// The writer's error waits here until the reader has the whole answer: many applications stop
@@ -935,6 +961,19 @@ impl<S: Below> LayerStream<S> {
         }
     }
 
+    /// What the application's end says once its data is with the stream below. If the reader has had its
+    /// end already, nobody else can tell of a loss any more.
+    fn poll_let_go(&mut self) -> Poll<io::Result<()>> {
+        self.is_in_doubt = true;
+        if self.has_told_end
+            && let Err(error) = ready!(self.poll_end())
+        {
+            self.has_told_writer = true;
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(()))
+    }
+
     /// Waits until it is known whether the server took everything before either side ended.
     fn poll_taken(&self) -> Poll<io::Result<()>> {
         self.poll_told().map(|upload| match upload {
@@ -943,6 +982,11 @@ impl<S: Below> LayerStream<S> {
                 Ok(())
             }
         })
+    }
+
+    /// Everything the application has written so far is with the stream below.
+    fn has_passed_on(&self) -> bool {
+        self.app.up.is_empty() && self.wire.is_flushed()
     }
 
     /// Everything the application wrote before its end is with the stream below.
@@ -968,7 +1012,7 @@ impl<S: Below> LayerStream<S> {
     /// See [`Below::poll_upload`].
     fn poll_told(&self) -> Poll<Upload> {
         let waker = Waker::from(self.wakers.clone());
-        self.wire.io.poll_upload(&mut Context::from_waker(&waker))
+        Below::poll_upload(self, &mut Context::from_waker(&waker))
     }
 
     /// Waits until the layer's own handshake is over.
@@ -1043,11 +1087,12 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if this.app.up.is_ended() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if this.accepted(data.len()) == 0 {
+        // Nobody reads any more, so a server's close may have come unnoticed.
+        if this.accepted(data.len()) == 0 || this.has_told_end {
             this.drive();
         }
         this.note_whole();
-        if this.loss().is_some() {
+        if this.loss().is_some() || (Below::is_closed(this) && !data.is_empty()) {
             // The stream may have failed for a reason that is worth more, and there may be more to read.
             this.drive();
             let late = this.late.saturating_add(data.len());
@@ -1055,7 +1100,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 this.late = late;
                 return Poll::Ready(Ok(data.len()));
             }
-            if let Some(error) = this.loss() {
+            if let Some(error) = this.write_error() {
                 this.late = usize::MAX;
                 ready!(this.poll_heard());
                 this.has_told_writer = true;
@@ -1127,8 +1172,16 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 }
             }
         }
+        this.is_closed_before |= Below::is_closed(this)
+            && this.has_passed_on()
+            && !this.app.up.is_ended()
+            && this.loss().is_none()
+            && !this.is_withheld();
         this.app.up.finish();
         this.drive();
+        if this.is_closed_before {
+            return Poll::Ready(Ok(()));
+        }
         if let Some(error) = this.refusal() {
             if this.is_goodbye() && !this.is_withheld() {
                 return Poll::Ready(Ok(()));
@@ -1149,6 +1202,9 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if has_passed && this.is_taken {
             return Poll::Ready(Ok(()));
         }
+        if this.is_let_through && this.has_told_end {
+            return this.poll_let_go();
+        }
         // Asked once: it may change at any time.
         match this.poll_told() {
             Poll::Ready(Upload::Cut) => {
@@ -1162,8 +1218,9 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
             Poll::Ready(upload) if has_passed => {
                 // Open: the layer tells our end late, as Trojan and Shadowsocks do, and below nobody knows
                 // of it yet.
-                this.is_in_doubt |=
-                    matches!(upload, Upload::Untold | Upload::Awaited | Upload::Open);
+                if matches!(upload, Upload::Untold | Upload::Awaited | Upload::Open) {
+                    return this.poll_let_go();
+                }
                 Poll::Ready(Ok(()))
             }
             // Nobody could tell the reader of a loss.
@@ -1174,13 +1231,12 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 let moves = Below::moves(this);
                 ready!(this.ending.poll(moves, &mut Context::from_waker(&waker)));
                 this.is_let_through = true;
-                this.is_in_doubt = true;
                 // The application may leave at once, and only what is below stays. That is without the end
                 // if the layer tells it late, as Trojan and Shadowsocks do: over HTTP/2 and HTTP/3 a
                 // stream dropped before that counts as given up, and the rest is lost.
                 this.wire.io.take_all();
                 this.drive();
-                Poll::Ready(Ok(()))
+                this.poll_let_go()
             }
         }
     }

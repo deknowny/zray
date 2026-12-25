@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use zray_machine::{DialError, Duplex, Env, LinkId, LinkState, Links, Multiplexer, Pipe, Streams};
 
-use super::super::carrier::{Carrier, Health, Lines, Pulse, Reply};
+use super::super::carrier::{Carrier, Health, Lines, Pulse, Reach, Reply};
 use super::Field;
 use super::connection::Connection;
 use super::pool::Sharing;
@@ -53,8 +53,14 @@ impl Carrier for Connection {
         connection
     }
 
+    const KNOWS_LINE: bool = true;
+
     fn is_in_line(&self, id: u64, wire: &Duplex) -> bool {
         Self::is_in_line(self, number(id), wire)
+    }
+
+    fn reach(&mut self, id: u64, wire: &mut Duplex) -> Reach {
+        Self::reach(self, number(id), wire)
     }
 
     fn line(wire: &Duplex) -> (u64, usize) {
@@ -110,6 +116,16 @@ impl Carrier for Connection {
         Self::request(self, fields, is_last, wire).into()
     }
 
+    fn try_request(
+        &mut self,
+        fields: &[Field],
+        is_last: bool,
+        asks_along: bool,
+        wire: &mut Duplex,
+    ) -> u64 {
+        Self::try_request(self, fields, is_last, asks_along, wire).into()
+    }
+
     fn send_from(&mut self, id: u64, from: &mut Pipe, wire: &mut Duplex) -> bool {
         self.send_body(number(id), from, true, wire)
     }
@@ -157,6 +173,36 @@ impl Carrier for Connection {
 
     fn check(&mut self, wire: &mut Duplex) -> Health {
         Self::check(self, wire)
+    }
+
+    const TRIES: bool = true;
+
+    fn look(&self) -> Health {
+        Self::look(self)
+    }
+
+    fn is_quiet(&self) -> bool {
+        Self::is_quiet(self)
+    }
+
+    fn words(&self) -> u64 {
+        Self::words(self)
+    }
+
+    fn answer_due(&self) -> Option<Instant> {
+        Self::spare_at(self)
+    }
+
+    fn ask_late(&mut self, wire: &mut Duplex) {
+        Self::ask_late(self, wire);
+    }
+
+    fn take_held(&mut self) -> Option<bool> {
+        Self::take_held(self)
+    }
+
+    fn stop_trying(&mut self) {
+        Self::stop_trying(self);
     }
 
     fn ask_beside(&mut self, wire: &mut Duplex) {

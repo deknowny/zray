@@ -97,6 +97,9 @@ pub(crate) struct Sharing {
     pub knock: bool,
     /// See [`crate::client::Limits::silence`].
     pub silence: Duration,
+    /// The server begins its response to a request without a body before the target has said anything, so
+    /// such a request shows whether a silent connection is alive.
+    pub has_early_answers: bool,
 }
 
 impl Default for Sharing {
@@ -114,6 +117,7 @@ impl Default for Sharing {
             tries: 1,
             knock: false,
             silence: Duration::from_secs(30),
+            has_early_answers: false,
         }
     }
 }
@@ -242,6 +246,9 @@ impl<C: Carrier> Member<C> {
     }
 }
 
+/// After so many in a row, requests are no questions any more: see [`Sharing::has_early_answers`].
+const HELD_ANSWERS: u32 = 2;
+
 /// The connections of one transport.
 #[derive(Debug)]
 pub(crate) struct Pool<C> {
@@ -275,6 +282,8 @@ pub(crate) struct Pool<C> {
     refusals: BTreeMap<StreamId, DialError>,
     /// See [`Pool::renewed`].
     is_renewing: bool,
+    /// How many tried requests in a row got no early answer, up to [`HELD_ANSWERS`].
+    held_answers: u32,
     /// In a row.
     failed_renewals: u32,
     renew_at: Option<Instant>,
@@ -305,6 +314,7 @@ impl<C: Carrier> Pool<C> {
             tries: 0,
             refusals: BTreeMap::new(),
             is_renewing: false,
+            held_answers: 0,
             failed_renewals: 0,
             renew_at: None,
             first_wake: None,
@@ -411,7 +421,40 @@ impl<C: Carrier> Pool<C> {
             }
             is_calm &= member.is_calm();
         }
+        if self.tries() {
+            let connections = self.members.values_mut();
+            for connection in connections.filter_map(|one| one.connection.as_mut()) {
+                match connection.take_held() {
+                    Some(true) => self.held_answers += 1,
+                    Some(false) => self.held_answers = 0,
+                    None => {}
+                }
+            }
+            if !self.tries() {
+                let connections = self.members.values_mut();
+                for connection in connections.filter_map(|one| one.connection.as_mut()) {
+                    connection.stop_trying();
+                }
+            }
+        }
         is_calm
+    }
+
+    /// Whether a request is sent on a silent connection without a question before it, see
+    /// [`Sharing::has_early_answers`].
+    pub(crate) const fn tries(&self) -> bool {
+        C::TRIES && self.sharing.has_early_answers && self.held_answers < HELD_ANSWERS
+    }
+
+    /// The last tried request got no early answer. The next one shows whether that was chance.
+    pub(crate) const fn may_hold_answers(&self) -> bool {
+        self.held_answers > 0
+    }
+
+    /// See [`Carrier::answer_due`].
+    pub(super) fn answer_due(&self, id: LinkId) -> Option<Instant> {
+        let connection = self.members.get(&id)?.connection.as_ref()?;
+        connection.answer_due()
     }
 
     /// The requests something happened to since the last time: `None` stands for all of the
@@ -493,6 +536,8 @@ impl<C: Carrier> Pool<C> {
         stream: Option<StreamId>,
         place: &mut Option<LinkId>,
     ) -> Result<Option<LinkId>, DialError> {
+        // An open upload has data that must not be sent twice.
+        let tries = stream.is_some() && self.tries();
         loop {
             // The silent one did not answer either, so the refusal stands. Another try would end the same.
             if place.is_none()
@@ -587,8 +632,16 @@ impl<C: Carrier> Pool<C> {
                 && let Some(wire) = links.wire(id)
             {
                 member.is_stirred = true;
-                match connection.check(wire) {
-                    Health::Good => {
+                let health = if tries {
+                    connection.look()
+                } else {
+                    connection.check(wire)
+                };
+                if tries && matches!(health, Health::Late | Health::Doubtful) {
+                    connection.ask_late(wire);
+                }
+                match health {
+                    Health::Good | Health::Quiet => {
                         let is_last_resort = std::mem::take(&mut member.is_last_resort);
                         if connection.is_unsure() && !is_last_resort {
                             self.leave(env.now, place);
@@ -600,14 +653,18 @@ impl<C: Carrier> Pool<C> {
                         return Ok(Some(id));
                     }
                     Health::Asked => {
-                        self.ask_all(links);
+                        if !tries {
+                            self.ask_all(links);
+                        }
                         return Ok(None);
                     }
                     // Another is opened beside it, and the request takes whichever is ready.
                     Health::Late => {
                         let wants_spare = !has_refusal && connection.wants_spare();
                         let mut other = None;
-                        if self.join(env.now, &mut other) {
+                        if self.join(env.now, &mut other)
+                            || tries && self.join_quiet(env.now, &mut other)
+                        {
                             self.leave(env.now, place);
                             *place = other;
                             continue;
@@ -625,7 +682,9 @@ impl<C: Carrier> Pool<C> {
                             }
                             self.open(env, links);
                         }
-                        self.ask_all(links);
+                        if !tries {
+                            self.ask_all(links);
+                        }
                         return Ok(None);
                     }
                     // Nothing of the request was sent there: it goes to another.
@@ -996,6 +1055,21 @@ impl<C: Carrier> Pool<C> {
         if let Some((id, member)) =
             good.min_by_key(|(_, member)| (member.is_clogged(), member.busy()))
         {
+            member.users += 1;
+            member.reuses -= 1;
+            *place = Some(*id);
+        }
+        place.is_some()
+    }
+
+    /// Takes a place on a silent connection that no request has tried since. The next one shows whether it
+    /// is alive, and that costs no other connection.
+    fn join_quiet(&mut self, now: Instant, place: &mut Option<LinkId>) -> bool {
+        let quiet = self.members.iter_mut().filter(|(_, member)| {
+            let connection = member.connection.as_ref();
+            member.accepts(now) && connection.is_some_and(|one| one.look() == Health::Quiet)
+        });
+        if let Some((id, member)) = quiet.min_by_key(|(_, member)| member.busy()) {
             member.users += 1;
             member.reuses -= 1;
             *place = Some(*id);

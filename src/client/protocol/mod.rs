@@ -17,6 +17,16 @@ use zray_machine::{DatagramCodec, DialError, Layer, PacketLayer, Target};
 
 use super::settings::{Protocol, StreamServer};
 
+/// The most that a protocol says of its own after the application's end, if it is so little that it
+/// cannot be taken for an upload. Vision's last block may be long, so that does not count.
+pub(crate) const fn last_words(protocol: &Protocol) -> usize {
+    if matches!(protocol, Protocol::Vmess(_)) {
+        vmess::MAX_END
+    } else {
+        0
+    }
+}
+
 /// A protocol with its credentials.
 pub trait ProxyProtocol: Send + Sync + Debug {
     /// The machine for one TCP connection to `target`.
