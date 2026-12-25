@@ -1250,8 +1250,7 @@ async fn answer_late(
     taken
 }
 
-/// How much the system holds of what nobody reads. Left to itself, it may take more after a while, and
-/// what stood still moves on.
+/// How much the system holds of what nobody reads.
 const HELD: u32 = 64 * 1024;
 
 /// Its connections hold [`HELD`].
@@ -1290,6 +1289,15 @@ fn narrow_listener() -> TcpListener {
 /// What was still here arrives later, also without the application, or the reader hears that it did not.
 #[tokio::test]
 async fn an_end_behind_a_target_that_does_not_read_is_let_through() {
+    // How much more than finds room is with the layer. Otherwise nothing may be there, and then there is
+    // nothing to wait for.
+    tokio::join!(
+        ends_behind_a_full_connection(0),
+        ends_behind_a_full_connection(100_000)
+    );
+}
+
+async fn ends_behind_a_full_connection(more: usize) {
     // More than the system's buffers take.
     let data: Vec<u8> = (0..=250).cycle().take(32 << 20).collect();
     for then in [Then::Reads, Then::ReadsAlone, Then::Ends, Then::Breaks] {
@@ -1298,20 +1306,33 @@ async fn an_end_behind_a_target_that_does_not_read_is_let_through() {
         let application = async {
             let mut stream = stream_over(Arc::new(NarrowDialer), &listener).await;
             let mut sent = 0;
-            let pause = Duration::from_secs(1);
+            // Windows takes as much again 1 to 2.1 s after the connection stood still, also of a bare socket.
+            // There it was once in 6 s; if it comes again, the pause begins anew.
+            let pause = Duration::from_secs(3);
             while let Ok(count) = tokio::time::timeout(pause, stream.write(&data[sent..])).await {
                 sent += count.unwrap();
                 assert!(sent < data.len(), "everything finds room");
             }
+            if more > 0 {
+                stream.stuff(&data[sent..sent + more]);
+                sent += more;
+            }
+            let before = stream.left();
+            assert!(before[0] >= more, "the layer has less: {before:?}");
             let started = Instant::now();
             let ending = tokio::time::timeout(Duration::from_secs(10), stream.shutdown()).await;
             ending.expect("the end waits for ever").unwrap();
-            let took = started.elapsed().as_secs();
-            let left = stream.left();
-            assert!(
-                (2..9).contains(&took),
-                "{then:?}: {took} s, {sent} written, {left:?}"
-            );
+            let took = started.elapsed();
+            let after = stream.left();
+            let what =
+                format!("{then:?}, {more} more: {took:?}, {sent} written, {before:?}, {after:?}");
+            println!("{what}");
+            // It waits for what the stream below has not got yet, and for nothing else.
+            let limits = if before[0] > 0 { 2..9 } else { 0..2 };
+            assert!(limits.contains(&took.as_secs()), "{what}");
+            // Whoever is told that all is well while some of it is still here must hear of a loss later.
+            assert!(after[1] + after[2] > 0, "the connection takes more: {what}");
+            assert!(stream.is_in_doubt(), "nobody would hear of a loss: {what}");
             if then == Then::ReadsAlone {
                 drop(stream);
                 tell.send(sent).unwrap();

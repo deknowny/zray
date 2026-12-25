@@ -34,7 +34,13 @@ use crate::link::shown_name;
 /// What is kept while the next `POST` may not go out yet, so no `POST` is much larger. Servers hand
 /// one on only when all of it is there: on a slow line a larger one is a silence that ends the
 /// session.
-const MAX_WAITING: usize = 512 * 1024;
+const MAX_WAITING: usize = 352 * 1024;
+/// While something leaves, no less than this is taken from the application at once: every time wakes
+/// it, and that costs more than the bytes.
+const STEP: usize = 64 * 1024;
+/// From this size on the pause after a `POST` follows its size. Smaller ones have the whole pause: they
+/// would be too many.
+const LARGE: usize = 128 * 1024;
 /// A tunnel that has sent everything counts as finished once nothing has come for so long. Until then
 /// it may be a large download.
 const QUIET_DOWNLOAD: Duration = Duration::from_millis(500);
@@ -142,6 +148,7 @@ fn tunnels<C: Carrier>(
                 download: None,
                 upload_place: None,
                 former_places: Vec::new(),
+                awaits_next: false,
                 stuck_since: None,
                 is_resting: false,
                 received_at: None,
@@ -670,6 +677,9 @@ struct PacketUp {
     /// Worn out ones that still owe answers to `POST`s, and the newest until there is another: given
     /// back, they would be closed.
     former_places: Vec<LinkId>,
+    /// The newest of them is kept only until the next connection is open. That one has no request of
+    /// this tunnel yet, so its opening gives the tunnel no turn.
+    awaits_next: bool,
     /// Since when no connection takes a `POST`.
     stuck_since: Option<Instant>,
     /// See [`Pool::rest`](super::h2::pool::Pool::rest).
@@ -732,6 +742,10 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         self.has_unsent()
     }
 
+    fn awaits_connection(&self) -> bool {
+        self.awaits_next
+    }
+
     fn request(&self) -> Option<Request> {
         // With a part of the upload lost, headers alone do not make this the better of two tunnels.
         self.download.filter(|_| self.lost.is_none())
@@ -777,6 +791,14 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
                 .map(Bytes::len)
                 .sum::<usize>()
     }
+
+    #[cfg(test)]
+    fn copies(&self) -> usize {
+        let sending = self.sending.as_ref().map(|(_, post, _)| post);
+        let posts = self.unanswered.values().chain(sending);
+        let kept = posts.filter_map(|post| post.kept.as_ref());
+        kept.chain(self.refused.values()).map(Bytes::len).sum()
+    }
 }
 
 impl PacketUp {
@@ -819,6 +841,7 @@ impl PacketUp {
             // Over several connections, and over HTTP/3 always, answers come in any order: even the
             // headers of the download may still be on their way.
             self.lost = Some((scene.env.now, error));
+            self.awaits_next = false;
             self.forget_posts(scene);
             scene.pool.leave_line(scene.stream);
             entry.replay = None;
@@ -830,7 +853,12 @@ impl PacketUp {
             }
             return Ok(self.await_answer(scene.env.now, entry)? || received);
         }
-        entry.pipes.up.forward(&mut self.waiting);
+        // What waits and what leaves count together.
+        let leaving = self.sending.as_ref().map_or(0, |(_, _, body)| body.len());
+        self.waiting.limit(MAX_WAITING.saturating_sub(leaving));
+        if leaving == 0 || self.waiting.is_empty() || self.waiting.room() >= STEP {
+            entry.pipes.up.forward(&mut self.waiting);
+        }
         let sent = self.upload(scene, download.link)?;
         entry.moves += u64::from(sent || self.unanswered.len() != owed);
         entry.is_sending = self.has_unsent() || !self.unanswered.is_empty();
@@ -930,6 +958,7 @@ impl PacketUp {
     ) -> bool {
         let now = scene.env.now;
         let until = *self.over_since.get_or_insert(now) + LAST_ANSWERS;
+        self.awaits_next = false;
         // Others may wait for its turn or for the answer to its last `POST`.
         scene.pool.leave_line(scene.stream);
         let skipped = entry.pipes.up.skip(entry.pipes.up.len()) > 0;
@@ -1010,11 +1039,17 @@ impl PacketUp {
         first: LinkId,
     ) -> Result<bool, DialError> {
         let now = scene.env.now;
-        let has_next = self
-            .upload_place
-            .is_some_and(|link| scene.pool.takes(now, link));
+        // One that has carried its share itself does as well as the one before it.
+        let has_next = self.upload_place.is_some_and(|link| {
+            let pool = &scene.pool;
+            pool.takes(now, link) || pool.has_spare(link) && !pool.is_doubtful(link)
+        });
         // The newest one carries on until there is another.
         let kept = self.former_places.last().copied().filter(|_| !has_next);
+        self.awaits_next = kept.is_some()
+            && self
+                .upload_place
+                .is_some_and(|link| scene.pool.failure(link).is_none());
         let sending = self.sending.as_ref().map(|(_, post, _)| post.request.link);
         let unanswered = &self.unanswered;
         self.former_places.retain(|place| {
@@ -1053,7 +1088,7 @@ impl PacketUp {
             size = size.min(MAX_IN_HEADERS);
         }
         let again = self.refused.pop_first();
-        let is_full = again.is_none() && size > MAX_WAITING && self.waiting.len() >= MAX_WAITING;
+        let is_new = again.is_none();
         let mut body = Pipe::new(MAX_WAITING);
         let (number, kept) = if let Some((number, data)) = again {
             body.push_slice(&data);
@@ -1071,6 +1106,7 @@ impl PacketUp {
             self.number += 1;
             (self.number - 1, kept.map(BytesMut::freeze))
         };
+        let length = body.len();
         let data = if is_in_headers {
             body.take(body.len()).unwrap_or_default()
         } else {
@@ -1098,11 +1134,14 @@ impl PacketUp {
             self.sending = Some((number, post, body));
         }
         let mut pause = u64::from(self.interval.roll(scene.env)) * 1_000;
-        // It belongs to a `POST` of the size the link allows. After one that is full and still
-        // smaller it is shorter by as much, or it would limit the speed.
+        // It belongs to a `POST` of the size the link allows. After a large one that is still smaller it
+        // is shorter by as much, or it would limit the speed: ours are smaller than most links allow,
+        // and an application that shares the processor does not always fill them.
+        // Links often spell out the defaults, so 30 ms in one mean the same as nothing.
         let is_usual = self.interval == Options::default().post_interval;
-        if is_full && is_usual && !scene.pool.is_short() {
-            pause = pause * MAX_WAITING as u64 / size as u64;
+        let is_large = is_new && (LARGE..size).contains(&length);
+        if is_large && is_usual && !scene.pool.is_short() {
+            pause = pause * length as u64 / size as u64;
         }
         self.next_at = Some(now + Duration::from_micros(pause));
         Ok(true)
@@ -1134,6 +1173,15 @@ impl PacketUp {
         let mut old = former
             .find(|link| pool.has_spare(*link) && !pool.is_doubtful(*link))
             .or_else(|| pool.has_spare(first).then_some(first));
+        // Two worn-out ones at once: a third would add up. The newest carries a few requests more until
+        // the oldest has its last answers.
+        if self.upload_place.is_none()
+            && self.former_places.len() > 1
+            && old.is_some_and(|link| !pool.is_doubtful(link))
+        {
+            self.stuck_since = None;
+            return Ok(old);
+        }
         // Close to what servers usually take, one `POST` at a time.
         let mut is_open = old.is_some();
         for link in self.former_places.iter().rev().copied().chain([first]) {

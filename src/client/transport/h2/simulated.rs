@@ -14,8 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use zray_machine::{
-    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Progress, Reason,
-    SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
+    DialError, Duplex, Env, Layer, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, Progress,
+    Reason, SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
 };
 use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
@@ -24,7 +24,7 @@ use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, T
 use super::super::direct::{Application, Direct, Muxed};
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
-use super::tunnels::TURNS;
+use super::tunnels::{HELD, TURNS};
 use crate::client::driver::{Below, LayerStream, Shared};
 use crate::client::parting::{Parting, is_end_answered, is_reach_told};
 use crate::client::security::{Alpn, Connector};
@@ -123,6 +123,8 @@ struct Echo {
     is_gone: bool,
     /// Requests that met the fault or came after it had said that it takes no more.
     refused: Rc<Cell<usize>>,
+    /// `POST`s, over any connections.
+    requests: Rc<Cell<usize>>,
     /// How much went into each download.
     echoed: BTreeMap<u32, usize>,
     /// Says nothing at all for so long.
@@ -170,6 +172,7 @@ impl Echo {
             fault: None,
             is_gone: false,
             refused: Rc::default(),
+            requests: Rc::default(),
             echoed: BTreeMap::new(),
             sleeps: Duration::ZERO,
             awake_at: None,
@@ -258,6 +261,7 @@ impl Echo {
                 frame(&mut self.out, 0, 0, id, &[0; 10_000]);
             }
         } else {
+            self.requests.set(self.requests.get() + 1);
             // The download may be on another connection, which this server does not see.
             let to = self.sessions.get(&session).copied();
             self.uploads.insert(id, to.unwrap_or(ELSEWHERE));
@@ -426,6 +430,8 @@ struct Phone {
     is_first_only: bool,
     /// How many connections in place of worn-out ones fail before one opens.
     failing_renewals: usize,
+    /// So much longer they take to open.
+    slow_renewals: Duration,
     renewals: usize,
     /// At this time the connections there are fall silent; new ones work.
     silence_at: Duration,
@@ -438,6 +444,11 @@ struct Phone {
     replays: bool,
     /// The system takes nothing for a silent connection.
     is_full: bool,
+    /// Applications write as through the real driver: pieces of this size, but no more than there is
+    /// room for, and the first may reach the target twice if it is small.
+    piece: Option<usize>,
+    /// From these times on the last application has so much to say.
+    speech: Vec<(Duration, usize)>,
     /// A failed request is only counted.
     endures: bool,
     /// Applications only say that they have sent everything, and the server does not hear it.
@@ -476,6 +487,7 @@ impl Phone {
             refused: 0,
             is_first_only: false,
             failing_renewals: 0,
+            slow_renewals: Duration::ZERO,
             renewals: 0,
             silence_at: Duration::MAX,
             revives_at: Duration::MAX,
@@ -483,6 +495,8 @@ impl Phone {
             is_told: false,
             replays: false,
             is_full: false,
+            piece: None,
+            speech: Vec::new(),
             endures: false,
             lingers: false,
             is_thorough: false,
@@ -502,6 +516,10 @@ impl Phone {
 
     /// Applications read and write what they can.
     fn work(&mut self, now: Duration) {
+        let said = self.speech.iter().take_while(|(at, _)| *at <= now).last();
+        if let (Some((_, size)), Some(task)) = (said, self.tasks.last_mut()) {
+            task.pause_after = *size;
+        }
         for (number, task) in self.tasks.iter_mut().enumerate() {
             if now < task.at || (task.done.is_some() && !self.lingers) {
                 continue;
@@ -523,9 +541,13 @@ impl Phone {
             let entry = self.streams.get_mut(id).unwrap();
             let byte = |place: usize| (place * 7 + number) as u8;
             while entry.pipes.up.room() > 0 && task.sent < allowed {
-                let size = (allowed - task.sent).min(5_000);
+                let piece = self
+                    .piece
+                    .map_or(5_000, |piece| piece.min(entry.pipes.up.room()));
+                let size = (allowed - task.sent).min(piece);
                 let part: BytesMut = (task.sent..task.sent + size).map(byte).collect();
-                let is_whole = size == task.size;
+                let is_small_start = task.sent == 0 && size <= MAX_REPLAY;
+                let is_whole = size == task.size || self.piece.is_some() && is_small_start;
                 entry.replay = (self.replays && is_whole).then(|| part.clone());
                 entry.pipes.up.push(part);
                 task.sent += size;
@@ -615,6 +637,9 @@ impl Client for Phone {
                         .entry(id)
                         .or_insert_with(|| host.connect(ServerId(0)));
                     let dialed = *self.dialed.entry(connection).or_insert(host.now());
+                    if entry.is_renewal && host.now() < dialed + self.slow_renewals {
+                        return false;
+                    }
                     if entry.state == LinkState::Connecting
                         && host.now() >= dialed + self.dial_limit
                     {
@@ -663,11 +688,20 @@ impl Client for Phone {
         let next = tasks.map(|task| start + task.at);
         let silence = start.checked_add(self.silence_at);
         let now = self.now;
-        let dials = self.dialed.values().map(|at| *at + self.dial_limit);
+        let limits = [self.dial_limit, self.slow_renewals];
+        let dials = self
+            .dialed
+            .values()
+            .flat_map(|at| limits.map(|limit| *at + limit));
+        let speech = self.speech.iter().map(|(at, _)| start + *at);
         next.chain(self.machine.wake_at())
             .chain(silence)
             .chain(start.checked_add(self.revives_at))
-            .chain(dials.filter(|at| now.is_some_and(|now| *at > now)))
+            .chain(
+                dials
+                    .chain(speech)
+                    .filter(|at| now.is_some_and(|now| *at > now)),
+            )
             .min()
     }
 }
@@ -1224,12 +1258,23 @@ fn pieces(
     until: Duration,
     echo: impl Fn(usize) -> Echo + 'static,
 ) -> (World<Phone>, Posts, Vec<usize>) {
+    pieces_over(1, Path::default(), tasks, requests, until, echo)
+}
+
+fn pieces_over(
+    seed: u64,
+    path: Path,
+    tasks: &[(u64, usize)],
+    requests: u32,
+    until: Duration,
+    echo: impl Fn(usize) -> Echo + 'static,
+) -> (World<Phone>, Posts, Vec<usize>) {
     let extra = format!(
         "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22hMaxRequestTimes%22:{requests}%7D%7D"
     );
     let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
-    let mut world = World::new(1, Phone::new(&transport, tasks));
-    let server = world.add_server(Path::default());
+    let mut world = World::new(seed, Phone::new(&transport, tasks));
+    let server = world.add_server(path);
     world.client.endures = true;
     for task in &mut world.client.tasks {
         task.is_echoed = false;
@@ -1282,6 +1327,331 @@ fn what_a_leaving_server_refused_goes_out_again() {
     assert!(!has_failed(&world));
     assert!(is_whole(&posts, 300), "{:?}", posts.borrow().keys());
     assert!((4..=6).contains(&world.usage().connections));
+}
+
+/// How an upload of 1000 pieces went over connections that carry `share` requests each.
+struct Replaced {
+    renewals: usize,
+    /// The most connections at a time.
+    most: usize,
+    /// The longest time there were more than two.
+    worst: Duration,
+    /// What there was when there were more than three: the age of each connection and its state.
+    crowded: Vec<String>,
+}
+
+/// Every piece arrives once, or this is a panic.
+fn replaced(seed: u64, path: Path, share: u32, end: Duration) -> Replaced {
+    const STEP: Duration = Duration::from_millis(5);
+    let mut until = Duration::from_secs(1);
+    let tasks = [(0, 1_000_000)];
+    let (mut world, posts, _) = pieces_over(seed, path, &tasks, share, until, |_| Echo::new());
+    let (mut most, mut now, mut worst) = (0, Duration::ZERO, Duration::ZERO);
+    let mut crowded = Vec::new();
+    while until < end {
+        until += STEP;
+        world.run(until);
+        let client = &mut world.client;
+        let alive = client.connections.len();
+        if alive > 3 && alive > most {
+            let time = client.now.unwrap();
+            for (link, connection) in &client.connections {
+                let age = client.dialed.get(connection).map(|at| time - *at);
+                client.links.drive(*link, |entry| {
+                    let waits = entry.pipes.up.len();
+                    let state = &entry.state;
+                    crowded.push(format!(
+                        "{until:?}: {link:?} {age:?} {state:?} {waits} wait"
+                    ));
+                    false
+                });
+            }
+        }
+        most = most.max(alive);
+        now = if alive > 2 {
+            now + STEP
+        } else {
+            Duration::ZERO
+        };
+        worst = worst.max(now);
+    }
+    let renewals = world.client.renewals;
+    println!("{share}, seed {seed}: {renewals} renewals, at most {most}, three for {worst:?}");
+    println!("{crowded:#?}");
+    assert!(is_whole(&posts, 1_000), "{} arrived", posts.borrow().len());
+    Replaced {
+        renewals,
+        most,
+        worst,
+        crowded,
+    }
+}
+
+/// A slow line that loses packets: a handshake takes seconds.
+fn lossy() -> Path {
+    Path {
+        delay: Duration::from_millis(150),
+        loss: 30,
+        rate: Some(60_000),
+        ..Path::default()
+    }
+}
+
+/// A new connection takes the place of the worn-out one: the download's own stays, and beside it there
+/// is one for the upload, two only until the old one has its last answers.
+#[test]
+fn a_new_connection_takes_the_place_of_the_old_one() {
+    let good = (1, Path::default(), 400, 20);
+    let slow = (1..=5).map(|seed| (seed, lossy(), 5_000, 120));
+    for (seed, path, longest, end) in [good].into_iter().chain(slow) {
+        let got = replaced(seed, path, 100, Duration::from_secs(end));
+        assert!((8..=12).contains(&got.renewals), "{}", got.renewals);
+        assert!(got.most <= 3, "seed {seed}: {:?}", got.crowded);
+        assert!(
+            got.worst < Duration::from_millis(longest),
+            "{:?}",
+            got.worst
+        );
+    }
+}
+
+/// The same where the next replacement is due before the last one has its first answer: the old ones
+/// do not add up. With seed 2 the newest one falls silent while the one before it still owes answers, and
+/// a fourth is opened in its stead, as before `POST`s became smaller.
+#[test]
+fn replacements_in_a_row_do_not_add_up() {
+    let mut wrong = Vec::new();
+    for (seed, most) in [(1, 3), (2, 4), (3, 3), (4, 3), (5, 3)] {
+        let got = replaced(seed, lossy(), 20, Duration::from_secs(120));
+        assert!(got.renewals >= 20, "{}", got.renewals);
+        if got.most > most || got.worst >= Duration::from_secs(10) {
+            wrong.push((seed, got.most, got.worst, got.crowded));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An upload may be over while its last replacement still opens. The worn-out connection goes all the
+/// same once it has its answers and the new one is ready, and not only with the tunnel.
+#[test]
+fn a_replacement_nobody_writes_to_lets_the_old_one_go() {
+    let mut wrong = Vec::new();
+    // Wherever the end falls: before a replacement is begun, while it opens, or after that. It opens
+    // long after the last answer, which would give the upload another turn.
+    for count in 40..=160 {
+        let tasks = [(0, count * 1_000)];
+        let end = Duration::from_secs(5);
+        let (mut world, posts, _) = pieces(&tasks, 20, Duration::ZERO, |_| Echo::new());
+        world.client.slow_renewals = Duration::from_millis(300);
+        world.run(end);
+        assert!(!has_failed(&world));
+        assert!(is_whole(&posts, count as u32), "{count}");
+        // The download's own and the newest one.
+        let left = world.client.connections.len();
+        if left > 2 {
+            wrong.push((count, left));
+        }
+    }
+    assert!(wrong.is_empty(), "pieces, connections: {wrong:?}");
+}
+
+/// Uploads that never end send `size` bytes together over a fast line, and a connection carries a tenth
+/// of the usual share of requests, so this is what ten times as much is with the usual one. How many
+/// connections there were, how many of them in place of worn-out ones, and how many `POST`s.
+fn crowd(uploads: usize, size: usize) -> (u64, usize, usize) {
+    let extra = "%7B%22xmux%22:%7B%22maxConcurrency%22:%2216-32%22,%22hMaxRequestTimes%22:%2260-90%22%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let tasks = vec![(0, 1_000_000_000); uploads];
+    let mut world = World::new(1, Phone::new(&transport, &tasks));
+    let server = world.add_server(Path {
+        delay: Duration::from_millis(25),
+        rate: Some(62_500_000),
+        ..Path::default()
+    });
+    let (requests, posts) = (Rc::new(Cell::new(0)), Posts::default());
+    let (count, taken) = (requests.clone(), posts.clone());
+    world.listen(server, move || {
+        Box::new(Echo {
+            requests: count.clone(),
+            posts: taken.clone(),
+            // It never gives more: enough for all.
+            window: 1_000_000_000,
+            ..Echo::new()
+        })
+    });
+    for task in &mut world.client.tasks {
+        task.is_echoed = false;
+    }
+    let (mut until, mut arrived) = (Duration::ZERO, 0);
+    while arrived < size {
+        until += Duration::from_millis(100);
+        assert!(until < Duration::from_secs(120), "{arrived} arrived");
+        world.run(until);
+        let new = std::mem::take(&mut *posts.borrow_mut());
+        arrived += new.values().map(Vec::len).sum::<usize>();
+    }
+    println!("{uploads} uploads: {arrived} arrived in {until:?}");
+    let renewals = world.client.renewals;
+    (world.usage().connections, renewals, requests.get())
+}
+
+/// Smaller requests wear a connection out sooner, but not by much. As much as 500 Mbit/s carry in 20 s,
+/// scaled. With requests of 512 KiB there were 4 connections for 12 uploads and 5 for 28, measured here.
+#[test]
+fn a_crowd_of_uploads_opens_few_connections() {
+    let mut wrong = Vec::new();
+    for (uploads, before, more) in [(12, 4, 2), (28, 5, 3)] {
+        let (connections, renewals, requests) = crowd(uploads, 250 * 512 * 1024);
+        println!("{connections} connections, {renewals} renewals, {requests} requests");
+        assert!(renewals >= 2, "{uploads}: nothing wore out");
+        if connections > before + more {
+            wrong.push((uploads, connections));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// What waits for the next `POST` and what is left of the one on its way out count together, however
+/// the server's window cuts it, and an upload of any size gets to its end.
+#[test]
+fn an_upload_holds_no_more_than_one_post() {
+    const KB: usize = 1024;
+    let run = |size: usize, window: usize, until: u64| {
+        let transport = "type=xhttp&path=/p&mode=packet-up";
+        let mut world = World::new(1, Phone::new(transport, &[(0, size)]));
+        let server = world.add_server(Path {
+            rate: Some(2_000_000),
+            ..Path::default()
+        });
+        let posts = Posts::default();
+        let taken = posts.clone();
+        world.listen(server, move || {
+            Box::new(Echo {
+                posts: taken.clone(),
+                window,
+                ..Echo::new()
+            })
+        });
+        world.client.tasks[0].is_echoed = false;
+        world.run(Duration::from_secs(until));
+        let arrived: Vec<u8> = posts.borrow().values().flatten().copied().collect();
+        (world.client.tasks[0].sent, arrived)
+    };
+    // The window closes in the middle of a request and never opens again.
+    for window in [100_000, 400_000, 700_000] {
+        let (sent, arrived) = run(5_000_000, window, 5);
+        let held = sent - arrived.len();
+        println!("{window}: {held} held");
+        // The queue above, and a write that found the last byte of room in each.
+        assert!(held < 352 * KB + 64 * KB + 2 * 5_000, "{window}: {held}");
+    }
+    // It opens as fast as the server reads: what is left at the end is smaller than one step.
+    for size in [288, 351, 352, 353, 416, 417, 480, 800] {
+        for size in [size * KB - 1, size * KB, size * KB + 1] {
+            let (_, arrived) = run(size, 0, 20);
+            let sent = (0..size).map(|place| (place * 7) as u8);
+            assert!(
+                arrived.iter().copied().eq(sent),
+                "{size}: {}",
+                arrived.len()
+            );
+        }
+    }
+}
+
+/// Full queues and as many copies as there may be, all at once.
+#[test]
+fn an_upload_at_its_worst_holds_what_the_document_says() {
+    const KB: usize = 1024;
+    // Six `POST`s of 40 KiB, of which five are kept, so many milliseconds apart. Then, before the pause
+    // after the last one is over, all the rest. The last piece overshoots the most when the first is one
+    // byte short of the others.
+    let held = |delay: u64, apart: u64, first: usize| {
+        let transport = "type=xhttp&path=/p&mode=packet-up";
+        let mut world = World::new(1, Phone::new(transport, &[(0, 3_000_000)]));
+        let server = world.add_server(Path {
+            delay: Duration::from_millis(delay),
+            ..Path::default()
+        });
+        // It answers no `POST`, and its window closes in a large one.
+        world.listen(server, move || {
+            Box::new(Echo {
+                is_mute: true,
+                window: 400_000,
+                ..Echo::new()
+            })
+        });
+        let at = |count: u64| Duration::from_millis(500 + count * apart);
+        let small = (1..=6).map(|count| (at(count), count as usize * 40 * KB));
+        let rest = [(5, 240 * KB + first), (6, usize::MAX)];
+        let rest = rest.map(|(later, size)| (at(6) + Duration::from_millis(later), size));
+        world.client.speech = small.chain(rest).collect();
+        world.client.tasks[0].pause_after = 0;
+        world.client.tasks[0].is_echoed = false;
+        world.client.piece = Some(32 * KB);
+        HELD.set([(0, 0); 2]);
+        world.run(Duration::from_secs(5));
+        HELD.get()[0]
+    };
+    let mut worst = (0, 0);
+    for delay in [1, 10, 40] {
+        for apart in [35, 50, 100, 200] {
+            for first in [1, 16 * KB, 32 * KB - 1, 32 * KB] {
+                let held = held(delay, apart, first);
+                println!("{delay} ms, {apart} ms apart, {first}: {held:?}");
+                worst = worst.max(held);
+            }
+        }
+    }
+    let (held, copies) = worst;
+    println!("at worst {held} bytes, {copies} of them copies");
+    assert_eq!(copies, 200 * KB, "not the worst case: {held}");
+    assert!(held >= 640 * KB, "not the worst case: {held}");
+    assert!(held <= 648 * KB, "{held}");
+}
+
+/// An opening is tried a second time only while its first small piece is all there is. What the
+/// application writes from then on waits in front of both tunnels, so nothing else is full.
+#[test]
+fn a_second_try_never_meets_a_full_upload() {
+    const KB: usize = 1024;
+    let mut worst = (0, 0);
+    let (mut tried, mut not_tried) = (0, 0);
+    for is_full in [false, true] {
+        // The rest comes before the silence is noticed, during the second try and after it.
+        for later in (1..800).step_by(20) {
+            let transport = "type=xhttp&path=/p&mode=packet-up";
+            let tasks = [(0, 1_000), (1_001, 1_000_000)];
+            let mut world = world(1, transport, Path::default(), &tasks);
+            world.client.silence_at = Duration::from_millis(1_000);
+            world.client.replays = true;
+            world.client.is_full = is_full;
+            world.client.endures = true;
+            world.client.piece = Some(32 * KB);
+            world.client.speech = vec![
+                (Duration::from_millis(1_001), 16 * KB),
+                (Duration::from_millis(1_001 + later), usize::MAX),
+            ];
+            HELD.set([(0, 0); 2]);
+            world.run(Duration::from_secs(4));
+            let [alone, beside] = HELD.get();
+            assert!(alone.0 <= 648 * KB, "{later}: {alone:?}");
+            *(if beside.0 > 0 {
+                &mut tried
+            } else {
+                &mut not_tried
+            }) += 1;
+            worst = worst.max(beside);
+        }
+    }
+    let (held, copies) = worst;
+    println!(
+        "beside a second try {held} bytes, {copies} of them copies: {tried} tried, {not_tried} not"
+    );
+    assert!(tried > 0 && not_tried > 0, "{tried}, {not_tried}");
+    assert!(held >= 80 * KB, "the queue was not full: {held}");
+    // The queue in front, and the first piece with a copy of it in both tunnels.
+    assert!(held <= 64 * KB + 4 * MAX_REPLAY, "{held}");
 }
 
 /// A second refusal of the same piece is the end.
@@ -1888,7 +2258,7 @@ fn the_pause_follows_the_size_of_the_post() {
             Box::new(echo)
         });
         world.client.tasks[0].is_echoed = false;
-        // 39 `POST`s with 30 ms between them would take longer.
+        // 56 `POST`s with 30 ms between them would take longer. The application is never late here.
         world.run(Duration::from_millis(1_000));
         let sizes: Vec<usize> = posts.borrow().values().map(Vec::len).collect();
         assert!(sizes.iter().all(|size| *size < 600_000), "{sizes:?}");
@@ -1897,6 +2267,116 @@ fn the_pause_follows_the_size_of_the_post() {
     assert_eq!(run(""), SIZE);
     let named = "&extra=%7B%22scMinPostsIntervalMs%22%3A31%7D";
     assert!(run(named) < SIZE);
+}
+
+/// When `POST`s go out, in milliseconds, if the application writes `size` bytes as soon as the last ones
+/// have left. The server takes and answers everything at once.
+fn post_times(size: usize, extra: &str, until: u64) -> Vec<u64> {
+    let mut layer = Alone::new(&format!("type=xhttp&path=/p&mode=packet-up{extra}"));
+    let start = Instant::now();
+    let status = Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
+    let (mut times, mut written) = (Vec::new(), 0);
+    for millis in 0..until {
+        if written == times.len() {
+            written += 1;
+            let entry = layer.streams.get_mut(layer.stream).unwrap();
+            entry.pipes.up.push_slice(&vec![7; size]);
+        }
+        loop {
+            let env = &mut Env {
+                now: start + Duration::from_millis(millis),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            layer
+                .machine
+                .advance(env, &mut layer.streams, &mut layer.links);
+            let link = layer.links.get_mut(LinkId(0)).unwrap();
+            if !matches!(link.state, LinkState::Open { .. }) {
+                link.state = LinkState::Open { alpn: None };
+                // Everything fits into the server's window.
+                let mut head = BytesMut::new();
+                frame(&mut head, 4, 0, 0, &[0, 4, 1, 0, 0, 0]);
+                frame(&mut head, 8, 0, 0, &[0x70, 0, 0, 0]);
+                link.pipes.down.push(head);
+                continue;
+            }
+            let mut sent = BytesMut::new();
+            while let Some(part) = link.pipes.up.pop() {
+                sent.extend_from_slice(&part);
+            }
+            if sent.is_empty() {
+                break;
+            }
+            let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            let mut left = sent.strip_prefix(&greeting[..]).unwrap_or(&sent);
+            let mut answers = BytesMut::new();
+            while let [_, high, low, kind, flags, a, b, c, d, rest @ ..] = left {
+                left = &rest[usize::from(u16::from_be_bytes([*high, *low]))..];
+                let id = u32::from_be_bytes([*a, *b, *c, *d]);
+                // The first request is the download.
+                if *kind == 1 && id != 1 {
+                    times.push(millis);
+                } else if *kind == 0 && flags & 1 != 0 {
+                    frame(&mut answers, 1, 5, id, &status);
+                }
+            }
+            if !answers.is_empty() {
+                link.pipes.down.push(answers);
+            }
+        }
+    }
+    times
+}
+
+/// Where many uploads share a processor, the application is a little late, and a `POST` is not full. That
+/// does not cost the whole pause, but there is one: for each byte as much as after 1 MB, the most that a
+/// link allows as a rule. Small ones wait for all of it.
+#[test]
+fn the_pause_after_a_smaller_post_is_shorter() {
+    const KB: usize = 1024;
+    for (size, wanted) in [
+        (352 * KB, 11),
+        (300 * KB, 10),
+        (130 * KB, 4),
+        (128 * KB, 4),
+        (128 * KB - 1, 30),
+        (64 * KB, 30),
+        (1_000, 30),
+    ] {
+        let times = post_times(size, "", 1_000);
+        let gaps: Vec<u64> = times.windows(2).map(|two| two[1] - two[0]).collect();
+        // The bytes come with the next turn, and that is a millisecond later.
+        let is_right = |gap: &u64| (wanted..=wanted + 1).contains(gap);
+        assert!(
+            !gaps.is_empty() && gaps.iter().all(is_right),
+            "{size}: {gaps:?}"
+        );
+        assert!(times.len() as u64 <= 1_000 / wanted + 1, "{}", times.len());
+        // Never faster than 1 MB in 30 ms.
+        assert!(gaps.iter().all(|gap| gap * 1_000_000 >= 30 * size as u64));
+    }
+}
+
+/// A pause that the link names stays as it is. But 30 ms are the default, and links often spell out the
+/// defaults: that means the same as nothing. A `POST` of the size that the link allows has the whole
+/// pause in any case.
+#[test]
+fn a_pause_that_the_link_names_stays() {
+    for (extra, wanted) in [
+        ("%22scMinPostsIntervalMs%22:30", 10),
+        ("%22scMinPostsIntervalMs%22:31", 31),
+        ("%22scMinPostsIntervalMs%22:100", 100),
+        ("%22scMaxEachPostBytes%22:307200", 30),
+    ] {
+        let times = post_times(307_200, &format!("&extra=%7B{extra}%7D"), 400);
+        let gaps: Vec<u64> = times.windows(2).map(|two| two[1] - two[0]).collect();
+        let is_right = |gap: &u64| (wanted..=wanted + 1).contains(gap);
+        assert!(
+            !gaps.is_empty() && gaps.iter().all(is_right),
+            "{extra}: {gaps:?}"
+        );
+    }
 }
 
 /// One stream of a multiplexer on one connection, as a [`Layer`].
@@ -3221,9 +3701,12 @@ impl Muxed for OverOne {
 /// application reads, and only a loss is an error, after the whole answer.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
+    /// What the driver has. Nothing gets there by writing: all queues have one limit.
+    const REST: usize = 50_000;
     let mut wrong = Vec::new();
     for transport in &MODES[..4] {
-        for limit in [150_000, usize::MAX] {
+        // All of the first is with the machine: more has no room before the server reads.
+        for limit in [120_000, usize::MAX] {
             for is_cut in [false, true] {
                 // Only there does nothing leave before the server lets it in.
                 if is_cut && *transport != MODES[2] {
@@ -3234,8 +3717,12 @@ async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
                 let (go_on, goes_on) = oneshot::channel();
                 let application = async {
                     let mut application = Application::new(one);
-                    let sent = application.fill(limit).await;
+                    let mut sent = application.fill(limit).await;
                     assert!(sent == limit || limit == usize::MAX, "{what}: {sent}");
+                    if limit == usize::MAX {
+                        application.stuff(REST);
+                        sent += REST;
+                    }
                     let ended = application.end().await;
                     if !matches!(ended, Ok(took) if took.as_millis().abs_diff(2_000) < 100) {
                         wrong.push(format!("{what}, {sent} bytes: {ended:?}"));
@@ -3377,6 +3864,8 @@ async fn an_end_told_late_hides_no_loss() {
 #[tokio::test(start_paused = true)]
 async fn an_upload_outlives_its_application() {
     const SIZE: usize = 120_000;
+    /// What the driver has. Nothing gets there by writing: all queues have one limit.
+    const REST: usize = 50_000;
     for transport in &MODES[..4] {
         for (limit, goes_on) in [
             (SIZE, true),
@@ -3391,8 +3880,12 @@ async fn an_upload_outlives_its_application() {
             let taken = echo.taken.clone();
             let application = async {
                 let mut application = Application::new(one);
-                let sent = application.fill(limit).await;
+                let mut sent = application.fill(limit).await;
                 assert!(sent == limit || limit == usize::MAX, "{what}: {sent}");
+                if limit == usize::MAX {
+                    application.stuff(REST);
+                    sent += REST;
+                }
                 let took = application.end().await.expect(&what);
                 assert!(took < Duration::from_millis(2_100), "{what}: {took:?}");
                 let _kept = if goes_on {
@@ -4749,6 +5242,93 @@ fn a_cancelled_download_does_not_go_on() {
         let (_, time) = wasted(transport, 0, 5_000, false, Some(5_500));
         assert!((2_500..=2_600).contains(&time), "{transport}: {time} ms");
     }
+}
+
+/// All of an upload left long ago, and only a connection that nobody needs any more still opens. That is
+/// no upload on its way: the cancelled download does not go on for longer.
+#[test]
+fn a_connection_still_opening_does_not_prolong_a_cancelled_download() {
+    const LEAVES: u64 = 5_000;
+    let extra = "%7B%22xmux%22:%7B%22hMaxRequestTimes%22:2%7D%7D";
+    let mut layer = Alone::new(&format!("{}&extra={extra}", MODES[2]));
+    let start = Instant::now();
+    let status = Encoder::new().encode(&[(":status".to_owned(), "200".to_owned())]);
+    let mut news = [BytesMut::new(), BytesMut::new()];
+    let mut posts = [0, 0];
+    for millis in (0..LEAVES + 10_000).step_by(20) {
+        // The second one asks for another connection, and so does the fifth, for one that never opens.
+        if millis <= 400 && millis % 100 == 0 {
+            let entry = layer.streams.get_mut(layer.stream).unwrap();
+            entry.pipes.up.push_slice(b"question");
+        }
+        if millis == LEAVES {
+            let entry = layer.streams.get_mut(layer.stream).unwrap();
+            entry.pipes.up.finish();
+            entry.abandoned = true;
+        }
+        if millis >= LEAVES {
+            for _ in 0..4 {
+                frame(&mut news[0], 0, 0, 1, &[1; 16_384]);
+            }
+        }
+        for (number, news) in news.iter_mut().enumerate() {
+            if let Some(link) = layer.links.get_mut(LinkId(number as u64)) {
+                if !matches!(link.state, LinkState::Open { .. }) {
+                    link.state = LinkState::Open { alpn: None };
+                    frame(news, 4, 0, 0, &[]);
+                }
+                link.pipes.down.push(news.split());
+            }
+        }
+        let env = &mut Env {
+            now: start + Duration::from_millis(millis),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        let before = TURNS.with(std::cell::Cell::get);
+        layer
+            .machine
+            .advance(env, &mut layer.streams, &mut layer.links);
+        // The download's connection has carried its share, so it is closed with its last request, and no
+        // reset says that this one was given up.
+        if layer.streams.get(layer.stream).is_none() {
+            assert!(millis >= LEAVES, "gone after {millis} ms");
+            let time = millis - LEAVES;
+            assert!(time <= 200, "{time} ms");
+            return;
+        }
+        if millis == LEAVES - 20 {
+            assert_eq!(posts, [2, 3]);
+            let last = layer.links.get_mut(LinkId(2)).unwrap();
+            assert!(!matches!(last.state, LinkState::Open { .. }));
+            // It still looks whether that one is open.
+            assert!(TURNS.with(std::cell::Cell::get) > before);
+        }
+        for (number, news) in news.iter_mut().enumerate() {
+            let Some(link) = layer.links.get_mut(LinkId(number as u64)) else {
+                continue;
+            };
+            let mut sent = BytesMut::new();
+            while let Some(part) = link.pipes.up.pop() {
+                sent.extend_from_slice(&part);
+            }
+            let greeting = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            for (kind, flags, id, payload) in
+                frames(sent.strip_prefix(&greeting[..]).unwrap_or(&sent))
+            {
+                match kind {
+                    0 if flags & 1 != 0 => {
+                        posts[number] += 1;
+                        frame(news, 1, 5, id, &status);
+                    }
+                    1 if (number, id) == (0, 1) => frame(news, 1, 4, id, &status),
+                    6 if flags == 0 => frame(news, 6, 1, 0, payload),
+                    _ => {}
+                }
+            }
+        }
+    }
+    panic!("never given up");
 }
 
 /// Then those go that have told their end, the first of them first, whenever they began.

@@ -209,10 +209,25 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   With early data (`ed`) the first bytes are gone with the refused request, and nothing is sent again: the application
   gets the status as the error of that connection.
 - One request carries at most 3 KiB of data in headers, which fits in a server's usual 8 KiB limit.
-- A `POST` of `packet-up` carries about 512 KiB at most, also where the link allows more: a server hands one on only
-  when all of it is there, and with 1 MB in each, 5 of 12 uploads broke off when the line fell to 700 KB/s, with
-  512 KiB none. After a full one the usual pause of 30 ms is shorter in the same proportion. A link that sets
-  another pause keeps it as it is.
+- A `POST` of `packet-up` carries about 352 KiB at most, also where the link allows more: a server hands one on only
+  when all of it is there, and with 1 MB in each, 5 of 12 uploads broke off when the line fell to 700 KB/s, with 512
+  KiB none. What waits for the next one and what is left of the one on its way out are together no more than that
+  either, and all queues between one application and a shared HTTP/2 connection hold 64 KiB together. The last piece
+  may overshoot by up to 32 KiB, so an upload in full requests holds 448 KiB at most. Copies of requests of up to 200
+  KiB, kept for a server that refuses them, come on top, 200 KiB together: 648 KiB (664 KB) at worst. A second try of
+  a silent opening adds nothing to that: it begins only while the first piece, of up to 16 KiB, is all that the
+  application has written, and until one of the two has an answer the rest waits in the 64 KiB in front of them. These
+  sums count bytes of data that comes in large pieces, for each small write has a buffer of its own, and leave out
+  what the connection itself holds. They are not for HTTP/3, where every queue counts alone and QUIC keeps what is
+  not confirmed, nor for UDP inside a stream. Room is given back 64 KiB at a time, because each time wakes the
+  application. Smaller requests are more requests, so a connection has carried its share after fewer bytes. While two
+  that have done so still owe answers, the newest takes a few requests beyond its share, so that no fourth connection
+  opens. One still does if the newest falls silent while the one before it owes answers. The usual pause of 30 ms
+  between two `POST`s is meant for one as large as the link allows. After a `POST` of 128 KiB or more, where the link
+  allows more, it is shorter in proportion: with 1 MB allowed about 4 ms after 128 KiB and 11 ms after 352 KiB, so for
+  each byte it is never shorter than after 1 MB. An application that shares the processor with others does not always
+  fill a request in time. Smaller requests have the whole pause. A link that sets another pause keeps it as it is; 30 ms
+  in a link mean the same as nothing, because many spell out the defaults.
 - A long upload in `packet-up`, over HTTP/2 and HTTP/3, replaces a connection that has carried its share of requests at
   any time, not only while the opening still has time and handshakes. Each replacement is one handshake of its own with
   10 s of time, and uploads on the same connection share it. Until it is open they go on over the old one: after 980
@@ -357,6 +372,30 @@ Besides the names of their formats, links of these protocols are understood with
 Two names with different values are an error, with two exceptions. Over TCP any one of the names that switch the
 certificate check off is enough (`insecure`, `allowInsecure`, `verify_cert_off`). And for Hysteria `mport`
 replaces the port of the address. `sub_tag` and names that begin with `x_` are notes of converters and change nothing.
+
+## One limit for all uploads
+
+`Platform::ceiling` is off by default. With a `Ceiling` all uploads made with this `Platform` share one limit for
+what waits in memory. At the limit a write waits, nothing is lost. One upload gets half of it at most, `n` get an
+equal part each. Every stream may keep 32 KiB in any case, so the limit is the ceiling and 32 KiB for each stream.
+Writes at the same moment may go beyond it by up to 32 KiB each.
+
+An upload keeps its part for as long as its server takes nothing. About ten such uploads may take nearly the whole
+ceiling, and then every other one goes on with 32 KiB for each round trip: 2.6 Mbit/s at 100 ms.
+
+How large it should be: one upload alone may keep up to 448 KiB by its own limit and gets at most half of the ceiling.
+So below about 1 MiB the ceiling slows down even a single upload.
+
+It does not count:
+
+- what the application has not read: a server may fill the windows it was given, over HTTP/2 6 MiB for a stream and
+  15 MiB for a connection;
+- what waits below the stream: in the queue of TLS, and for the wire of a connection that streams share;
+- the copy of a stream's first piece, up to 16 KiB, and what its second try holds while the opening is silent: tens of
+  KiB for a stream, and not for long;
+- uploads over HTTP/3, Hysteria and TUIC, in part or as a whole, and UDP;
+- what is left of a stream after the application has dropped it. That has a limit of its own, 8 MiB for all such
+  streams of a server.
 
 ## What the application must tell
 

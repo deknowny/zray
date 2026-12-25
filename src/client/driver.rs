@@ -19,11 +19,12 @@ use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 use zray_machine::{
     DatagramCodec, DialError, Duplex, Env, Layer, LinkEntry, LinkId, LinkState, Links, Multiplexer,
-    Opening, Packet, PacketDuplex, PacketLayer, Pipe, Progress, Random, Reason, Stage, StreamEntry,
+    Opening, Packet, PacketDuplex, PacketLayer, Progress, Random, Reason, Stage, StreamEntry,
     StreamId, StreamState, Streams, Target, Upload,
 };
 use zray_outbound::{BoxFuture, Stream, UdpReceiver, UdpSender, UdpSession};
 
+use super::ceiling::{Place, Share};
 use super::harmless::{MAX_START, is_harmless};
 use super::parting::{Ours, Parting};
 use super::security::{Alpn, Connector, SecureStream, wrong_protocol};
@@ -50,15 +51,20 @@ pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
     }
 }
 
-/// How much of a write of `size` bytes a pipe takes now. With frames it counts as full when it has no
-/// room for a whole piece, not only for the last byte: the few that still fit would travel as a tiny
-/// frame.
-fn accepted(up: &Pipe, size: usize, piece: usize) -> usize {
+/// What all queues between the application and a shared connection hold together. Each of them alone
+/// would hold as much, and an upload that waits fills them all.
+const SHARED_QUEUES: usize = 64 * 1024;
+/// The largest piece of a write there. It stays in memory until its last byte has left.
+const SHARED_PIECE: usize = 32 * 1024;
+
+/// How much of a write of `size` bytes goes into `room` now. With frames there is none unless a whole
+/// piece fits, not only the last byte: the few that still fit would travel as a tiny frame.
+fn accepted(room: usize, is_empty: bool, size: usize, piece: usize) -> usize {
     let count = size.min(piece);
-    if piece != usize::MAX && up.room() < count && !up.is_empty() {
+    if piece != usize::MAX && room < count && !is_empty {
         return 0;
     }
-    count.min(up.room())
+    count.min(room)
 }
 
 /// What a machine's wire can be put on.
@@ -77,6 +83,11 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     /// Another number whenever something written has moved on towards the server.
     fn moves(&self) -> u64 {
         0
+    }
+    /// How much written waits here, where that counts together with what waits above. Wakes when it
+    /// changes.
+    fn queued(&self, _cx: &mut Context<'_>) -> Option<usize> {
+        None
     }
     /// See [`Layer::max_piece`].
     fn max_piece(&self) -> usize {
@@ -478,6 +489,7 @@ pub struct LayerStream<S> {
     leaving: Stillness,
     /// An error does, while the reader may still hold a part of the answer.
     holding: Stillness,
+    share: Option<Share>,
 }
 
 impl<S> std::fmt::Debug for LayerStream<S> {
@@ -518,7 +530,39 @@ impl<S: Below> LayerStream<S> {
             is_let_through: false,
             leaving: Stillness::default(),
             holding: Stillness::default(),
+            share: None,
         }
+    }
+
+    /// What the stream keeps counts there, and at the limit a write waits.
+    #[must_use]
+    pub(super) fn under(mut self, share: Option<Share>) -> Self {
+        self.share = share;
+        self
+    }
+
+    /// What was written and waits here.
+    fn kept(&self) -> usize {
+        self.app.up.len() + self.wire.pipes.up.len() + self.wire.writing.len()
+    }
+
+    /// How much of a write of `size` bytes is taken now.
+    fn accepted(&self, size: usize) -> usize {
+        let waker = Waker::from(self.wakers.clone());
+        let up = &self.app.up;
+        let most = size.min(SHARED_PIECE).min(self.piece());
+        let shared_room = self
+            .share
+            .as_ref()
+            .map_or(usize::MAX, |share| share.room(most, &waker));
+        let Some(below) = self.wire.io.queued(&mut Context::from_waker(&waker)) else {
+            let room = up.room().min(shared_room);
+            return accepted(room, up.is_empty(), size, self.piece());
+        };
+        let queued = self.kept() + below;
+        let room = up.room().min(SHARED_QUEUES.saturating_sub(queued));
+        let room = room.min(shared_room);
+        accepted(room, queued == 0, size.min(SHARED_PIECE), self.piece())
     }
 
     /// See [`Layer::max_piece`].
@@ -543,6 +587,13 @@ impl<S: Below> LayerStream<S> {
 
     /// Runs until nothing moves.
     fn drive(&mut self) {
+        self.drive_layer();
+        if let Some(share) = &self.share {
+            share.set(Place::Above, self.kept());
+        }
+    }
+
+    fn drive_layer(&mut self) {
         let waker = Waker::from(self.wakers.clone());
         let cx = &mut Context::from_waker(&waker);
         while self.failed.is_none() {
@@ -835,7 +886,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if this.app.up.is_ended() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if accepted(&this.app.up, data.len(), this.piece()) == 0 {
+        if this.accepted(data.len()) == 0 {
             this.drive();
         }
         this.note_whole();
@@ -854,7 +905,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 return Poll::Ready(Err(error));
             }
         }
-        let count = accepted(&this.app.up, data.len(), this.piece());
+        let count = this.accepted(data.len());
         if count == 0 && !data.is_empty() {
             return Poll::Pending;
         }
@@ -1210,6 +1261,7 @@ struct MuxState {
 /// A stream's caller and what it was last woken for.
 struct Waiting {
     wakers: Arc<BothWakers>,
+    share: Option<Share>,
     seen: Option<(u64, Discriminant<StreamState>, Upload)>,
     /// New connections are at the expense of one of these.
     opening: Opening,
@@ -1222,6 +1274,9 @@ impl MuxState {
             let Some(waiting) = self.waiting.get_mut(&id) else {
                 continue;
             };
+            if let (Some(share), Some(entry)) = (&waiting.share, self.streams.get(id)) {
+                share.set(Place::Shared, entry.pipes.up.len() + entry.kept);
+            }
             let now = self
                 .streams
                 .get(id)
@@ -1271,6 +1326,7 @@ impl Shared {
                 id,
                 Waiting {
                     wakers: wakers.clone(),
+                    share: None,
                     seen: None,
                     opening: opening.clone(),
                 },
@@ -1349,16 +1405,40 @@ pub(crate) fn is_cut(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+impl<S: Below> LayerStream<S> {
+    /// How much of the upload is still with the layer.
+    pub(crate) fn in_layer(&self) -> usize {
+        self.app.up.len() + self.wire.pipes.up.len() + self.wire.writing.len()
+    }
+
+    /// Leaves `data` with the layer even if nothing finds room any more, as if the layer had made it.
+    pub(crate) fn stuff(&mut self, data: &[u8]) {
+        self.app.up.push_slice(data);
+        self.drive();
+    }
+}
+
+#[cfg(test)]
 impl LayerStream<SharedStream> {
-    /// How much of the upload is still with the layer, with the stream below and with the connections; and
-    /// whether the end was let through.
-    pub(crate) fn left(&self) -> ([usize; 3], bool) {
-        let layer = self.app.up.len() + self.wire.pipes.up.len() + self.wire.writing.len();
+    /// How much of the upload is still with the layer, with the stream below and with the connections.
+    pub(crate) fn left(&self) -> [usize; 3] {
         let mut state = locked(&self.wire.io.state);
         let entry = state.streams.get(self.wire.io.id);
         let stream = entry.map_or(0, |entry| entry.pipes.up.len());
-        let links = state.links.iter_mut().map(|(_, one)| one.pipes.up.len());
-        ([layer, stream, links.sum()], self.is_let_through)
+        // `iter_mut` would count as a change, and the task would try the sockets again for that.
+        let (ids, mut waits) = (state.links.ids().collect::<Vec<_>>(), 0);
+        for id in ids {
+            state.links.drive(id, |one| {
+                waits += one.pipes.up.len();
+                false
+            });
+        }
+        [self.in_layer(), stream, waits]
+    }
+
+    /// The reader hears of a loss.
+    pub(crate) const fn is_in_doubt(&self) -> bool {
+        self.is_in_doubt
     }
 }
 
@@ -1416,6 +1496,16 @@ impl Below for SharedStream {
             .map_or(Poll::Pending, Poll::Ready)
     }
 
+    fn queued(&self, cx: &mut Context<'_>) -> Option<usize> {
+        BothWakers::store(&self.wakers.writer, cx.waker());
+        let state = locked(&self.state);
+        // What a failed one holds is lost and never leaves. The next write must get as far as the
+        // reason, also when nobody reads.
+        let entry = state.streams.get(self.id);
+        let entry = entry.filter(|entry| !matches!(entry.state, StreamState::Failed(_)));
+        Some(entry.map_or(0, |entry| entry.pipes.up.len()))
+    }
+
     fn max_piece(&self) -> usize {
         self.max_piece
     }
@@ -1459,6 +1549,13 @@ impl AsyncRead for SharedStream {
 }
 
 impl SharedStream {
+    /// What the shared connection keeps of this stream counts there.
+    pub(super) fn count(&self, share: Option<Share>) {
+        if let Some(waiting) = locked(&self.state).waiting.get_mut(&self.id) {
+            waiting.share = share;
+        }
+    }
+
     /// Keeps what is sent, to send it again if the connection falls silent, until
     /// [`Below::set_replayable`] forbids it.
     #[must_use]
@@ -1485,6 +1582,14 @@ impl SharedStream {
         }
         let before = entry.pipes.up.version();
         let result = with(entry);
+        let kept = entry.pipes.up.len() + entry.kept;
+        if let Some(share) = state
+            .waiting
+            .get(&self.id)
+            .and_then(|one| one.share.as_ref())
+        {
+            share.set(Place::Shared, kept);
+        }
         // Only for a reason: the task wakes the callers in turn.
         if entry.pipes.up.version() != before {
             state.wake_task();
@@ -1504,7 +1609,7 @@ impl AsyncWrite for SharedStream {
             let count = if self.takes_all {
                 data.len()
             } else {
-                accepted(up, data.len(), self.max_piece)
+                accepted(up.room(), up.is_empty(), data.len(), self.max_piece)
             };
             if count == 0 && !data.is_empty() {
                 return Poll::Pending;
@@ -1778,6 +1883,7 @@ mod tests {
     use zray_outbound::SystemDialer;
     use zray_quic::{Quic, Sockets};
 
+    use super::super::ceiling::{ALWAYS, Ceiling};
     use super::super::harmless::tests::{hello, record};
     use super::*;
     use crate::client::Platform;
@@ -2685,6 +2791,255 @@ mod tests {
         let server = listener.local_addr().unwrap().into();
         let platform = Platform::new(Arc::new(SystemDialer));
         Arc::new(Connector::new(server, &Security::None, &platform).unwrap())
+    }
+
+    /// Takes nothing from its first streams, so many, until it is told about the network.
+    struct Holds {
+        inner: OneEach,
+        piece: usize,
+        held: u64,
+    }
+
+    impl Multiplexer for Holds {
+        fn max_piece(&self) -> usize {
+            self.piece
+        }
+
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            for (id, entry) in streams.iter_mut() {
+                if id.0 >= self.held {
+                    entry.pipes.up.skip(usize::MAX);
+                }
+            }
+        }
+
+        fn network_changed(&mut self, _now: Instant) {
+            self.held = 0;
+        }
+    }
+
+    /// A stream of its own over the shared connection.
+    async fn stream(shared: &Shared, listener: &TcpListener) -> LayerStream<SharedStream> {
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let below = shared
+            .open(&connector(listener), Alpn::Default, &opening)
+            .await;
+        LayerStream::new(Box::new(Transparent), below.unwrap())
+    }
+
+    /// Writes `data` again and again until nothing is taken any more. How much was.
+    async fn fill(stream: &mut LayerStream<SharedStream>, data: &[u8]) -> usize {
+        let mut taken = 0;
+        let quiet = Duration::from_millis(200);
+        while let Ok(count) = tokio::time::timeout(quiet, stream.write(data)).await {
+            let count = count.unwrap();
+            assert!(count <= SHARED_PIECE, "{count}");
+            taken += count;
+        }
+        taken
+    }
+
+    /// Tells `shared` about the network while a writer waits.
+    async fn tell(shared: &Shared) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        shared.network_changed();
+    }
+
+    /// All queues above a shared connection hold together what one of them may, and whoever waits
+    /// for room there goes on when some is taken.
+    #[tokio::test]
+    async fn the_queues_above_a_shared_connection_count_together() {
+        const LARGE: usize = 1_000_000;
+        for (piece, size, held) in [
+            (usize::MAX, LARGE, SHARED_QUEUES),
+            (16_367, LARGE, 4 * 16_367),
+            (usize::MAX, 100, SHARED_QUEUES),
+            (16_367, 100, SHARED_QUEUES / 100 * 100),
+            (16_367, 1, SHARED_QUEUES),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let shared = Shared::new(Box::new(Holds {
+                inner: OneEach::default(),
+                piece,
+                held: 1,
+            }));
+            let mut stream = stream(&shared, &listener).await;
+            let data = vec![7; size];
+            assert_eq!(fill(&mut stream, &data).await, held, "{piece}, {size}");
+            let rest = async {
+                for _ in 0..(200_000 / size).max(1) {
+                    stream.write_all(&data).await.unwrap();
+                }
+            };
+            let both = async { tokio::join!(rest, tell(&shared)) };
+            let both = tokio::time::timeout(Duration::from_secs(5), both).await;
+            both.expect("the writer was woken");
+        }
+    }
+
+    /// What one stream cannot get rid of takes no room from the others, neither while its writer
+    /// waits nor after it is gone.
+    #[tokio::test]
+    async fn a_full_stream_does_not_hold_up_the_others() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(Holds {
+            inner: OneEach::default(),
+            piece: 16_367,
+            held: 1,
+        }));
+        let data = vec![7; 1_000_000];
+        let limit = Duration::from_secs(5);
+        let mut full = stream(&shared, &listener).await;
+        fill(&mut full, &data).await;
+        let mut beside = stream(&shared, &listener).await;
+        let waiting = full.write_all(&data);
+        let written = tokio::time::timeout(limit, async {
+            tokio::select! {
+                _ = waiting => panic!("nothing takes it"),
+                written = beside.write_all(&data) => written,
+            }
+        });
+        written.await.expect("room of its own").unwrap();
+        drop(full);
+        let mut later = stream(&shared, &listener).await;
+        for stream in [&mut beside, &mut later] {
+            let written = tokio::time::timeout(limit, stream.write_all(&data)).await;
+            written.expect("room of its own").unwrap();
+        }
+    }
+
+    /// Takes nothing, sends without end, and fails when told about the network.
+    #[derive(Default)]
+    struct Drowns {
+        inner: OneEach,
+        is_over: bool,
+    }
+
+    impl Multiplexer for Drowns {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            for (_, entry) in streams.iter_mut() {
+                while entry.pipes.down.room() > 0 {
+                    entry.pipes.down.push_slice(&[7; READ_SIZE]);
+                }
+                if self.is_over {
+                    entry.state = StreamState::Failed(stream_gone());
+                }
+            }
+        }
+
+        fn network_changed(&mut self, _now: Instant) {
+            self.is_over = true;
+        }
+    }
+
+    /// All of it waits in the shared part, so no write of ours meets the failure. Nobody reads the
+    /// answer, so the error comes only after [`UNREAD_LIMIT`].
+    #[tokio::test]
+    async fn a_writer_without_room_hears_of_a_failure() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let shared = Shared::new(Box::new(Drowns::default()));
+        let mut stream = stream(&shared, &listener).await;
+        let data = vec![7; 1_000_000];
+        assert_eq!(fill(&mut stream, &data).await, SHARED_QUEUES);
+        let both = async { tokio::join!(stream.write_all(&data), tell(&shared)) };
+        // The connection is open and the failure comes from the machine, so nothing waits for the network.
+        tokio::time::pause();
+        let both = tokio::time::timeout(UNREAD_LIMIT + Duration::from_secs(5), both).await;
+        assert!(both.expect("the writer was woken").0.is_err());
+    }
+
+    /// Under a full ceiling a slow line takes an upload a little at a time. It still comes in large
+    /// pieces, also without frames, and it does come.
+    #[tokio::test]
+    async fn an_upload_under_a_full_ceiling_comes_in_large_pieces() {
+        const LIMIT: usize = 1024 * 1024;
+        const SIZE: usize = 300_000;
+        let ceiling = Ceiling::new(LIMIT);
+        let full = ceiling.share();
+        full.set(Place::Above, LIMIT);
+        let (near, mut far) = tokio::io::duplex(100);
+        let mut stream = LayerStream::new(Box::new(Transparent), near).under(Some(ceiling.share()));
+        let writing = async {
+            let data = vec![7; SIZE];
+            let mut taken = 0;
+            while taken < SIZE {
+                let count = stream.write(&data[taken..]).await.unwrap();
+                taken += count;
+                assert!(count >= ALWAYS / 2 || taken == SIZE, "{count}");
+                assert!(ceiling.kept() <= LIMIT + ALWAYS);
+            }
+            stream.flush().await.unwrap();
+        };
+        let reading = async {
+            let mut all = vec![0; SIZE];
+            far.read_exact(&mut all).await.unwrap();
+        };
+        let both = async { tokio::join!(writing, reading) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+        both.expect("the writer was woken");
+    }
+
+    /// Two hundred uploads that nothing leaves: they stay under the ceiling, a small message still goes
+    /// out, and when the network takes something, everybody goes on.
+    #[tokio::test]
+    async fn all_uploads_stay_under_one_ceiling() {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        const COUNT: usize = 200;
+        for piece in [usize::MAX, 16_367] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let connector = connector(&listener);
+            // The system keeps only so many that nobody accepts, and the next ones wait in vain.
+            tokio::spawn(async move {
+                let mut accepted = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    accepted.push(stream);
+                }
+            });
+            let shared = Shared::new(Box::new(Holds {
+                inner: OneEach::default(),
+                piece,
+                held: u64::MAX,
+            }));
+            let ceiling = Ceiling::new(LIMIT);
+            let open = async || {
+                let share = Some(ceiling.share());
+                // Every stream has a connection of its own here.
+                let opening = Opening::silent(Instant::now() + Duration::from_secs(20), 1);
+                let below = shared.open(&connector, Alpn::Default, &opening).await;
+                let below = below.unwrap();
+                below.count(share.clone());
+                LayerStream::new(Box::new(Transparent), below).under(share)
+            };
+            let data: &[u8] = &[7; 300_000];
+            let mut uploads = tokio::task::JoinSet::new();
+            for _ in 0..COUNT {
+                let mut stream = open().await;
+                uploads.spawn(async move {
+                    stream.write_all(data).await.unwrap();
+                    stream.flush().await.unwrap();
+                });
+            }
+            let mut most = 0;
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                most = most.max(ceiling.kept());
+            }
+            println!("{piece}: {most} bytes at most");
+            assert!(most > LIMIT / 2, "{most}");
+            assert!(most <= LIMIT + COUNT * ALWAYS, "{most}");
+            let mut small = open().await;
+            let quick = tokio::time::timeout(Duration::from_secs(1), small.write_all(&[1; 1_000]));
+            quick.await.expect("a small message waits").unwrap();
+            shared.network_changed();
+            let all = async { while uploads.join_next().await.transpose().unwrap().is_some() {} };
+            let all = tokio::time::timeout(Duration::from_secs(20), all);
+            all.await.expect("everybody goes on");
+            drop(small);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ceiling.kept(), 0);
+        }
     }
 
     /// Ends every stream it has when told about the network.

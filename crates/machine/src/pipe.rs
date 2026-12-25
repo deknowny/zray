@@ -56,6 +56,11 @@ impl Pipe {
         }
     }
 
+    /// The writer adds no more than this from now on. What is there stays.
+    pub const fn limit(&mut self, capacity: usize) {
+        self.capacity = capacity;
+    }
+
     /// Bytes waiting.
     #[must_use]
     pub const fn len(&self) -> usize {

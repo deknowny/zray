@@ -1339,6 +1339,8 @@ mod tests {
     }
 
     impl Muxed for Scripted {
+        const HAS_ONE_LIMIT: bool = false;
+
         fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, _: &mut Context<'_>) -> bool {
             self.machine.advance(env, streams, &mut self.links);
             // Another connection never opens.

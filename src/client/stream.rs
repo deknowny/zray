@@ -12,6 +12,7 @@ use zray_machine::{
 use zray_outbound::{BoxFuture, BoxStream, Dialer, Outbound, UdpSession};
 
 use super::Platform;
+use super::ceiling::{Ceiling, Share};
 use super::driver::{LayerStream, Shared, datagram_session, packet_session, within};
 use super::parting::{Parting, is_end_answered, is_reach_told};
 use super::protocol::{ProxyProtocol, Udp, protocol};
@@ -26,6 +27,7 @@ pub struct StreamOutbound {
     connector: Arc<Connector>,
     dialer: Arc<dyn Dialer>,
     limits: Limits,
+    ceiling: Option<Ceiling>,
     is_end_answered: bool,
     is_reach_told: bool,
 }
@@ -82,6 +84,7 @@ impl StreamOutbound {
             ),
             dialer: platform.dialer.clone(),
             limits: platform.limits,
+            ceiling: platform.ceiling.clone(),
             is_end_answered: is_end_answered(server),
             is_reach_told: is_reach_told(server),
         })
@@ -89,6 +92,10 @@ impl StreamOutbound {
 
     const fn parting(&self) -> Parting {
         Parting::new(self.is_end_answered, self.is_reach_told)
+    }
+
+    fn share(&self) -> Option<Share> {
+        self.ceiling.as_ref().map(Ceiling::share)
     }
 
     async fn open_layer(
@@ -101,6 +108,7 @@ impl StreamOutbound {
                 let connection = self.connector.connect(Alpn::Default, opening).await?;
                 Ok(Box::new(
                     LayerStream::new(layer, connection.stream)
+                        .under(self.share())
                         .reporting(opening)
                         .parting(self.parting()),
                 ))
@@ -109,6 +117,7 @@ impl StreamOutbound {
                 let connection = self.connector.connect(*alpn, opening).await?;
                 let stack = Box::new(Stack::new(layer, new()));
                 let mut stream = LayerStream::new(stack, connection.stream)
+                    .under(self.share())
                     .reporting(opening)
                     .parting(self.parting());
                 self.transport_step(opening, stream.opened()).await?;
@@ -121,8 +130,11 @@ impl StreamOutbound {
                 if self.may_resend(layer.as_ref()) {
                     stream = stream.replayable();
                 }
+                let share = self.share();
+                stream.count(share.clone());
                 Ok(Box::new(
                     LayerStream::new(layer, stream)
+                        .under(share)
                         .reporting(opening)
                         .parting(self.parting()),
                 ))

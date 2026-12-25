@@ -39,6 +39,12 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
         false
     }
 
+    /// Waits for a connection that opens without a request of its own on it, so nothing else gives it a
+    /// turn. All of the upload may have left long before.
+    fn awaits_connection(&self) -> bool {
+        false
+    }
+
     /// The request whose response carries the download, once it is sent.
     fn request(&self) -> Option<Request>;
 
@@ -66,6 +72,12 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
 
     /// How many bytes of the upload it keeps itself.
     fn kept(&self) -> usize {
+        0
+    }
+
+    /// How many of them are copies.
+    #[cfg(test)]
+    fn copies(&self) -> usize {
         0
     }
 }
@@ -481,6 +493,10 @@ struct Slot<C: Carrier> {
 thread_local! {
     /// How many turns tunnels got on this thread.
     pub(super) static TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most that one stream held of its upload on this thread, copies included, and how much of
+    /// that were copies: with one tunnel, and while a second one tried too.
+    pub(super) static HELD: std::cell::Cell<[(usize, usize); 2]> =
+        const { std::cell::Cell::new([(0, 0); 2]) };
 }
 
 /// The multiplexer. What the driver calls is where the kind of connection is.
@@ -620,6 +636,13 @@ impl<C: Carrier> Tunnels<C> {
         };
         #[cfg(test)]
         TURNS.with(|turns| turns.set(turns.get() + 1));
+        #[cfg(test)]
+        HELD.with(|most| {
+            let (is_second, held) = tunnel.held(entry);
+            let mut now = most.get();
+            now[usize::from(is_second)] = now[usize::from(is_second)].max(held);
+            most.set(now);
+        });
         let now = env.now;
         let scene = &mut Scene {
             env,
@@ -632,6 +655,7 @@ impl<C: Carrier> Tunnels<C> {
         let is_on_its_way = tunnel.upload().is_none_or(|one| scene.has_unsent(one));
         let had_data = !entry.pipes.up.is_empty() || is_on_its_way;
         let result = tunnel.advance(scene, entry, &self.new);
+        entry.kept = tunnel.kept();
         match result {
             Ok(progress) => {
                 if had_data || tunnel.is_restless(entry) {
@@ -649,6 +673,7 @@ impl<C: Carrier> Tunnels<C> {
             Err(error) => {
                 tunnel.close(scene);
                 entry.state = StreamState::Failed(error);
+                entry.kept = 0;
                 slot.tunnel = None;
                 // What it held may be what another waits for.
                 true
@@ -840,7 +865,7 @@ impl<C: Carrier> Tunnels<C> {
             return;
         };
         let tunnel = slot.tunnel.as_ref();
-        if tunnel.is_some_and(|tunnel| tunnel.is_restless(entry)) {
+        if tunnel.is_some_and(|tunnel| tunnel.is_restless(entry) || tunnel.awaits_connection()) {
             self.restless.insert(id);
         } else {
             self.restless.remove(&id);
