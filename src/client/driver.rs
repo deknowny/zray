@@ -948,7 +948,10 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 Poll::Ready(Err(cut().into_io()))
             }
             Poll::Ready(upload) if has_passed => {
-                this.is_in_doubt |= matches!(upload, Upload::Untold | Upload::Awaited);
+                // Open: the layer tells our end late, as Trojan and Shadowsocks do, and below nobody knows
+                // of it yet.
+                this.is_in_doubt |=
+                    matches!(upload, Upload::Untold | Upload::Awaited | Upload::Open);
                 Poll::Ready(Ok(()))
             }
             // Nobody could tell the reader of a loss.
@@ -1916,9 +1919,9 @@ mod tests {
     /// loss, the reader hears of it, after the whole answer.
     #[tokio::test]
     async fn a_loss_after_the_end_of_an_application_is_an_error_after_the_answer() {
-        use Upload::{Asked, Awaited, Cut, Taken, Untold};
+        use Upload::{Asked, Awaited, Cut, Open, Taken, Untold};
         let lasts = [(Taken, true), (Untold, true), (Cut, false)];
-        for (first, (last, is_whole)) in [Untold, Awaited]
+        for (first, (last, is_whole)) in [Untold, Awaited, Open]
             .into_iter()
             .flat_map(|first| lasts.map(|last| (first, last)))
         {

@@ -276,3 +276,33 @@ pub async fn long(
     ));
     results.into_iter().filter_map(Result::err).collect()
 }
+
+/// New requests while an upload over the same connection does not end. What went wrong.
+pub async fn beside(client: Arc<dyn Outbound>, target: SocketAddr) -> Vec<String> {
+    let stream = client.connect_tcp(&target.into(), &opening()).await;
+    let is_over = Arc::new(AtomicBool::new(false));
+    let upload = tokio::spawn(endless(stream.unwrap(), is_over.clone()));
+    // By then everything that keeps bytes is full.
+    sleep(Duration::from_secs(8)).await;
+    let mut errors = Vec::new();
+    for number in 0..5 {
+        let request = async {
+            let stream = client.connect_tcp(&target.into(), &opening()).await;
+            let stream = stream.map_err(|error| error.to_string())?;
+            echo(stream, 1000).await
+        };
+        let begun = Instant::now();
+        match timeout(Duration::from_secs(3), request).await {
+            Ok(Ok(())) => tell(&format!("request {number}: {:.2?}", begun.elapsed())),
+            Ok(Err(error)) => errors.push(format!("request {number}: {error}")),
+            Err(_) => errors.push(format!("request {number}: no answer in 3 s")),
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    is_over.store(true, Ordering::Relaxed);
+    match timeout(Duration::from_secs(60), upload).await {
+        Ok(result) => errors.extend(result.unwrap().err()),
+        Err(_) => errors.push("the upload does not end".to_owned()),
+    }
+    errors
+}

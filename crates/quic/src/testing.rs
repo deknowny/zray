@@ -16,7 +16,7 @@ use quinn_proto::crypto::{
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{
     Connection, ConnectionHandle, ConnectionId, DatagramEvent, Dir, Endpoint, EndpointConfig,
-    Event as ProtoEvent, ServerConfig, Side, StreamEvent, StreamId, TransportConfig,
+    Event as ProtoEvent, ReadError, ServerConfig, Side, StreamEvent, StreamId, TransportConfig,
     TransportError, VarInt,
 };
 use zray_browser_tls::Error;
@@ -348,7 +348,7 @@ pub struct Server(EchoServer);
 
 impl Default for Server {
     fn default() -> Self {
-        Self(EchoServer::new(false, SEED, Duration::from_secs(30)))
+        Self(EchoServer::with(false, SEED, transport()))
     }
 }
 
@@ -416,9 +416,20 @@ fn transport() -> TransportConfig {
 }
 
 impl EchoServer {
-    fn new(retry: bool, seed: [u8; 32], patience: Duration) -> Self {
+    fn new(
+        retry: bool,
+        seed: [u8; 32],
+        patience: Duration,
+        [takes, takes_each]: [Option<u32>; 2],
+    ) -> Self {
         let mut transport = transport();
         transport.max_idle_timeout(Some(patience.try_into().unwrap()));
+        if let Some(takes) = takes {
+            transport.receive_window(VarInt::from_u32(takes));
+        }
+        if let Some(takes) = takes_each {
+            transport.stream_receive_window(VarInt::from_u32(takes));
+        }
         Self::with(retry, seed, transport)
     }
 
@@ -508,7 +519,12 @@ impl EchoServer {
                     match next {
                         Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
                         Ok(None) => *ended = true,
-                        Err(_) => break,
+                        // Given up by the client: as a real server, it ends its own side too.
+                        Err(ReadError::Reset(code)) => {
+                            let _ = connection.send_stream(*id).reset(code);
+                            return false;
+                        }
+                        Err(ReadError::Blocked) => break,
                     }
                 }
                 if self.mute {
@@ -610,6 +626,11 @@ pub(crate) struct Setup {
     pub keep_alive: bool,
     /// The silence after which the server gives the client up.
     pub patience: Duration,
+    /// How much the server takes on the whole connection before it has read it. None: quinn's own
+    /// choice.
+    pub takes: Option<u32>,
+    /// The same of every stream.
+    pub takes_each: Option<u32>,
     /// From the start.
     pub deadline: Option<Duration>,
     /// A hello of two packets and a mask that lets the first go only with the second.
@@ -658,6 +679,8 @@ impl Default for Setup {
             pace: 0,
             keep_alive: true,
             patience: Duration::from_secs(30),
+            takes: None,
+            takes_each: None,
             deadline: None,
             held: false,
             congestion: None,
@@ -726,7 +749,12 @@ impl World {
             events: Vec::new(),
             sent: (0, 0),
             random,
-            server: EchoServer::new(setup.retry, seed, setup.patience),
+            server: EchoServer::new(
+                setup.retry,
+                seed,
+                setup.patience,
+                [setup.takes, setup.takes_each],
+            ),
             flights: BTreeMap::new(),
             count: 0,
             reversed: false,
@@ -809,7 +837,7 @@ impl World {
     }
 
     /// Lets both sides do what they can now.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         self.with_env(|client, env| client.advance(env));
         while let Some(transmit) = self.with_env(|client, env| client.transmit(env)) {
             self.sent.0 += 1;

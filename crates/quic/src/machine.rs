@@ -30,9 +30,17 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// What waits at least behind the congestion window with [`Quic::keep_queue_short`], so that an
 /// acknowledgement finds something to send. Else it is a quarter of the window.
 const LEAST_AHEAD: u64 = 64 * 1024;
-/// So much of what was written lately a stream may write past the short queue. Of the last bytes no
-/// more than four times as many are remembered.
+/// So much of what was written lately a stream may write past the limit of the others. Of the last
+/// bytes no more than four times as many are remembered for every stream that writes much.
 const LIGHT_SHARE: usize = 32 * 1024;
+/// Of all that may be unconfirmed, this much is only for such streams: where the network takes more
+/// than may be kept, one long upload would hold all of it, and no other stream would get a word out.
+/// The more a stream has written, the less of it is open to that stream: many uploads that begin at
+/// once all seem to write little, and must not fill it either.
+const LIGHT_ROOM: u64 = 128 * 1024;
+/// A stream asks for room by so much. The last of the room is out of reach for everybody who has so
+/// much to write at once, and stays for small requests however many uploads there are.
+const LIGHT_STEP: usize = 4 * 1024;
 
 /// How long a connection may stay silent after [`Quic::revive`] or [`Quic::network_changed`]
 /// before it is over, and after [`Quic::check`] before it is in doubt.
@@ -222,6 +230,9 @@ pub struct Quic {
     in_doubt: bool,
     /// See [`Quic::keep_queue_short`].
     most_kept: Option<u64>,
+    is_queue_short: bool,
+    /// The highest limit at which a stream that writes little found no room, until it is woken.
+    light_waits: Option<u64>,
     /// How much each stream wrote lately, see [`LIGHT_SHARE`].
     shares: BTreeMap<StreamId, usize>,
     closed: bool,
@@ -338,6 +349,8 @@ impl Quic {
             checked_at: None,
             in_doubt: false,
             most_kept: None,
+            is_queue_short: false,
+            light_waits: None,
             shares: BTreeMap::new(),
             closed: false,
         })
@@ -388,6 +401,7 @@ impl Quic {
         if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
             let was_silent = self.recovery.was_silent(env.now);
             let before = counts(&self.connection.stats().frame_rx);
+            self.wake_light();
             self.connection.handle_event(event);
             // Only frames that decrypted prove that the server is there.
             if before != counts(&self.connection.stats().frame_rx) {
@@ -839,7 +853,12 @@ impl Quic {
                 ProtoEvent::Stream(event) => match event {
                     StreamEvent::Opened { dir } => Event::Opened(dir),
                     StreamEvent::Readable { id } => Event::Readable(id),
-                    StreamEvent::Writable { id } => Event::Writable(id),
+                    StreamEvent::Writable { id } => {
+                        // Mostly all that waited are woken together. Whoever still finds no room says
+                        // so again with its next write.
+                        self.light_waits = None;
+                        Event::Writable(id)
+                    }
                     // The server must hear how much was sent (RFC 9000 §3.5): until then the stream
                     // is not over for it and holds a part of the window that all streams share.
                     // The next write tells the caller.
@@ -943,39 +962,81 @@ impl Quic {
         let Some(most) = self.most_kept.filter(|_| !data.is_empty()) else {
             return self.put(stream, data);
         };
-        let window = self.connection.congestion_state().window();
-        let short = window.saturating_add((window / 4).max(LEAST_AHEAD));
-        let share = self.shares.get(&stream).copied().unwrap_or_default();
-        let (light, heavy) = data.split_at(LIGHT_SHARE.saturating_sub(share).min(data.len()));
+        let room = LIGHT_ROOM.min(most / 2);
+        let heavy_most = self.heavy_most(most);
+        let mut share = self.shares.get(&stream).copied().unwrap_or_default();
         let mut taken = 0;
-        for (part, limit) in [(light, most), (heavy, short.min(most))] {
-            if part.is_empty() {
-                continue;
-            }
+        while taken < data.len() {
+            let rest = &data[taken..];
+            let light = LIGHT_SHARE.saturating_sub(share).min(LIGHT_STEP);
+            let (part, limit) = if light == 0 {
+                (rest, heavy_most)
+            } else {
+                let part = &rest[..light.min(rest.len())];
+                let after = (share + part.len()) as u64;
+                (part, most - room * after / LIGHT_SHARE as u64)
+            };
             self.connection.set_send_window(limit);
             match self.put(stream, part) {
                 Write::Accepted(count) => {
                     taken += count;
-                    self.share(stream, count);
+                    share += count;
                     if count < part.len() {
                         break;
                     }
                 }
-                Write::Blocked => break,
-                Write::Stopped => return Write::Stopped,
+                Write::Blocked => {
+                    if light > 0 {
+                        self.light_waits = self.light_waits.max(Some(limit));
+                    }
+                    break;
+                }
+                Write::Stopped => {
+                    self.shares.remove(&stream);
+                    self.connection.set_send_window(heavy_most);
+                    return Write::Stopped;
+                }
             }
         }
+        // quinn wakes by the limit it was told last. A higher one would wake a refused upload at
+        // once, again and again; see `wake_light` for the others.
+        self.connection.set_send_window(heavy_most);
         if taken > 0 {
+            self.share(stream, taken);
             Write::Accepted(taken)
         } else {
             Write::Blocked
         }
     }
 
+    /// How much may be unconfirmed for a stream that writes much.
+    fn heavy_most(&self, most: u64) -> u64 {
+        let heavy_most = most - LIGHT_ROOM.min(most / 2);
+        if !self.is_queue_short {
+            return heavy_most;
+        }
+        let window = self.connection.congestion_state().window();
+        heavy_most.min(window.saturating_add((window / 4).max(LEAST_AHEAD)))
+    }
+
+    /// Before a datagram is read, which may confirm something, and after a stream was given up: a
+    /// stream that writes little is woken at the limit where it was refused, not at the lower one of
+    /// the uploads. On a slow line it would wait for long.
+    fn wake_light(&mut self) {
+        if let (Some(most), Some(limit)) = (self.most_kept, self.light_waits) {
+            let limit = limit.max(self.heavy_most(most));
+            self.connection.set_send_window(limit);
+        }
+    }
+
     /// Remembers who writes much. Older bytes count less and less.
     fn share(&mut self, stream: StreamId, written: usize) {
         *self.shares.entry(stream).or_default() += written;
-        if self.shares.values().sum::<usize>() > 4 * LIGHT_SHARE {
+        // More is remembered when several write much. Else each of many uploads would seem to write
+        // little, and together they would fill the room that is not for them.
+        let largest = self.shares.values().copied().max().unwrap_or_default();
+        let heavy = self.shares.values().filter(|share| **share >= largest / 8);
+        if self.shares.values().sum::<usize>() > 4 * LIGHT_SHARE * heavy.count() {
             self.shares.retain(|_, share| {
                 *share /= 2;
                 *share > 0
@@ -1017,10 +1078,33 @@ impl Quic {
     /// little do not wait for that queue.
     pub const fn keep_queue_short(&mut self, most: u64) {
         self.most_kept = Some(most);
+        self.is_queue_short = true;
+    }
+
+    /// From now on streams that write little find room when long uploads have filled the `most`
+    /// bytes that are theirs. Unlike [`Quic::keep_queue_short`] it takes nothing from an upload:
+    /// after a loss everything that follows counts as unconfirmed, and a short queue runs dry.
+    /// Where the server itself takes no more on the connection, room here does not help.
+    pub const fn keep_room(&mut self, most: u64) {
+        self.most_kept = Some(most.saturating_add(LIGHT_ROOM));
+        self.is_queue_short = false;
+    }
+
+    /// The plain limit of quinn, without room for anybody.
+    #[cfg(test)]
+    pub fn keep_most(&mut self, most: u64) {
+        self.connection.set_send_window(most);
+    }
+
+    /// How many streams [`Quic::write`] remembers.
+    #[cfg(test)]
+    pub fn remembered(&self) -> usize {
+        self.shares.len()
     }
 
     /// Ends our side; the other goes on.
     pub fn finish(&mut self, stream: StreamId) {
+        self.shares.remove(&stream);
         // Fails only for a stream that is over already.
         if self.connection.send_stream(stream).finish().is_ok() {
             self.unconfirmed.insert(stream);
@@ -1035,8 +1119,10 @@ impl Quic {
 
     /// Gives our side up; what was not delivered is lost.
     pub fn reset(&mut self, stream: StreamId, code: VarInt) {
+        self.shares.remove(&stream);
         let _ = self.connection.send_stream(stream).reset(code);
         self.unconfirmed.remove(&stream);
+        self.wake_light();
     }
 
     /// Asks the server to send no more on `stream`.

@@ -551,3 +551,16 @@ async fn official_gets_over_a_pause_of_the_network() {
     let (long, errors) = tokio::join!(long, many);
     assert!(long.is_empty() && errors.is_empty(), "{long:?} {errors:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires HYSTERIA1_BIN"]
+async fn official_answers_requests_beside_an_endless_upload() {
+    let Some(server) = Server::start(Program::Official, false).await else {
+        return;
+    };
+    // More than the rate of 80 Mbit/s.
+    let road = pauses::Road::new(server.port, 2e7).await;
+    let client = Server::client_at(road.port, PASSWORD, false);
+    let errors = pauses::beside(client, tcp_echo().await).await;
+    assert!(errors.is_empty(), "{errors:?}");
+}

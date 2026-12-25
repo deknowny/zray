@@ -119,7 +119,10 @@ impl Attempt {
                 deadline: Some(deadline),
                 pace: Arc::default(),
             };
-            Quic::new(config, env)
+            let mut quic = Quic::new(config, env)?;
+            // Or a long upload keeps every new stream waiting.
+            quic.keep_room(SEND_WINDOW);
+            Ok::<_, DialError>(quic)
         })?;
         let udp_mode = match settings.udp_mode {
             TuicUdpMode::Native => UdpMode::Datagrams,

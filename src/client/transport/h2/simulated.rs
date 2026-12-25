@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use zray_machine::{
     DialError, Duplex, Env, Layer, LinkId, LinkState, Links, Multiplexer, Progress, Reason,
-    SeededRandom, Stage, StreamId, StreamState, Streams, Upload,
+    SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
 };
 use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
@@ -26,9 +26,11 @@ use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
 use super::tunnels::TURNS;
 use crate::client::driver::{Below, LayerStream, Shared};
-use crate::client::parting::Parting;
+use crate::client::parting::{Parting, is_end_answered, is_reach_told};
 use crate::client::security::{Alpn, Connector};
-use crate::client::settings::Security;
+use crate::client::settings::{
+    Protocol, Security, ShadowsocksMethod, ShadowsocksSettings, StreamServer, TrojanSettings,
+};
 use crate::client::{Limits, Platform, Second, ServerSettings};
 use crate::link::Link;
 
@@ -51,6 +53,13 @@ fn machine(transport: &str, second: Second) -> Box<dyn Multiplexer> {
 }
 
 fn machine_with(transport: &str, limits: &Limits) -> Box<dyn Multiplexer> {
+    match plan(&server_of(transport), limits).unwrap() {
+        Plan::Multiplexer { machine, .. } => machine,
+        _ => panic!("{transport} does not share connections"),
+    }
+}
+
+fn server_of(transport: &str) -> StreamServer {
     let link = format!(
         "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
          ?encryption=none&security=tls&sni=front.test&{transport}#x"
@@ -58,10 +67,7 @@ fn machine_with(transport: &str, limits: &Limits) -> Box<dyn Multiplexer> {
     let ServerSettings::Stream(server) = Link::parse(&link).unwrap().settings else {
         panic!("not a stream server");
     };
-    match plan(&server, limits).unwrap() {
-        Plan::Multiplexer { machine, .. } => machine,
-        _ => panic!("{transport} does not share connections"),
-    }
+    *server
 }
 
 fn frame(out: &mut BytesMut, kind: u8, flags: u8, id: u32, payload: &[u8]) {
@@ -94,6 +100,9 @@ struct Echo {
     ends_after: usize,
     /// That is only for the first download on the connection.
     ends_first: bool,
+    /// Then it does not want the rest of the upload either, and says so. Until then it gives no room
+    /// back: what is more than its first window stays with the client.
+    refuses_rest: bool,
     /// Lets this much come at once, and says nothing about an upload before its end.
     window: usize,
     /// Never answers a `POST`.
@@ -150,6 +159,7 @@ impl Echo {
             holds: 0,
             ends_after: usize::MAX,
             ends_first: false,
+            refuses_rest: false,
             window: 0,
             is_mute: false,
             answers: usize::MAX,
@@ -214,6 +224,15 @@ impl Echo {
             *self.echoed.entry(to).or_default() += payload.len();
             let is_last = self.has_ended(to);
             frame(&mut self.out, 0, u8::from(is_last), to, payload);
+            if is_last && self.refuses_rest {
+                // `NO_ERROR`.
+                frame(&mut self.out, 3, 0, id, &[0; 4]);
+                self.uploads.remove(&id);
+                return;
+            }
+        }
+        if self.refuses_rest {
+            return;
         }
         let more = (payload.len() as u32).to_be_bytes();
         frame(&mut self.out, 8, 0, 0, &more);
@@ -3242,6 +3261,114 @@ async fn the_end_of_an_application_does_not_wait_for_a_target_that_waits() {
             }
         }
     }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Trojan and Shadowsocks tell the end late, so for a while nobody below knows that the application has
+/// ended, though its `shutdown` succeeded. If the server does not take the rest, the reader hears of it
+/// after the answer. If it took everything, the end is an ordinary one and comes no later for that.
+#[tokio::test]
+async fn an_end_told_late_hides_no_loss() {
+    /// More than the server's window, and the rest is less than the pipe of the stream: nothing of it is
+    /// with the layer.
+    const MUCH: usize = 100_000;
+    /// Before each read of the server, so that the application has ended before the answer comes.
+    const PAUSE: Duration = Duration::from_millis(50);
+    let trojan = Protocol::Trojan(TrojanSettings {
+        password: "secret".to_owned(),
+    });
+    let shadowsocks = Protocol::Shadowsocks(ShadowsocksSettings {
+        method: ShadowsocksMethod::None,
+        password: String::new(),
+    });
+    let mut all = Vec::new();
+    for transport in &MODES[..4] {
+        for (name, protocol) in [("Trojan", &trojan), ("Shadowsocks", &shadowsocks)] {
+            // Whether the server ends first, whether it refuses the rest then, and whether it reads all.
+            for (size, ends_after, refuses_rest) in [
+                (1_000, 1_000, false),
+                (1_000, 1_000, true),
+                (1_000, usize::MAX, false),
+                (MUCH, 50_000, true),
+            ] {
+                // Its session is over with the download, whatever the server says of a `POST`.
+                let refuses_rest = refuses_rest && *transport != MODES[2];
+                // This server ends the answer with the upload only if both are one request.
+                if ends_after == usize::MAX && ![MODES[0], MODES[3]].contains(transport) {
+                    continue;
+                }
+                all.push((*transport, name, protocol, size, ends_after, refuses_rest));
+            }
+        }
+    }
+    let count = all.len();
+    let cases = tokio::task::LocalSet::new();
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    for (transport, name, protocol, size, ends_after, refuses_rest) in all {
+        let what = format!("{name}, {transport}, {size}, {ends_after}, refuses: {refuses_rest}");
+        let mut server = server_of(transport);
+        server.protocol = protocol.clone();
+        let target = Target::new(zray_machine::Host::parse("chat.example"), 443);
+        let layer = crate::client::protocol::protocol(&server).unwrap();
+        let layer = layer.tcp(&target).unwrap();
+        let parting = Parting::new(is_end_answered(&server), is_reach_told(&server));
+        let tell = tell.clone();
+        cases.spawn_local(async move {
+            let (one, wire) = OverOne::new(transport);
+            let (go_on, goes_on) = oneshot::channel();
+            let mut echo = Echo::new();
+            echo.refuses_rest = refuses_rest;
+            let taken = echo.taken.clone();
+            // The upload that is cut has to be here as a whole before the server goes on. A small one is
+            // read at once, so its server knows from the start.
+            let goes_on = (size == MUCH).then_some(goes_on);
+            if goes_on.is_none() {
+                echo.ends_after = ends_after;
+            }
+            let application = async {
+                let mut application = Application::over(one, layer).parting(parting);
+                assert_eq!(application.fill(size).await, size, "{what}");
+                let shut = application.end().await.expect(&what);
+                let _ = go_on.send(ends_after);
+                let begun = tokio::time::Instant::now();
+                let (got, end) = application.read().await;
+                (shut, got.len(), end, begun.elapsed())
+            };
+            let result = tokio::select! {
+                () = serve(wire, echo, PAUSE, goes_on) => unreachable!(),
+                result = application => result,
+            };
+            let _ = tell.send((what, size, ends_after, taken.get(), result));
+        });
+    }
+    drop(tell);
+    cases.await;
+    let (mut wrong, mut seen) = (Vec::new(), 0);
+    while let Some((what, size, ends_after, taken, (shut, got, end, took))) = told.recv().await {
+        seen += 1;
+        let line = format!(
+            "{what}: shut after {shut:?}, the server took {taken}, {got} bytes came back, {end:?} after {took:?}"
+        );
+        println!("{line}");
+        let is_good = if size == MUCH {
+            (ends_after..size).contains(&got)
+                && end.is_err_and(|error| error.contains("whole upload"))
+        } else {
+            // A server that waits for our end gets it after 2 s of silence, and with `stream-one`
+            // after 2 s more.
+            let limit = Duration::from_millis(match ends_after {
+                usize::MAX if what.contains(MODES[0]) => 5_000,
+                usize::MAX => 3_000,
+                _ => 1_000,
+            });
+            got >= size && end.is_ok() && took < limit
+        };
+        // Otherwise the end has waited, and this is another way.
+        if !is_good || shut > Duration::from_secs(1) {
+            wrong.push(line);
+        }
+    }
+    assert_eq!(seen, count);
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 

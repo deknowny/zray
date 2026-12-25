@@ -59,6 +59,9 @@ const PAUSE: Duration = Duration::from_secs(5);
 const LATELY: Duration = Duration::from_secs(20);
 /// An older measurement says nothing about the line now.
 const FRESH: Duration = Duration::from_secs(60);
+/// Nanoseconds. What a line carries is reckoned in bytes a second times these, or many small writes would
+/// lose a part of it each time.
+const SECOND: i128 = 1_000_000_000;
 /// How long the answer to any question may take. Then the connection is dead, unless
 /// [`Connection::silence`] says otherwise.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -231,6 +234,9 @@ struct Question {
     has_spare: bool,
     /// Body bytes sent before it on this connection.
     behind: u64,
+    /// The same without what the line has carried since the last word of the server: an application that
+    /// writes little is as slow as a slow line, but has no queue.
+    queued: u64,
 }
 
 /// When, and how many body bytes had arrived then.
@@ -290,10 +296,18 @@ struct Uploads {
     /// Bytes a second in the last part of it, and when that was seen. Only how long a silent connection
     /// is kept depends on this: a new request beside it does not wait longer because the line was slow.
     lately: Option<(Instant, u64)>,
+    /// When the server was last heard, and what had been sent then or within [`QUIET_AFTER`]: its word may
+    /// have made room for more.
+    known: Option<(Instant, u64)>,
+    /// What was sent later, into the silence, and is not carried yet if the line is as fast as lately, and
+    /// when that was so. In bytes times [`SECOND`]. Below zero: one second of the line is free, or an even
+    /// stream would look like a queue.
+    rest: Option<(Instant, i128)>,
 }
 
 impl Uploads {
-    fn send(&mut self, now: Instant, bytes: u64) {
+    /// `true`: it counts as sent at the last word of the server.
+    fn send(&mut self, now: Instant, bytes: u64) -> bool {
         self.since.get_or_insert((now, self.arrived));
         let new = Busy::new((now, self.arrived));
         let busy = self.busy.get_or_insert(new);
@@ -305,6 +319,42 @@ impl Uploads {
         }
         busy.sent_at = now;
         self.sent += bytes;
+        if let Some((at, known)) = &mut self.known
+            && now.saturating_duration_since(*at) < QUIET_AFTER
+        {
+            *known = self.sent;
+            self.rest = Some((now, 0));
+            return true;
+        }
+        let rest = self.exact_rest(now) + i128::from(bytes) * SECOND;
+        self.rest = Some((now, rest));
+        false
+    }
+
+    /// The server said something.
+    const fn hear(&mut self, now: Instant) {
+        self.known = Some((now, self.sent));
+        self.rest = Some((now, 0));
+    }
+
+    /// Whole bytes of [`Uploads::rest`].
+    fn rest_at(&self, now: Instant) -> i64 {
+        i64::try_from(self.exact_rest(now) / SECOND).unwrap_or(i64::MAX)
+    }
+
+    fn exact_rest(&self, now: Instant) -> i128 {
+        let (at, rest) = self.rest.unwrap_or((now, 0));
+        let rate = self.lately.map_or(0, |(_, rate)| i128::from(rate));
+        let time = now.saturating_duration_since(at).as_nanos() as i128;
+        rest.saturating_sub(rate.saturating_mul(time))
+            .max(-rate * SECOND)
+    }
+
+    /// See [`Question::queued`]. `behind`: all that was sent.
+    fn queued(&self, now: Instant, behind: u64) -> u64 {
+        self.known.map_or(behind, |(_, known)| {
+            known.saturating_add_signed(self.rest_at(now).max(0))
+        })
     }
 
     fn arrive(&mut self, now: Instant, count: u64) {
@@ -348,13 +398,24 @@ impl Uploads {
 
     /// The same for a connection that may say nothing for `silence` anyway, by what the line did lately.
     fn delay(&self, now: Instant, behind: u64, silence: Duration) -> Duration {
-        let is_fresh = |at| now.saturating_duration_since(at) <= FRESH;
-        let Some((_, rate)) = self.lately.filter(|(at, _)| is_fresh(*at)) else {
-            return self.queue(behind).min(MOST_QUEUE);
-        };
-        let bytes = behind.saturating_sub(self.arrived).saturating_sub(FEW);
         let most = MOST_SLOW.saturating_sub(silence).max(MOST_QUEUE);
-        Duration::from_millis(bytes * 1_000 / rate).min(most)
+        self.measured(now, self.queued(now, behind))
+            .map_or_else(|| self.queue(behind).min(MOST_QUEUE), |time| time.min(most))
+    }
+
+    /// The same as far as the line was measured shortly before the question, sent at `asked`, or before the
+    /// last word of the server if that came later. What was on its way at that word counts, also if it was
+    /// sent after the question: what is lost goes out again behind it. `queued`: see [`Question::queued`].
+    /// What was sent into the silence after the question does not count, or a dead connection would live by
+    /// what is written into it.
+    fn measured(&self, asked: Instant, queued: u64) -> Option<Duration> {
+        let (heard_at, known) = self.known.unwrap_or((asked, 0));
+        let is_fresh = |at| asked.max(heard_at).saturating_duration_since(at) <= FRESH;
+        let (_, rate) = self.lately.filter(|(at, _)| is_fresh(*at))?;
+        let bytes = known.max(queued).saturating_sub(self.arrived);
+        Some(Duration::from_millis(
+            bytes.saturating_sub(FEW) * 1_000 / rate,
+        ))
     }
 }
 
@@ -481,6 +542,7 @@ impl Connection {
                 must_wait: false,
                 has_spare: false,
                 behind: 0,
+                queued: 0,
             }),
             is_unheard: true,
             unsent: 0,
@@ -735,6 +797,22 @@ impl Connection {
         }
     }
 
+    /// The answer to a `PING` that is under way may stand behind more than when it was asked for.
+    fn prolong(&mut self) {
+        let Some(behind) = self.question.as_ref().map(|one| one.behind) else {
+            return;
+        };
+        let last_chance = self.last_chance(behind);
+        if let Some(Question {
+            ping: Some(_),
+            deadline: Some(deadline),
+            ..
+        }) = &mut self.question
+        {
+            *deadline = (*deadline).max(last_chance);
+        }
+    }
+
     fn send_ping(&mut self, must_wait: bool, wire: &mut Duplex) {
         self.pings += 1;
         self.asks = self.asks.saturating_add(1);
@@ -747,6 +825,7 @@ impl Connection {
             must_wait,
             has_spare: false,
             behind: self.uploads.sent,
+            queued: self.uploads.queued(self.now, self.uploads.sent),
         });
     }
 
@@ -810,6 +889,7 @@ impl Connection {
                 must_wait: false,
                 has_spare: false,
                 behind: self.uploads.sent,
+                queued: self.uploads.queued(self.now, self.uploads.sent),
             });
         }
         id
@@ -887,7 +967,7 @@ impl Connection {
         if one.is_sent || one.broken.is_some() {
             return;
         }
-        self.uploads.send(self.now, data.len() as u64);
+        let is_known = self.uploads.send(self.now, data.len() as u64);
         one.window -= data.len() as i64;
         self.window -= data.len() as i64;
         if self.window <= 0 {
@@ -902,6 +982,9 @@ impl Connection {
         }
         if is_last {
             self.note(id);
+        }
+        if is_known && !self.is_suspect {
+            self.prolong();
         }
         if self.is_quiet() {
             self.ask_along(wire);
@@ -1026,6 +1109,7 @@ impl Connection {
         }
         if is_news || is_draining {
             self.last_heard = now;
+            self.uploads.hear(now);
             self.elsewhere = None;
         }
         while self.receive_one(wire)? {}
@@ -1086,6 +1170,7 @@ impl Connection {
                     must_wait: false,
                     has_spare: false,
                     behind,
+                    queued: self.uploads.queued(now, behind),
                 });
             }
         }
@@ -1150,8 +1235,16 @@ impl Connection {
         let deadline = question.deadline?;
         let seen = self.elsewhere.as_ref().filter(|one| one.is_proof);
         let dead_at = seen.map(|one| {
-            let since = question.sent.max(self.last_heard);
-            one.wait_until.max(since + PING_TIMEOUT)
+            let least = question.sent.max(self.last_heard) + PING_TIMEOUT;
+            // The others may have the network to themselves while the answer waits behind an upload.
+            let queue = self.uploads.measured(question.sent, question.queued);
+            let queue = queue.unwrap_or_default();
+            // The first limit is for the clock: at a rate of almost nothing the sum would leave its range.
+            let slow = least + queue.min(MOST_SLOW);
+            // So long after the last word it is over, even if the answer of a living line is still to come. The
+            // deadline without the others is a safety net: today it never ends sooner.
+            let slow = slow.min(self.last_heard + MOST_SLOW).min(deadline);
+            one.wait_until.max(least).max(slow)
         });
         Some(match dead_at {
             Some(at) if self.is_suspect => at.min(deadline),
@@ -2230,6 +2323,12 @@ mod tests {
             let delay = uploads.delay(after(94 + rest), 2_000_000, silence);
             assert_eq!(delay, Duration::from_secs(expected), "after {rest} s");
         }
+        // As long as the queue takes, and nothing where nobody has measured lately.
+        let mut uploads = slow();
+        uploads.send(after(90), 492_000);
+        let queue = uploads.measured(after(100), 1_492_000).unwrap();
+        assert!((35..=41).contains(&queue.as_secs()), "{queue:?}");
+        assert_eq!(uploads.measured(after(700), 1_492_000), None);
         // A little that arrives at once shows it, too.
         let mut uploads = slow();
         uploads.send(after(90), 5_000);
@@ -2243,7 +2342,8 @@ mod tests {
     /// was fast is still given up after 30 s.
     #[test]
     fn a_line_measured_as_slow_has_more_time() {
-        let given_up_after = |silence: Duration, word: Option<u64>| {
+        // `is_beside`: another connection hears the server all the time after the last word here.
+        let given_up = |silence: Duration, word: Option<u64>, is_beside: bool| {
             let (mut connection, mut wire, now) = heard();
             connection.keep_alive = None;
             connection.silence = silence;
@@ -2267,10 +2367,15 @@ mod tests {
                 }
                 wire.up.skip(usize::MAX);
                 let time = now + Duration::from_secs(*second);
-                connection.receive(time, &mut wire).is_err()
+                let is_over = connection.receive(time, &mut wire).is_err();
+                if is_beside && *second > heard_at {
+                    connection.heard_elsewhere();
+                }
+                is_over
             });
             end.unwrap() - heard_at
         };
+        let given_up_after = |silence, word| given_up(silence, word, false);
         let usual = crate::client::Limits::default().silence;
         assert!((30..=32).contains(&given_up_after(usual, None)));
         assert_eq!(given_up_after(usual, Some(27)), MOST_SLOW.as_secs());
@@ -2278,9 +2383,434 @@ mod tests {
             let end = given_up_after(Duration::from_secs(silence), Some(20));
             assert_eq!(end, MOST_SLOW.as_secs(), "{silence} s");
         }
+        // The network works for others, but here the answer waits behind the upload.
+        assert_eq!(given_up(usual, Some(27), true), MOST_SLOW.as_secs());
+        // If the line was fast, nothing but a dead connection explains the silence.
+        assert!((25..=27).contains(&given_up(usual, None, true)));
         // Whoever waits long anyway gets no more than before.
         let end = given_up_after(Duration::from_secs(60), Some(20));
         assert_eq!(end, 60 + MOST_QUEUE.as_secs());
+    }
+
+    /// An upload, a word of the server at `word_at`, a question a second later, and then silence.
+    struct Silence {
+        is_suspect: bool,
+        sent: usize,
+        word_at: u64,
+        arrived: u32,
+        /// The application goes on writing so much a second.
+        writes: usize,
+        /// The rest arrives then, without the answer.
+        rest_at: Option<u64>,
+        /// So long after that word another connection hears the server for the first time.
+        heard_after: u64,
+    }
+
+    /// 12 KB/s would be fast against this one.
+    const SLOW: Silence = Silence {
+        is_suspect: false,
+        sent: 1_000_000,
+        word_at: 8,
+        arrived: 5_000,
+        writes: 0,
+        rest_at: None,
+        heard_after: 1,
+    };
+
+    impl Silence {
+        /// So many seconds after the server's last word the connection is given up.
+        fn lasts(&self) -> u64 {
+            let (mut connection, mut wire, now) = heard();
+            connection.keep_alive = None;
+            connection.silence = crate::client::Limits::default().silence;
+            connection.window = 1 << 30;
+            connection.exchanges.get_mut(&1).unwrap().window = 1 << 30;
+            connection.top_window = 1 << 30;
+            connection.send(1, &vec![0; self.sent], false, &mut wire);
+            let after = |second| now + Duration::from_secs(second);
+            let took = |wire: &mut Duplex, bytes: u32| {
+                come(wire, kind::WINDOW_UPDATE, 0, 0, &bytes.to_be_bytes());
+            };
+            took(&mut wire, self.arrived);
+            connection.receive(after(self.word_at), &mut wire).unwrap();
+            connection.question(self.is_suspect);
+            let end = (self.word_at + 1..300).find(|second| {
+                wire.up.skip(usize::MAX);
+                if self.rest_at == Some(*second) {
+                    took(&mut wire, self.sent as u32 - self.arrived);
+                }
+                let is_over = connection.receive(after(*second), &mut wire).is_err();
+                connection.send(1, &vec![0; self.writes], false, &mut wire);
+                if *second >= self.word_at + self.heard_after {
+                    connection.heard_elsewhere();
+                }
+                is_over
+            });
+            end.unwrap() - self.rest_at.unwrap_or(self.word_at)
+        }
+    }
+
+    /// The queue counts only while it is there, and not at all on a network the device has left.
+    #[test]
+    fn a_slow_line_has_no_more_time_than_its_queue_takes() {
+        assert_eq!(SLOW.lasts(), MOST_SLOW.as_secs());
+        // The question went out a second after the last word.
+        let is_suspect = true;
+        for writes in [0, 100_000] {
+            let left = Silence {
+                is_suspect,
+                writes,
+                ..SLOW
+            };
+            assert_eq!(left.lasts(), 1 + PING_TIMEOUT.as_secs());
+        }
+        // The upload has arrived, the answer behind it has not: nothing is left to wait for.
+        let rest_at = Some(20);
+        let arrived = Silence { rest_at, ..SLOW };
+        assert_eq!(arrived.lasts(), PING_TIMEOUT.as_secs());
+    }
+
+    /// An application that writes on does not keep a dead connection, and not longer than if nobody heard the
+    /// server.
+    #[test]
+    fn what_is_sent_into_the_silence_does_not_count() {
+        let sent = 20_000;
+        let quiet = Silence { sent, ..SLOW };
+        assert_eq!(quiet.lasts(), 37);
+        let writes = 100_000;
+        let busy = Silence {
+            sent,
+            writes,
+            ..SLOW
+        };
+        assert_eq!(busy.lasts(), 37);
+        let heard_after = 1_000;
+        let alone = Silence {
+            heard_after,
+            ..busy
+        };
+        assert_eq!(alone.lasts(), 51);
+    }
+
+    /// The same if the line has become slow since: its first silence looks like that of a dead server.
+    #[test]
+    fn what_is_sent_after_the_question_does_not_count_on_a_fast_line() {
+        for writes in [0, 1_000_000] {
+            let fast = Silence {
+                word_at: 1,
+                arrived: 800_000,
+                writes,
+                ..SLOW
+            };
+            // One second to the question, and a quarter of one for what was before it.
+            assert_eq!(fast.lasts(), 1 + PING_TIMEOUT.as_secs() + 1);
+        }
+    }
+
+    /// The queue alone never makes it longer than that. Where the others heard nothing for long either, the
+    /// network was away, and the connection has as long again, on any line.
+    #[test]
+    fn a_slow_line_is_silent_for_so_long_at_most() {
+        let most = MOST_SLOW.as_secs();
+        for (heard_after, expected) in [(1, most), (20, most), (45, most), (80, 80 + 79)] {
+            let silence = Silence {
+                writes: 100_000,
+                heard_after,
+                ..SLOW
+            };
+            assert_eq!(silence.lasts(), expected, "{heard_after}");
+        }
+    }
+
+    /// An application and a server that say something every second until the server is gone.
+    #[derive(Clone, Copy)]
+    struct Talk {
+        /// Bytes in the first second, and in every other one, also after the end.
+        first: usize,
+        writes: usize,
+        /// So many more as soon as the last word is there: it made room for them.
+        last: usize,
+        /// The server gives back as many from this second on.
+        takes_from: u64,
+        /// A `PING` goes out then. The answer takes a second, if there is one.
+        asked_at: u64,
+        is_answered: bool,
+        /// Its last word.
+        gone_at: u64,
+    }
+
+    impl Talk {
+        /// So many seconds after the last word the connection is given up. `is_beside`: another one hears the
+        /// server all the time.
+        fn lasts(self, is_beside: bool) -> u64 {
+            let (mut connection, mut wire, now) = heard();
+            connection.keep_alive = None;
+            connection.silence = crate::client::Limits::default().silence;
+            connection.window = 1 << 30;
+            connection.exchanges.get_mut(&1).unwrap().window = 1 << 30;
+            connection.top_window = 1 << 30;
+            // Nothing is open from the beginning.
+            let response = |connection: &Connection, wire: &mut Duplex| {
+                let number = connection.pings.to_be_bytes();
+                come(wire, kind::PING, flag::ACK, 0, &number);
+                // Whoever asked got a response, too, and more questions are allowed.
+                come(wire, kind::DATA, 0, 1, b"response");
+            };
+            response(&connection, &mut wire);
+            connection.receive(now, &mut wire).unwrap();
+            assert!(connection.question.is_none());
+            let end = (1..400).find(|second| {
+                wire.up.skip(usize::MAX);
+                if *second < self.takes_from {
+                    come(&mut wire, kind::DATA, 0, 1, b"hello");
+                }
+                if (self.takes_from..=self.gone_at).contains(second) {
+                    let bytes = (self.writes as u32).to_be_bytes();
+                    come(&mut wire, kind::WINDOW_UPDATE, 0, 0, &bytes);
+                }
+                if self.is_answered && *second == self.asked_at + 1 {
+                    response(&connection, &mut wire);
+                }
+                if *second == self.asked_at {
+                    connection.question(false);
+                }
+                let time = now + Duration::from_secs(*second);
+                let is_over = connection.receive(time, &mut wire).is_err();
+                let bytes = if *second == 1 {
+                    self.first
+                } else {
+                    self.writes
+                };
+                connection.send(1, &vec![0; bytes], false, &mut wire);
+                if *second == self.gone_at {
+                    connection.send(1, &vec![0; self.last], false, &mut wire);
+                }
+                if is_beside {
+                    connection.heard_elsewhere();
+                }
+                is_over
+            });
+            end.unwrap() - self.gone_at
+        }
+    }
+
+    /// What arrives is as slow as the application, not as the line: hardly anything is on its way, and a dead
+    /// connection beside a living one is not kept for what is written into it.
+    #[test]
+    fn an_application_that_writes_little_is_no_slow_line() {
+        // Whatever is written into the silence brings the question a second after the last word. Or one is
+        // from before it.
+        for (asked_at, expected) in [(300, 16), (60, 15)] {
+            let talk = Talk {
+                first: 1_000,
+                writes: 1_000,
+                last: 0,
+                takes_from: 3,
+                asked_at,
+                is_answered: false,
+                gone_at: 60,
+            };
+            assert_eq!(talk.lasts(true), expected);
+            assert_eq!(talk.lasts(false), 30);
+        }
+    }
+
+    /// The same if the question goes out only 10 s after the last word. But what the line could not have
+    /// carried since it was written is a queue. While nothing was written the line carried nothing.
+    #[test]
+    fn what_is_written_before_the_question_counts_as_far_as_it_waits() {
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let more = |writes: &[(u64, u64)]| {
+            let mut uploads = Uploads {
+                lately: Some((now, 1_000)),
+                ..Uploads::default()
+            };
+            uploads.hear(now);
+            for (second, bytes) in writes {
+                uploads.send(after(*second), *bytes);
+            }
+            let queued = uploads.queued(after(10), uploads.sent);
+            uploads.measured(after(10), queued).unwrap().as_secs()
+        };
+        let evenly: Vec<_> = (1..=10).map(|second| (second, 1_000)).collect();
+        assert_eq!(more(&evenly), 0);
+        assert_eq!((more(&[(1, 40_000)]), more(&[(9, 40_000)])), (27, 35));
+    }
+
+    /// Every write is carried for as long as it is ago, also if that is less than a millisecond.
+    #[test]
+    fn many_small_writes_are_carried_like_a_few_large_ones() {
+        let now = Instant::now();
+        let after = |micros| now + Duration::from_micros(micros);
+        let mut uploads = Uploads {
+            lately: Some((now, 1_000_000)),
+            ..Uploads::default()
+        };
+        uploads.hear(now);
+        // Two seconds of the line are left, and then comes as much as it carries.
+        uploads.send(after(1_000_000), 3_000_000);
+        for write in 1..90_000 {
+            uploads.send(after(1_000_000 + write * 100), 100);
+        }
+        let asked = after(10_000_000);
+        let queued = uploads.queued(asked, uploads.sent);
+        let more = uploads.measured(asked, queued).unwrap();
+        assert_eq!(more, Duration::from_millis(1_997));
+    }
+
+    /// Whoever writes once a second what the line carries in one has no queue.
+    #[test]
+    fn a_second_of_the_line_is_no_queue() {
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let mut uploads = Uploads {
+            lately: Some((now, 12_000)),
+            ..Uploads::default()
+        };
+        uploads.hear(now);
+        for second in 1..=10 {
+            uploads.send(after(second), 12_000);
+        }
+        let queued = uploads.queued(after(10), uploads.sent);
+        assert_eq!(uploads.measured(after(10), queued), Some(Duration::ZERO));
+    }
+
+    /// The application rests for 40 s and then writes for 50 s of the line. No `PING` is left, so the keepalive
+    /// asks 5 s later. The answer is there 90 s after the last word at the earliest.
+    #[test]
+    fn a_burst_after_a_rest_has_the_time_of_its_queue() {
+        let lasts = |is_beside: bool| {
+            let (mut connection, mut wire, now) = heard();
+            connection.keep_alive = Some(Duration::from_secs(45));
+            connection.silence = crate::client::Limits::default().silence;
+            connection.window = 1 << 30;
+            connection.exchanges.get_mut(&1).unwrap().window = 1 << 30;
+            connection.top_window = 1 << 30;
+            let number = connection.pings.to_be_bytes();
+            come(&mut wire, kind::PING, flag::ACK, 0, &number);
+            connection.receive(now, &mut wire).unwrap();
+            connection.asks = MAX_ASKS;
+            let gone_at = 62;
+            let end = (1..400).find(|second| {
+                wire.up.skip(usize::MAX);
+                if (3..=gone_at).contains(second) {
+                    let bytes = 12_000_u32.to_be_bytes();
+                    come(&mut wire, kind::WINDOW_UPDATE, 0, 0, &bytes);
+                }
+                let time = now + Duration::from_secs(*second);
+                let is_over = connection.receive(time, &mut wire).is_err();
+                let bytes = match *second {
+                    1..=60 => 12_000,
+                    102 => 600_000,
+                    _ => 0,
+                };
+                if bytes > 0 {
+                    connection.send(1, &vec![0; bytes], false, &mut wire);
+                }
+                if is_beside {
+                    connection.heard_elsewhere();
+                }
+                is_over
+            });
+            end.unwrap() - gone_at
+        };
+        assert_eq!(lasts(false), 104);
+        // Not longer than any silence may last.
+        assert_eq!(lasts(true), MOST_SLOW.as_secs());
+    }
+
+    /// On a network the device has left there are 15 s after the question, whatever is sent then.
+    #[test]
+    fn what_is_sent_after_a_change_of_network_gives_no_time() {
+        let (mut connection, mut wire, now) = heard();
+        let after = |millis| now + Duration::from_millis(millis);
+        connection.question(true);
+        connection.receive(after(300), &mut wire).unwrap();
+        let deadline = Some(after(300) + PING_TIMEOUT);
+        assert_eq!(connection.deadline(), deadline);
+        connection.receive(after(500), &mut wire).unwrap();
+        connection.send(1, &[0; 10_000], false, &mut wire);
+        assert_eq!(connection.deadline(), deadline, "sent at once");
+    }
+
+    /// A target that reads slowly gives the window back as slowly as a slow line does. The answer to a `PING`
+    /// tells them apart. Without one it is taken for a slow line.
+    #[test]
+    fn a_target_that_reads_slowly_is_told_by_an_answer() {
+        let talk = Talk {
+            first: 1_000_000,
+            writes: 1_000,
+            last: 0,
+            takes_from: 2,
+            asked_at: 30,
+            is_answered: true,
+            gone_at: 60,
+        };
+        assert!((16..=17).contains(&talk.lasts(true)));
+        assert!((30..=32).contains(&talk.lasts(false)));
+        let asked_at = 300;
+        let unknown = Talk { asked_at, ..talk };
+        assert_eq!(unknown.lasts(true), MOST_SLOW.as_secs());
+        assert_eq!(unknown.lasts(false), MOST_SLOW.as_secs());
+    }
+
+    /// The question is from long ago and nearly all before it has arrived. What was sent since keeps the answer
+    /// back as well: what is lost goes out again behind it.
+    #[test]
+    fn an_old_question_has_the_time_of_the_whole_queue() {
+        let talk = Talk {
+            first: 1_000_000,
+            writes: 12_000,
+            last: 0,
+            takes_from: 2,
+            asked_at: 2,
+            is_answered: false,
+            gone_at: 80,
+        };
+        assert_eq!(talk.lasts(true), MOST_SLOW.as_secs());
+        assert_eq!(talk.lasts(false), MOST_SLOW.as_secs());
+    }
+
+    /// Servers give a large part of the window back at once. The time for what is sent then counts from the same
+    /// word, also if the question is older.
+    #[test]
+    fn what_the_last_word_made_room_for_has_its_time() {
+        let talk = Talk {
+            first: 12_000,
+            writes: 12_000,
+            last: 512_000,
+            takes_from: 3,
+            asked_at: 2,
+            is_answered: false,
+            gone_at: 60,
+        };
+        // Two seconds of the line were on their way before, and 43 s are since.
+        assert_eq!(talk.lasts(true), 60);
+        assert_eq!(talk.lasts(false), 75);
+        // Hardly anything more than usual without them.
+        let talk = Talk { last: 0, ..talk };
+        assert!((15..=17).contains(&talk.lasts(true)));
+        assert!((30..=32).contains(&talk.lasts(false)));
+    }
+
+    /// The keepalive may ask when the last word is longer ago than any silence is allowed to last. The answer
+    /// gets its time all the same, though another connection hears the server all along.
+    #[test]
+    fn a_question_after_a_long_silence_has_the_time_of_any() {
+        for asked in [80, 330] {
+            let (mut connection, mut wire, now) = heard();
+            connection.keep_alive = Some(Duration::from_secs(asked));
+            connection.silence = crate::client::Limits::default().silence;
+            let end = (1..600).find(|second| {
+                wire.up.skip(usize::MAX);
+                let time = now + Duration::from_secs(*second);
+                let is_over = connection.receive(time, &mut wire).is_err();
+                connection.heard_elsewhere();
+                is_over
+            });
+            assert_eq!(end, Some(asked + PING_TIMEOUT.as_secs()));
+        }
     }
 
     #[test]

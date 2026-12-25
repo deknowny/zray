@@ -11,10 +11,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, Sleep, timeout};
 use zray_machine::{
-    Env, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Transparent, Upload,
+    Env, Layer, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Transparent, Upload,
 };
 
 use crate::client::driver::{Below, LayerStream};
+use crate::client::parting::Parting;
 
 /// A machine with its connections.
 pub(super) trait Muxed: Send + Unpin {
@@ -181,9 +182,20 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 impl<M: Muxed + 'static> Application<M> {
     pub(super) fn new(muxed: M) -> Self {
+        Self::over(muxed, Box::new(Transparent))
+    }
+
+    /// With a layer in between. Layers have a clock of their own, so tokio's must not be paused if it
+    /// matters to this one.
+    pub(super) fn over(muxed: M, layer: Box<dyn Layer>) -> Self {
         let direct = Direct::new(muxed);
         let inner = direct.0.clone();
-        Self(LayerStream::new(Box::new(Transparent), direct), inner)
+        Self(LayerStream::new(layer, direct), inner)
+    }
+
+    pub(super) fn parting(mut self, parting: Parting) -> Self {
+        self.0 = self.0.parting(parting);
+        self
     }
 
     /// Writes until nobody has taken anything for a while, `limit` bytes at most. How much it was.
