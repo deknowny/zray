@@ -54,6 +54,9 @@ const LUMP_ROUNDS: u64 = 5;
 /// Smaller packets carry acknowledgements, which are not in flight, or next to nothing.
 const SMALL: u64 = 100;
 
+/// Room for so many [`Departure`]s is kept while nothing is on its way; a long upload takes thousands.
+const FEW: usize = 64;
+
 /// Builds the controller for every new path.
 #[derive(Clone, Copy, Debug)]
 pub struct BbrConfig {
@@ -739,6 +742,13 @@ impl Controller for Bbr {
         {
             self.departures.pop_front();
         }
+        if in_flight == 0 {
+            // Nothing of it can arrive or get lost any more. The last one stays: small packets that
+            // follow in the silence are measured by it.
+            let before_last = self.departures.len().saturating_sub(1);
+            self.departures.drain(..before_last);
+            self.departures.shrink_to(FEW);
+        }
     }
 
     fn on_congestion_event(
@@ -810,5 +820,32 @@ impl Controller for Bbr {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_upload_leaves_no_large_queue() {
+        const PACKETS: u32 = 3_000;
+        let start = Instant::now();
+        let at = |number: u32| start + Duration::from_micros(10) * number;
+        let built = Arc::new(BbrConfig { seed: 1 }).build(start, 1_200);
+        let mut bbr = built.into_any().downcast::<Bbr>().unwrap();
+        for number in 1..=PACKETS {
+            bbr.on_sent(at(number), 1_200, number.into());
+        }
+        // Something is still on its way: all of it is needed.
+        bbr.acked = 1_200;
+        bbr.on_end_acks(at(PACKETS + 1), 1_200, false, None);
+        assert_eq!(bbr.departures.len(), PACKETS as usize);
+
+        bbr.acked = 1_200;
+        bbr.on_end_acks(at(PACKETS + 2), 0, false, None);
+        assert!(bbr.departures.capacity() <= 2 * FEW);
+        let last = bbr.departure(at(PACKETS + 3)).unwrap();
+        assert_eq!(last.at, at(PACKETS));
     }
 }

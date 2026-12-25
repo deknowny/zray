@@ -258,6 +258,20 @@ impl<C: Carrier> Rescued<C> {
         Ok(moved)
     }
 
+    /// Whether a second tunnel tries too, how much of the upload the stream holds, and how many bytes of
+    /// that are copies.
+    #[cfg(test)]
+    pub(super) fn held(&self, entry: &StreamEntry) -> (bool, (usize, usize)) {
+        let replay = entry.replay.as_ref().map_or(0, |sent| sent.len());
+        let mut all = self.kept() + entry.pipes.up.len() + replay;
+        let mut copies = self.tunnel.copies() + replay;
+        if let Some(second) = &self.second {
+            all += second.entry.pipes.up.len() + second.unsent.len();
+            copies += second.tunnel.copies();
+        }
+        (self.second.is_some(), (all, copies))
+    }
+
     /// See [`Tunnel::is_restless`]. After [`Rescued::advance`].
     pub(super) fn is_restless(&self, entry: &StreamEntry) -> bool {
         let is_unanswered = entry.replay.as_ref().is_some_and(|sent| !sent.is_empty());
@@ -266,6 +280,11 @@ impl<C: Carrier> Rescued<C> {
             || !entry.pipes.up.is_empty()
             || self.tunnel.request().is_none()
             || self.tunnel.is_restless()
+    }
+
+    /// See [`Tunnel::awaits_connection`]. Two tunnels are restless anyway.
+    pub(super) fn awaits_connection(&self) -> bool {
+        self.tunnel.awaits_connection()
     }
 
     /// Whether it [waits for](Tunnel::waits_for) such a connection, and the one it has does not take the

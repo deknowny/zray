@@ -19,6 +19,10 @@ use crate::client::parting::Parting;
 
 /// A machine with its connections.
 pub(super) trait Muxed: Send + Unpin {
+    /// Whether all queues of a stream have one limit together, as over a shared TCP connection. Over
+    /// QUIC each counts alone.
+    const HAS_ONE_LIMIT: bool = true;
+
     /// One round; `true`: something moved.
     fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, cx: &mut Context<'_>) -> bool;
 }
@@ -157,6 +161,17 @@ impl<M: Muxed> Below for Direct<M> {
         entry.pipes.up.version() + entry.moves
     }
 
+    /// As in the real streams, or their common limit would not hold in these tests.
+    fn queued(&self, cx: &mut Context<'_>) -> Option<usize> {
+        if !M::HAS_ONE_LIMIT {
+            return None;
+        }
+        let inner = self.run(cx);
+        let entry = inner.streams.get(inner.stream).unwrap();
+        let is_lost = matches!(entry.state, StreamState::Failed(_));
+        Some(if is_lost { 0 } else { entry.pipes.up.len() })
+    }
+
     fn take_all(&mut self) {
         self.1 = true;
     }
@@ -211,6 +226,13 @@ impl<M: Muxed + 'static> Application<M> {
             }
         }
         sent
+    }
+
+    /// Leaves so much more with the layer, whether there is room or not.
+    pub(super) fn stuff(&mut self, size: usize) {
+        self.0.stuff(&vec![7; size]);
+        let left = self.0.in_layer();
+        assert!(left >= size, "the layer has only {left} bytes");
     }
 
     /// How long its end takes. `Err`: longer than anybody waits.

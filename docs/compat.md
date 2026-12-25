@@ -148,6 +148,13 @@ All steps pass, with these remarks:
   server ends the stream in the middle of an upload, the answer is whole and the writer gets an error after it; the
   reader does if the application had ended before. See [a cut upload](transports.md#a-cut-upload). How much of what had
   left the target read, nobody tells: such an upload looks like a whole one.
+- On a shared connection a `shutdown` that succeeds may mean only that the data was handed to the connection, not that
+  the server has it. Over AnyTLS, and over Trojan and Shadowsocks inside HTTP/2, HTTP/3, gRPC or XHTTP, it is so: as soon
+  as the data is in the queue of its stream, `shutdown` returns, also on a line that stands still. Over HTTP/2 that is
+  mostly at once, because all queues above the connection hold 64 KiB together. With `packet-up` the bodies of its
+  requests come on top, about 352 KiB and up to 384 with the last piece; see [XHTTP](transports.md). If the server ends
+  the stream without taking the rest, the reader gets the error, after the answer. Whoever wants to know has to read to
+  the end.
 - Over AnyTLS `shutdown` waits until the data is in the queue of its stream, 64 KiB, and no longer than 2 s without any
   of it moving, there or further on: the target may take no more until somebody reads its answer. From there it has yet
   to pass the queue of the connection, 64 KiB more, before it goes out to the network. While this second queue moves,

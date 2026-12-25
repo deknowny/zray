@@ -89,6 +89,9 @@ pub struct StreamEntry {
     /// The machine has taken bytes from `pipes.up` that the server has not confirmed, or, where it does
     /// not say, that have not gone out. Only a protocol that knows of it sets this.
     pub is_sending: bool,
+    /// How many bytes of the upload the machine keeps outside `pipes`. Only a protocol that keeps many
+    /// sets this.
+    pub kept: usize,
     /// Grows whenever something moves of what `is_sending` is about.
     pub moves: u64,
     /// Only a protocol where the rest of an upload may get lost in silence sets this.
@@ -117,6 +120,7 @@ impl Default for StreamEntry {
             abandoned: false,
             replay: None,
             is_sending: false,
+            kept: 0,
             moves: 0,
             upload: Upload::Untold,
         }

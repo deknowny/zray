@@ -14,6 +14,7 @@
 //! tokio and [`stream`] puts the layers of one server together. Hysteria 1 and 2 and TUIC
 //! bring their own QUIC stack and skip the layers.
 
+pub mod ceiling;
 mod checked;
 pub mod driver;
 pub mod fragment;
@@ -36,6 +37,7 @@ use zray_browser_tls::verify::{ServerCertVerifier, WebPkiVerifier};
 use zray_opener::NetworkNotes;
 use zray_outbound::{DialError, Dialer, Outbound, Reason, Stage};
 
+pub use ceiling::Ceiling;
 pub use security::{Alpn, Connection, Connector, Limits, Second, SecureStream};
 pub use settings::{
     Protocol, RealitySettings, Security, ServerSettings, StreamServer, TlsSettings, Transport,
@@ -60,6 +62,9 @@ pub struct Platform {
     /// Without it such a server is checked like any other, and a bad certificate is
     /// [`Reason::Unverified`].
     pub allow_unverified: bool,
+    /// One limit for what all uploads keep in memory, also over several servers. `None`: each has
+    /// only its own. Uploads over HTTP/3, Hysteria and TUIC count in part or not at all, UDP does not.
+    pub ceiling: Option<Ceiling>,
 }
 
 impl Platform {
@@ -72,6 +77,7 @@ impl Platform {
             limits: Limits::default(),
             network: Arc::default(),
             allow_unverified: false,
+            ceiling: None,
         }
     }
 }
