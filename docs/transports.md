@@ -167,10 +167,25 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   take 3 % longer.
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
 - When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
-  about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client
-  up after 10 s. What is under way waits for twice the idle timeout of the server, at most 30 s: it may have heard us
+  about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client up
+  after 10 s. What is under way waits for twice the idle timeout of the server, at most 30 s: it may have heard us
   and still wait for a probe of its own. New requests go to another connection once that timeout is over. After a
-  restart of such a server an old upload learns of it that much later. The same goes for Hysteria 1 and 2 and TUIC.
+  restart of such a server an old upload learns of it that much later. All but the one reminder goes for Hysteria 1
+  and 2 and TUIC, too.
+- **An upload over HTTP/3 may still break off in such a pause**, because that one reminder gets lost with the
+  network, too. In the simulator with Cubic, of 40 uploads each: with a server that waits 10 s none broke in a pause
+  of 8 s, 10 in one of 9 s and all in one of 15 s; with one that waits 30 s none in 15 s, 8 in 20 s and 24 in 24 s.
+  The server is reminded once, on purpose.
+- Hysteria 1 and 2 and TUIC choose the other way: they remind a server that has been silent for 2 s, and then every 1.5
+  to 2 s, until its idle timeout is over and at most 20 times in one silence, one packet each. The first one waits for
+  two round trips if that is longer, and a full line stretches them: in the simulator uploads at 2 MB/s over a line of
+  1 MB/s got none in a pause of 7 s. RFC 9002 wants the time between
+  probes to double; one packet in so long a time presses on no network. Without anything on its way nothing is sent.
+  **The limit:** a server whose window is full of what it sends us, if it is made with quinn, holds back even its
+  acknowledgement until its own next probe. In the simulator, 80 uploads each that the server echoes, with one that waits
+  30 s: with BBR none broke in pauses of 20, 24 and 27 s; with Cubic 6, 20 and 23, with NewReno 1, 10 and 11. Without the
+  reminders it was 14, 46 and 64, and 18, 56 and 68. It is we who end those connections, after our own 30 s. With one that
+  waits 10 s none broke in a pause of 8 s, whatever the congestion control.
 - An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
   comes together with it, as when an application sends a few bytes and closes.
 - A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a

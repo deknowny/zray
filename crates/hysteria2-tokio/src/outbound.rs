@@ -127,6 +127,7 @@ impl Attempt {
                 mask: Some(mask),
                 ports: settings.ports.clone(),
                 hop_interval: settings.hop_interval.unwrap_or(HOP).clamp(MIN_HOP, MAX_HOP),
+                insists: true,
                 deadline: Some(deadline),
                 pace: rate.pace(),
             };

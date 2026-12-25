@@ -2,11 +2,13 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use quinn_proto::StreamId;
 use quinn_proto::congestion::{self, ControllerFactory, CubicConfig, NewRenoConfig};
+use zray_hysteria2::brutal::{BrutalConfig, Rate, Tuning};
 use zray_machine::{Env, PortRange, Reason, SeededRandom, Stage};
 
 use crate::bbr::BbrConfig;
@@ -1156,6 +1158,725 @@ fn heard_after_a_pause(
     }
 }
 
+/// How a client decides how fast to send.
+enum Sender {
+    By(Congestion),
+    /// Hysteria's fixed rate, bytes a second, over our BBR.
+    At(u64),
+}
+
+impl Sender {
+    fn build(&self) -> (Congestion, Option<Arc<AtomicU64>>) {
+        match self {
+            Self::By(congestion) => (congestion.clone(), None),
+            Self::At(bytes) => {
+                let rate = Rate::default();
+                rate.agree(Some(*bytes));
+                let pace = rate.pace();
+                let fixed = BrutalConfig {
+                    rate,
+                    ordinary: Arc::new(BbrConfig { seed: 1 }),
+                    tuning: Tuning::default(),
+                };
+                (Arc::new(Recovering(Arc::new(fixed))), Some(pace))
+            }
+        }
+    }
+}
+
+/// All there are. The line of the tests with a pause takes 1 MB/s: less and more than that.
+fn senders() -> Vec<(&'static str, Sender)> {
+    let mut all: Vec<_> = controllers(true)
+        .into_iter()
+        .map(|(name, congestion)| (name, Sender::By(congestion)))
+        .collect();
+    all.push(("fixed 0.8 MB/s", Sender::At(800_000)));
+    all.push(("fixed 2 MB/s", Sender::At(2_000_000)));
+    all
+}
+
+/// What became of an upload that was under way when the network went away.
+#[derive(Debug)]
+struct Cut {
+    is_whole: bool,
+    /// The connection ended with an error. Neither this nor whole: not over within a minute.
+    is_broken: bool,
+    /// Packets sent into the pause, and how many reminders there were in all.
+    tried: u64,
+    reminders: u64,
+    /// In the pause: how many reminders were due and how many of them left at once, the longest time
+    /// without a packet of ours, the most packets at one moment after its first two seconds, and at how many
+    /// moments the window stayed open for a reminder.
+    due: u64,
+    left: u64,
+    gap: Duration,
+    burst: u64,
+    open: u64,
+    /// Since the start of the pause: when the last packet from before it reached the server, our last one in
+    /// it, the first one that reached the server after it and whether it came from a new address, and when
+    /// the server gave the connection up.
+    heard_until: Option<Duration>,
+    last_try: Option<Duration>,
+    reached: Option<(Duration, bool)>,
+    forgotten: Option<Duration>,
+}
+
+/// An upload without an end over a line of 1 MB/s; the network is away for `pause`, and a second after its
+/// return the application says its last. The client insists or not, and the server may be mute: it reads and
+/// sends nothing back.
+fn upload_through_a_pause(
+    seed: u64,
+    pause: Duration,
+    patience: Duration,
+    sender: &Sender,
+    (insists, is_mute): (bool, bool),
+) -> Cut {
+    let (congestion, paced_by) = sender.build();
+    let mut world = World::new(Setup {
+        seed,
+        conditions: Conditions {
+            delay: Duration::from_millis(40),
+            jitter: Duration::from_millis(1),
+            narrow: Some((1_000_000, SECOND / 2)),
+            ..Conditions::default()
+        },
+        congestion: Some(congestion),
+        patience,
+        insists,
+        paced_by,
+        ..Setup::default()
+    });
+    if is_mute {
+        world.mute();
+    }
+    world.connect();
+    let stream = world.client.open_bi().unwrap();
+    let data = pattern(16 * 1024);
+    let (mut sent, mut back) = (0, 0);
+    // By chance, or every pause would find the line's queue and the server's last word alike.
+    let shift = Duration::from_millis(seed * 7919 % 2003);
+    let away = world.now + 3 * SECOND + shift;
+    let (returns, ends) = (away + pause, away + pause + SECOND);
+    let limit = ends + 60 * SECOND;
+    let mut is_over = false;
+    // The client has one socket until the pause.
+    let known = *world.peers().last().unwrap();
+    let mut cut = Cut {
+        is_whole: false,
+        is_broken: false,
+        tried: 0,
+        reminders: 0,
+        due: 0,
+        left: 0,
+        gap: Duration::ZERO,
+        burst: 0,
+        open: 0,
+        heard_until: None,
+        last_try: None,
+        reached: None,
+        forgotten: None,
+    };
+    for (until, is_blocked) in [
+        (away, false),
+        (returns, true),
+        (ends, false),
+        (limit, false),
+    ] {
+        // Even a moment without the network would lose what leaves in it.
+        if is_blocked && pause.is_zero() {
+            continue;
+        }
+        world.conditions.blocked = is_blocked;
+        if until == ends {
+            // What was on its way when the pause began still arrived.
+            cut.heard_until = world
+                .reached_last
+                .map(|at| at.saturating_duration_since(away));
+            world.reached = None;
+        }
+        if until == limit {
+            world.client.finish(stream);
+            is_over = true;
+        }
+        loop {
+            while !is_over && let Write::Accepted(count) = world.client.write(stream, &data) {
+                sent += count;
+                if count == 0 {
+                    break;
+                }
+            }
+            loop {
+                match world.client.read(stream, 64 * 1024) {
+                    Read::Data(bytes) => back += bytes.len(),
+                    Read::End => {
+                        cut.is_whole = is_over && back == if is_mute { 0 } else { sent };
+                        return cut;
+                    }
+                    Read::Blocked | Read::Reset => break,
+                }
+            }
+            // A step sends first and moves the time on then.
+            let (before, at) = (world.sent.0, world.now);
+            let is_more = world.step(until);
+            if is_blocked {
+                let count = world.sent.0 - before;
+                let due = world.client.reminders() - cut.reminders;
+                let last = away + cut.last_try.unwrap_or_default();
+                cut.due += due;
+                cut.open += u64::from(world.client.is_reminding());
+                if count > 0 {
+                    cut.tried += count;
+                    cut.left += due;
+                    cut.last_try = Some(at - away);
+                    if at > away + 2 * SECOND {
+                        cut.burst = cut.burst.max(count);
+                    }
+                }
+                let quiet_until = if count > 0 { at } else { world.now };
+                cut.gap = cut.gap.max(quiet_until - last);
+            }
+            cut.reminders = world.client.reminders();
+            if world.now > returns {
+                cut.reached = world.reached.map(|(at, from)| (at - away, from != known));
+            }
+            if world.is_forgotten() {
+                cut.forgotten.get_or_insert(world.now - away);
+            }
+            if world.failure().is_some() {
+                cut.is_broken = true;
+                return cut;
+            }
+            if !is_more {
+                break;
+            }
+        }
+    }
+    cut
+}
+
+/// How many uploads a pause cuts, by its length and the idle timeout of the server. With a mute server, too: a
+/// full window of its own holds quinn's acknowledgements back, and there is none then.
+#[test]
+#[ignore = "a measurement"]
+fn uploads_cut_by_a_pause() {
+    for (name, sender) in senders() {
+        for (patience, pauses) in [
+            (10, &[0, 8, 2, 4, 5, 6, 7, 9, 15][..]),
+            (30, &[0, 8, 15, 20, 24, 27][..]),
+        ] {
+            for pause in pauses {
+                for insists in [false, true] {
+                    for (is_mute, seeds) in [(false, 0..40), (false, 40..80), (true, 0..40)] {
+                        let first = seeds.start;
+                        let cuts: Vec<_> = seeds
+                            .map(|seed| {
+                                let (pause, patience) = (*pause * SECOND, patience * SECOND);
+                                let how = (insists, is_mute);
+                                upload_through_a_pause(seed, pause, patience, &sender, how)
+                            })
+                            .collect();
+                        let count =
+                            |is: fn(&Cut) -> bool| cuts.iter().filter(|cut| is(cut)).count();
+                        tell(&format!(
+                            "{name}, the server waits {patience} s, {pause} s away, insists {insists}, mute {is_mute}, from seed {first}: of 40 the server gave up {}, we {}, not over {}, whole although forgotten {}, at most {:?} packets into the pause and {:?} reminders",
+                            count(|cut| cut.is_broken && cut.forgotten.is_some()),
+                            count(|cut| cut.is_broken && cut.forgotten.is_none()),
+                            count(|cut| !cut.is_broken && !cut.is_whole),
+                            count(|cut| cut.is_whole && cut.forgotten.is_some()),
+                            cuts.iter().map(|cut| cut.tried).max(),
+                            cuts.iter().map(|cut| cut.reminders).max(),
+                        ));
+                        for (seed, cut) in (first..)
+                            .zip(&cuts)
+                            .filter(|(_, cut)| !cut.is_whole)
+                            .take(if insists { 3 } else { 0 })
+                        {
+                            tell(&format!("  cut, seed {seed}: {cut:.2?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The network may be away for almost as long as the server waits, if the client insists.
+///
+/// The limit: a server whose window is full of what it sends holds even its acknowledgement back until its
+/// own next probe, if it is made with quinn. With Cubic or NewReno and 30 s that may come after our own idle
+/// timeout. So those are tried with a mute server here.
+#[test]
+fn who_insists_gets_over_a_pause_the_server_waits_for() {
+    for (name, sender) in senders() {
+        for (patience, pause, most) in [
+            (10, 5, 4),
+            (10, 7, 5),
+            (10, 8, 5),
+            (30, 20, 20),
+            (30, 24, 20),
+        ] {
+            for is_mute in [false, true] {
+                if patience == 30 && !is_mute && ["cubic", "new reno"].contains(&name) {
+                    continue;
+                }
+                for seed in 8..16 {
+                    let (pause, patience) = (pause * SECOND, patience * SECOND);
+                    let [before, cut] = [false, true].map(|insists| {
+                        upload_through_a_pause(seed, pause, patience, &sender, (insists, is_mute))
+                    });
+                    let what = format!(
+                        "{name}, {pause:?} of {patience:?}, mute {is_mute}, seed {seed}: {cut:.2?}, without: {before:.2?}"
+                    );
+                    assert!(cut.is_whole && cut.due <= most, "{what}");
+                    // Twice what the line takes makes its round trips so long that none may be due yet.
+                    let is_due = pause >= 7 * SECOND && name != "fixed 2 MB/s";
+                    assert!(cut.due > 0 || !is_due, "{what}");
+                    // Every reminder leaves, one packet each, and the window closes behind it.
+                    assert!(cut.left == cut.due && cut.open == 0, "{what}");
+                    assert!(cut.burst <= before.burst.max(2), "{what}");
+                    // quinn puts its own probe off after every packet: ours must make up for that.
+                    assert!(
+                        cut.gap <= before.gap.max(Duration::from_millis(2100)),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The server goes on sending while what we send gets lost: all of it, or all but acknowledgements. It is not
+/// silent then, although it acknowledges nothing.
+#[test]
+fn nobody_reminds_a_server_that_talks() {
+    let is_lossless = |world: &World| world.loses_from.is_none();
+    let (mut wrong, mut count_due) = (Vec::new(), 0);
+    for (name, sender) in senders() {
+        for round_trip in [300, 600, 1000] {
+            for loses_from in [0, 100] {
+                let (congestion, paced_by) = sender.build();
+                let mut world = World::new(Setup {
+                    conditions: Conditions {
+                        delay: Duration::from_millis(round_trip / 2),
+                        narrow: Some((250_000, SECOND)),
+                        ordered: true,
+                        ..Conditions::default()
+                    },
+                    congestion: Some(congestion),
+                    paced_by,
+                    insists: true,
+                    ..Setup::default()
+                });
+                world.answer(pattern(12_000_000));
+                world.connect();
+                let download = world.client.open_bi().unwrap();
+                let asked = world.client.write(download, b"all of it");
+                assert_eq!(asked, Write::Accepted(9));
+                let lost_at = world.now + 5 * SECOND;
+                let ends = lost_at + 30 * SECOND;
+                let (mut reminded, mut back, mut quiet) = (Vec::new(), 0, Duration::MAX);
+                // The longest silence, and the round trip that was known when it began. Whether one was long enough.
+                let (mut longest, mut is_due) = ((Duration::ZERO, Duration::ZERO), false);
+                let mut known = (lost_at, Duration::ZERO);
+                loop {
+                    let until = if is_lossless(&world) { lost_at } else { ends };
+                    let before = world.client.reminders();
+                    let (at, heard_at) = (world.now, world.client.heard_at());
+                    let is_more = world.step(until);
+                    if world.client.reminders() > before {
+                        reminded.push(at.saturating_duration_since(lost_at));
+                        quiet = quiet.min(at - heard_at.unwrap());
+                    }
+                    if !is_lossless(&world) && world.failure().is_none() {
+                        let silence = world.now - known.0;
+                        longest = longest.max((silence, known.1));
+                        // One is due after two round trips and 2 s.
+                        is_due |= silence > (known.1 * 2).max(2 * SECOND) + SECOND;
+                    }
+                    if is_lossless(&world) || world.client.heard_at() != heard_at {
+                        known = (world.now, world.client.usual_round_trip());
+                    }
+                    while let Read::Data(bytes) = world.client.read(download, 64 * 1024) {
+                        back += if is_lossless(&world) { 0 } else { bytes.len() };
+                    }
+                    if !is_more && is_lossless(&world) {
+                        world.loses_from = Some(loses_from);
+                        let upload = world.client.open_bi().unwrap();
+                        let sent = world.client.write(upload, &pattern(1000));
+                        assert_eq!(sent, Write::Accepted(1000));
+                    } else if !is_more {
+                        break;
+                    }
+                }
+                let what = format!(
+                    "{name}, {round_trip} ms, lost from {loses_from} bytes on, {back} bytes came: {reminded:.2?}, silent for {quiet:.2?} at least, the longest silence and the round trip before it {longest:.2?}, one is due: {is_due}"
+                );
+                tell(&format!("TALKS {what}"));
+                // Acknowledgements that get through leave nothing to wait for.
+                let is_due = is_due && loses_from == 0;
+                count_due += u32::from(is_due);
+                let is_apart = |pair: &[Duration]| pair[1] - pair[0] >= Duration::from_millis(1500);
+                let is_right = back > 0
+                    && (!reminded.is_empty() || !is_due)
+                    && quiet >= 2 * SECOND
+                    && reminded.len() <= 20
+                    && reminded.windows(2).all(is_apart);
+                if !is_right {
+                    wrong.push(what);
+                }
+            }
+        }
+    }
+    tell(&format!("TALKS due in {count_due} of 15"));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Or the network here never leaves the server silent for long enough to show one.
+    assert!(count_due >= 12, "one was due in {count_due} of 15");
+}
+
+/// A reminder with nothing to carry, because the server takes no more on the stream, and one while the
+/// client moves to another socket.
+#[test]
+fn a_reminder_leaves_the_window_as_it_was() {
+    for (name, sender) in senders() {
+        for (takes, moves) in [(Some(20_000), false), (None, true)] {
+            let (congestion, paced_by) = sender.build();
+            let mut world = World::new(Setup {
+                congestion: Some(congestion),
+                paced_by,
+                insists: true,
+                takes_each: takes,
+                ..Setup::default()
+            });
+            world.connect();
+            let stream = world.client.open_bi().unwrap();
+            let data = pattern(300_000);
+            let Write::Accepted(count) = world.client.write(stream, &data) else {
+                panic!("{name}: nothing taken");
+            };
+            world.conditions.blocked = true;
+            for second in 1..=9 {
+                let is_moved = moves && second == 5;
+                if is_moved {
+                    world.with_env(|client, env| client.network_changed(env));
+                }
+                // On another network the client waits for a word of the server for a second only.
+                world.run_for(if is_moved { SECOND / 5 } else { SECOND });
+                assert!(
+                    !world.client.is_reminding(),
+                    "{name}, {takes:?}, {second} s"
+                );
+                if is_moved {
+                    break;
+                }
+            }
+            assert!(world.client.reminders() > 0, "{name}, {takes:?}");
+            world.conditions.blocked = false;
+            let mut back = 0;
+            let limit = world.now + 30 * SECOND;
+            while back < count {
+                while let Read::Data(bytes) = world.client.read(stream, 64 * 1024) {
+                    back += bytes.len();
+                }
+                assert!(
+                    world.step(limit) || back >= count,
+                    "{name}, {takes:?}: {back} of {count}"
+                );
+            }
+        }
+    }
+}
+
+/// An upload as [`way`] makes it: what happened to its window, when.
+fn follow(seed: u64, sender: &Sender, round_trip: u64, loss: u32, len: usize, insists: bool) {
+    let (congestion, paced_by) = sender.build();
+    let mut world = World::new(Setup {
+        seed,
+        conditions: Conditions {
+            delay: Duration::from_millis(round_trip / 2),
+            ..narrow(200, loss, 0)
+        },
+        congestion: Some(congestion),
+        insists,
+        paced_by,
+        ..Setup::default()
+    });
+    world.mute();
+    world.connect();
+    let start = world.now;
+    let mut last = (0, 0, (0, 0));
+    world.echo(&pattern(len), 3000 * SECOND, |world, _| {
+        let now = (world.client.reminders(), world.client.lost_packets(), world.client.resets());
+        if now != last {
+            tell(&format!(
+                "  FOLLOW seed {seed}, insists {insists}, {:.2?}: {} reminders, {} lost, afresh {:?}; {}",
+                world.now - start,
+                now.0,
+                now.1,
+                now.2,
+                world.client.state()
+            ));
+            last = now;
+        }
+    });
+    tell(&format!(
+        "  FOLLOW seed {seed}, insists {insists}: all in {:.2?}",
+        world.now - start
+    ));
+}
+
+/// Reminders due and reminders that left, for a comparison of two versions.
+#[test]
+#[ignore = "a measurement"]
+fn reminders_that_leave() {
+    for (name, sender) in senders() {
+        for insists in [false, true] {
+            for is_mute in [false, true] {
+                let cuts: Vec<_> = (0..40)
+                    .map(|seed| {
+                        let how = (insists, is_mute);
+                        upload_through_a_pause(seed, 8 * SECOND, 10 * SECOND, &sender, how)
+                    })
+                    .collect();
+                let sum = |of: fn(&Cut) -> u64| cuts.iter().map(of).sum::<u64>();
+                tell(&format!(
+                    "LEAVE {name}, insists {insists}, mute {is_mute}: due {}, left {}, moments with an open window {}, the longest gap {:.2?}, the most at once {:?}, broken {}",
+                    sum(|cut| cut.due),
+                    sum(|cut| cut.left),
+                    sum(|cut| cut.open),
+                    cuts.iter().map(|cut| cut.gap).max().unwrap(),
+                    cuts.iter().map(|cut| cut.burst).max(),
+                    sum(|cut| u64::from(cut.is_broken)),
+                ));
+            }
+        }
+    }
+}
+
+/// What insisting costs where there is no pause but packets get lost.
+#[test]
+#[ignore = "a measurement"]
+fn insisting_without_a_pause() {
+    for (name, sender) in senders() {
+        for (round_trip, loss, len) in [
+            (50, 0, 4_000_000),
+            (50, 30, 2_000_000),
+            (300, 30, 1_000_000),
+            (1000, 30, 300_000),
+            (2000, 200, 30_000),
+            // Once more with others by chance, and twice as many.
+            (1000, 30, 300_001),
+        ] {
+            let seeds = if len == 300_001 { 80..240 } else { 0..80 };
+            let (mut slower, mut faster) = ([0; 2], [0; 2]);
+            let (mut ratios, mut slow) = (Vec::new(), Vec::new());
+            let mut times = [Duration::ZERO; 2];
+            let mut dead = [0; 2];
+            let mut reminders = 0;
+            for seed in seeds {
+                let [before, now] = [false, true].map(|insists| {
+                    way(seed, &sender, (round_trip, round_trip, loss), len, insists)
+                });
+                dead[0] += u32::from(before.is_none());
+                dead[1] += u32::from(now.is_none());
+                if let (Some(before), Some(now)) = (before, now) {
+                    times = [times[0] + before.0, times[1] + now.0];
+                    ratios.push(now.0.as_secs_f64() / before.0.as_secs_f64());
+                    reminders += now.3;
+                    slow.push((now.0.as_secs_f64() / before.0.as_secs_f64(), seed));
+                    // Without a reminder, and with one.
+                    let place = usize::from(now.3 > 0);
+                    slower[place] += u32::from(now.0 > before.0);
+                    faster[place] += u32::from(now.0 < before.0);
+                }
+            }
+            ratios.sort_by(f64::total_cmp);
+            tell(&format!(
+                "INSISTING {name}, {round_trip} ms, loss {} %: all {:.3} of the time without, the middle one {:.3}, from {:.3} to {:.3}, dead {dead:?}, {reminders} reminders in {} uploads; slower without a reminder and with one {slower:?}, faster {faster:?}",
+                loss / 10,
+                times[1].as_secs_f64() / times[0].as_secs_f64(),
+                ratios[ratios.len() / 2],
+                ratios[0],
+                ratios[ratios.len() - 1],
+                ratios.len(),
+            ));
+            if (round_trip, loss) == (1000, 30) {
+                slow.sort_by(|one, other| other.0.total_cmp(&one.0));
+                for (_, seed) in slow.into_iter().filter(|slow| slow.0 > 1.1).take(3) {
+                    for insists in [false, true] {
+                        follow(seed, &sender, round_trip, loss, len, insists);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the network sees of a client in a pause: every datagram with its time and size, as one number. Printed
+/// to compare two versions of the machine.
+#[test]
+#[ignore = "a measurement"]
+fn datagrams_in_a_pause() {
+    for (name, congestion) in controllers(true) {
+        for (patience, pause) in [(10, 8), (10, 9), (30, 20), (30, 27)] {
+            for seed in 0..40 {
+                let mut world = World::new(Setup {
+                    seed,
+                    conditions: Conditions {
+                        delay: Duration::from_millis(40),
+                        jitter: Duration::from_millis(1),
+                        narrow: Some((1_000_000, SECOND / 2)),
+                        ..Conditions::default()
+                    },
+                    congestion: Some(congestion.clone()),
+                    patience: patience * SECOND,
+                    ..Setup::default()
+                });
+                world.connect();
+                let stream = world.client.open_bi().unwrap();
+                let data = pattern(16 * 1024);
+                for (time, is_away) in [
+                    (
+                        3 * SECOND + Duration::from_millis(seed * 7919 % 2003),
+                        false,
+                    ),
+                    (pause * SECOND, true),
+                    (10 * SECOND, false),
+                ] {
+                    world.conditions.blocked = is_away;
+                    let until = world.now + time;
+                    loop {
+                        while let Write::Accepted(1..) = world.client.write(stream, &data) {}
+                        while let Read::Data(_) = world.client.read(stream, 64 * 1024) {}
+                        if !world.step(until) {
+                            break;
+                        }
+                    }
+                }
+                let mut sum = 0_u64;
+                for (at, size) in &world.trace {
+                    for part in [at.as_nanos() as u64, *size as u64] {
+                        sum = (sum ^ part).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
+                    }
+                }
+                let count = world.trace.len();
+                tell(&format!(
+                    "TRACE {name} {patience} {pause} {seed}: {count} {sum:016x}"
+                ));
+            }
+        }
+    }
+}
+
+/// The work of an upload without a pause, for a comparison of two versions of the machine by turns.
+#[test]
+#[ignore = "a measurement"]
+fn work_without_a_pause() {
+    for (name, congestion) in controllers(true) {
+        let mut world = World::new(Setup {
+            conditions: Conditions {
+                delay: Duration::from_millis(20),
+                narrow: Some((20_000_000, SECOND / 5)),
+                ..Conditions::default()
+            },
+            congestion: Some(congestion),
+            insists: std::env::var_os("INSISTS").is_some(),
+            ..Setup::default()
+        });
+        world.mute();
+        world.connect();
+        let stream = world.client.open_bi().unwrap();
+        let data = pattern(64 * 1024);
+        let begun = Instant::now();
+        let seconds = std::env::var("WORK_SECONDS").map_or(10, |seconds| seconds.parse().unwrap());
+        let until = world.now + seconds * SECOND;
+        loop {
+            while let Write::Accepted(1..) = world.client.write(stream, &data) {}
+            if !world.step(until) {
+                break;
+            }
+        }
+        let (took, sent) = (begun.elapsed(), world.sent.1);
+        let each = took.as_secs_f64() * 1e9 / sent as f64;
+        tell(&format!("WORK {name}: {sent} bytes, {each:.4} ms a MB"));
+    }
+}
+
+/// While the server answers there is nothing to remind it of, also when packets get lost.
+#[test]
+fn a_server_that_answers_is_not_reminded() {
+    for (name, congestion) in controllers(true) {
+        for loss in [0, 30] {
+            let [before, now] = [false, true].map(|reminds| {
+                let mut world = World::new(Setup {
+                    conditions: Conditions {
+                        delay: Duration::from_millis(40),
+                        narrow: Some((1_000_000, SECOND / 2)),
+                        loss,
+                        ..Conditions::default()
+                    },
+                    congestion: Some(congestion.clone()),
+                    patience: 10 * SECOND,
+                    insists: true,
+                    ..Setup::default()
+                });
+                world.connect();
+                if !reminds {
+                    world.client.never_remind();
+                }
+                let begun = world.now;
+                let data = pattern(4_000_000);
+                assert!(world.echo(&data, 120 * SECOND, |_, _| {}) == data);
+                assert_eq!(world.client.reminders(), 0, "{name}, loss {loss}");
+                (world.now - begun, world.sent)
+            });
+            assert_eq!(before, now, "{name}, loss {loss}");
+        }
+    }
+}
+
+/// Once all is acknowledged, a quiet connection sends nothing for a reminder: not for a lost probe of the packet
+/// size either, nor for what was lost and sent again.
+#[test]
+fn a_quiet_connection_is_not_reminded() {
+    for (name, sender) in senders() {
+        for (loses_from, loss) in [(None, 0), (Some(1300), 0), (None, 200)] {
+            for seed in 0..5 {
+                let [before, now] = [false, true].map(|reminds| {
+                    let (congestion, paced_by) = sender.build();
+                    let mut world = World::new(Setup {
+                        seed,
+                        congestion: Some(congestion),
+                        paced_by,
+                        insists: true,
+                        ..Setup::default()
+                    });
+                    world.loses_from = loses_from;
+                    world.connect();
+                    world.conditions.loss = loss;
+                    for len in [5, 200, 20_000] {
+                        let data = pattern(len);
+                        assert!(world.echo(&data, 60 * SECOND, |_, _| {}) == data);
+                    }
+                    world.conditions.loss = 0;
+                    world.run_for(10 * SECOND);
+                    if !reminds {
+                        world.client.never_remind();
+                    }
+                    let (reminders, sent) = (world.client.reminders(), world.sent);
+                    world.run_for(60 * SECOND);
+                    assert_eq!(
+                        world.client.reminders(),
+                        reminders,
+                        "{name}, {loses_from:?}, {loss}, {seed}"
+                    );
+                    (world.sent.0 - sent.0, world.sent.1 - sent.1)
+                });
+                assert_eq!(before, now, "{name}, {loses_from:?}, {loss}, {seed}");
+            }
+        }
+    }
+}
+
 /// quinn's Cubic and NewReno and our BBR, each with [`Recovering`] if `is_new`.
 fn controllers(is_new: bool) -> [(&'static str, Congestion); 3] {
     let cubic: Congestion = Arc::new(CubicConfig::default());
@@ -1275,10 +1996,16 @@ fn an_impatient_server_is_reminded_in_time() {
 #[test]
 fn reminders_are_few_and_have_an_end() {
     for (name, congestion) in controllers(true) {
-        for is_waiting in [false, true] {
+        for (is_waiting, insists, most) in [
+            (false, false, 0),
+            (true, false, 2),
+            (false, true, 0),
+            (true, true, 20),
+        ] {
             let [before, now] = [false, true].map(|reminds| {
                 let mut world = World::new(Setup {
                     congestion: Some(congestion.clone()),
+                    insists,
                     ..Setup::default()
                 });
                 world.connect();
@@ -1304,9 +2031,9 @@ fn reminders_are_few_and_have_an_end() {
                 middle - early
             });
             tell(&format!(
-                "{name}, 60 s without the network, data under way: {is_waiting}: {before} packets without reminders, {now} with them"
+                "{name}, 60 s without the network, data under way: {is_waiting}, insists: {insists}: {before} packets without reminders, {now} with them"
             ));
-            assert!(now <= before + if is_waiting { 2 } else { 0 }, "{name}");
+            assert!(now <= before + most, "{name}");
         }
     }
 }
@@ -1388,10 +2115,12 @@ fn every_pause_costs_a_few_packets_at_most() {
 /// connection did not survive it.
 fn way(
     seed: u64,
-    congestion: &Congestion,
+    sender: &Sender,
     (round_trip, later, loss): (u64, u64, u32),
     len: usize,
+    insists: bool,
 ) -> Option<(Duration, u64, (u64, u64), u64)> {
+    let (congestion, paced_by) = sender.build();
     let one_way = |round_trip| Duration::from_millis(round_trip / 2);
     let mut world = World::new(Setup {
         seed,
@@ -1399,7 +2128,9 @@ fn way(
             delay: one_way(round_trip),
             ..narrow(200, loss, 0)
         },
-        congestion: Some(congestion.clone()),
+        congestion: Some(congestion),
+        insists,
+        paced_by,
         ..Setup::default()
     });
     let run = std::panic::AssertUnwindSafe(move || {
@@ -1424,15 +2155,17 @@ fn way(
 /// Where the network does not go away nothing gets worse, whatever the path.
 fn no_pause(place: usize) {
     let (name, old) = controllers(false)[place].clone();
+    let old = Sender::By(old);
     let (_, new) = controllers(true)[place].clone();
+    let new = Sender::By(new);
     let mut worse = Vec::new();
     let paths = [50, 300, 1000, 2000].into_iter().flat_map(|round_trip| {
         let losses = [(0, 2_000_000), (10, 300_000), (50, 100_000), (200, 30_000)];
         losses.map(|(loss, len)| ((round_trip, round_trip, loss), len))
     });
     for (path, len) in paths.chain([((50, 1500, 0), 5_000_000)]) {
-        let [old, new] = [&old, &new].map(|congestion| {
-            let all = (0..4).map(|seed| way(seed, congestion, path, len));
+        let [old, new] = [&old, &new].map(|sender| {
+            let all = (0..4).map(|seed| way(seed, sender, path, len, false));
             all.collect::<Vec<_>>()
         });
         let (mut times, mut sent) = ([Duration::ZERO; 2], [0; 2]);
@@ -1499,7 +2232,8 @@ fn bbr_without_a_pause_is_as_before() {
 #[test]
 fn a_slow_path_with_losses_is_not_started_afresh() {
     let [(_, cubic), ..] = controllers(true);
-    let (time, _, resets, _) = way(0, &cubic, (1000, 1000, 10), 200_000).unwrap();
+    let (time, _, resets, _) =
+        way(0, &Sender::By(cubic), (1000, 1000, 10), 200_000, false).unwrap();
     assert!(time < 20 * SECOND, "{time:?}");
     assert_eq!(resets, (0, 0));
 }

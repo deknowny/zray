@@ -12,10 +12,16 @@
 //!
 //! The probes themselves come ever more rarely, each after twice the time of the last. Some servers
 //! give a client up after ten seconds of silence, and that may be over before the first probe that
-//! would reach them. So one more packet leaves shortly before (RFC 9000, section 10.1.2). More of them,
-//! every two seconds, brought nothing sooner: the server waits for a probe of its own. A
+//! would reach them. So one more packet leaves shortly before (RFC 9000, section 10.1.2). A
 //! connection lives for twice the server's idle timeout for the same reason, see `with_time_for_a_probe` in
 //! `tls.rs`.
+//!
+//! That one packet may be lost with the network, too, and then the server gives the connection up with all
+//! that is on it. Whoever sets `Config::insists` has one leave at least every two seconds instead, as long as
+//! something waits for its acknowledgement and the server's idle timeout is not over by what we have heard.
+//! RFC 9002, section 6.2.1, wants the time between probes to double, so as not to press on a network that is
+//! overfull. We leave that on purpose: a packet in 1.5 to 2 s presses on nobody, and there are 20 of them at
+//! most in one silence. Each also puts quinn's own next probe off, so ours have to do for both.
 //!
 //! The limit: a silence counts from ten usual round trips on. Where a full queue has stretched them
 //! to a second, a pause of less than ten seconds is not noticed and all goes as without this. That
@@ -27,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::{Connection, RttEstimator};
+use zray_machine::Env;
 
 /// A server that acknowledged nothing for this long, although there was something, was away. A
 /// probe leaves after three round trips at first (RFC 9002, section 6.2) and the next after twice
@@ -43,6 +50,15 @@ const REMIND: (u64, u64) = (7500, 8500);
 const REMIND_LEAST: Duration = Duration::from_secs(2);
 /// What may leave above the window for it: two packets, as for a probe (RFC 9002, section 6.2.4).
 const REMINDER: u64 = 2 * 1500;
+/// With `Config::insists` it is reminded again after so many milliseconds, another time each, or the packets
+/// would have a beat.
+const INSIST: (u32, u32) = (1500, 2000);
+/// So often in one silence at most: enough for 30 s, the longest a connection lives without a word.
+const INSISTS: u32 = 20;
+const INSIST_FOR: Duration = Duration::from_secs(30);
+/// How far the window opens for it, until one packet has left. Much more than a packet: quinn also counts
+/// small ones and those that try a larger size, and we do not see all of them.
+const INSISTENCE: u64 = 64 * 1024;
 /// A round trip nobody has measured yet (RFC 9002, section 6.2.2).
 const UNKNOWN: Duration = Duration::from_millis(333);
 /// Smaller packets are acknowledgements and do not count as in flight.
@@ -55,11 +71,15 @@ struct Flight {
     /// When the first packet left that nothing has been acknowledged after. `None`: there is
     /// nothing to acknowledge.
     unanswered_since: Option<Instant>,
+    /// The last packet that counts, until it or a later one is acknowledged, and when it left.
+    last: Option<(u64, Instant)>,
     /// The usual round trip, measured here: quinn's own may still be the one assumed at the start.
     /// It grows at once and shrinks slowly.
     round_trip: Duration,
     /// So much may still leave although the window is full.
     room: u64,
+    /// One packet may, however full it is.
+    is_reminding: bool,
     /// So much has.
     #[cfg(test)]
     above: u64,
@@ -70,8 +90,10 @@ impl Default for Flight {
         Self {
             bytes: 0,
             unanswered_since: None,
+            last: None,
             round_trip: UNKNOWN,
             room: 0,
+            is_reminding: false,
             #[cfg(test)]
             above: 0,
         }
@@ -103,9 +125,10 @@ struct Guarded {
 
 impl Controller for Guarded {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        if bytes >= SMALL {
-            let window = self.inner.window();
-            with(&self.flight, |flight| {
+        let window = (bytes >= SMALL).then(|| self.inner.window());
+        with(&self.flight, |flight| {
+            flight.is_reminding = false;
+            if let Some(window) = window {
                 flight.bytes += bytes;
                 if flight.bytes >= window && flight.room > 0 {
                     flight.room = flight.room.saturating_sub(bytes);
@@ -115,8 +138,9 @@ impl Controller for Guarded {
                     }
                 }
                 flight.unanswered_since.get_or_insert(now);
-            });
-        }
+                flight.last = Some((last_packet_number, now));
+            }
+        });
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
@@ -131,6 +155,8 @@ impl Controller for Guarded {
         let measured = now.saturating_duration_since(sent);
         with(&self.flight, |flight| {
             flight.round_trip = measured.max((flight.round_trip * 7 + measured) / 8);
+            // By time as well: the handshake counts its packets apart.
+            flight.last = flight.last.filter(|last| sent <= last.1);
         });
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
@@ -146,9 +172,12 @@ impl Controller for Guarded {
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
         with(&self.flight, |flight| {
             flight.bytes = in_flight;
-            // If more is unanswered, the next probe says so. What is in flight does not: it may be
-            // a lost probe of the packet size, which quinn does not report.
+            // If more is unanswered, the next probe says so, unless it is a small one. What is in flight does
+            // not: it may be a lost probe of the packet size, which quinn does not report.
             flight.unanswered_since = None;
+            // The handshake counts its packets apart, so an acknowledgement of it may settle early data by mistake.
+            // That is over after the first round trips, and the next packet that counts sets both again.
+            flight.last = (flight.last).filter(|last| largest_packet_num_acked < Some(last.0));
         });
     }
 
@@ -177,6 +206,7 @@ impl Controller for Guarded {
 
     fn window(&self) -> u64 {
         let least = with(&self.flight, |flight| match flight.room {
+            _ if flight.is_reminding => flight.bytes + INSISTENCE,
             0 => 0,
             room => flight.bytes + room,
         });
@@ -211,10 +241,14 @@ pub(crate) struct Recovery {
     afresh: Option<(Instant, Duration)>,
     /// The usual round trip before the last silence.
     usual: Duration,
-    /// Since the server was heard.
-    is_reminded: bool,
+    /// The last reminder since the server was heard, and how many there were.
+    reminded_at: Option<Instant>,
+    reminded: u32,
     /// One of [`REMIND`].
     remind_after: Duration,
+    /// See [`crate::Config::insists`]; and the time until the next reminder, one of [`INSIST`].
+    insists: bool,
+    insist_after: Duration,
     /// To see what the reminders are worth.
     #[cfg(test)]
     pub(crate) never_reminds: bool,
@@ -226,13 +260,16 @@ pub(crate) struct Recovery {
 }
 
 impl Recovery {
-    pub(crate) fn new(connection: &Connection, chance: u64) -> Self {
+    pub(crate) fn new(connection: &Connection, chance: u64, insists: bool) -> Self {
         Self {
             flight: flight_of(connection),
             afresh: None,
             usual: UNKNOWN,
-            is_reminded: false,
+            reminded_at: None,
+            reminded: 0,
             remind_after: Duration::from_millis(REMIND.0 + chance % (REMIND.1 - REMIND.0)),
+            insists,
+            insist_after: Duration::ZERO,
             #[cfg(test)]
             never_reminds: false,
             #[cfg(test)]
@@ -243,27 +280,54 @@ impl Recovery {
     }
 
     /// When to call [`Recovery::remind`] and send a ping, unless the server, `heard_at` last, is
-    /// heard before.
-    pub(crate) fn remind_at(&self, heard_at: Option<Instant>) -> Option<Instant> {
+    /// heard before. `patience`: its idle timeout. Once that is over, there is nobody to remind.
+    pub(crate) fn remind_at(
+        &self,
+        heard_at: Option<Instant>,
+        patience: Option<Duration>,
+    ) -> Option<Instant> {
         #[cfg(test)]
         if self.never_reminds {
             return None;
         }
         let flight = with(self.flight.as_ref()?, |flight| *flight);
-        let least = flight.unanswered_since? + REMIND_LEAST;
-        let at = heard_at? + self.remind_after;
-        (!self.is_reminded).then(|| at.max(least))
+        let heard_at = heard_at?;
+        if !self.insists {
+            let waiting = flight.unanswered_since?;
+            let at = heard_at + self.remind_after;
+            return (self.reminded == 0).then(|| at.max(waiting + REMIND_LEAST));
+        }
+        // An acknowledgement of something older does not settle what left last. quinn's probe repeats the oldest
+        // packet, often one too small to count.
+        let waiting = flight.unanswered_since.or(flight.last.map(|last| last.1))?;
+        // On a slow way the answer takes its time. And a server that talks is not silent, even if it does not
+        // acknowledge what we wait for: every packet of it puts the reminder off.
+        let least = waiting.max(heard_at) + REMIND_LEAST.max(flight.round_trip * 2);
+        let again = self.reminded_at.map(|at| at + self.insist_after);
+        let at = again.map_or(least, |again| again.max(least));
+        let end = heard_at + patience.map_or(INSIST_FOR, |time| time.min(INSIST_FOR));
+        (self.reminded < INSISTS && at < end).then_some(at)
     }
 
-    /// Lets a reminder leave whatever is in flight.
-    pub(crate) fn remind(&mut self) {
-        self.is_reminded = true;
+    /// Lets a reminder leave whatever is in flight. quinn fills it up with data that waits, if there is any.
+    pub(crate) fn remind(&mut self, env: &mut Env<'_>) {
+        self.reminded_at = Some(env.now);
+        self.reminded += 1;
         #[cfg(test)]
         {
             self.reminders += 1;
         }
+        if self.insists {
+            self.insist_after = Duration::from_millis(env.range(INSIST.0, INSIST.1).into());
+        }
         if let Some(flight) = &self.flight {
-            with(flight, |flight| flight.room = flight.room.max(REMINDER));
+            with(flight, |flight| {
+                if self.insists {
+                    flight.is_reminding = true;
+                } else {
+                    flight.room = flight.room.max(REMINDER);
+                }
+            });
         }
     }
 
@@ -283,7 +347,12 @@ impl Recovery {
 
     /// After a packet of the server.
     pub(crate) fn heard(&mut self, now: Instant, was_silent: bool, connection: &mut Connection) {
-        self.is_reminded = false;
+        let was_reminded = self.reminded > 0;
+        (self.reminded_at, self.reminded) = (None, 0);
+        if let Some(flight) = self.flight.as_ref().filter(|_| was_reminded) {
+            // Nobody needs one any more that could not leave.
+            with(flight, |flight| flight.is_reminding = false);
+        }
         if was_silent {
             self.start_afresh(now, connection);
             self.keep_usual();
@@ -347,6 +416,13 @@ impl Recovery {
     pub(crate) fn round_trip(&self) -> Duration {
         let flight = self.flight.as_ref();
         flight.map_or(UNKNOWN, |flight| with(flight, |flight| flight.round_trip))
+    }
+
+    /// A reminder has not left yet.
+    #[cfg(test)]
+    pub(crate) fn is_reminding(&self) -> bool {
+        let flight = self.flight.as_ref();
+        flight.is_some_and(|flight| with(flight, |flight| flight.is_reminding))
     }
 
     #[cfg(test)]

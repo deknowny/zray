@@ -1271,6 +1271,7 @@ dependencies = [
  "tokio",
  "zeroize",
  "zray-browser-tls",
+ "zray-hysteria2",
  "zray-machine",
 ]
 

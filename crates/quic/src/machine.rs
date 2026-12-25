@@ -93,6 +93,9 @@ pub struct Config {
     pub hop_interval: Duration,
     /// The handshake is given up then at the latest, whatever our own limits are.
     pub deadline: Option<Instant>,
+    /// While the server is silent and owes an acknowledgement, remind it at least every two seconds instead of
+    /// once. An upload gets over a longer pause of the network.
+    pub insists: bool,
     /// Bytes per second to send at, whatever the congestion controller says; 0: it decides.
     pub pace: Arc<AtomicU64>,
 }
@@ -312,7 +315,7 @@ impl Quic {
         Ok(Self {
             endpoint,
             handle,
-            recovery: Recovery::new(&connection, chance),
+            recovery: Recovery::new(&connection, chance, config.insists),
             connection,
             mask: config.mask,
             ports: config.ports,
@@ -458,7 +461,7 @@ impl Quic {
             self.move_to_new_socket(env);
         }
         if self.remind_at().is_some_and(|at| at <= env.now) {
-            self.recovery.remind();
+            self.recovery.remind(env);
             self.connection.ping();
         }
         self.nudge(env.now);
@@ -504,7 +507,8 @@ impl Quic {
     }
 
     fn remind_at(&self) -> Option<Instant> {
-        let at = self.recovery.remind_at(self.heard_at);
+        let patience = self.patience.get().copied();
+        let at = self.recovery.remind_at(self.heard_at, patience);
         at.filter(|_| self.connected && !self.closed)
     }
 
@@ -689,6 +693,16 @@ impl Quic {
     #[cfg(test)]
     pub(crate) fn state(&self) -> String {
         state(&self.connection, self.path.socket)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_reminding(&self) -> bool {
+        self.recovery.is_reminding()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lost_packets(&self) -> u64 {
+        self.connection.stats().path.lost_packets
     }
 
     /// Bytes that left above the congestion window.
