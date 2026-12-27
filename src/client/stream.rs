@@ -18,7 +18,8 @@ use super::parting::{Parting, is_end_answered, is_reach_told};
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
 use super::settings::StreamServer;
-use super::transport::{NewLayer, Plan, h3, plan};
+use super::socket::Watch;
+use super::transport::{NewLayer, Plan, h3, plan, xhttp};
 
 /// VLESS, Trojan, VMess or Shadowsocks over any transport.
 pub struct StreamOutbound {
@@ -80,7 +81,8 @@ impl StreamOutbound {
             },
             connector: Arc::new(
                 Connector::new(server.server.clone(), &server.security, platform)?
-                    .with_fragments(server.fragments.clone()),
+                    .with_fragments(server.fragments.clone())
+                    .with_watch(xhttp::is_split(server).then(Watch::default)),
             ),
             dialer: platform.dialer.clone(),
             limits: platform.limits,

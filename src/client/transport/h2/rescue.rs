@@ -7,6 +7,10 @@
 //! stream's; the other request is cancelled. Headers alone say little: servers send them before
 //! they have heard from the target. The silent connection and what else runs on it
 //! stay as they are.
+//!
+//! On a connection that was silent before, a request may go out alone, without the application's data
+//! ([`Tunnel::is_on_trial`]). If the server's first word is late, another tunnel tries as well. No data has
+//! been sent, so this repeats nothing, and whichever gets a word first carries the stream.
 
 use std::time::{Duration, Instant};
 
@@ -29,11 +33,30 @@ pub(super) struct Rescued<C: Carrier> {
     /// The first tunnel's end while the second still tries.
     failed: Option<DialError>,
     second: Option<Second<C>>,
+    /// Beside a tunnel on trial.
+    rival: Option<Rival<C>>,
+    /// Why there is none any more.
+    refused: Option<DialError>,
     /// When the request went out, later when to look for life again.
     sent_at: Option<Instant>,
     /// How many of [`LOOK_AGAIN`] have begun.
     looks: usize,
     wake_at: Option<Instant>,
+}
+
+/// Has none of the application's data.
+struct Rival<C: Carrier> {
+    tunnel: Box<dyn Tunnel<C>>,
+    entry: StreamEntry,
+}
+
+impl<C: Carrier> Rival<C> {
+    fn new(scene: &mut Scene<'_, '_, C>, new: &NewTunnel<C>) -> Self {
+        Self {
+            tunnel: new(scene.env),
+            entry: StreamEntry::default(),
+        }
+    }
 }
 
 struct Second<C: Carrier> {
@@ -51,6 +74,19 @@ struct Second<C: Carrier> {
 /// The target has said something, or the response is over.
 fn has_begun(down: &Pipe) -> bool {
     !down.is_empty() || down.is_ended()
+}
+
+/// When the server's first word for a tunnel on trial should be here. `None`: it is late, and the connection
+/// is asked about that.
+fn word_due<C: Carrier>(scene: &mut Scene<'_, '_, C>, tunnel: &dyn Tunnel<C>) -> Option<Instant> {
+    let link = tunnel.request()?.link;
+    let due = scene.pool.answer_due(link).filter(|at| scene.env.now < *at);
+    if due.is_none()
+        && let Some((connection, wire)) = scene.pool.get(scene.links, link)
+    {
+        connection.ask_late(wire);
+    }
+    due
 }
 
 /// Puts what came while two tunnels ran behind what the first of them has not sent.
@@ -75,6 +111,8 @@ impl<C: Carrier> Rescued<C> {
             tunnel,
             failed: None,
             second: None,
+            rival: None,
+            refused: None,
             sent_at: None,
             looks: 0,
             wake_at: None,
@@ -109,7 +147,11 @@ impl<C: Carrier> Rescued<C> {
             entry.is_sending = self.second.is_some();
             return result;
         }
-        let moved = self.tunnel.advance(scene, entry)?;
+        let result = self.tunnel.advance(scene, entry);
+        if self.tunnel.is_on_trial() || self.rival.is_some() {
+            return self.try_out(result, scene, entry, new);
+        }
+        let moved = result?;
         if entry.replay.is_some() {
             self.watch(scene, entry, new);
         } else {
@@ -118,6 +160,87 @@ impl<C: Carrier> Rescued<C> {
             self.wake_at = None;
         }
         Ok(moved || self.second.is_some())
+    }
+
+    /// After a turn of a tunnel that is, or was before it, on trial.
+    fn try_out(
+        &mut self,
+        result: Result<bool, DialError>,
+        scene: &mut Scene<'_, '_, C>,
+        entry: &mut StreamEntry,
+        new: &NewTunnel<C>,
+    ) -> Result<bool, DialError> {
+        self.wake_at = None;
+        if !self.tunnel.is_on_trial() {
+            // The server has spoken there, and the application's data may be out already.
+            if let Some(mut rival) = self.rival.take() {
+                rival.tunnel.close(scene);
+            }
+            return result.map(|_| true);
+        }
+        let mut moved = match result {
+            Ok(moved) => moved,
+            Err(_) => {
+                // The connection is gone, and nothing of the application's with it.
+                self.tunnel.close(scene);
+                if let Some(error) = self.refused.take() {
+                    return Err(error);
+                }
+                let rival = self.rival.take();
+                let next = rival.unwrap_or_else(|| Rival::new(scene, new));
+                self.go_on_with(next, entry);
+                return Ok(true);
+            }
+        };
+        let Some(rival) = &mut self.rival else {
+            if let Some(error) = &self.refused {
+                let request = self.tunnel.request();
+                return if request.is_some_and(|one| scene.pool.is_doubtful(one.link)) {
+                    Err(error.clone())
+                } else {
+                    Ok(moved)
+                };
+            }
+            self.wake_at = word_due(scene, self.tunnel.as_ref());
+            if self.wake_at.is_none() {
+                self.rival = Some(Rival::new(scene, new));
+                moved = true;
+            }
+            return Ok(moved);
+        };
+        match rival.tunnel.advance(scene, &mut rival.entry) {
+            Ok(progress) => moved |= progress,
+            Err(error) => {
+                rival.tunnel.close(scene);
+                if rival.tunnel.is_on_trial() {
+                    *rival = Rival::new(scene, new);
+                } else {
+                    self.rival = None;
+                    self.refused = Some(error);
+                }
+                return Ok(true);
+            }
+        }
+        if rival.tunnel.is_on_trial() {
+            self.wake_at = word_due(scene, rival.tunnel.as_ref());
+            if self.wake_at.is_none() {
+                rival.tunnel.close(scene);
+                *rival = Rival::new(scene, new);
+                moved = true;
+            }
+        } else if rival.tunnel.request().is_some()
+            && let Some(rival) = self.rival.take()
+        {
+            self.tunnel.close(scene);
+            self.go_on_with(rival, entry);
+            moved = true;
+        }
+        Ok(moved)
+    }
+
+    fn go_on_with(&mut self, mut rival: Rival<C>, entry: &mut StreamEntry) {
+        rival.entry.pipes.down.forward(&mut entry.pipes.down);
+        self.tunnel = rival.tunnel;
     }
 
     /// Looks for signs of life since the request went out.
@@ -276,6 +399,7 @@ impl<C: Carrier> Rescued<C> {
     pub(super) fn is_restless(&self, entry: &StreamEntry) -> bool {
         let is_unanswered = entry.replay.as_ref().is_some_and(|sent| !sent.is_empty());
         self.second.is_some()
+            || self.rival.is_some()
             || is_unanswered
             || !entry.pipes.up.is_empty()
             || self.tunnel.request().is_none()
@@ -297,8 +421,9 @@ impl<C: Carrier> Rescued<C> {
     ) -> bool {
         let first = self.failed.is_none().then_some(&self.tunnel);
         let second = self.second.as_ref().map(|second| &second.tunnel);
-        let mut both = first.into_iter().chain(second);
-        both.any(|tunnel| {
+        let rival = self.rival.as_ref().map(|rival| &rival.tunnel);
+        let mut all = first.into_iter().chain(second).chain(rival);
+        all.any(|tunnel| {
             let has_other = tunnel.request().is_some_and(|one| takes(one.link));
             !has_other && tunnel.waits_for(now).is_some_and(&is_so)
         })
@@ -306,6 +431,9 @@ impl<C: Carrier> Rescued<C> {
 
     /// See [`Tunnel::leave`].
     pub(super) fn leave(&mut self) -> bool {
+        if let Some(rival) = &mut self.rival {
+            rival.tunnel.leave();
+        }
         let second = self.second.as_mut().map(|second| second.tunnel.leave());
         self.tunnel.leave() || second == Some(true)
     }
@@ -332,6 +460,9 @@ impl<C: Carrier> Rescued<C> {
         if let Some(mut second) = self.second.take() {
             second.tunnel.close(scene);
         }
+        if let Some(mut rival) = self.rival.take() {
+            rival.tunnel.close(scene);
+        }
         // Closing twice does nothing.
         self.tunnel.close(scene);
     }
@@ -343,6 +474,7 @@ impl<C: Carrier> Rescued<C> {
             // After its failure it gets no more turns.
             self.tunnel.wake_at().filter(|_| self.failed.is_none()),
             second.and_then(|second| second.tunnel.wake_at()),
+            self.rival.as_ref().and_then(|rival| rival.tunnel.wake_at()),
         ]
         .into_iter()
         .flatten()

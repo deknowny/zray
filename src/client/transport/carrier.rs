@@ -45,6 +45,8 @@ pub(crate) type Wire<C> = <<C as Carrier>::Lines as Lines>::Wire;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Health {
     Good,
+    /// Silent for a while and not asked: the next request finds out.
+    Quiet,
     /// Asked; the answer or its absence comes soon.
     Asked,
     /// Asked, and the answer should have been here.
@@ -72,6 +74,17 @@ pub(crate) struct Reply<'a> {
     pub body: &'a mut Pipe,
     /// The response ended early.
     pub broken: Option<&'a DialError>,
+}
+
+/// How far what fills a closed window has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Nobody knows, and there is no asking.
+    Unknown,
+    /// The server has not said yet that it has all of it.
+    Underway,
+    /// It said so then.
+    There(Instant),
 }
 
 /// One connection that carries many requests. Time is that of the last [`Carrier::receive`].
@@ -142,16 +155,34 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn is_unconfirmed(&self, _id: u64) -> bool {
         false
     }
+    /// [`Carrier::is_in_line`] and [`Carrier::reach`] tell.
+    const KNOWS_LINE: bool = false;
     /// Some of the request's body, or the headers of one without a body, waits for the line: in the wire,
     /// or because the wire is full. A closed window of the server does not count. `false` also if nobody
     /// knows.
     fn is_in_line(&self, _id: u64, _wire: &Wire<Self>) -> bool {
         false
     }
+    /// Whether a window is closed because the server wants no more, or because it has not seen yet what
+    /// filled it. May ask the server.
+    fn reach(&mut self, _id: u64, _wire: &mut Wire<Self>) -> Reach {
+        Reach::Unknown
+    }
     /// How many bytes the line has taken from the wire so far, and how many wait there for it. Zeros if
     /// nobody knows.
     fn line(_wire: &Wire<Self>) -> (u64, usize) {
         (0, 0)
+    }
+    /// The same as [`Carrier::request`], but the request itself is the question whether the connection is
+    /// alive. `asks_along`: another one goes right behind it.
+    fn try_request(
+        &mut self,
+        fields: &[Field],
+        is_last: bool,
+        _asks_along: bool,
+        wire: &mut Wire<Self>,
+    ) -> u64 {
+        self.request(fields, is_last, wire)
     }
     fn reply(&mut self, id: u64) -> Option<Reply<'_>>;
     /// The server has said itself that it did nothing with the request, so another one may take its
@@ -198,6 +229,37 @@ pub(crate) trait Carrier: Send + Sized + 'static {
 
     /// Whether a new request may go here now. Asks a connection that is quiet if it is alive.
     fn check(&mut self, wire: &mut Wire<Self>) -> Health;
+    /// Whether [`Carrier::try_request`] and what belongs to it do anything.
+    const TRIES: bool = false;
+    /// The same as [`Carrier::check`], but it asks nothing.
+    fn look(&self) -> Health {
+        Health::Good
+    }
+    /// The server has said nothing for a while.
+    fn is_quiet(&self) -> bool {
+        false
+    }
+    /// Another number whenever the server has said something.
+    fn words(&self) -> u64 {
+        0
+    }
+    /// When the answer to the present question should be here.
+    fn answer_due(&self) -> Option<Instant> {
+        None
+    }
+    /// The first word after a tried request is late: asks whether the server is silent or only that
+    /// response. Once for a question.
+    fn ask_late(&mut self, _wire: &mut Wire<Self>) {}
+    /// What the last tried request has shown, once: whether the server waited for the application's data
+    /// before it began its response.
+    fn take_held(&mut self) -> Option<bool> {
+        None
+    }
+    /// Whether the server has shown that it begins a response before it has any of the application's data. Then
+    /// a request without a body and without any word after it shows that the connection is dead.
+    fn trust_answers(&mut self, _is_early: bool) {}
+    /// Tried requests are no questions any more.
+    fn stop_trying(&mut self) {}
     /// Asks the same for a request that waits for another connection. One that may ask only so often
     /// keeps the last question for a request of its own.
     fn ask_beside(&mut self, wire: &mut Wire<Self>) {
