@@ -32,6 +32,24 @@ pub trait Layer: Send {
         true
     }
 
+    /// The server has said that it takes nothing more, though the connection may be whole. What is
+    /// written from now on is lost.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    /// Some of what the layer has taken from the application will not go out any more. That is no error of
+    /// the layer: the answer may still be on its way through the layers above.
+    fn has_lost(&self) -> bool {
+        false
+    }
+
+    /// Something of the application's, or that has to go before it, waits inside the layer: an end told below
+    /// now would be a false one. What still waits in `app` does not count.
+    fn holds(&self) -> bool {
+        false
+    }
+
     /// What the layer sends first may reach the server twice, on two connections: the server
     /// takes both, and only the target could mind. Not so if the server remembers what it saw.
     fn is_replayable(&self) -> bool {
@@ -63,6 +81,18 @@ impl<L: Layer + ?Sized> Layer for Box<L> {
 
     fn is_open(&self) -> bool {
         (**self).is_open()
+    }
+
+    fn is_closed(&self) -> bool {
+        (**self).is_closed()
+    }
+
+    fn has_lost(&self) -> bool {
+        (**self).has_lost()
+    }
+
+    fn holds(&self) -> bool {
+        (**self).holds()
     }
 
     fn max_piece(&self, below: usize) -> usize {
@@ -173,6 +203,18 @@ impl<U: Layer, L: Layer> Layer for Stack<U, L> {
 
     fn is_open(&self) -> bool {
         self.lower.is_open() && self.upper.is_open()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lower.is_closed() || self.upper.is_closed()
+    }
+
+    fn has_lost(&self) -> bool {
+        self.lower.has_lost() || self.upper.has_lost()
+    }
+
+    fn holds(&self) -> bool {
+        !self.between.up.is_empty() || self.upper.holds() || self.lower.holds()
     }
 
     fn max_piece(&self, below: usize) -> usize {
