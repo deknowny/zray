@@ -212,6 +212,14 @@ All steps pass, with these remarks:
   leaves after reading the end, without ending its own side, does not hear of it; a direct connection to a target
   that says nothing would not tell it either. What the application sent before its own end is still delivered, however
   slowly; when the server takes nothing of it for 300 s, the error is `proxy: timeout`.
+- When a connection breaks, `zray run -links` lets go of the server at once and resets the client later: 1 s after a
+  break, 10 s after a silence of the server. A reset destroys what the system holds for a client and has not passed on
+  yet, and this is the time to read it. So a client that has read everything hears of the error that much later. One
+  that begins later, or reads too slowly to finish in time, still loses the last of the answer; it gets an error, not
+  an ordinary end. Nobody waits for a client that has reset the connection, nor when the program stops. That a
+  client left without a reset cannot be seen, nor on Windows a reset by one that had ended its side before: they are
+  waited for to the end. At most 256 clients are waited for at once; the others are reset immediately. On macOS a
+  client that begins to read at the very moment of the reset may never be told of it and waits for more.
 - Some servers pass on only a part of such an upload, or nothing, once the target has ended its side. Whatever is
   lost, the application gets an error for it; if it closes the connection at once then, the last of what it sent may
   not arrive. If a target answers and ends in the middle of an upload, the whole answer comes first, and over XHTTP's
