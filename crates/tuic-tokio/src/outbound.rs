@@ -116,6 +116,7 @@ impl Attempt {
                     last: port,
                 }],
                 hop_interval: Duration::MAX,
+                insists: true,
                 deadline: Some(deadline),
                 pace: Arc::default(),
             };

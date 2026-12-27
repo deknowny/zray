@@ -601,6 +601,8 @@ pub(crate) struct World {
     pub events: Vec<Event>,
     /// Datagrams and bytes the client sent.
     pub sent: (u64, u64),
+    /// When each left, since the start, and its size.
+    pub trace: Vec<(Duration, usize)>,
     pub random: SeededRandom,
     server: EchoServer,
     flights: BTreeMap<(Instant, u64), Flight>,
@@ -613,6 +615,13 @@ pub(crate) struct World {
     last_at: [Instant; 2],
     /// The client's datagrams dropped by its queue.
     pub overflowed: u64,
+    /// The network loses every datagram to the server of so many bytes and more.
+    pub loses_from: Option<usize>,
+    /// When the first datagram of the client reached the server, since this was last set to `None`, and
+    /// from which address.
+    pub reached: Option<(Instant, SocketAddr)>,
+    /// When the last one did.
+    pub reached_last: Option<Instant>,
 }
 
 pub(crate) struct Setup {
@@ -623,7 +632,11 @@ pub(crate) struct Setup {
     pub ports: PortRange,
     pub alpn: &'static str,
     pub pace: u64,
+    /// Instead of `pace`, for a controller that changes it.
+    pub paced_by: Option<Arc<AtomicU64>>,
     pub keep_alive: bool,
+    /// As [`Config::insists`].
+    pub insists: bool,
     /// The silence after which the server gives the client up.
     pub patience: Duration,
     /// How much the server takes on the whole connection before it has read it. None: quinn's own
@@ -677,7 +690,9 @@ impl Default for Setup {
             },
             alpn: ALPN,
             pace: 0,
+            paced_by: None,
             keep_alive: true,
+            insists: false,
             patience: Duration::from_secs(30),
             takes: None,
             takes_each: None,
@@ -723,8 +738,9 @@ fn config(setup: &Setup, now: Instant) -> Config {
             .then(|| Box::<Holding>::default() as Box<dyn PacketMask>),
         ports: vec![setup.ports],
         hop_interval: Duration::from_secs(30),
+        insists: setup.insists,
         deadline: setup.deadline.map(|time| now + time),
-        pace: Arc::new(AtomicU64::new(setup.pace)),
+        pace: (setup.paced_by.clone()).unwrap_or_else(|| Arc::new(AtomicU64::new(setup.pace))),
     }
 }
 
@@ -748,6 +764,7 @@ impl World {
             conditions: setup.conditions,
             events: Vec::new(),
             sent: (0, 0),
+            trace: Vec::new(),
             random,
             server: EchoServer::new(
                 setup.retry,
@@ -761,6 +778,9 @@ impl World {
             free_at: [now; 2],
             last_at: [now; 2],
             overflowed: 0,
+            loses_from: None,
+            reached: None,
+            reached_last: None,
         }
     }
 
@@ -775,6 +795,12 @@ impl World {
 
     pub(crate) fn elapsed(&self) -> Duration {
         self.now - self.start
+    }
+
+    /// The server has given the connection up.
+    pub(crate) fn is_forgotten(&self) -> bool {
+        let connection = self.server.connection.as_ref();
+        connection.is_some_and(|(_, connection)| connection.is_closed())
     }
 
     pub(crate) fn peers(&self) -> &[SocketAddr] {
@@ -792,6 +818,11 @@ impl World {
     }
 
     fn launch(&mut self, mut flight: Flight) {
+        if let (Flight::ToServer(_, datagram), Some(len)) = (&flight, self.loses_from)
+            && datagram.len() >= len
+        {
+            return;
+        }
         let mut env = Env {
             now: self.now,
             unix_time: Duration::ZERO,
@@ -841,6 +872,8 @@ impl World {
         self.with_env(|client, env| client.advance(env));
         while let Some(transmit) = self.with_env(|client, env| client.transmit(env)) {
             self.sent.0 += 1;
+            self.trace
+                .push((self.now - self.start, transmit.datagram.len()));
             self.sent.1 += transmit.datagram.len() as u64;
             // Every new socket has a port of its own.
             let port = FIRST_PORT + transmit.path.socket as u16;
@@ -884,7 +917,11 @@ impl World {
             && entry.key().0 <= self.now
         {
             match entry.remove() {
-                Flight::ToServer(from, datagram) => self.server.receive(self.now, from, datagram),
+                Flight::ToServer(from, datagram) => {
+                    self.reached.get_or_insert((self.now, from));
+                    self.reached_last = Some(self.now);
+                    self.server.receive(self.now, from, datagram);
+                }
                 Flight::ToClient(socket, datagram) => {
                     self.with_env(|client, env| client.receive_on(env, socket, datagram));
                 }
@@ -972,6 +1009,11 @@ impl World {
             "{:?}",
             self.events
         );
+    }
+
+    /// Every new stream gets `answer` at once.
+    pub(crate) fn answer(&mut self, answer: Vec<u8>) {
+        self.server.answer = Some(answer);
     }
 
     /// The server goes on reading but answers no more.

@@ -19,7 +19,7 @@ use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 
 use crate::keys::ResetKey;
 use crate::pace::Pace;
-use crate::recovery::Recovery;
+use crate::recovery::{Recovery, Step};
 use crate::spare::{Health, PATIENCE};
 use crate::tls::{ClientConfig, Hello};
 
@@ -93,6 +93,9 @@ pub struct Config {
     pub hop_interval: Duration,
     /// The handshake is given up then at the latest, whatever our own limits are.
     pub deadline: Option<Instant>,
+    /// While the server is silent and owes an acknowledgement, let no more than about two seconds pass without a
+    /// packet, instead of one reminder in all. An upload gets over a longer pause of the network.
+    pub insists: bool,
     /// Bytes per second to send at, whatever the congestion controller says; 0: it decides.
     pub pace: Arc<AtomicU64>,
 }
@@ -312,7 +315,7 @@ impl Quic {
         Ok(Self {
             endpoint,
             handle,
-            recovery: Recovery::new(&connection, chance),
+            recovery: Recovery::new(&connection, chance, config.insists),
             connection,
             mask: config.mask,
             ports: config.ports,
@@ -457,9 +460,15 @@ impl Quic {
         if self.connected && self.hop_at.is_some_and(|at| at <= env.now) {
             self.move_to_new_socket(env);
         }
-        if self.remind_at().is_some_and(|at| at <= env.now) {
-            self.recovery.remind();
-            self.connection.ping();
+        if let Some((_, step)) = self.next_step().filter(|(at, _)| *at <= env.now) {
+            let timer = self.connection.poll_timeout();
+            if let Some(probe) = self.recovery.remind(env, step, timer) {
+                // Our reminders have put it off, see `recovery.rs`: it leaves when it was due.
+                self.connection.handle_timeout(probe);
+                self.settle();
+            } else {
+                self.connection.ping();
+            }
         }
         self.nudge(env.now);
     }
@@ -503,9 +512,11 @@ impl Quic {
         (self.connected && !self.closed).then_some(at)
     }
 
-    fn remind_at(&self) -> Option<Instant> {
-        let at = self.recovery.remind_at(self.heard_at);
-        at.filter(|_| self.connected && !self.closed)
+    fn next_step(&mut self) -> Option<(Instant, Step)> {
+        let patience = self.patience.get().copied();
+        let timer = self.connection.poll_timeout();
+        let step = self.recovery.next_step(self.heard_at, patience, timer);
+        step.filter(|_| self.connected && !self.closed)
     }
 
     fn most_nudges(&self) -> i32 {
@@ -534,7 +545,7 @@ impl Quic {
             let hop = self.hop_at.filter(|_| self.connected);
             let given_up = self.given_up_at().filter(|_| !self.in_doubt);
             let doubt = self.check_until.into_iter().chain(given_up).min();
-            let reminder = self.remind_at();
+            let reminder = self.next_step().map(|step| step.0);
             let more = deadline
                 .into_iter()
                 .chain(hop)
@@ -689,6 +700,16 @@ impl Quic {
     #[cfg(test)]
     pub(crate) fn state(&self) -> String {
         state(&self.connection, self.path.socket)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_reminding(&self) -> bool {
+        self.recovery.is_reminding()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lost_packets(&self) -> u64 {
+        self.connection.stats().path.lost_packets
     }
 
     /// Bytes that left above the congestion window.

@@ -216,6 +216,7 @@ fn shared(port: u16, share: usize) -> (Shared, Arc<Mutex<Seen>>) {
                     last: port,
                 }],
                 hop_interval: Duration::from_secs(30),
+                insists: false,
                 deadline: Some(deadline),
                 pace: Arc::new(AtomicU64::new(0)),
             };

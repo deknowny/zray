@@ -15,7 +15,6 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
 use zray_opener::NetworkNotes;
 use zray_outbound::{
     BoxStream, DialError, Host, Opening, Outbound, Reason, Stage, Target, UdpSender, UdpSession,
@@ -109,20 +108,8 @@ impl LocalOptions {
 const MOST_UP: usize = 32 * 1024;
 const MOST_DOWN: usize = 64 * 1024;
 
-/// How long a client whose connection broke may still read what the system holds for it, before the reset
-/// destroys that. After a silence of the server the client may be one that has not read for long.
-const PARTING: Duration = Duration::from_secs(1);
-const PARTING_AFTER_SILENCE: Duration = Duration::from_secs(10);
-/// How often it is looked whether the client is still there.
-const PARTING_LOOK: Duration = Duration::from_millis(200);
-/// So many clients at once are given that time: a lost network breaks all connections together. The others are
-/// reset at once.
-const MOST_PARTING: usize = 256;
-
 /// What every connection needs.
 struct Local {
-    /// A permit for each client of [`MOST_PARTING`].
-    parting: Semaphore,
     outbound: Arc<dyn Outbound>,
     /// What the outbound learned about the present network.
     notes: Arc<Mutex<NetworkNotes>>,
@@ -147,7 +134,6 @@ pub(super) async fn run(options: LocalOptions) -> Result<()> {
         .map_err(|source| ZrayError::io("listen", source))?;
     eprintln!("zray: SOCKS5 and HTTP proxy on {address}");
     let local = Local {
-        parting: Semaphore::new(MOST_PARTING),
         outbound,
         notes: platform.network,
         credentials: options.user.zip(options.password),
@@ -260,7 +246,7 @@ impl Local {
             Request::Udp => self.udp(stream).await,
             Request::Connect { target, http } => {
                 match self.outbound.connect_tcp(&target, &opening()).await {
-                    Ok(remote) => relay(stream, remote, http, &self.parting).await,
+                    Ok(remote) => relay(stream, remote, http).await,
                     Err(error) => refuse(&mut stream, http.is_some(), &error).await,
                 }
             }
@@ -475,13 +461,15 @@ impl Drop for Running {
 }
 
 /// Tells the client that it is connected and copies both ways until both ends are done.
-async fn relay(
-    mut client: TcpStream,
-    remote: BoxStream,
-    http: Option<Vec<u8>>,
-    parting: &Semaphore,
-) -> io::Result<()> {
-    let mut remote = Answering::new(remote);
+async fn relay(mut client: TcpStream, remote: BoxStream, http: Option<Vec<u8>>) -> io::Result<()> {
+    let mut remote = Answering {
+        stream: remote,
+        is_deaf: false,
+        has_answer: false,
+        is_over: false,
+        refusal: None,
+        failure: None,
+    };
     match http {
         None => socks_answer(&mut client, 0, None).await?,
         Some(request) if request.is_empty() => {
@@ -492,61 +480,23 @@ async fn relay(
         // Nobody reads yet, and a server that wants no request may have answered already.
         Some(request) => remote.write_all(&request).await?,
     }
-    let copied = copy(&mut client, &mut remote).await;
-    if let Some((failure, time)) = remote.failure.take() {
-        // Nobody waits for the server any more.
-        drop(remote);
-        eprintln!("zray: a connection broke before its end: {failure}");
-        part(client, time, parting).await;
-    }
-    copied
-}
-
-/// Resets the client's connection once it has had `time` to read what the system holds for it.
-async fn part(client: TcpStream, time: Duration, parting: &Semaphore) {
-    // From here on the socket is reset however it is closed, even with the whole program. An ordinary end would
-    // say that the answer was whole.
-    let _ = client.set_zero_linger();
-    if let Ok(_permit) = parting.try_acquire() {
-        wait_for(&client, time).await;
-    }
-}
-
-/// For `time`, or until the client has reset the connection. Its end tells nothing: it may have ended its side
-/// and still read. Returns how often it looked: by the clock and not by what the system tells of the socket, for
-/// Windows tells again and again that there is room.
-async fn wait_for(client: &TcpStream, time: Duration) -> u32 {
-    let begun = Instant::now();
-    let mut looks = 0;
-    while begun.elapsed() < time {
-        tokio::time::sleep(PARTING_LOOK).await;
-        looks += 1;
-        // Sends nothing, but fails after a reset. On Windows not if the client had ended its side before.
-        if let Err(error) = client.try_write(&[])
-            && error.kind() != io::ErrorKind::WouldBlock
-        {
-            break;
-        }
-    }
-    looks
-}
-
-/// Both ways, until both have ended.
-async fn copy<C>(client: &mut C, remote: &mut Answering) -> io::Result<()>
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-{
     let (mut up, mut down) = (Way::new(MOST_UP), Way::new(MOST_DOWN));
-    std::future::poll_fn(|cx| {
-        let up = up.advance(cx, client, remote, Answering::piece)?;
-        let down = down.advance(cx, remote, client, |_| usize::MAX)?;
+    let copied = std::future::poll_fn(|cx| {
+        let up = up.advance(cx, &mut client, &mut remote, Answering::piece)?;
+        let down = down.advance(cx, &mut remote, &mut client, |_| usize::MAX)?;
         if up.is_ready() && down.is_ready() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
         }
     })
-    .await
+    .await;
+    if let Some(failure) = remote.failure {
+        // Dropped as it is, the client's socket would say that the answer was whole.
+        let _ = client.set_zero_linger();
+        eprintln!("zray: a connection broke before its end: {failure}");
+    }
+    copied
 }
 
 /// Copies one way. Unlike tokio's copy it holds a buffer only while there is something to copy: most
@@ -658,22 +608,11 @@ struct Answering {
     is_over: bool,
     /// Why it takes nothing.
     refusal: Option<String>,
-    /// Why the answer has no end, and how long the client may still read what it was given.
-    failure: Option<(String, Duration)>,
+    /// Why the answer has no end.
+    failure: Option<String>,
 }
 
 impl Answering {
-    fn new(stream: BoxStream) -> Self {
-        Self {
-            stream,
-            is_deaf: false,
-            has_answer: false,
-            is_over: false,
-            refusal: None,
-            failure: None,
-        }
-    }
-
     /// The answer is read to its end here whatever the writer hears, so an error need not wait for that.
     fn at_once<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if result.is_pending()
@@ -694,20 +633,11 @@ impl Answering {
         }
     }
 
-    fn fail(&mut self, error: &io::Error) {
-        let time = if error.kind() == io::ErrorKind::TimedOut {
-            PARTING_AFTER_SILENCE
-        } else {
-            PARTING
-        };
-        self.failure = Some((error.to_string(), time));
-    }
-
     fn sent<T>(&mut self, result: Poll<io::Result<T>>, dropped: T) -> Poll<io::Result<T>> {
         if let Poll::Ready(Err(error)) = &result {
             self.is_deaf = true;
             if self.is_over && !self.has_answer {
-                self.fail(error);
+                self.failure = Some(error.to_string());
                 return result;
             }
             self.refusal = Some(error.to_string());
@@ -731,16 +661,15 @@ impl AsyncRead for Answering {
                 self.is_over = true;
                 return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Err(error)) => self.fail(error),
+            Poll::Ready(Err(error)) => self.failure = Some(error.to_string()),
             Poll::Ready(Ok(())) if buffer.filled().len() > before => self.has_answer = true,
             Poll::Ready(Ok(())) => {
                 self.is_over = true;
                 if !self.has_answer
                     && let Some(refusal) = self.refusal.take()
                 {
-                    let error = io::Error::other(refusal);
-                    self.fail(&error);
-                    return Poll::Ready(Err(error));
+                    self.failure = Some(refusal.clone());
+                    return Poll::Ready(Err(io::Error::other(refusal)));
                 }
             }
         }
@@ -1071,7 +1000,6 @@ mod tests {
         notes.lock().unwrap().learn(&Lesson::BigHellosCut, 1);
         assert_ne!(*notes.lock().unwrap(), NetworkNotes::default());
         let local = Local {
-            parting: Semaphore::new(1),
             outbound: outbound.clone(),
             notes,
             credentials: None,
@@ -1119,7 +1047,6 @@ mod tests {
         ] {
             let outbound = Arc::new(NoUdp(stage, reason, AtomicUsize::new(0)));
             let local = Local {
-                parting: Semaphore::new(1),
                 outbound: outbound.clone(),
                 notes: Arc::default(),
                 credentials: None,
@@ -1270,7 +1197,6 @@ mod tests {
                 alive: alive.clone(),
             });
             let local = Local {
-                parting: Semaphore::new(1),
                 outbound: outbound.clone(),
                 notes: Arc::default(),
                 credentials: None,
@@ -1825,208 +1751,46 @@ mod tests {
 
     impl Below for Says {}
 
-    /// The client takes no more and then ends its side. What the server says next lies there for longer than it
-    /// may be silent, and then the client reads again: it gets everything. No sockets here: a system may take more
-    /// although nobody reads, and then the server has indeed been silent.
+    /// The client takes no more and then ends its side. The server goes on later than it may be silent,
+    /// and still later the client reads again: it gets everything.
     #[tokio::test]
     async fn a_client_that_reads_again_gets_the_whole_answer() {
         const PATIENCE: Duration = Duration::from_secs(1);
-        let (mut near, mut client) = tokio::io::duplex(1000);
+        let (mut near, client) = narrow_pair().await;
         let says = Says::default();
         let parting = Parting::new(true, true).patient_for(PATIENCE);
         let remote = LayerStream::new(Box::new(Transparent), says.clone()).parting(parting);
-        let mut remote = Answering::new(Box::new(remote));
-        let relay = tokio::spawn(async move { copy(&mut client, &mut remote).await });
-        let mut answer = vec![1; 1500];
-        says.say(&answer, false);
-        tokio::time::sleep(PATIENCE / 5).await;
-        assert!(says.with(|(said, ..)| said.is_empty()));
+        let relay = tokio::spawn(relay(client, Box::new(remote), None));
+        // Until it stays: the relay has a piece that the client does not take.
+        let mut answer = Vec::new();
+        'said: loop {
+            let piece = vec![(answer.len() / 1000) as u8; 1000];
+            says.say(&piece, false);
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if says.with(|(said, ..)| said.is_empty()) {
+                    answer.extend(piece);
+                    continue 'said;
+                }
+            }
+            says.with(|(said, ..)| said.clear());
+            break;
+        }
         near.shutdown().await.unwrap();
-        tokio::time::sleep(PATIENCE / 5).await;
+        tokio::time::sleep(PATIENCE / 2).await;
         says.say(b"more", false);
-        answer.extend(b"more");
         tokio::time::sleep(PATIENCE * 2).await;
-        assert!(says.with(|(said, ..)| said[..] == *b"more"), "taken unread");
-        let mut got = vec![0; answer.len()];
-        near.read_exact(&mut got).await.unwrap();
-        assert!(got == answer);
-        // The server's silence begins only now.
+        let reading = tokio::spawn(async move {
+            let mut got = Vec::new();
+            near.read_to_end(&mut got).await.map(|_| got)
+        });
+        tokio::time::sleep(PATIENCE / 2).await;
         says.say(b" and the end", true);
-        got.clear();
-        near.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, b" and the end");
+        answer.extend(b"more and the end");
+        let got = reading.await.unwrap().unwrap();
+        // The answer to the request for the connection is before it.
+        assert!(got.ends_with(&answer), "{} of {}", got.len(), answer.len());
         relay.await.unwrap().unwrap();
-    }
-
-    async fn relay(client: TcpStream, remote: BoxStream, http: Option<Vec<u8>>) -> io::Result<()> {
-        super::relay(client, remote, http, &Semaphore::new(1)).await
-    }
-
-    /// Says so many bytes, and then its connection breaks like this.
-    struct Breaks(usize, io::ErrorKind);
-
-    impl AsyncRead for Breaks {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            if self.0 == 0 {
-                return Poll::Ready(Err(self.1.into()));
-            }
-            let count = self.0.min(buffer.remaining());
-            buffer.put_slice(&vec![7; count]);
-            self.0 -= count;
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl AsyncWrite for Breaks {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            bytes: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(bytes.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl Stream for Breaks {}
-
-    /// Most of what the system takes for a client of [`narrow_pair`] that does not read. More than fits on the
-    /// client's side: the rest is what a reset destroys.
-    async fn held() -> usize {
-        let (_near, far) = narrow_pair().await;
-        let (mut count, mut last) = (0, Instant::now());
-        while last.elapsed() < Duration::from_millis(300) {
-            match far.try_write(&[7; 1000]) {
-                Ok(more) => (count, last) = (count + more, Instant::now()),
-                Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
-            }
-        }
-        count / 10 * 9
-    }
-
-    /// Reads until the connection ends, which has to be a reset. Without the answer to the request for it.
-    async fn all_until_reset(near: &mut TcpStream) -> usize {
-        let mut got = Vec::new();
-        let end = near.read_to_end(&mut got).await;
-        let kind = end.map_err(|error| error.kind());
-        assert_eq!(kind, Err(io::ErrorKind::ConnectionReset), "{}", got.len());
-        got.iter().filter(|byte| **byte == 7).count()
-    }
-
-    /// The server falls silent, and the system has taken all it said. The client reads only after that.
-    #[tokio::test]
-    async fn a_client_reads_all_that_the_system_holds_after_a_silence() {
-        const PATIENCE: Duration = Duration::from_secs(1);
-        let held = held().await;
-        let (mut near, client) = narrow_pair().await;
-        let says = Says::default();
-        let parting = Parting::new(true, true).patient_for(PATIENCE);
-        let remote = LayerStream::new(Box::new(Transparent), says.clone()).parting(parting);
-        let relay = tokio::spawn(relay(client, Box::new(remote), None));
-        near.shutdown().await.unwrap();
-        says.say(&vec![7; held], false);
-        tokio::time::sleep(PATIENCE * 3).await;
-        // Nobody holds the server any more.
-        assert_eq!(Arc::strong_count(&says.0), 1);
-        assert_eq!(all_until_reset(&mut near).await, held);
-        assert!(relay.await.unwrap().is_err());
-    }
-
-    /// The same when the connection breaks, and nothing says before the reset that the answer was whole.
-    #[tokio::test]
-    async fn a_client_reads_all_that_the_system_holds_after_a_break() {
-        let held = held().await;
-        let (mut near, client) = narrow_pair().await;
-        near.shutdown().await.unwrap();
-        let remote = Breaks(held, io::ErrorKind::ConnectionReset);
-        let relay = tokio::spawn(relay(client, Box::new(remote), None));
-        tokio::time::sleep(PARTING / 4).await;
-        assert_eq!(all_until_reset(&mut near).await, held);
-        assert!(relay.await.unwrap().is_err());
-    }
-
-    /// The silence is the longer wait, and neither of these waits so long.
-    #[tokio::test]
-    async fn a_reset_does_not_wait_for_a_client_that_left_or_is_one_too_many() {
-        let held = held().await;
-        for leaves in [true, false] {
-            let begun = Instant::now();
-            let (mut near, client) = narrow_pair().await;
-            // Windows does not tell of a reset after an end.
-            if !leaves || cfg!(not(windows)) {
-                near.shutdown().await.unwrap();
-            }
-            let remote = Breaks(held, io::ErrorKind::TimedOut);
-            let relay = tokio::spawn(async move {
-                let parting = Semaphore::new(usize::from(leaves));
-                super::relay(client, Box::new(remote), None, &parting).await
-            });
-            if leaves {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                assert!(!relay.is_finished());
-                drop(near);
-                assert!(relay.await.unwrap().is_err());
-            } else {
-                assert!(relay.await.unwrap().is_err());
-                // macOS does not always tell a client that has just begun to read of a reset. But no end comes.
-                let mut got = Vec::new();
-                let end = tokio::time::timeout(PARTING, near.read_to_end(&mut got)).await;
-                assert!(!matches!(end, Ok(Ok(_))), "{}", got.len());
-            }
-            assert!(begun.elapsed() < PARTING_AFTER_SILENCE / 2, "{leaves}");
-        }
-    }
-
-    /// Whether there is room for more or not, and whether the client has ended its side.
-    #[tokio::test]
-    async fn waiting_for_a_client_costs_few_looks() {
-        let held = held().await;
-        for (much, is_half) in [(1000, true), (1000, false), (held * 2, true)] {
-            let (mut near, client) = narrow_pair().await;
-            if is_half {
-                near.shutdown().await.unwrap();
-            }
-            client.writable().await.unwrap();
-            let mut count = 0;
-            while count < much
-                && let Ok(more) = client.try_write(&[7; 1000])
-            {
-                count += more;
-            }
-            let begun = Instant::now();
-            let looks = wait_for(&client, PARTING).await;
-            assert!(begun.elapsed() >= PARTING);
-            assert!(
-                (1..=5).contains(&looks),
-                "{looks}, {count} bytes, {is_half}"
-            );
-        }
-    }
-
-    /// The program stops while a client may still read: it does not wait, and no end says that the answer was whole.
-    #[tokio::test]
-    async fn a_client_is_reset_when_the_program_stops() {
-        let (mut near, client) = pair().await;
-        near.shutdown().await.unwrap();
-        let remote = Breaks(1000, io::ErrorKind::TimedOut);
-        let relay = tokio::spawn(relay(client, Box::new(remote), None));
-        let mut answer = vec![0; 1010];
-        near.read_exact(&mut answer).await.unwrap();
-        let early = tokio::time::timeout(Duration::from_millis(300), near.read_u8()).await;
-        assert!(early.is_err(), "{early:?}");
-        relay.abort();
-        assert_eq!(all_until_reset(&mut near).await, 0);
     }
 
     /// Like [`pair`], but the system holds little of what nobody reads.
