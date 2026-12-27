@@ -501,10 +501,13 @@ mod tests {
     use zray_http3::message;
     use zray_http3::qpack::NeverIndex;
     use zray_machine::quic::{Read, Stopped};
-    use zray_machine::{SeededRandom, StreamState, Upload};
+    use zray_machine::{Host, SeededRandom, StreamState, Target, Upload};
 
+    use crate::client::ServerSettings;
+    use crate::client::parting::{Parting, is_end_answered, is_reach_told};
     use crate::client::security::Second;
-    use crate::client::settings::XhttpMode;
+    use crate::client::settings::{Protocol, ShadowsocksMethod, ShadowsocksSettings, XhttpMode};
+    use crate::link::Link;
 
     use super::super::super::direct::{Application, Muxed};
     use super::super::super::h2::pool::Span;
@@ -1423,6 +1426,71 @@ mod tests {
                 } else {
                     assert_eq!(end, Ok(()), "{what}");
                     assert!(script.lock().unwrap().received > sent, "{what}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Over HTTP/2 there is the same test: Trojan and Shadowsocks tell the end late, and what the server
+    /// then does not take is an error after the answer.
+    #[tokio::test]
+    async fn an_end_told_late_hides_no_loss() {
+        const MUCH: usize = 100_000;
+        let link = "trojan://secret@192.0.2.1:443?security=tls&sni=front.test\
+                    &type=xhttp&path=/p&mode=packet-up#x";
+        let ServerSettings::Stream(mut server) = Link::parse(link).unwrap().settings else {
+            panic!("not a stream server");
+        };
+        let shadowsocks = Protocol::Shadowsocks(ShadowsocksSettings {
+            method: ShadowsocksMethod::None,
+            password: String::new(),
+        });
+        let mut wrong = Vec::new();
+        for (name, protocol) in [
+            ("Trojan", server.protocol.clone()),
+            ("Shadowsocks", shadowsocks),
+        ] {
+            server.protocol = protocol;
+            for is_cut in [false, true] {
+                let target = Target::new(Host::parse("chat.example"), 443);
+                let layer = crate::client::protocol::protocol(&server).unwrap();
+                let layer = layer.tcp(&target).unwrap();
+                let script = Arc::<Mutex<Script>>::default();
+                let sharing = Sharing {
+                    second: Second::Crowded,
+                    ..Sharing::default()
+                };
+                let scripted = Scripted {
+                    machine: plain_tunnels(XhttpMode::PacketUp, sharing),
+                    links: QuicLinks::default(),
+                    script: script.clone(),
+                    has_ended: false,
+                };
+                let parting = Parting::new(is_end_answered(&server), is_reach_told(&server));
+                let mut application = Application::over(scripted, layer).parting(parting);
+                let what = format!("{name}, HTTP/3, cut: {is_cut}");
+                assert_eq!(application.fill(MUCH).await, MUCH, "{what}");
+                let shut = application.end().await.expect(&what);
+                script.lock().unwrap().takes_all = !is_cut;
+                let later = async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    script.lock().unwrap().ends = true;
+                    Instant::now()
+                };
+                let ((got, end), ended_at) = tokio::join!(application.read(), later);
+                let (taken, took) = (script.lock().unwrap().received, ended_at.elapsed());
+                let line = format!(
+                    "{what}: shut after {shut:?}, the server took {taken}, {got:?} came back, {end:?} after {took:?}"
+                );
+                println!("{line}");
+                let is_good = if is_cut {
+                    taken < MUCH && end.is_err_and(|error| error.contains("whole upload"))
+                } else {
+                    taken >= MUCH && end.is_ok() && took < Duration::from_secs(1)
+                };
+                if !is_good || got != b"hello" || shut > Duration::from_secs(1) {
+                    wrong.push(line);
                 }
             }
         }
