@@ -1858,6 +1858,49 @@ mod tests {
         relay.await.unwrap().unwrap();
     }
 
+    /// The same over sockets, with more waiting than a system takes from us, if it takes any.
+    #[tokio::test]
+    async fn a_client_that_reads_again_gets_more_than_the_system_takes() {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let (mut near, client) = narrow_pair().await;
+        let says = Says::default();
+        let parting = Parting::new(true, true).patient_for(PATIENCE);
+        let remote = LayerStream::new(Box::new(Transparent), says.clone()).parting(parting);
+        let relay = tokio::spawn(relay(client, Box::new(remote), None));
+        // Until it stays: the relay has a piece that the client does not take.
+        let mut answer = Vec::new();
+        'said: loop {
+            let piece = vec![(answer.len() / 1000) as u8; 1000];
+            says.say(&piece, false);
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if says.with(|(said, ..)| said.is_empty()) {
+                    answer.extend(piece);
+                    continue 'said;
+                }
+            }
+            says.with(|(said, ..)| said.clear());
+            break;
+        }
+        near.shutdown().await.unwrap();
+        // Some of it always waits for the client.
+        let more = vec![7; 1_000_000];
+        says.say(&more, false);
+        tokio::time::sleep(PATIENCE * 2).await;
+        let reading = tokio::spawn(async move {
+            let mut got = Vec::new();
+            near.read_to_end(&mut got).await.map(|_| got)
+        });
+        tokio::time::sleep(PATIENCE / 10).await;
+        says.say(b"the end", true);
+        answer.extend(more);
+        answer.extend(b"the end");
+        let got = reading.await.unwrap().unwrap();
+        // The answer to the request for the connection is before it.
+        assert!(got.ends_with(&answer), "{} of {}", got.len(), answer.len());
+        relay.await.unwrap().unwrap();
+    }
+
     async fn relay(client: TcpStream, remote: BoxStream, http: Option<Vec<u8>>) -> io::Result<()> {
         super::relay(client, remote, http, &Semaphore::new(1)).await
     }
@@ -2195,6 +2238,61 @@ mod tests {
         application.shutdown().await.unwrap();
         relay.await.unwrap().unwrap();
         // An ordinary end, no reset.
+        assert_eq!(application.read(&mut [0; 16]).await.unwrap(), 0);
+    }
+
+    /// Says its answer and takes nothing after it, as over a WebSocket that the server has closed.
+    struct Closed(&'static [u8]);
+
+    impl AsyncRead for Closed {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buffer.put_slice(std::mem::take(&mut self.0));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Closed {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::other("closed")))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Closed {}
+
+    /// The goodbye is refused then, and the application still gets the whole answer and an ordinary end.
+    #[tokio::test]
+    async fn a_goodbye_that_is_refused_resets_nothing() {
+        let (mut application, client) = pair().await;
+        let relay = tokio::spawn(relay(
+            client,
+            Box::new(Closed(b"the answer")),
+            Some(Vec::new()),
+        ));
+        // Before the answer is read, so a reset would take it away.
+        application.write_all(&[7; 24]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut answer = Vec::new();
+        application.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.ends_with(b"\r\n\r\nthe answer"));
+        application.write_all(&[7; 24]).await.unwrap();
+        application.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
         assert_eq!(application.read(&mut [0; 16]).await.unwrap(), 0);
     }
 
