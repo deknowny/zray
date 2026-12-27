@@ -25,6 +25,10 @@ pub struct Server {
     connecting: tokio::sync::Mutex<Option<Failure>>,
 }
 
+/// How long an opening waits for a connection beside one that is full of unread answers. Then it takes
+/// that one after all: a small answer may still get through there.
+const RELIEF: Duration = Duration::from_secs(3);
+
 /// Makes what one attempt needs. Called once per attempt: nothing of an earlier one, such as
 /// connection IDs, may be seen again. The deadline is that of the opening.
 type Make = dyn Fn(IpAddr, Instant) -> Result<Parts, DialError> + Send + Sync;
@@ -83,7 +87,7 @@ impl Server {
                     }
                     continue;
                 }
-                Pick::Dial => {}
+                Pick::Dial | Pick::Relieve(_) => {}
             }
             let came = Instant::now();
             let left = opening.remaining(came, Duration::MAX);
@@ -97,6 +101,18 @@ impl Server {
                 Pick::Use(connection) => return Ok((connection, false)),
                 Pick::Wait(..) => continue,
                 Pick::Dial => {}
+                Pick::Relieve(clogged) => {
+                    self.connections.relief_begins();
+                    let left = opening.remaining(Instant::now(), Duration::MAX) / 2;
+                    let relief = tokio::time::timeout(left.min(RELIEF), self.connect(opening));
+                    let Ok(Ok(relief)) = relief.await else {
+                        self.connections.relief_failed();
+                        return Ok((clogged, false));
+                    };
+                    let relief = Arc::new(relief);
+                    self.connections.add(relief.clone());
+                    return Ok((relief, true));
+                }
             }
             if let Some(failure) = failure.as_ref().filter(|failure| failure.at >= came) {
                 // It failed while we waited: one after another would only wait as long again.
@@ -188,5 +204,64 @@ impl Outbound for Server {
         for connection in self.connections.all() {
             connection.revive();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::connection::tests::Stuck;
+
+    /// Its names are never found. How often it was asked.
+    #[derive(Debug, Default)]
+    struct Nowhere(AtomicUsize);
+
+    impl Dialer for Nowhere {
+        fn connect(&self, _: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
+            unreachable!()
+        }
+
+        fn resolve<'a>(&'a self, _: &'a str) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        }
+
+        fn bind_udp(&self, _: IpAddr) -> io::Result<std::net::UdpSocket> {
+            unreachable!()
+        }
+    }
+
+    /// The application gives up while a connection opens beside the clogged one. The next opening takes
+    /// the old one at once, and begins no other.
+    #[tokio::test]
+    async fn a_relief_that_nobody_waits_for_is_not_begun_again() {
+        let nowhere = Arc::new(Nowhere::default());
+        let host = Host::parse("proxy.invalid");
+        let mut server = Server::new(host, nowhere.clone(), |_, _| unreachable!());
+        server.connections = Pool::resting(Duration::from_millis(300));
+        let stuck = Stuck::clogged();
+        server.connections.add(stuck.connection.clone());
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(20), 1);
+        let asked = || nowhere.0.load(Ordering::Relaxed);
+        let given_up = Duration::from_millis(50);
+        let first = tokio::time::timeout(given_up, server.connection(&opening)).await;
+        assert!(first.is_err() && asked() == 1);
+        let next = tokio::time::timeout(given_up, server.connection(&opening)).await;
+        let (connection, is_new) = next.expect("it does not wait").unwrap();
+        assert!(Arc::ptr_eq(&connection, &stuck.connection) && !is_new);
+        assert_eq!(asked(), 1);
+        // One that waits to the end of its patience gets the old one, too.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let begun = Instant::now();
+        let (connection, is_new) = server.connection(&opening).await.unwrap();
+        assert!(Arc::ptr_eq(&connection, &stuck.connection) && !is_new);
+        assert!(asked() == 2 && begun.elapsed() >= RELIEF);
     }
 }

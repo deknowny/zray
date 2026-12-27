@@ -36,6 +36,12 @@ const HELD: Duration = Duration::from_secs(2);
 /// So much may be written after the server's end and go nowhere: the goodbye of TLS is no loss.
 const FAREWELL: usize = 16 * 1024;
 
+/// A stream whose pipe is full for this long is one that nobody reads, or not as fast as it comes.
+const UNREAD_AFTER: Duration = Duration::from_secs(1);
+/// So many of them may hold 12 MiB of the connection's window of 15. QUIC does not say how much it
+/// really is.
+const MANY_UNREAD: usize = 2;
+
 /// The operating system's randomness.
 struct SystemRandom;
 
@@ -84,6 +90,8 @@ pub(crate) struct State {
     quic: Quic,
     protocol: Box<dyn Protocol>,
     streams: Streams,
+    /// Since when the streams have been full that are.
+    full_since: BTreeMap<StreamId, Instant>,
     stream_wakers: BTreeMap<StreamId, Wakers>,
     /// Streams whose application has said its last.
     endings: BTreeMap<StreamId, Ending>,
@@ -155,6 +163,7 @@ impl State {
             quic,
             protocol,
             streams: Streams::default(),
+            full_since: BTreeMap::new(),
             stream_wakers: BTreeMap::new(),
             endings: BTreeMap::new(),
             packet_wakers: HashMap::new(),
@@ -199,6 +208,7 @@ impl State {
             if result.is_ok() && self.advance_endings(env.now) {
                 result = self.advance_protocol(env);
             }
+            self.note_full(env.now);
             if let Err(error) = result {
                 self.end(error);
             } else {
@@ -213,6 +223,24 @@ impl State {
         }
         self.wake();
         out.len() == BATCH
+    }
+
+    /// The protocol has just filled the pipes: one that is full now has more behind it, or may have.
+    fn note_full(&mut self, now: Instant) {
+        let mut before = std::mem::take(&mut self.full_since);
+        let is_full = |entry: &StreamEntry| {
+            let down = &entry.pipes.down;
+            !entry.abandoned && !down.is_ended() && down.room() == 0
+        };
+        let full = self.streams.iter_mut().filter(|(_, entry)| is_full(entry));
+        self.full_since = full
+            .map(|(id, _)| (id, before.remove(&id).unwrap_or(now)))
+            .collect();
+    }
+
+    fn is_clogged(&self, now: Instant) -> bool {
+        let is_unread = |since: &&Instant| now >= **since + UNREAD_AFTER;
+        self.full_since.values().filter(is_unread).count() >= MANY_UNREAD
     }
 
     /// QUIC is over. The last words of the server may have come together with its end.
@@ -943,13 +971,17 @@ impl Member for Connection {
         (!is_over).then(|| state.quic.health(Instant::now()))
     }
 
+    fn is_clogged(&self) -> bool {
+        self.shared.lock().is_clogged(Instant::now())
+    }
+
     fn over(&self) -> Arc<Notify> {
         self.shared.over.clone()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Wake;
@@ -1788,11 +1820,11 @@ mod tests {
     }
 
     /// An application's stream whose server takes nothing more of it.
-    struct Stuck {
+    pub(crate) struct Stuck {
         bench: Bench,
         line: Arc<Mutex<Line>>,
         /// The stream is not the last user of the connection.
-        connection: Arc<Connection>,
+        pub(crate) connection: Arc<Connection>,
         stream: ProxiedStream,
     }
 
@@ -1819,6 +1851,27 @@ mod tests {
                 connection,
                 stream,
             }
+        }
+
+        /// Two answers have waited for a while, and nobody reads them.
+        pub(crate) fn clogged() -> Self {
+            let mut stuck = Self::new();
+            let target = Target::new(Host::parse("target.invalid"), 80);
+            stuck.connection.open_stream(&target);
+            let much = || quic::Read::Data(vec![1; 1_000_000].into());
+            stuck.after(|line| {
+                line.is_stuck = false;
+                let first = line.answers.entry(Line::TARGET).or_default();
+                first.push_back(much());
+                let connected = quic::Read::Data(vec![0; 3].into());
+                line.answers
+                    .insert(Line::TARGET + 1, [connected, much()].into());
+            });
+            for since in stuck.connection.shared.lock().full_since.values_mut() {
+                *since -= UNREAD_AFTER;
+            }
+            assert!(stuck.connection.is_clogged());
+            stuck
         }
 
         /// The application writes and ends well, and only then the server ends without a word.
@@ -1853,6 +1906,48 @@ mod tests {
 
     fn once<T>(future: impl Future<Output = T>) -> Poll<T> {
         std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Two answers that nobody has read for a second may hold the window. One of them read or given up is
+    /// enough for it to have room again.
+    #[tokio::test]
+    async fn unread_answers_clog_the_connection() {
+        const NEXT: u32 = Line::TARGET + 1;
+        let much = || quic::Read::Data(vec![1; 1_000_000].into());
+        for is_read in [false, true] {
+            let mut stuck = Stuck::new();
+            let target = Target::new(Host::parse("target.invalid"), 80);
+            let other = stuck.connection.open_stream(&target);
+            let clogged = |stuck: &Stuck, after| {
+                let state = stuck.connection.shared.lock();
+                state.is_clogged(Instant::now() + Duration::from_millis(after))
+            };
+            stuck.after(|line| {
+                line.is_stuck = false;
+                line.answers
+                    .entry(Line::TARGET)
+                    .or_default()
+                    .push_back(much());
+            });
+            assert!(!clogged(&stuck, 5_000), "one leaves room enough");
+            let connected = quic::Read::Data(vec![0; 3].into());
+            stuck.after(|line| {
+                line.answers.insert(NEXT, [connected, much()].into());
+            });
+            assert!(!clogged(&stuck, 0) && clogged(&stuck, 1_000));
+            // Nothing new is no news.
+            stuck.after(|_| {});
+            assert!(clogged(&stuck, 1_000));
+            if is_read {
+                let mut state = stuck.connection.shared.lock();
+                let down = &mut state.streams.get_mut(other).unwrap().pipes.down;
+                down.skip(down.len());
+            } else {
+                stuck.connection.abandon(other);
+            }
+            stuck.after(|_| {});
+            assert!(!clogged(&stuck, 5_000));
+        }
     }
 
     /// The target may only have nothing to say, and read on.

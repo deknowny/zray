@@ -34,6 +34,8 @@ use crate::client::settings::{
 use crate::client::{Limits, Platform, Second, ServerSettings};
 use crate::link::Link;
 
+mod slow_readers;
+
 const MODES: [&str; 5] = [
     "type=xhttp&path=/p&mode=stream-one",
     "type=xhttp&path=/p&mode=stream-up",

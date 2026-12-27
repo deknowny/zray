@@ -282,6 +282,10 @@ until the network changes, it also opens when a fifth request joins four on the 
   beside two such answers a small one still gets through. Later ones go to the new connection. A third such answer
   stops all others on its connection, the request that opened the second one too, until something is read. Over HTTP/3 it is the same, but
   QUIC does not say how much waits there: two answers count that an application has not kept up with for a second.
+- Over Hysteria and TUIC one connection serves all, and there it is the same with two differences. The request that
+  finds two such answers waits for the new connection, up to 3 s, and falls back to the old one if that fails; so do
+  all others that come meanwhile. And there are two connections at most: when both are full of unread answers, new
+  requests wait until something is read.
 - New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
   not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
   still downloads counts.
