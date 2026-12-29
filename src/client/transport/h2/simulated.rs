@@ -4078,13 +4078,17 @@ fn the_end_of_an_application_waits_for_the_last_answer() {
 #[test]
 fn what_waits_in_the_wire_is_lost_with_the_connection() {
     for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
-        for (has_left, is_closed, upload) in [
-            (true, false, Upload::Taken),
-            (false, false, Upload::Cut),
-            (true, true, Upload::Taken),
-            (false, true, Upload::Cut),
+        for (has_left, is_refused, is_closed, upload) in [
+            (true, false, false, Upload::Taken),
+            (false, false, false, Upload::Cut),
+            (true, false, true, Upload::Taken),
+            (false, false, true, Upload::Cut),
+            // The connection took the last of it from here and did not get rid of it.
+            (true, true, false, Upload::Cut),
         ] {
-            let what = format!("{transport}, it has left: {has_left}, closed: {is_closed}");
+            let what = format!(
+                "{transport}, it has left: {has_left}, refused: {is_refused}, closed: {is_closed}"
+            );
             let answer = if transport.contains("grpc") {
                 super::super::grpc::message(b"the whole answer").to_vec()
             } else {
@@ -4111,6 +4115,7 @@ fn what_waits_in_the_wire_is_lost_with_the_connection() {
             // All but the last byte is as good as nothing.
             let left = usize::from(!has_left);
             wire.up.skip(wire.up.len() - left);
+            wire.up.lose(u64::from(is_refused));
             wire.down.push_slice(&whole_answer(&answer));
             let error = DialError::new(Stage::Transport, Reason::Closed, "gone");
             let link = layer.links.get_mut(LinkId(0)).unwrap();

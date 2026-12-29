@@ -134,9 +134,10 @@ still went out later. Over HTTP/3 a rest in a frame that QUIC has taken only a p
 the server ends the answer and takes no more.
 
 If the connection breaks after a whole answer, an upload counts as cut only if some of it had not left. Over HTTP/3
-that is what QUIC had not taken, over HTTP/2 what still waited in the connection's queue. What had left the queue for
-TLS or the system, the last piece included, is lost without a word, so a `stream-up`, `stream-one`, `http` or gRPC
-upload over HTTP/2 may look whole after such a break. Over HTTP/3 it may, too: after the break nothing tells whether
+that is what QUIC had not taken, over HTTP/2 what still waited in the connection's queue or had left it for TLS and
+could not go on to the system. What the system had taken is lost without a word, so a `stream-up`, `stream-one`,
+`http` or gRPC upload over HTTP/2 may look whole after such a break. So may one whose last piece waited in TLS when the
+server ended the connection in good order. Over HTTP/3 it may, too: after the break nothing tells whether
 the server got what QUIC had taken, the end included, and nobody hears of that loss. An upload looks whole as well if
 the application wrote a little more, up to 16 KiB, between the answer and the break: that passes for a goodbye. With
 `packet-up` it does not: a `POST` without an answer is a loss, whichever the version of HTTP, and so is one that was
@@ -505,6 +506,9 @@ stream of the same connection: that stream would wait for the lock for ever.
 tokio does neither. Its `wake` queues the task, and a task's future is dropped when it ends, is aborted or the
 runtime shuts down, not with the last `Waker`. This was read in the source of tokio 1.52.3, 1.53.3 and 1.54.1. It is
 for an executor of your own, and for a `Waker` of your own around another.
+
+A shared connection lives in the runtime where its first stream was opened. When that runtime ends, all its streams end
+with an error of the kind `Local`. The next stream makes a new connection in its own runtime.
 
 ## A server without UDP
 

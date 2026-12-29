@@ -38,7 +38,7 @@ options:
   -url <url>          what to ask for (default https://www.gstatic.com/generate_204)
   -tries <n>          requests per link, 100 at most (default 3; 0: only parse the links)
   -parallel <n>       links at a time, 512 at most (default 16)
-  -timeout <seconds>  limit of one request (default 12)
+  -timeout <seconds>  limit of one request, 3600 at most (default 12)
   -socks <ip:port>    reach the servers through this SOCKS5 proxy, TCP only: links over QUIC
                       (Hysteria, TUIC, XHTTP over HTTP/3) fail with it
   -user, -password    its credentials, both or none
@@ -105,7 +105,8 @@ impl CheckOptions {
                     options.parallel = value.parse::<usize>().map_err(bad)?.clamp(1, 512);
                 }
                 "timeout" => {
-                    options.timeout = Duration::from_secs(value.parse().map_err(bad)?);
+                    let seconds = value.parse::<u64>().map_err(bad)?;
+                    options.timeout = Duration::from_secs(seconds.min(3_600));
                 }
                 "socks" => {
                     let address = value.parse().map_err(|_| usage("-socks needs ip:port"))?;
@@ -382,11 +383,20 @@ mod tests {
 
     #[test]
     fn the_help_tells_the_limits_and_the_exit_code() {
-        let args = ["links.txt", "-tries", "1000", "-parallel", "1000"];
+        let args = [
+            "links.txt",
+            "-tries",
+            "1000",
+            "-parallel",
+            "1000",
+            "-timeout",
+            "18446744073709551615",
+        ];
         let options = CheckOptions::parse(args.map(str::to_owned).into()).unwrap();
         for (option, most) in [
             ("-tries <n>", options.tries as usize),
             ("-parallel <n>", options.parallel),
+            ("-timeout <seconds>", options.timeout.as_secs() as usize),
         ] {
             let line = HELP.lines().find(|line| line.contains(option)).unwrap();
             assert!(line.contains(&format!("{most} at most")), "{line}");
