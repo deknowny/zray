@@ -58,8 +58,26 @@ impl LateEnd {
     /// long enough. `heard` changes with everything that arrives; `is_held`: some of it waits.
     /// Meanwhile nobody reads from the network, and what lies there shows only afterwards: so the
     /// quiet begins when the application has taken the last of it.
+    #[track_caller]
     pub fn is_quiet(&mut self, now: Instant, heard: u64, is_held: bool) -> bool {
         let is_busy = heard != self.heard || is_held || self.was_held;
+        if let Some(since) = self.quiet_since {
+            let waited = now.saturating_duration_since(since);
+            let is_late = waited > self.quiet + Duration::from_millis(300);
+            if waited > Duration::from_millis(300) && (is_busy || is_late) {
+                println!(
+                    "TURN {} {}: busy {is_busy} after {waited:?}, heard {} -> {heard}, held {} -> {is_held}",
+                    std::panic::Location::caller()
+                        .file()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(""),
+                    std::panic::Location::caller().line(),
+                    self.heard,
+                    self.was_held,
+                );
+            }
+        }
         self.heard = heard;
         self.was_held = is_held;
         match self.quiet_since {

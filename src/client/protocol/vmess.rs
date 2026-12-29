@@ -503,6 +503,9 @@ impl Open {
             }
             return;
         }
+        // At once: a buffer may be copied whenever it grows.
+        let around = LENGTH_LEN + TAG_LEN + PADDING_LIMIT;
+        out.reserve(data.len() + data.len().div_ceil(MAX_CHUNK) * around);
         let mut rest = &data[..];
         while !rest.is_empty() {
             self.up.shape.look(0);
