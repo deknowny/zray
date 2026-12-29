@@ -359,11 +359,8 @@ impl<S: Copy + Ord> Client<S> {
             return;
         };
         self.has_answered = true;
-        // Nobody reads: drop it, as a socket buffer would.
-        if let Some(session) = self.udp.get_mut(&SessionId(u32::from(session)))
-            && session.packets.down.room() > 0
-        {
-            session.packets.down.push(packet);
+        if let Some(session) = self.udp.get_mut(&SessionId(u32::from(session))) {
+            session.packets.down.push_newest(packet);
         }
     }
 
@@ -898,6 +895,27 @@ mod tests {
             let commands = bed.quic.commands();
             assert_eq!(commands[before..], [command::dissociate(second.0 as u16)]);
         }
+    }
+
+    /// Nobody receives for a while: the newest are kept, and the others are counted.
+    #[test]
+    fn packets_that_nobody_takes_are_counted() {
+        let mut bed = Bed::new(UdpMode::Datagrams);
+        bed.client.log_in(&[2; 32]);
+        let session = bed.client.open_udp();
+        for size in 1..=70 {
+            bed.client.udp(session).unwrap().up.push(packet(size));
+            bed.at(0, true);
+        }
+        let sent = std::mem::take(&mut bed.quic.datagrams);
+        bed.quic.incoming.extend(sent);
+        bed.at(0, true);
+        let down = &mut bed.client.udp(session).unwrap().down;
+        assert_eq!(down.dropped(), 6);
+        for size in 7..=70 {
+            assert_eq!(down.pop().unwrap(), packet(size));
+        }
+        assert!(down.is_empty());
     }
 
     /// Packets would vanish without a word.
