@@ -889,10 +889,14 @@ impl Layer for Encrypted {
         self.next_piece
     }
 
+    fn holds(&self) -> bool {
+        !self.pieces.is_empty()
+    }
+
     fn is_open(&self) -> bool {
         self.is_open
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

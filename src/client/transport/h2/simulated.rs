@@ -16,19 +16,21 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use zray_machine::{
     DialError, Duplex, Env, Layer, LinkId, LinkState, Links, MAX_REPLAY, Multiplexer, Pipe,
-    Progress, Reason, SeededRandom, Stage, StreamId, StreamState, Streams, Target, Upload,
+    Progress, Reason, SeededRandom, Stack, Stage, StreamId, StreamState, Streams, Target,
+    Transparent, Upload,
 };
 use zray_outbound::{Opening, SystemDialer};
 use zray_simnet::hostile::{End, play};
 use zray_simnet::{Censor, Client, ConnectionId, Host, Path, ServerId, Service, TcpState, World};
 
-use super::super::direct::{Application, Direct, Muxed};
+use super::super::direct::{Application, Direct, Muxed, layers, vless};
 use super::super::xhttp::plan_asking_first;
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
 use super::tunnels::{HELD, TURNS};
 use crate::client::driver::{Below, LayerStream, Shared};
 use crate::client::parting::{Parting, is_end_answered, is_reach_told};
+use crate::client::protocol::vless_encryption::tests::Taker;
 use crate::client::security::{Alpn, Connector};
 use crate::client::settings::{
     Protocol, Security, ShadowsocksMethod, ShadowsocksSettings, StreamServer, Transport,
@@ -190,6 +192,13 @@ struct Echo {
     gets: usize,
     /// Kinds and streams of all frames that came.
     came: Came,
+    /// How many requests the client has ended, how many it has reset, and how many of those were
+    /// uploads without their end: only these tell a server that something is missing.
+    ends: Rc<Cell<(usize, usize, usize)>>,
+    /// The uploads that have ended.
+    whole: BTreeSet<u32>,
+    /// Takes the only upload and answers it, in place of the echo.
+    behind: Option<(Box<dyn Service>, Duplex)>,
 }
 
 type Came = Rc<RefCell<Vec<(u8, u32)>>>;
@@ -260,6 +269,9 @@ impl Echo {
             asked_before: Rc::default(),
             gets: usize::MAX,
             came: Came::default(),
+            ends: Rc::default(),
+            whole: BTreeSet::new(),
+            behind: None,
             gives: 0,
             greeted: false,
             decoder: Decoder::new(4096),
@@ -337,7 +349,18 @@ impl Echo {
             self.uploads.remove(&id);
             return;
         }
-        if to != ELSEWHERE && !self.is_quiet && !self.has_ended(to) {
+        if let Some((service, wire)) = &mut self.behind {
+            wire.up.push_slice(payload);
+            let env = &mut Env {
+                now: Instant::now(),
+                unix_time: Duration::ZERO,
+                random: &mut SeededRandom(1),
+            };
+            service.advance(env, wire).unwrap();
+            while let Some(part) = wire.down.pop_up_to(16_384) {
+                frame(&mut self.out, 0, 0, to, &part);
+            }
+        } else if to != ELSEWHERE && !self.is_quiet && !self.has_ended(to) {
             *self.echoed.entry(to).or_default() += payload.len();
             let is_last = self.has_ended(to);
             frame(&mut self.out, 0, u8::from(is_last), to, payload);
@@ -471,6 +494,12 @@ impl Service for Echo {
                 0 => {
                     let to = self.uploads[&id];
                     let is_last = flags & 1 != 0;
+                    assert!(!self.whole.contains(&id), "more after the end of an upload");
+                    let (ends, resets, cuts) = self.ends.get();
+                    self.ends.set((ends + usize::from(is_last), resets, cuts));
+                    if is_last {
+                        self.whole.insert(id);
+                    }
                     if to == 1 && self.holds > 0 {
                         self.holds = self.holds.saturating_sub(length);
                         self.held.push((id, payload.to_vec()));
@@ -537,6 +566,10 @@ impl Service for Echo {
                 }
                 3 => {
                     self.unanswered.remove(&id);
+                    let (ends, resets, cuts) = self.ends.get();
+                    let is_cut = self.uploads.contains_key(&id) && !self.whole.contains(&id);
+                    self.ends
+                        .set((ends, resets + 1, cuts + usize::from(is_cut)));
                 }
                 4 if flags & 1 == 0 => frame(&mut self.out, 4, 1, 0, &[]),
                 6 if flags & 1 == 0 => {
@@ -4501,6 +4534,44 @@ async fn an_upload_cut_by_the_end_of_the_session_is_an_error_for_somebody() {
     }
 }
 
+/// Trojan tells the end late, and the application goes right after its `shutdown`. The stream is one of a
+/// real shared connection, not of the simulated ones.
+#[tokio::test]
+async fn a_late_end_is_told_to_a_shared_stream() {
+    const SIZE: usize = 100_000;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap().into();
+    let platform = Platform::new(Arc::new(SystemDialer));
+    let connector = Arc::new(Connector::new(server, &Security::None, &platform).unwrap());
+    let echo = Echo::new();
+    let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
+    let [_, (_, head, trojan), _] = layers();
+    let application = async {
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let shared = Shared::new(machine(MODES[0], Second::Crowded));
+        let stream = shared.open(&connector, Alpn::Default, &opening).await;
+        let mut stream = LayerStream::new(trojan, stream.unwrap());
+        stream.write_all(&vec![7; SIZE]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        while ends.get() == (0, 0, 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let serving = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        serve(stream, echo, Duration::ZERO, None).await;
+    };
+    tokio::select! {
+        () = serving => unreachable!("it serves until the end"),
+        result = tokio::time::timeout(Duration::from_secs(20), application) => {
+            result.expect("the server hears of it");
+        }
+    }
+    // One end, no reset, and no upload cut.
+    assert_eq!((taken.get(), ends.get()), (SIZE + head, (1, 0, 0)));
+}
+
 /// A TLS server that chooses `protocol`.
 fn chooses(protocol: &str) -> tokio_rustls::TlsAcceptor {
     let made = rcgen::generate_simple_self_signed(vec!["front.test".to_owned()]).unwrap();
@@ -5027,6 +5098,350 @@ async fn an_upload_outlives_its_application() {
             }
         }
     }
+}
+
+/// Lets so many bytes through and keeps the rest above it. And whether it would ever take more, as after a
+/// handshake.
+struct Narrow(usize, bool);
+
+impl Layer for Narrow {
+    fn advance(
+        &mut self,
+        _env: &mut Env<'_>,
+        app: &mut Duplex,
+        wire: &mut Duplex,
+    ) -> Result<(), DialError> {
+        while self.0 > 0
+            && let Some(data) = app.up.pop_up_to(self.0)
+        {
+            self.0 -= data.len();
+            wire.up.push(data);
+        }
+        wire.down.forward(&mut app.down);
+        Ok(())
+    }
+
+    fn is_open(&self) -> bool {
+        !self.1
+    }
+}
+
+/// One layer has given all of the data and the end to the next, and that one still has some of it when the
+/// application goes. The server must see a cut upload then, not an end.
+#[tokio::test]
+async fn an_end_is_not_told_while_a_layer_holds_data() {
+    const ALL: usize = 2_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[3]] {
+        for (passes, expected) in [(1_000, (0, 1, 1)), (ALL, (1, 0, 0))] {
+            let (one, wire) = OverOne::new(transport);
+            let echo = Echo::new();
+            let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
+            let layer = Box::new(Stack::new(Transparent, Narrow(passes, false)));
+            let application = async {
+                let mut application = Application::over(one, layer);
+                assert_eq!(application.fill(ALL).await, ALL);
+                // It does not wait for `shutdown` to return.
+                let _ = tokio::time::timeout(Duration::from_millis(100), application.end()).await;
+                application.leave_for(Duration::from_secs(1)).await;
+            };
+            tokio::select! {
+                () = serve(wire, echo, Duration::ZERO, None) => unreachable!(),
+                () = application => (),
+            }
+            let seen = (taken.get(), ends.get());
+            if seen != (passes, expected) {
+                wrong.push(format!(
+                    "{transport}, {passes} of {ALL} pass: the server took, and ends, resets and cut uploads: {seen:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The same if that layer still waits for the server: it gets 10 s, and then the upload is cut.
+#[tokio::test(start_paused = true)]
+async fn an_end_is_not_told_if_a_handshake_never_ends() {
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[3]] {
+        let (one, wire) = OverOne::new(transport);
+        let echo = Echo::new();
+        let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
+        let layer = Box::new(Stack::new(Transparent, Narrow(1_000, true)));
+        let application = async {
+            let mut application = Application::over(one, layer);
+            assert_eq!(application.fill(2_000).await, 2_000);
+            let _ = tokio::time::timeout(Duration::from_millis(100), application.end()).await;
+            application.leave_for(Duration::from_secs(1)).await
+        };
+        let stayed = tokio::select! {
+            () = serve(wire, echo, Duration::ZERO, None) => unreachable!(),
+            stayed = application => stayed,
+        };
+        let seen = (taken.get(), ends.get());
+        if seen != (1_000, (0, 1, 1)) || !(9_900..10_200).contains(&stayed.as_millis()) {
+            wrong.push(format!(
+                "{transport}: the server took, and ends, resets and cut uploads: {seen:?}, after {stayed:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// VLESS with encryption sends nothing of the application's before the server has answered its handshake,
+/// and the rest of its own padding may wait as well. An application that has written, ended and left by then
+/// has been told that all is well: so the server gets all of it, and then the end.
+#[tokio::test]
+async fn an_upload_that_waits_for_a_handshake_outlives_its_application() {
+    const SIZE: usize = 1_000;
+    /// What VLESS says before it.
+    const HEAD: usize = 35;
+    /// The server answers after so long.
+    const PAUSE: Duration = Duration::from_millis(100);
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3]] {
+        // The second one's last piece leaves 300 ms after the first.
+        for padding in [".100-50-50", ".100-50-50.100-300-300.100-60-60"] {
+            // One that stays for a second to read.
+            for stays in [1_000, 0] {
+                let (taker, setting, taken) = Taker::new(padding);
+                let mut server = server_of(transport);
+                let Protocol::Vless(settings) = &mut server.protocol else {
+                    panic!("not VLESS");
+                };
+                settings.encryption = Some(setting);
+                let target = Target::new(zray_machine::Host::parse("chat.example"), 443);
+                let layer = crate::client::protocol::protocol(&server).unwrap();
+                let layer = layer.tcp(&target).unwrap();
+                let (one, wire) = OverOne::new(transport);
+                let mut echo = Echo::new();
+                echo.behind = Some((Box::new(taker), Duplex::default()));
+                let ends = echo.ends.clone();
+                let application = async {
+                    let mut application = Application::over(one, layer);
+                    assert_eq!(application.fill(SIZE).await, SIZE);
+                    let shut = application.end().await;
+                    let reading = application.read();
+                    let _ = tokio::time::timeout(Duration::from_millis(stays), reading).await;
+                    let stayed = application.leave_for(Duration::from_secs(1)).await;
+                    (shut, stayed)
+                };
+                let (shut, stayed) = tokio::select! {
+                    () = serve(wire, echo, PAUSE, None) => unreachable!(),
+                    result = application => result,
+                };
+                let (taken, (ends, resets, cuts)) = (taken.get(), ends.get());
+                let line = format!(
+                    "{transport}, padding {padding}, leaves after {stays} ms: shut after {shut:?}, kept {stayed:?}, the server took {taken} of {}, {ends} ends, {resets} resets, {cuts} uploads cut",
+                    HEAD + SIZE
+                );
+                println!("{line}");
+                let is_whole = taken == HEAD + SIZE && ends == 1 && cuts == 0;
+                if !is_whole && shut.is_ok() {
+                    wrong.push(line);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// What the server of [`an_upload_over_a_late_end_outlives_its_application`] does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Taking {
+    /// It takes all as it comes.
+    All,
+    /// Nothing before the application has gone.
+    Later,
+    /// Nothing at all.
+    Nothing,
+}
+
+/// The same over protocols that tell the end late: it is told when the application has gone, once and
+/// behind all of its data. One that stays and reads gets the answer as ever, and a server that takes
+/// nothing keeps the stream no longer than any other. With VLESS and without a protocol the end is told at
+/// once, and all is the same.
+#[tokio::test]
+async fn an_upload_over_a_late_end_outlives_its_application() {
+    /// What the layer still has. Nothing gets there by writing: all queues have one limit.
+    const REST: usize = 50_000;
+    let cases = tokio::task::LocalSet::new();
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    for transport in &MODES[..4] {
+        // What there is to send fits below the layer, or the layer has some of it as well. The
+        // application goes at once, or reads for so long.
+        for (taking, limit, stays) in [
+            (Taking::Later, 100_000, 0),
+            (Taking::Later, usize::MAX, 0),
+            (Taking::Later, usize::MAX, 3_000),
+            (Taking::All, 1_000, 0),
+            (Taking::All, 100_000, 0),
+            (Taking::All, 1_000_000, 0),
+            (Taking::All, 1_000_000, 8_000),
+            (Taking::Nothing, usize::MAX, 0),
+        ] {
+            for (name, head, layer) in layers().into_iter().chain([vless()]) {
+                // To it this server's answer is no answer.
+                if stays > 0 && name == "VLESS" {
+                    continue;
+                }
+                let tell = tell.clone();
+                cases.spawn_local(async move {
+                    let (one, wire) = OverOne::new(transport);
+                    let (go_on, waits) = oneshot::channel();
+                    let mut go_on = Some(go_on);
+                    if taking == Taking::All {
+                        go_on.take().unwrap().send(usize::MAX).unwrap();
+                    }
+                    let echo = Echo::new();
+                    let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
+                    let application = async {
+                        let mut application = Application::over(one, layer);
+                        let mut sent = application.fill(limit).await;
+                        if limit == usize::MAX {
+                            application.stuff(REST);
+                            sent += REST;
+                        }
+                        let shut = application.end().await;
+                        let begun = Instant::now();
+                        let reading = application.read();
+                        let reading = tokio::time::timeout(Duration::from_millis(stays), reading);
+                        let answer = reading.await.ok();
+                        let answer = answer.map(|(got, end)| (got.len(), end, begun.elapsed()));
+                        if taking == Taking::Later {
+                            go_on.take().unwrap().send(usize::MAX).unwrap();
+                        }
+                        // The connection lives on without the stream, as a real one does.
+                        let stayed = application.leave_for(Duration::from_secs(2)).await;
+                        (shut, answer, stayed, sent + head)
+                    };
+                    let (shut, answer, stayed, sent) = tokio::select! {
+                        () = serve(wire, echo, Duration::ZERO, Some(waits)) => unreachable!(),
+                        result = application => result,
+                    };
+                    let (taken, (ends, resets, cuts)) = (taken.get(), ends.get());
+                    let is_one_request = !transport.contains("packet-up");
+                    let is_well = if taking == Taking::Nothing {
+                        // As long as the other protocols' streams stay.
+                        taken < sent && (9_900..30_300).contains(&stayed.as_millis())
+                    } else {
+                        taken == sent && cuts == 0 && (ends == 1 || (!is_one_request && ends > 1))
+                    };
+                    // This server ends the answer only where it travels with the upload.
+                    let is_ended = transport.contains("stream-one") || transport.starts_with("type=http&");
+                    // Over `stream-one` the transport waits for a quiet answer as well, after the layer has: 2 s
+                    // each. One such wait more would be too long, a slow machine is not.
+                    let is_late_twice =
+                        transport.contains("stream-one") && ["Trojan", "Shadowsocks"].contains(&name);
+                    let longest = Duration::from_millis(if is_late_twice { 5_900 } else { 3_900 });
+                    let is_answered = stays == 0
+                        || taking != Taking::All
+                        || !is_ended
+                        || answer.as_ref().is_some_and(|(got, end, after)| {
+                            *got == sent && end.is_ok() && *after < longest
+                        });
+                    let line = format!(
+                        "{name}, {transport}, the server takes {taking:?}, leaves after {stays} ms: shut after {shut:?}, answer {answer:?}, kept {stayed:?}, the server took {taken} of {sent}, {ends} ends, {resets} resets, {cuts} uploads cut"
+                    );
+                    let is_well = is_well && is_answered && shut.is_ok();
+                    let _ = tell.send((line, is_well));
+                });
+            }
+        }
+    }
+    drop(tell);
+    cases.await;
+    let (mut wrong, mut count) = (Vec::new(), 0);
+    while let Some((line, is_well)) = told.recv().await {
+        count += 1;
+        if !is_well {
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // A task that panics tells nobody.
+    assert_eq!(count, 4 * (3 * 8 + 6));
+}
+
+/// Sends the first download without a pause once it is there. How much of it, in `poured`.
+async fn pour(mut stream: DuplexStream, mut echo: Echo, poured: Rc<Cell<usize>>) {
+    let mut wire = Duplex::default();
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        let env = &mut Env {
+            now: Instant::now(),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        echo.advance(env, &mut wire).unwrap();
+        while let Some(part) = wire.down.pop() {
+            stream.write_all(&part).await.unwrap();
+        }
+        if !echo.out.is_empty() {
+            continue;
+        }
+        let reading = stream.read(&mut buffer);
+        match tokio::time::timeout(Duration::from_millis(5), reading).await {
+            Ok(count) => wire.up.push_slice(&buffer[..count.unwrap()]),
+            Err(_) if echo.last > 0 => {
+                frame(&mut echo.out, 0, 0, 1, &[1; 16_384]);
+                poured.set(poured.get() + 16_384);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// An application asks, ends, and leaves in the middle of a long answer. While that comes, a late end is
+/// not told, so it is told when the application goes, and the server is to waste no more on that than
+/// over a protocol that has told its end long ago.
+#[tokio::test]
+async fn a_cancelled_download_over_a_late_end_does_not_go_on() {
+    let cases = tokio::task::LocalSet::new();
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    for transport in &MODES[..4] {
+        for (name, _, layer) in layers() {
+            // Here the answer ends with the upload, and there is nothing to cancel.
+            if name == "none" && transport.starts_with("type=http&") {
+                continue;
+            }
+            let tell = tell.clone();
+            cases.spawn_local(async move {
+                let (one, wire) = OverOne::new(transport);
+                let poured = Rc::new(Cell::new(0));
+                let application = async {
+                    let mut application = Application::over(one, layer);
+                    application.fill(1_000).await;
+                    let shut = application.end().await;
+                    let long = Duration::from_millis(3_500);
+                    let read = tokio::time::timeout(long, application.read()).await;
+                    let before = poured.get();
+                    let stayed = application.leave().await;
+                    let is_cut_short = shut.is_ok() && read.is_err() && before > 1_000_000;
+                    (is_cut_short, before, poured.get() - before, stayed)
+                };
+                let (is_cut_short, before, wasted, stayed) = tokio::select! {
+                    () = pour(wire, Echo::new(), poured.clone()) => unreachable!(),
+                    result = application => result,
+                };
+                let line = format!(
+                    "{name}, {transport}: {before} bytes before, {wasted} after, kept {stayed:?}"
+                );
+                let _ = tell.send((line, is_cut_short && wasted <= 6 * 65_536));
+            });
+        }
+    }
+    drop(tell);
+    cases.await;
+    let (mut lines, mut are_well) = (Vec::new(), Vec::new());
+    while let Some((line, is_well)) = told.recv().await {
+        lines.push(line);
+        are_well.push(is_well);
+    }
+    // For whoever compares them.
+    println!("{}", lines.join("\n"));
+    assert_eq!(are_well, [true; 11], "\n{}", lines.join("\n"));
 }
 
 /// An end that is let through leaves more in the pipe than it has room for, and in larger parts than a

@@ -77,6 +77,10 @@ pub enum Upload {
 /// The most that [`StreamEntry::replay`] keeps.
 pub const MAX_REPLAY: usize = 16 * 1024;
 
+/// So many streams of a multiplexer at most go on without their applications because a layer above still has
+/// to send something. Each may hold two full pipes, so this is 8 MiB.
+pub const MOST_ALONE: usize = 64;
+
 /// A stream's entry.
 pub struct StreamEntry {
     pub pipes: Duplex,
