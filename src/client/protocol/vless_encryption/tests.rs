@@ -603,21 +603,3 @@ fn a_sealed_piece_fills_the_frame_below() {
         assert_eq!(wire.up.len(), 16_376, "{look}");
     }
 }
-
-/// An end below would come before the rest of the padding.
-#[test]
-fn padding_that_waits_is_held() {
-    let (_, client) = server("native", "x", ".100-50-50.100-20-20.100-60-60", 0);
-    let mut layer = client.layer();
-    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
-    let begun = Instant::now();
-    for (after, is_held) in [(0, true), (19, true), (20, false)] {
-        let mut env = Env {
-            now: begun + Duration::from_millis(after),
-            unix_time: Duration::ZERO,
-            random: &mut SeededRandom(5),
-        };
-        layer.advance(&mut env, &mut app, &mut wire).unwrap();
-        assert_eq!(layer.holds(), is_held, "after {after} ms");
-    }
-}

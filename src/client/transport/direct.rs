@@ -11,15 +11,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, Sleep, timeout};
 use zray_machine::{
-    Env, Host, Layer, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Target,
-    Transparent, Upload,
+    Env, Layer, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Transparent, Upload,
 };
 
-use crate::client::ServerSettings;
 use crate::client::driver::{Below, LayerStream};
 use crate::client::parting::Parting;
-use crate::client::settings::{Protocol, ShadowsocksMethod, ShadowsocksSettings, TrojanSettings};
-use crate::link::Link;
 
 /// A machine with its connections.
 pub(super) trait Muxed: Send + Unpin {
@@ -188,10 +184,6 @@ impl<M: Muxed> Below for Direct<M> {
         self.1 = true;
     }
 
-    fn outlives_us(&self) -> bool {
-        true
-    }
-
     fn is_drained(&self) -> bool {
         let inner = self.0.lock().unwrap();
         let entry = inner.streams.get(inner.stream).unwrap();
@@ -205,42 +197,8 @@ impl<M: Muxed> Below for Direct<M> {
     }
 }
 
-fn layer(change: impl FnOnce(&mut Protocol)) -> Box<dyn Layer> {
-    let link = "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
-        ?encryption=none&security=tls&sni=front.test&type=xhttp&path=/p#x";
-    let ServerSettings::Stream(mut server) = Link::parse(link).unwrap().settings else {
-        panic!("not a stream server");
-    };
-    change(&mut server.protocol);
-    let target = Target::new(Host::parse("chat.example"), 443);
-    let protocol = crate::client::protocol::protocol(&server).unwrap();
-    protocol.tcp(&target).unwrap()
-}
-
-/// A layer that tells the end at once, and two that tell it late. And how long what they say before the
-/// data is.
-pub(super) fn layers() -> [(&'static str, usize, Box<dyn Layer>); 3] {
-    let trojan = Protocol::Trojan(TrojanSettings {
-        password: "secret".to_owned(),
-    });
-    let shadowsocks = Protocol::Shadowsocks(ShadowsocksSettings {
-        method: ShadowsocksMethod::None,
-        password: String::new(),
-    });
-    [
-        ("none", 0, Box::new(Transparent)),
-        ("Trojan", 77, layer(|protocol| *protocol = trojan)),
-        ("Shadowsocks", 16, layer(|protocol| *protocol = shadowsocks)),
-    ]
-}
-
-/// VLESS itself, which tells the end at once, and how long its request is.
-pub(super) fn vless() -> (&'static str, usize, Box<dyn Layer>) {
-    ("VLESS", 35, layer(|_| ()))
-}
-
 /// An application on a stream right on its machine.
-pub(super) struct Application<M: Muxed>(LayerStream<Direct<M>>, Arc<Mutex<Inner<M>>>);
+pub(super) struct Application<M>(LayerStream<Direct<M>>, Arc<Mutex<Inner<M>>>);
 
 /// For whatever should not take that long.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -331,27 +289,16 @@ impl<M: Muxed + 'static> Application<M> {
         (got, end)
     }
 
-    /// How much there is to read, how that ends, and how long the end takes after the last of it: a slow
-    /// computer makes all of an answer late, but not its end after that.
-    pub(super) async fn read_timed(&mut self) -> (usize, Result<(), String>, Duration) {
-        let (mut got, mut last, mut part) = (0, Instant::now(), [0; 4096]);
-        loop {
-            let end = match timeout(PATIENCE, self.0.read(&mut part)).await {
-                Ok(Ok(0)) => Ok(()),
-                Ok(Ok(count)) => {
-                    (got, last) = (got + count, Instant::now());
-                    continue;
-                }
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("no end".to_owned()),
-            };
-            return (got, end, last.elapsed());
-        }
-    }
-
     /// Does nothing for so long. The machine goes on, as it does in a task of its own.
     pub(super) async fn idle(&self, time: Duration) {
         idle(&self.1, time).await;
+    }
+
+    /// Leaves, and the machine goes on for so long after it has let the stream go.
+    pub(super) async fn leave_for(self, time: Duration) {
+        let inner = self.1.clone();
+        self.leave().await;
+        idle(&inner, time).await;
     }
 
     /// Leaves. How long the machine keeps the stream after that.
@@ -368,13 +315,5 @@ impl<M: Muxed + 'static> Application<M> {
             }
             tokio::time::sleep(TICK).await;
         }
-    }
-
-    /// The same, and the machine goes on for `rest` after it has let the stream go.
-    pub(super) async fn leave_for(self, rest: Duration) -> Duration {
-        let inner = self.1.clone();
-        let stayed = self.leave().await;
-        idle(&inner, rest).await;
-        stayed
     }
 }

@@ -17,11 +17,6 @@ const VERDICT_FOR: i64 = 30 * 60;
 /// A fact about the server.
 const FACT_FOR: i64 = 30 * 24 * 3600;
 
-/// Less than `span` seconds apart. A record from the future was made while the clock was ahead: it ages, too.
-const fn is_within(at: i64, now: i64, span: i64) -> bool {
-    now.abs_diff(at) < span.unsigned_abs()
-}
-
 /// Something a connection showed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lesson {
@@ -51,7 +46,7 @@ struct Penalty {
 
 impl Penalty {
     fn at(self, now: i64) -> f64 {
-        let age = now.abs_diff(self.at) as f64;
+        let age = now.saturating_sub(self.at).max(0) as f64;
         self.value * 0.5_f64.powf(age / HALF_LIFE)
     }
 }
@@ -65,7 +60,7 @@ struct Seen {
 
 impl Seen {
     const fn is_fresh(self, now: i64) -> bool {
-        self.times > 0 && is_within(self.at, now, VERDICT_FOR)
+        self.times > 0 && now - self.at < VERDICT_FOR
     }
 
     const fn again(&mut self, now: i64) {
@@ -198,44 +193,10 @@ impl LinkNotes {
     }
 
     const fn needs_small(&self, now: i64) -> bool {
-        self.needs_small_at > 0 && is_within(self.needs_small_at, now, FACT_FOR)
+        self.needs_small_at > 0 && now - self.needs_small_at < FACT_FOR
     }
 
     pub(crate) const fn needs_big(&self, now: i64) -> bool {
-        self.needs_big_at > 0 && is_within(self.needs_big_at, now, FACT_FOR)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Learnt while the clock was a year ahead, read after it was put right.
-    #[test]
-    fn what_was_learnt_with_the_clock_ahead_does_not_last() {
-        let (now, ahead) = (1_800_000_000, 1_800_000_000 + 365 * 24 * 3600);
-        let hello = Hello {
-            name: "chrome".to_owned(),
-            big: true,
-        };
-        let lessons = [
-            Lesson::HelloLost(hello.clone()),
-            Lesson::HelloCut(hello.clone()),
-            Lesson::BigHellosCut,
-            Lesson::NeedsSmall,
-        ];
-        let (mut network, mut link) = (NetworkNotes::default(), LinkNotes::default());
-        for lesson in lessons.iter().chain(&lessons) {
-            network.learn(lesson, ahead);
-            link.learn(lesson, ahead);
-        }
-        assert!(network.score(&hello, ahead) > 0.0 && link.score(&hello, ahead) > 0.0);
-        assert!(network.score(&hello, now) < 0.001);
-        assert!(link.score(&hello, now) < 0.001);
-        link.learn(&Lesson::NeedsBig, ahead);
-        assert!(link.needs_big(ahead) && !link.needs_big(now));
-        // A clock that is put back by a minute forgets nothing.
-        link.learn(&Lesson::NeedsBig, now + 60);
-        assert!(link.needs_big(now));
+        self.needs_big_at > 0 && now - self.needs_big_at < FACT_FOR
     }
 }

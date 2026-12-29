@@ -28,8 +28,6 @@ const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
 /// Longest ticket lifetime honoured (RFC 8446 §4.6.1: 7 days).
 const MAX_TICKET_LIFETIME: u32 = 7 * 24 * 3600;
-/// Longest ticket kept. It goes back in the next hello, which has to fit a record (16 384 bytes).
-const MAX_TICKET: usize = 8 * 1024;
 
 /// A TLS client connection: 1.3, or 1.2 with a server that has nothing newer.
 #[derive(Debug)]
@@ -334,7 +332,6 @@ impl Open {
                 }
                 if let Some(session) = &self.session
                     && lifetime > 0
-                    && ticket.len() <= MAX_TICKET
                 {
                     session.store.put(
                         &session.key,
@@ -455,7 +452,6 @@ mod tests {
 
     use super::*;
     use crate::crypto::CipherSuite;
-    use crate::session::SessionStore;
 
     const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
     const ASKING: [u8; 5] = [KEY_UPDATE, 0, 0, 1, 1];
@@ -500,31 +496,6 @@ mod tests {
         wire.up.skip(usize::MAX);
         open.write(env, &mut app, &mut wire, false).unwrap();
         assert!(wire.up.is_empty());
-    }
-
-    /// The next hello leaves without it, and the connection goes on.
-    #[test]
-    fn a_ticket_too_long_for_a_hello_is_not_kept() {
-        for (length, is_kept) in [(MAX_TICKET, true), (MAX_TICKET + 1, false), (65_535, false)] {
-            let store = std::sync::Arc::new(crate::session::MemoryStore::default());
-            let mut open = open();
-            open.session = Some(SessionInfo {
-                store: store.clone(),
-                key: "a".to_owned(),
-                suite: SUITE,
-                resumption_master: vec![3; 32].into(),
-                alpn: None,
-            });
-            let mut body = [&7_200_u32.to_be_bytes()[..], &[0; 4], &[1, 9]].concat();
-            body.extend((length as u16).to_be_bytes());
-            body.extend(vec![5; length]);
-            body.extend([0, 0]);
-            let size = (body.len() as u32).to_be_bytes();
-            let message = [&[NEW_SESSION_TICKET], &size[1..], &body].concat();
-            open.post_handshake_message(&message, Instant::now())
-                .unwrap();
-            assert_eq!(store.take("a").is_some(), is_kept, "{length}");
-        }
     }
 
     #[test]

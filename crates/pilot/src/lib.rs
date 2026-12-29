@@ -976,9 +976,7 @@ impl Pilot {
             } else if busy && !renewing {
                 score += 2.5;
             }
-            // The link may have changed under its key and have no big one any more.
-            let needs_big = self.memory.needs_big_hello.contains_key(&route.key)
-                && route.hellos.iter().any(|hello| hello.big);
+            let needs_big = self.memory.needs_big_hello.contains_key(&route.key);
             for hello in 0..route.hellos.len().max(1) {
                 if flow.tried.contains(&(index, hello)) {
                     continue;
@@ -1035,15 +1033,6 @@ impl Pilot {
     /// another one unanswered there.
     fn door_opens(&mut self, now: Instant, route: usize, beside: bool) -> Result<(), Instant> {
         let unix = self.unix_at(now);
-        if let Some(starts) = self.doors.get_mut(&self.routes[route].door) {
-            let window = self.policy.door_window;
-            while starts
-                .front()
-                .is_some_and(|at| now.duration_since(*at) >= window)
-            {
-                starts.pop_front();
-            }
-        }
         let strict = self
             .network
             .as_ref()
@@ -1071,9 +1060,16 @@ impl Pilot {
         if !strict {
             return Ok(());
         }
-        let Some(starts) = self.doors.get(&self.routes[route].door) else {
+        let door = &self.routes[route].door;
+        let Some(starts) = self.doors.get_mut(door) else {
             return Ok(());
         };
+        while starts
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= self.policy.door_window)
+        {
+            starts.pop_front();
+        }
         let next = match starts.back() {
             Some(last) if starts.len() >= self.policy.door_burst => *last + self.policy.door_gap,
             _ => now,
@@ -1253,54 +1249,5 @@ impl Flow {
         self.failures.clear();
         self.rounds = 0;
         self.not_before = now;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use zray_machine::SeededRandom;
-
-    use super::*;
-
-    /// Also where nothing is spaced, and at a door that punished a crowd.
-    #[test]
-    fn handshakes_of_long_ago_are_not_kept() {
-        for is_punished in [false, true] {
-            let start = Instant::now();
-            let network = Some("wifi".into());
-            let mut pilot = Pilot::new(Policy::default(), Memory::default(), network, start, 0);
-            let route = Route {
-                key: "one".into(),
-                door: "door".into(),
-                hellos: Vec::new(),
-                udp: true,
-            };
-            pilot.set_routes(start, vec![route]);
-            pilot.open(start, Need::Chat, start + Duration::from_secs(15));
-            if is_punished {
-                let (next, wait) = (start, Duration::from_secs(1));
-                pilot
-                    .punished
-                    .insert("door".into(), Punished { next, wait });
-            }
-            let (mut random, mut dials) = (SeededRandom(1), 0);
-            for step in 0..300 {
-                let unix_time = Duration::from_secs(10 * step);
-                let now = start + unix_time;
-                pilot.advance(&mut Env {
-                    now,
-                    unix_time,
-                    random: &mut random,
-                });
-                while let Some(action) = pilot.poll_action() {
-                    if let Action::Dial { attempt, .. } = action {
-                        dials += 1;
-                        pilot.failed(now, attempt, Stage::Connect, Reason::Refused);
-                    }
-                }
-            }
-            let kept = pilot.doors["door"].len();
-            assert!(dials > 20 && kept < 10, "{kept} of {dials}");
-        }
     }
 }

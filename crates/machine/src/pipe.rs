@@ -28,8 +28,6 @@ pub struct Pipe {
     len: usize,
     /// Bytes ever added.
     added: u64,
-    /// See [`Pipe::lose`].
-    lost: u64,
     capacity: usize,
     ended: bool,
     one_at_a_time: bool,
@@ -51,7 +49,6 @@ impl Pipe {
             chunks: VecDeque::new(),
             len: 0,
             added: 0,
-            lost: 0,
             capacity,
             ended: false,
             one_at_a_time: false,
@@ -85,14 +82,7 @@ impl Pipe {
     /// Bytes ever taken: what was added before that place is no longer here.
     #[must_use]
     pub const fn removed(&self) -> u64 {
-        self.added - self.len as u64 - self.lost
-    }
-
-    /// The last `count` bytes that were taken got nowhere: they count as not taken, and nobody can
-    /// take them again. For the end of a connection.
-    pub const fn lose(&mut self, count: u64) {
-        let removed = self.removed();
-        self.lost += if count < removed { count } else { removed };
+        self.added - self.len as u64
     }
 
     /// Chunks waiting: what was written together and not taken yet.
@@ -346,17 +336,6 @@ impl Duplex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_got_nowhere_does_not_count_as_taken() {
-        let mut pipe = Pipe::default();
-        pipe.push_slice(&[7; 10]);
-        pipe.pop_up_to(8);
-        pipe.lose(3);
-        assert_eq!((pipe.added(), pipe.removed(), pipe.len()), (10, 5, 2));
-        pipe.lose(100);
-        assert_eq!((pipe.added(), pipe.removed(), pipe.len()), (10, 0, 2));
-    }
 
     #[test]
     fn units_come_out_whole_whatever_the_chunks() {

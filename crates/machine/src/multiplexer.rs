@@ -140,15 +140,6 @@ impl StreamEntry {
         self.pipes.version() + moves
     }
 
-    /// Nothing that carried the stream is left on the driver's side. Whoever has it hears of `error`, and the
-    /// machine is to forget it.
-    pub fn fail(&mut self, error: &DialError) {
-        if !matches!(self.state, StreamState::Failed(_)) {
-            self.state = StreamState::Failed(error.clone());
-        }
-        self.abandoned = true;
-    }
-
     /// [`StreamEntry::upload`], for the driver. `None`: ask again after the machine's next turn.
     #[must_use]
     pub fn known_upload(&self) -> Option<Upload> {

@@ -150,16 +150,6 @@ impl DialError {
         )
     }
 
-    /// The task that carried it is gone, usually with its runtime. Another stream may well open.
-    #[must_use]
-    pub fn runtime_ended() -> Self {
-        Self::new(
-            Stage::Transport,
-            Reason::Local,
-            "the runtime that carried the connection has ended",
-        )
-    }
-
     /// Classifies an IO error seen at `stage`. A [`DialError`] travelling inside an
     /// [`io::Error`] (see [`DialError::into_io`]) comes out unchanged.
     #[must_use]

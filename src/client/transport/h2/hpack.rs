@@ -265,10 +265,9 @@ impl Decoder {
         } else {
             text.to_vec()
         };
-        // Values may hold any bytes; nothing we look at does. The length stays: both sides count it.
-        let plain = |byte: &u8| char::from(if byte.is_ascii() { *byte } else { b'?' });
+        // Values may hold any bytes; nothing we look at does.
         Ok(String::from_utf8(bytes)
-            .unwrap_or_else(|error| error.as_bytes().iter().map(plain).collect()))
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
 }
 
@@ -424,14 +423,6 @@ mod tests {
             ];
             assert_eq!(decoder.decode(&encoder.encode(&fields)).unwrap(), fields);
         }
-    }
-
-    #[test]
-    fn a_value_of_any_bytes_takes_its_own_room() {
-        let mut decoder = Decoder::new(DEFAULT_TABLE);
-        let fields = decoder.decode(&hex::decode("40017803ff41e9").unwrap());
-        assert_eq!(fields, Ok(vec![field("x", "?A?")]));
-        assert_eq!(decoder.table.size, 1 + 3 + ENTRY_OVERHEAD);
     }
 
     #[test]

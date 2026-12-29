@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use zray_machine::{DialError, Env, LinkId, LinkState, Reason, Stage, StreamId};
 
 use super::super::carrier::{Carrier, Health, Lines, Pulse, Wire};
+use super::servers_limit::{Bounds, ServersLimit};
 use crate::client::security::{Second, wrong_protocol};
 
 /// A connection nobody uses is closed after this long.
@@ -31,7 +32,8 @@ const AFTER_BUDGET: Duration = Duration::from_secs(10);
 /// still be needed when it falls silent and takes both connections with it.
 const AFTER_HANDSHAKE: Duration = Duration::from_secs(60);
 /// How many requests a worn-out connection carries while there is no other, before they go one by one.
-/// nginx takes 1000 and drops those that are on their way when it says so.
+/// nginx takes 1000 and drops those that are on their way when it says so. A server that has shown another
+/// limit gets [`Bounds`] of its own.
 const SERVERS_SHARE: u32 = 980;
 /// After a connection in place of a worn-out one failed: the first time and later. The old one still
 /// takes some requests, but a server may allow few more than our share.
@@ -157,6 +159,14 @@ struct Member<C> {
     share: u32,
     /// Requests beyond that share.
     beyond: u32,
+    /// So many at most while there is no other, before they go one by one.
+    spare: u32,
+    /// The server's limit made the share smaller than we wish, and `spare` is that limit.
+    is_bounded: bool,
+    /// See [`Bounds::probe`].
+    probe: Option<u32>,
+    /// What it said last of [`Carrier::took_at_most`].
+    took_at_most: Option<u32>,
     /// The last `POST` of an upload.
     last_post: Option<u64>,
     /// Uploads that send one after another, see [`Pool::may_follow`].
@@ -171,8 +181,13 @@ impl<C: Carrier> Member<C> {
         self.failed.is_some()
             || self.reuses == 0
             || self.requests == 0
-            || self.until.is_some_and(|until| now >= until)
+            || self.is_past(now)
             || self.connection.as_ref().is_some_and(C::is_leaving)
+    }
+
+    /// The time that the link gives a connection is over.
+    fn is_past(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now >= until)
     }
 
     /// Nothing the others do or hear matters to it, and it does not matter to them.
@@ -189,7 +204,10 @@ impl<C: Carrier> Member<C> {
             .filter(|_| self.failed.is_none())
             .and_then(C::wake_at);
         let end = (self.users == 0).then(|| self.ends_at());
-        own.into_iter().chain(end).min()
+        // Then others need not wait for it any more.
+        let written_off = connection.filter(|_| self.users == 0 && self.failed.is_none());
+        let written_off = written_off.and_then(|one| one.overdue_at().filter(|at| *at > one.now()));
+        own.into_iter().chain(end).chain(written_off).min()
     }
 
     fn accepts(&self, now: Instant) -> bool {
@@ -206,6 +224,13 @@ impl<C: Carrier> Member<C> {
 
     fn is_doubtful(&self) -> bool {
         self.connection.as_ref().is_some_and(C::is_doubtful)
+    }
+
+    /// Nobody uses it, and it is dead rather than slow: it says nothing about the network any more, though it
+    /// stays until its question is given up.
+    fn is_written_off(&self) -> bool {
+        let connection = self.connection.as_ref().filter(|_| self.users == 0);
+        connection.is_some_and(|one| one.overdue_at().is_some_and(|at| one.now() >= at))
     }
 
     fn is_unsure(&self) -> bool {
@@ -231,10 +256,24 @@ impl<C: Carrier> Member<C> {
         self.failed.is_none() && connection.is_some_and(C::has_place)
     }
 
+    fn carried(&self) -> u32 {
+        (self.share - self.requests).saturating_add(self.beyond)
+    }
+
     /// Whether it takes one more though its share is used up.
     fn has_spare(&self) -> bool {
-        let carried = (self.share - self.requests).saturating_add(self.beyond);
-        self.has_place() && carried < SERVERS_SHARE
+        self.has_place() && self.carried() < self.spare
+    }
+
+    /// The server takes no more than this, as others have shown.
+    fn bound(&mut self, bounds: Bounds) {
+        if self.beyond == 0 {
+            let carried = self.carried();
+            self.is_bounded |= bounds.share <= self.share;
+            self.share = self.share.min(bounds.share.max(carried));
+            self.requests = self.share - carried;
+        }
+        self.spare = self.spare.min(bounds.spare);
     }
 
     /// When an unused connection is closed.
@@ -292,6 +331,7 @@ pub(crate) struct Pool<C> {
     /// In a row.
     failed_renewals: u32,
     renew_at: Option<Instant>,
+    servers_limit: ServersLimit,
     /// The first of the members' wakes as [`Pool::settle`] left them; `None`: changed since.
     first_wake: Option<Option<Instant>>,
 }
@@ -323,6 +363,7 @@ impl<C: Carrier> Pool<C> {
             is_answered_early: false,
             failed_renewals: 0,
             renew_at: None,
+            servers_limit: ServersLimit::new(),
             first_wake: None,
         }
     }
@@ -348,11 +389,13 @@ impl<C: Carrier> Pool<C> {
         }
     }
 
-    /// Connections that owe an answer.
+    /// Connections that owe an answer, but for those that are written off.
     fn late(&self) -> impl Iterator<Item = LinkId> {
         let is_late = |member: &Member<C>| {
             let connection = member.connection.as_ref();
-            member.failed.is_none() && connection.is_some_and(C::is_late)
+            member.failed.is_none()
+                && !member.is_written_off()
+                && connection.is_some_and(C::is_late)
         };
         let late = self.members.iter().filter(move |(_, one)| is_late(one));
         late.map(|(id, _)| *id)
@@ -381,7 +424,7 @@ impl<C: Carrier> Pool<C> {
         let now = env.now;
         // Most connections are silent, and to look one up for every frame costs.
         let touched = links.take_touched();
-        let mut is_calm = true;
+        let (mut is_calm, mut has_learned) = (true, false);
         for (id, member) in &mut self.members {
             if member.failed.is_some() {
                 is_calm = false;
@@ -425,7 +468,23 @@ impl<C: Carrier> Pool<C> {
                 self.has_worked = true;
                 self.tries = 0;
             }
+            if let Some(connection) = &member.connection {
+                self.servers_limit.exceeded(connection.answered());
+                let took_at_most = connection.took_at_most();
+                if took_at_most != member.took_at_most
+                    && let Some(taken) = took_at_most
+                {
+                    self.servers_limit.learn(now, taken, member.probe.is_some());
+                    has_learned = true;
+                }
+                member.took_at_most = took_at_most;
+            }
             is_calm &= member.is_calm();
+        }
+        if has_learned && let Some(bounds) = self.servers_limit.bounds() {
+            for member in self.members.values_mut() {
+                member.bound(bounds);
+            }
         }
         if self.tries() {
             let connections = self.members.values_mut();
@@ -685,7 +744,9 @@ impl<C: Carrier> Pool<C> {
                         // While an earlier one is still in doubt, the network is rather slow than
                         // dead: this one gets its whole patience.
                         let is_enough = |one: &Member<C>| {
-                            one.failed.is_none() && (one.connection.is_none() || one.is_doubtful())
+                            one.failed.is_none()
+                                && !one.is_written_off()
+                                && (one.connection.is_none() || one.is_doubtful())
                         };
                         if wants_spare && !self.members.values().any(is_enough) {
                             // One for all who wait, whichever connection they asked.
@@ -1126,6 +1187,12 @@ impl<C: Carrier> Pool<C> {
         let max_users = self.sharing.concurrency.limit(env);
         let reuses = self.sharing.reuses.limit(env);
         let requests = self.sharing.requests.limit(env);
+        // A smaller number of our own stands above finding out.
+        let bounds = self.servers_limit.for_next(now);
+        let bounds = bounds.filter(|one| one.probe.is_none() || one.share <= requests);
+        let bounds = bounds.or_else(|| self.servers_limit.bounds());
+        let is_bounded = bounds.is_some_and(|bounds| bounds.share <= requests);
+        let requests = bounds.map_or(requests, |bounds| requests.min(bounds.share));
         self.members.insert(
             id,
             Member {
@@ -1147,6 +1214,10 @@ impl<C: Carrier> Pool<C> {
                 requests,
                 share: requests,
                 beyond: 0,
+                spare: bounds.map_or(SERVERS_SHARE, |bounds| bounds.spare),
+                is_bounded,
+                probe: bounds.and_then(|bounds| bounds.probe),
+                took_at_most: None,
                 last_post: None,
                 line: VecDeque::new(),
                 until: (seconds > 0).then(|| now + Duration::from_secs(u64::from(seconds))),
@@ -1189,6 +1260,23 @@ impl<C: Carrier> Pool<C> {
     /// The same for one that has carried its share, as long as a usual server still takes more.
     pub(crate) fn has_spare(&self, id: LinkId) -> bool {
         self.members.get(&id).is_some_and(Member::has_spare)
+    }
+
+    /// Whether an upload goes on there though the next connection is open: the server has shown how many requests it
+    /// takes, and these are left. Not beyond the time that the link gives a connection.
+    pub(crate) fn has_rest(&self, now: Instant, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(|one| {
+            one.is_bounded && one.has_spare() && !one.is_doubtful() && now >= one.begun
+        })
+    }
+
+    /// Whether a `POST` that can go out again shall go there, to find out if the server takes more by now.
+    pub(crate) fn probes(&self, now: Instant, id: LinkId) -> bool {
+        self.members.get(&id).is_some_and(|member| {
+            let is_worn_out = member.requests == 0 && now >= member.begun;
+            let until = member.probe.filter(|_| is_worn_out).unwrap_or(0);
+            member.has_place() && !member.is_doubtful() && member.carried() < until
+        })
     }
 
     /// Whether the last `POST` there has its answer and it is the turn of `stream`, so that its next
@@ -1621,6 +1709,99 @@ mod tests {
                 Err(error)
             };
             assert_eq!(found, expected, "{silence} s");
+        }
+    }
+
+    /// Two connections: nothing was heard on the first since `start`, and it is asked 2 s later. The second is
+    /// opened instead of it after 400 ms more, and answers. With `is_used` the first request stays on the first.
+    fn one_silent(
+        start: Instant,
+        is_used: bool,
+    ) -> (Pool<Connection>, Links, SeededRandom, [LinkId; 2]) {
+        let mut pool: Pool<Connection> = Pool::new(Sharing::default());
+        let mut links = Links::default();
+        let mut random = SeededRandom(1);
+        let greet = |links: &mut Links, id| {
+            let entry = links.get_mut(id).unwrap();
+            entry.state = LinkState::Open { alpn: None };
+            entry.pipes.down.push_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        };
+        let begun = &mut env(start, &mut random);
+        let mut place = None;
+        let found = pool.ready(begun, &mut links, StreamId(0), &mut place);
+        assert_eq!(found, Ok(None));
+        let first = place.unwrap();
+        greet(&mut links, first);
+        pool.receive(begun, &mut links);
+        let found = pool.ready(begun, &mut links, StreamId(0), &mut place);
+        assert_eq!(found, Ok(Some(first)));
+        let mut other = None;
+        for after in [2_000, 2_400] {
+            let now = &mut env(start + Duration::from_millis(after), &mut random);
+            pool.receive(now, &mut links);
+            let found = pool.ready(now, &mut links, StreamId(1), &mut other);
+            assert_eq!(found, Ok(None), "{after} ms");
+        }
+        let second = *pool.members.keys().find(|id| **id != first).unwrap();
+        greet(&mut links, second);
+        let now = &mut env(start + Duration::from_millis(2_400), &mut random);
+        pool.receive(now, &mut links);
+        let found = pool.ready(now, &mut links, StreamId(1), &mut other);
+        assert_eq!(found, Ok(Some(second)));
+        if !is_used {
+            pool.leave(now.now, &mut place);
+        }
+        (pool, links, random, [first, second])
+    }
+
+    /// The connection opened instead of a silent one has the longest patience only as long as that one may be
+    /// slow, or somebody waits there.
+    #[test]
+    fn a_dead_connection_nobody_uses_gives_no_patience() {
+        for is_used in [false, true] {
+            let start = Instant::now();
+            let (mut pool, mut links, mut random, [_, second]) = one_silent(start, is_used);
+            for (after, has_patience) in [(6_400, true), (6_600, is_used)] {
+                let now = &mut env(start + Duration::from_millis(after), &mut random);
+                pool.receive(now, &mut links);
+                let member = &pool.members[&second];
+                assert_eq!(member.is_replacement, has_patience, "{is_used}, {after} ms");
+            }
+        }
+    }
+
+    /// The second falls silent, too. A third is opened as soon as the answer is late, unless the first may
+    /// still be slow or somebody waits there. Who has asked before that gets a turn when it may not be slow any
+    /// more, and from then on the second has only the usual second to answer.
+    #[test]
+    fn a_dead_connection_nobody_uses_is_no_reason_to_wait() {
+        for (is_used, asked, connections) in
+            [(false, 6_600, 3), (true, 6_600, 2), (false, 6_000, 2)]
+        {
+            let start = Instant::now();
+            let (mut pool, mut links, mut random, _) = one_silent(start, is_used);
+            let mut place = None;
+            for after in [asked, asked + 400] {
+                let now = &mut env(start + Duration::from_millis(after), &mut random);
+                pool.receive(now, &mut links);
+                let found = pool.ready(now, &mut links, StreamId(2), &mut place);
+                assert_eq!(found, Ok(None), "{is_used}, {after} ms");
+            }
+            assert_eq!(pool.members.len(), connections, "{is_used}, {asked} ms");
+            if !is_used && connections == 2 {
+                let at = pool.wake_at().unwrap();
+                assert_eq!(at, start + Duration::from_millis(6_500));
+                let now = &mut env(at, &mut random);
+                pool.receive(now, &mut links);
+                let found = pool.ready(now, &mut links, StreamId(2), &mut place);
+                assert_eq!((found, pool.members.len()), (Ok(None), 2));
+                let at = pool.wake_at().unwrap();
+                assert_eq!(at, start + Duration::from_millis(asked + 1_000));
+                let now = &mut env(at, &mut random);
+                pool.receive(now, &mut links);
+                let found = pool.ready(now, &mut links, StreamId(2), &mut place);
+                assert_eq!((found, pool.members.len()), (Ok(None), 3));
+            }
         }
     }
 
