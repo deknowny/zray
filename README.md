@@ -101,7 +101,7 @@ works with.
 ## Security
 
 Report a vulnerability through GitHub's private vulnerability reporting on this repository.
-Cryptography comes from [rock](https://github.com/deknowny/rock-crypto) and RustCrypto crates.
+Cryptography comes from [rock](https://github.com/deknowny/rock) and RustCrypto crates.
 
 ## License
 
