@@ -498,6 +498,63 @@ impl QuicMultiplexer<Quic> for Asks {
     }
 }
 
+fn runtime() -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder.enable_all().build().unwrap()
+}
+
+/// The application goes on after the runtime that its first stream was opened in.
+#[test]
+fn the_end_of_a_runtime_is_the_end_of_its_streams_only() {
+    const SOON: Duration = Duration::from_secs(5);
+    let (world, first, second) = (runtime(), runtime(), runtime());
+    let shared = unconnected(Idle::default());
+    let opening = opening(LIMIT, 1);
+    let mut old = first.block_on(shared.open(&opening)).unwrap();
+    let reading = world.spawn(async move {
+        let result = old.read(&mut [0]).await;
+        (old, result)
+    });
+    world.block_on(tokio::task::yield_now());
+    let gone = first.handle().clone();
+    drop(first);
+    let is_told = |error: &DialError| assert_eq!(error, &DialError::runtime_ended());
+    let (mut old, result) = world
+        .block_on(async { tokio::time::timeout(SOON, reading).await })
+        .expect("the reader was not told")
+        .unwrap();
+    is_told(&DialError::from_io(Stage::Proxy, &result.unwrap_err()));
+    // One that has ended already takes no task.
+    is_told(&gone.block_on(shared.open(&opening)).unwrap_err());
+
+    let open = async { tokio::time::timeout(SOON, shared.open(&opening)).await };
+    let _new = second.block_on(open).expect("nobody opens it").unwrap();
+    assert!(second.block_on(old.write(b"more")).is_err());
+}
+
+/// The machine may not have let go of a connection that ended with its runtime. The next task does not
+/// make it again.
+#[test]
+fn a_connection_that_failed_in_another_runtime_stays_dead() {
+    let begun = Arc::new(Mutex::new(0));
+    let count = begun.clone();
+    let make = move |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+        *count.lock().unwrap() += 1;
+        Err(DialError::new(Stage::Connect, Reason::Refused, "begun"))
+    };
+    let machine = Asks {
+        is_renewal: false,
+        link: None,
+    };
+    let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let shared = Shared::new(Box::new(machine), host, Arc::new(SystemDialer), make);
+    let opening = opening(LIMIT, 4);
+    for _ in 0..2 {
+        assert!(runtime().block_on(shared.open(&opening)).is_err());
+        assert_eq!(*begun.lock().unwrap(), 1);
+    }
+}
+
 /// A long upload needs it when the time and the handshakes of its opening are over.
 #[tokio::test]
 async fn no_opening_pays_for_a_renewal() {
