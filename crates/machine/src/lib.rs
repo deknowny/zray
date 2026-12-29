@@ -41,7 +41,7 @@ pub use multiplexer::{
     StreamState, Streams, Upload,
 };
 pub use opening::{Observer, Opening, Progress};
-pub use packets::{Packet, PacketDuplex, PacketPipe, SessionId};
+pub use packets::{MOST_WAITING, Packet, PacketDuplex, PacketPipe, SessionId};
 pub use pipe::{Duplex, Pipe};
 pub use settings::{
     CongestionControl, Hysteria1Settings, Hysteria2Settings, PortRange, QuicTls, TuicSettings,
