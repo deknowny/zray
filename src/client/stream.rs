@@ -75,7 +75,7 @@ impl StreamOutbound {
                 },
                 Plan::Multiplexer { alpn, machine } => Transport::Shared {
                     alpn,
-                    shared: Shared::new(machine),
+                    shared: Shared::new(machine).under(platform.unread.clone()),
                 },
                 Plan::Quic { machine } => Transport::Quic(h3::shared(machine, server, platform)?),
             },

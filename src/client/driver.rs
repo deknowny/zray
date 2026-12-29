@@ -28,6 +28,7 @@ use super::ceiling::{Place, Share};
 use super::harmless::{MAX_START, is_harmless};
 use super::parting::{Ours, Parting};
 use super::security::{Alpn, Connector, SecureStream, wrong_protocol};
+use super::unread::{Account, Home, Reader, Unread};
 
 /// The operating system's randomness.
 #[derive(Clone, Copy, Debug, Default)]
@@ -98,6 +99,10 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     /// limit of a queue holds here, nor [`Below::max_piece`]: nobody comes back to write what a limit
     /// would leave over, and nothing follows, so it stays with what the pipes above could hold.
     fn take_all(&mut self) {}
+    /// What was written before an end goes on its way also when this is dropped.
+    fn outlives_us(&self) -> bool {
+        false
+    }
     /// Nothing written waits here for room further down.
     fn is_drained(&self) -> bool {
         true
@@ -122,6 +127,14 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     }
     /// Nothing has come for a while: gives back the read buffers that are empty.
     fn release(&mut self) {}
+    /// The application has just taken some of the answer. The one that it has not read for the longest is
+    /// the first to go, see [`Unread`].
+    fn note_read(&self) {}
+    /// The answer was given up for others because nobody read it. What came before may still be read, but
+    /// there is no use in writing.
+    fn is_given_up(&self) -> bool {
+        false
+    }
 }
 
 impl Below for zray_quic_tokio::SharedStream {
@@ -139,6 +152,10 @@ impl Below for zray_quic_tokio::SharedStream {
 
     fn take_all(&mut self) {
         Self::take_all(self);
+    }
+
+    fn outlives_us(&self) -> bool {
+        true
     }
 
     fn is_drained(&self) -> bool {
@@ -221,11 +238,53 @@ impl<S: Below> Below for LayerStream<S> {
     fn release(&mut self) {
         self.wire.release();
     }
+
+    fn note_read(&self) {
+        self.wire.io.note_read();
+    }
+
+    fn is_given_up(&self) -> bool {
+        self.wire.io.is_given_up()
+    }
 }
 
 /// What one read asks the socket for. Mostly it brings less; but a download through a kernel that
 /// sees only small reads may crawl, its receive window never growing.
 const READ_SIZE: usize = 64 * 1024;
+
+/// Not for merging. `RECORDS`: the reads of shared connections bring no more than these lengths in turn,
+/// into buffers of 16 KiB, as with TLS records of such lengths.
+#[cfg(test)]
+pub(super) mod stand {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    pub(crate) static IS_CUT: AtomicBool = AtomicBool::new(false);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static RECORDS: LazyLock<Vec<usize>> = LazyLock::new(|| {
+        let words = std::env::var("RECORDS").unwrap_or_default();
+        words
+            .split(',')
+            .filter_map(|word| word.parse().ok())
+            .collect()
+    });
+
+    pub(super) fn record() -> Option<usize> {
+        if RECORDS.is_empty() {
+            return None;
+        }
+        Some(RECORDS[NEXT.fetch_add(1, Relaxed) % RECORDS.len()])
+    }
+
+    /// Whether `name` is not `0`.
+    pub(crate) fn is_on(name: &str) -> bool {
+        std::env::var(name).is_ok_and(|word| word != "0")
+    }
+
+    pub(crate) fn begin() {
+        IS_CUT.store(!RECORDS.is_empty(), Relaxed);
+    }
+}
 
 /// The same where a read brings no more than a TLS record, or the pipe has little room.
 const SMALL_READ_SIZE: usize = 16 * 1024;
@@ -433,7 +492,11 @@ impl<S: Below> Wire<S> {
                 self.read_size = READ_SIZE;
             }
             // No more than there is room for, so that a pipe holds no more than it did.
-            let size = if self.read_size > self.pipes.down.room() {
+            #[cfg(test)]
+            let is_small = stand::IS_CUT.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(test))]
+            let is_small = false;
+            let size = if is_small || self.read_size > self.pipes.down.room() {
                 SMALL_READ_SIZE
             } else {
                 self.read_size
@@ -441,6 +504,12 @@ impl<S: Below> Wire<S> {
             if self.read_buffer.capacity() < size {
                 self.read_buffer = BytesMut::with_capacity(size);
             }
+            #[cfg(test)]
+            let size = if self.stage == Stage::Transport {
+                size.min(stand::record().unwrap_or(size))
+            } else {
+                size
+            };
             // The buffer may be a large one, left from a small read.
             let mut space = (&mut self.read_buffer).limit(size);
             let reading = pin!(self.io.read_buf(&mut space)).poll(cx);
@@ -567,7 +636,7 @@ impl Timer {
 }
 
 /// A connection of its own: a layer between the caller and a stream.
-pub struct LayerStream<S> {
+pub struct LayerStream<S: Below> {
     layer: Box<dyn Layer>,
     app: Duplex,
     wire: Wire<S>,
@@ -621,7 +690,42 @@ pub struct LayerStream<S> {
     share: Option<Share>,
 }
 
-impl<S> std::fmt::Debug for LayerStream<S> {
+/// The application has ended its side and is gone. Trojan and Shadowsocks would tell the end only after a
+/// quiet answer, but nobody waits for one any more, and without the end the stream below counts as given
+/// up. So it is told now, behind all of the data.
+impl<S: Below> Drop for LayerStream<S> {
+    fn drop(&mut self) {
+        // A layer that has just panicked is not asked again: a second panic would end the process.
+        let has_failed = self.failed.is_some() || self.wire.refusal.is_some();
+        let has_failed = has_failed || std::thread::panicking();
+        if has_failed || !self.app.up.is_ended() || !self.wire.io.outlives_us() {
+            return;
+        }
+        self.wire.io.take_all();
+        let cx = &mut Context::from_waker(Waker::noop());
+        loop {
+            let before = self.app.version() + self.wire.pipes.version();
+            let mut random = SystemRandom;
+            let env = &mut env_now(&mut random);
+            let result = self.layer.advance(env, &mut self.app, &mut self.wire.pipes);
+            // Nobody reads it, and it must not hold back the layer.
+            self.app.down.skip(self.app.down.len());
+            if result.is_err() || self.wire.write(cx).is_err() {
+                return;
+            }
+            if self.app.version() + self.wire.pipes.version() == before {
+                break;
+            }
+        }
+        // With something missing before it the end would be a lie. Then the stream is given up, as without this.
+        if self.app.up.is_empty() && !self.layer.holds() && !self.layer.has_lost() {
+            self.wire.pipes.up.finish();
+            let _ = self.wire.write(cx);
+        }
+    }
+}
+
+impl<S: Below> std::fmt::Debug for LayerStream<S> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LayerStream")
@@ -877,8 +981,10 @@ impl<S: Below> LayerStream<S> {
     fn refusal(&self) -> Option<io::Error> {
         let wire = &self.wire;
         let refusal = [&self.failed, &wire.refusal, &wire.broken];
-        let refusal = refusal.into_iter().flatten().next();
-        refusal.cloned().map(DialError::into_io)
+        let refusal = refusal.into_iter().flatten().next().cloned();
+        // The reader may never come as far as that.
+        let refusal = refusal.or_else(|| wire.io.is_given_up().then(DialError::unread));
+        refusal.map(DialError::into_io)
     }
 
     /// Before something is written, or the application ends: see `is_whole`.
@@ -898,21 +1004,34 @@ impl<S: Below> LayerStream<S> {
     /// Why nothing more of the upload arrives.
     fn loss(&self) -> Option<io::Error> {
         self.refusal().or_else(|| {
-            matches!(self.poll_told(), Poll::Ready(Upload::Cut)).then(|| cut().into_io())
+            matches!(self.poll_told(), Poll::Ready(Upload::Cut)).then(|| self.cut_error())
         })
+    }
+
+    /// What a cut upload is to be called. The task of the connection may have given the answer up since
+    /// that was asked, and then this is all it was cut for.
+    fn cut_error(&self) -> io::Error {
+        let is_given_up = self.wire.io.is_given_up();
+        let error = if is_given_up {
+            DialError::unread()
+        } else {
+            cut()
+        };
+        error.into_io()
     }
 
     /// Why nothing that is written now arrives. After a server's close what was written before it is no
     /// loss, so only a write asks this.
     fn write_error(&self) -> Option<io::Error> {
         self.loss()
-            .or_else(|| Below::is_closed(self).then(|| cut().into_io()))
+            .or_else(|| Below::is_closed(self).then(|| self.cut_error()))
     }
 
     /// The writer's error waits here until the reader has the whole answer: many applications stop
-    /// reading at the first error of either half. If nobody reads, it does not wait for ever.
+    /// reading at the first error of either half. If nobody reads, it does not wait for ever, and not at
+    /// all if that is the reason.
     fn poll_heard(&mut self) -> Poll<()> {
-        if self.has_told_writer {
+        if self.has_told_writer || self.wire.io.is_given_up() {
             return Poll::Ready(());
         }
         self.is_error_waiting = true;
@@ -977,7 +1096,7 @@ impl<S: Below> LayerStream<S> {
     /// Waits until it is known whether the server took everything before either side ended.
     fn poll_taken(&self) -> Poll<io::Result<()>> {
         self.poll_told().map(|upload| match upload {
-            Upload::Cut => Err(cut().into_io()),
+            Upload::Cut => Err(self.cut_error()),
             Upload::Untold | Upload::Open | Upload::Taken | Upload::Asked | Upload::Awaited => {
                 Ok(())
             }
@@ -1004,7 +1123,7 @@ impl<S: Below> LayerStream<S> {
                 let waker = Waker::from(self.wakers.clone());
                 let moves = Below::moves(self);
                 let still = self.leaving.poll(moves, &mut Context::from_waker(&waker));
-                still.map(|()| Err(cut().into_io()))
+                still.map(|()| Err(self.cut_error()))
             }
         }
     }
@@ -1047,6 +1166,7 @@ impl<S: Below> AsyncRead for LayerStream<S> {
             buf.put_slice(&chunk);
         }
         if buf.filled().len() > before {
+            this.wire.io.note_read();
             this.is_held = true;
             this.reads += 1;
             this.patience = None;
@@ -1135,7 +1255,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         let told = this.poll_told();
         let is_cut = told == Poll::Ready(Upload::Cut);
         let refusal = this.refusal();
-        if let Some(error) = refusal.or_else(|| is_cut.then(|| cut().into_io())) {
+        if let Some(error) = refusal.or_else(|| is_cut.then(|| this.cut_error())) {
             if this.is_goodbye() {
                 return Poll::Ready(Ok(()));
             }
@@ -1213,7 +1333,7 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 }
                 ready!(this.poll_heard());
                 this.has_told_writer = true;
-                Poll::Ready(Err(cut().into_io()))
+                Poll::Ready(Err(this.cut_error()))
             }
             Poll::Ready(upload) if has_passed => {
                 // Open: the layer tells our end late, as Trojan and Shadowsocks do, and below nobody knows
@@ -1231,9 +1351,9 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 let moves = Below::moves(this);
                 ready!(this.ending.poll(moves, &mut Context::from_waker(&waker)));
                 this.is_let_through = true;
-                // The application may leave at once, and only what is below stays. That is without the end
-                // if the layer tells it late, as Trojan and Shadowsocks do: over HTTP/2 and HTTP/3 a
-                // stream dropped before that counts as given up, and the rest is lost.
+                // The application may leave at once, and only what is below stays. If the layer has not told
+                // the end by then, it does when this is dropped. Not if it still holds something: VLESS with
+                // encryption does until its handshake is over and its padding has left.
                 this.wire.io.take_all();
                 this.drive();
                 this.poll_let_go()
@@ -1338,6 +1458,9 @@ impl<S: Below + 'static> UdpSender for PacketHalf<S> {
             if let Some(error) = stream.failed.as_ref().or(stream.wire.broken.as_ref()) {
                 return Poll::Ready(Err(error.clone()));
             }
+            if stream.wire.io.is_given_up() {
+                return Poll::Ready(Err(DialError::unread()));
+            }
             if stream.app.down.is_ended() {
                 let detail = "the server ended the UDP session";
                 let error = DialError::new(Stage::Proxy, Reason::Closed, detail);
@@ -1371,6 +1494,7 @@ impl<S: Below + 'static> UdpReceiver for PacketHalf<S> {
                 stream.drive();
             }
             if let Some(packet) = stream.app.down.pop() {
+                stream.wire.io.note_read();
                 return Poll::Ready(Ok(Some((packet.payload, packet.peer))));
             }
             if stream.app.down.is_finished() {
@@ -1455,6 +1579,7 @@ impl UdpReceiver for NativeHalf {
 /// A multiplexer with its task. The task ends when the last stream and handle are gone.
 pub struct Shared {
     state: Arc<Mutex<MuxState>>,
+    unread: Unread,
 }
 
 impl std::fmt::Debug for Shared {
@@ -1471,6 +1596,8 @@ struct MuxState {
     waiting: BTreeMap<StreamId, Waiting>,
     /// The task; `None` while it does not run.
     task: Option<Waker>,
+    /// What wakes it without this state's lock.
+    woken: Arc<Woken>,
     is_running: bool,
     handles: usize,
 }
@@ -1479,20 +1606,46 @@ struct MuxState {
 struct Waiting {
     wakers: Arc<BothWakers>,
     share: Option<Share>,
+    unread: Account,
     seen: Option<(u64, Discriminant<StreamState>, Upload)>,
     /// New connections are at the expense of one of these.
     opening: Opening,
 }
 
 impl MuxState {
-    /// Wakes the callers whose streams changed.
-    fn wake_callers(&mut self) {
+    /// Tells the machine whose answers are to be given up. Which ones those were.
+    fn ask_for_way(&mut self) -> BTreeSet<StreamId> {
+        let chosen = std::mem::take(&mut *locked(&self.woken.chosen));
+        for id in &chosen {
+            if let Some(entry) = self.streams.get_mut(*id) {
+                entry.gives_way = true;
+            }
+        }
+        chosen
+    }
+
+    /// Wakes the callers whose streams changed. What it returns belongs to other connections and is woken
+    /// without this state's lock. `asked`: see [`Self::ask_for_way`].
+    #[must_use]
+    fn wake_callers(&mut self, asked: &BTreeSet<StreamId>) -> Vec<Waker> {
+        let mut others = Vec::new();
         for id in self.streams.take_changed() {
             let Some(waiting) = self.waiting.get_mut(&id) else {
                 continue;
             };
-            if let (Some(share), Some(entry)) = (&waiting.share, self.streams.get(id)) {
-                share.set(Place::Shared, entry.pipes.up.len() + entry.kept);
+            if let Some(entry) = self.streams.get(id) {
+                if let Some(share) = &waiting.share {
+                    share.set(Place::Shared, entry.pipes.up.len() + entry.kept);
+                }
+                let is_asked = asked.contains(&id);
+                if is_asked && entry.state == StreamState::Failed(DialError::unread()) {
+                    waiting.unread.give_up();
+                } else {
+                    if is_asked {
+                        waiting.unread.spare();
+                    }
+                    others.append(&mut waiting.unread.set(entry.unread));
+                }
             }
             let now = self
                 .streams
@@ -1503,6 +1656,7 @@ impl MuxState {
                 waiting.wakers.wake_by_ref();
             }
         }
+        others
     }
 
     fn wake_task(&mut self) {
@@ -1522,10 +1676,23 @@ impl Shared {
                 links: Links::default(),
                 waiting: BTreeMap::new(),
                 task: None,
+                woken: Arc::new(Woken {
+                    links: Mutex::default(),
+                    chosen: Mutex::default(),
+                    task: Mutex::new(Waker::noop().clone()),
+                }),
                 is_running: false,
                 handles: 1,
             })),
+            unread: Unread::default(),
         }
+    }
+
+    /// Its answers that nobody reads count there. Not for one that has streams already.
+    #[must_use]
+    pub(super) fn under(mut self, unread: Unread) -> Self {
+        self.unread = unread;
+        self
     }
 
     /// Opens a stream and waits until the server accepted it.
@@ -1539,11 +1706,14 @@ impl Shared {
             let mut state = locked(&self.state);
             let id = state.streams.add();
             let wakers = Arc::<BothWakers>::default();
+            let unread = self.unread.account(state.woken.clone(), id);
+            let reader = unread.reader();
             state.waiting.insert(
                 id,
                 Waiting {
                     wakers: wakers.clone(),
                     share: None,
+                    unread,
                     seen: None,
                     opening: opening.clone(),
                 },
@@ -1555,10 +1725,7 @@ impl Shared {
                     connector: connector.clone(),
                     alpn,
                     links: BTreeMap::new(),
-                    woken: Arc::new(Woken {
-                        links: Mutex::default(),
-                        task: Mutex::new(Waker::noop().clone()),
-                    }),
+                    woken: state.woken.clone(),
                     timer: Timer::default(),
                 });
             }
@@ -1567,6 +1734,7 @@ impl Shared {
                 state: self.state.clone(),
                 id,
                 wakers,
+                reader,
                 max_piece: state.machine.max_piece(),
                 takes_all: false,
             }
@@ -1668,12 +1836,17 @@ pub struct SharedStream {
     state: Arc<Mutex<MuxState>>,
     id: StreamId,
     wakers: Arc<BothWakers>,
+    reader: Arc<Reader>,
     max_piece: usize,
     /// See [`Below::take_all`].
     takes_all: bool,
 }
 
 impl Below for SharedStream {
+    fn outlives_us(&self) -> bool {
+        true
+    }
+
     fn has_arrived(&self) -> bool {
         let state = &mut *locked(&self.state);
         state
@@ -1725,6 +1898,14 @@ impl Below for SharedStream {
 
     fn max_piece(&self) -> usize {
         self.max_piece
+    }
+
+    fn note_read(&self) {
+        self.reader.note();
+    }
+
+    fn is_given_up(&self) -> bool {
+        self.reader.is_given_up()
     }
 }
 
@@ -1873,10 +2054,19 @@ enum LinkProgress {
     Dead,
 }
 
-/// Which connections the task is woken for.
+/// What the task is woken for.
 struct Woken {
     links: Mutex<BTreeSet<LinkId>>,
+    /// Streams whose answers are to be given up, see [`Unread`].
+    chosen: Mutex<BTreeSet<StreamId>>,
     task: Mutex<Waker>,
+}
+
+impl Home for Woken {
+    fn choose(&self, stream: StreamId) -> Waker {
+        locked(&self.chosen).insert(stream);
+        locked(&self.task).clone()
+    }
 }
 
 struct LinkWaker {
@@ -2049,6 +2239,8 @@ impl Future for MuxTask {
         let state = &mut *guard;
         state.task = Some(cx.waker().clone());
         locked(&this.woken.task).clone_from(cx.waker());
+        // Only now: whoever is chosen later wakes this task again.
+        let asked = state.ask_for_way();
         loop {
             let mut random = SystemRandom;
             let env = &mut env_now(&mut random);
@@ -2061,12 +2253,16 @@ impl Future for MuxTask {
                 break;
             }
         }
-        state.wake_callers();
-        if state.handles == 0 && state.streams.is_empty() {
-            state.is_running = false;
-            return Poll::Ready(());
+        let others = state.wake_callers(&asked);
+        let is_over = state.handles == 0 && state.streams.is_empty();
+        state.is_running = !is_over;
+        drop(guard);
+        others.into_iter().for_each(Waker::wake);
+        if is_over {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
-        Poll::Pending
     }
 }
 
@@ -2092,7 +2288,7 @@ pub(crate) async fn within<T>(
 mod tests {
     use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2105,8 +2301,9 @@ mod tests {
     use super::super::harmless::tests::{hello, record};
     use super::super::protocol::late_end::LateEnd;
     use super::*;
-    use crate::client::Platform;
     use crate::client::settings::Security;
+    use crate::client::{Platform, ServerSettings};
+    use crate::link::Link;
 
     /// Says `answer` and ends, and then takes no more, or takes nothing from the start.
     struct Refusing {
@@ -2420,6 +2617,93 @@ mod tests {
         assert!(is_cut(&end.unwrap_err()));
         let took = start.elapsed();
         assert!((2_000..2_100).contains(&took.as_millis()), "{took:?}");
+    }
+
+    /// Its answer is given up while somebody asks what became of the upload: after so many times.
+    struct GivenUp {
+        after: AtomicUsize,
+        is_given_up: AtomicBool,
+        is_closed: bool,
+    }
+
+    impl AsyncRead for GivenUp {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for GivenUp {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for GivenUp {
+        fn poll_upload(&self, _cx: &mut Context<'_>) -> Poll<Upload> {
+            let left = self.after.load(Ordering::Relaxed);
+            if left > 0 {
+                self.after.store(left - 1, Ordering::Relaxed);
+                return Poll::Ready(Upload::Open);
+            }
+            self.is_given_up.store(true, Ordering::Relaxed);
+            Poll::Ready(Upload::Cut)
+        }
+
+        fn is_closed(&self) -> bool {
+            self.is_closed
+        }
+
+        fn is_given_up(&self) -> bool {
+            self.is_given_up.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The task of the connection runs on another thread, so that may happen between any two questions.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_hears_why_whenever_the_answer_is_given_up() {
+        for (does_write, is_closed) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut heard = 0;
+            for after in 0..8 {
+                let below = GivenUp {
+                    after: AtomicUsize::new(after),
+                    is_given_up: AtomicBool::new(false),
+                    is_closed,
+                };
+                let mut stream = LayerStream::new(Box::new(Transparent), below);
+                let result = if does_write {
+                    stream.write_all(b"upload").await
+                } else {
+                    stream.shutdown().await
+                };
+                let Err(error) = result else {
+                    continue;
+                };
+                // Otherwise the server's close is all there is to tell.
+                if stream.wire.io.is_given_up() {
+                    let reason = DialError::from_io(Stage::Proxy, &error).reason;
+                    assert_eq!(reason, Reason::Unread, "{does_write} {is_closed} {after}");
+                    heard += 1;
+                }
+            }
+            assert!(heard > 0, "{does_write} {is_closed}");
+        }
     }
 
     /// Takes a byte every 1.5 s. What it loses the reader would hear of.
@@ -4180,6 +4464,64 @@ mod tests {
         let writing = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&rest)).await;
         writing.expect("it waits for room").unwrap();
         assert!(!Below::is_drained(&stream));
+    }
+
+    /// Takes everything from its streams. How much, and once the application is gone whether it had ended.
+    struct TakesAll(Arc<Mutex<(usize, Option<bool>)>>);
+
+    impl QuicMultiplexer<Quic> for TakesAll {
+        fn advance(&mut self, _: &mut Env<'_>, streams: &mut Streams, _: &mut QuicLinks<Quic>) {
+            let mut seen = locked(&self.0);
+            for (_, entry) in streams.iter_mut() {
+                (entry.state, entry.upload) = (StreamState::Open, Upload::Open);
+                while let Some(data) = entry.pipes.up.pop() {
+                    seen.0 += data.len();
+                }
+                if entry.abandoned {
+                    seen.1.get_or_insert(entry.pipes.up.is_ended());
+                }
+            }
+        }
+
+        fn close_code(&self) -> u32 {
+            0
+        }
+    }
+
+    /// Trojan tells the end late, and the application goes right after its `shutdown`. The streams of HTTP/3
+    /// are these, not those of the simulated tests.
+    #[tokio::test]
+    async fn a_late_end_is_told_to_a_stream_over_quic() {
+        const SIZE: usize = 100_000;
+        let link = "trojan://secret@192.0.2.1:443?security=tls&sni=front.test&type=xhttp&path=/p#x";
+        let ServerSettings::Stream(server) = Link::parse(link).unwrap().settings else {
+            panic!("not a stream server");
+        };
+        let target = Target::new(Host::parse("chat.example"), 443);
+        let layer = crate::client::protocol::protocol(&server).unwrap();
+        let layer = layer.tcp(&target).unwrap();
+        let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+            unreachable!("the machine asks for none")
+        };
+        let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let seen = Arc::<Mutex<(usize, Option<bool>)>>::default();
+        let machine = Box::new(TakesAll(seen.clone()));
+        let dialer = Arc::new(SystemDialer);
+        let shared = zray_quic_tokio::Shared::new(machine, host, dialer, no_connections);
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let mut stream = LayerStream::new(layer, shared.open(&opening).await.unwrap());
+        let sending = async {
+            stream.write_all(&vec![7; SIZE]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            drop(stream);
+            while locked(&seen).1.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(5), sending).await;
+        sent.expect("the stream is dropped");
+        // Trojan's own head is 77 bytes.
+        assert_eq!(*locked(&seen), (SIZE + 77, Some(true)));
     }
 
     /// What is kept to be sent again after an application wrote `parts`.

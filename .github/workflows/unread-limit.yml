@@ -1,0 +1,110 @@
+# Not for merging: what the limit for unread answers does to downloads, and how much memory they take.
+name: Unread limit
+
+on:
+  push:
+    branches: ["run/measure-unread*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-unread-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  TESTS: client::transport::h2::simulated::unread_limit
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["50", "100", "300", memory, rest, cost]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare
+      - name: Build
+        shell: bash  # a failure in the middle of a pipe counts
+        run: |
+          cargo test --locked --release --lib --no-run --message-format=json |
+            jq -r 'select(.executable != null and .profile.test) | .executable' > binary
+          test -x "$(cat binary)"
+      - name: 28 downloads, five times in turn
+        if: ${{ !contains('memory rest cost', matrix.part) }}
+        shell: bash
+        env:
+          TRIP: ${{ matrix.part }}
+        run: |
+          for round in 1 2 3 4 5; do
+            for how in fast slow; do
+              for case in "28 none $TRIP $how 0 15" "28 64 $TRIP $how 0 15" "28 32 $TRIP $how 0 15" \
+                  "28 none $TRIP $how 5 15" "28 64 $TRIP $how 5 15" "28 32 $TRIP $how 5 15"; do
+                CASE="$case" timeout 120 "$(cat binary)" "$TESTS::what_the_limit_does_to_downloads" \
+                  --exact --ignored --nocapture | grep LIMIT
+              done
+            done
+          done
+      - name: How much memory is behind what the limit counts
+        if: matrix.part == 'memory'
+        shell: bash
+        run: |
+          for round in 1 2 3 4 5; do
+            for records in none 16384 4096,12297 4096; do
+              for limit in 64 32; do
+                echo "READS records $records before 0 round $round"
+                RECORDS="$records" CASE="28 $limit 100 slow 5 15" timeout 120 "$(cat binary)" \
+                  "$TESTS::what_the_limit_does_to_downloads" --exact --ignored --nocapture | grep LIMIT
+              done
+            done
+          done
+          for records in none 16384 4096,12297 4096; do
+            echo "READS records $records before 1 round 1"
+            BEFORE=1 RECORDS="$records" CASE="28 64 100 slow 5 15" timeout 120 "$(cat binary)" \
+              "$TESTS::what_the_limit_does_to_downloads" --exact --ignored --nocapture | grep LIMIT
+          done
+      - name: What a fast download costs, before, now, and before once more
+        if: matrix.part == 'cost'
+        shell: bash
+        run: |
+          for round in 1 2 3 4 5 6 7 8 9 10 11; do
+            for case in "16384 100 1000 at-once" "4096,12297 100 1000 at-once" \
+                "16384 0 3000 at-once" "4096,12297 0 3000 at-once" \
+                "16384 100 1000 late" "4096,12297 100 1000 late"; do
+              for before in 1 0 1; do
+                BEFORE="$before" CASE="$case" timeout 120 "$(cat binary)" \
+                  "$TESTS::what_a_fast_download_costs" --exact --ignored --nocapture | grep COST
+              done
+            done
+          done
+      - name: One slow reader, and more of them than a small limit holds
+        if: matrix.part == 'rest'
+        shell: bash
+        run: |
+          for case in "1 64" "1 32" "1 8" "2 8" "3 8"; do
+            CASE="$case 100 slow 0 45" timeout 120 "$(cat binary)" \
+              "$TESTS::what_the_limit_does_to_downloads" --exact --ignored --nocapture | grep LIMIT
+          done
+      - name: Worn connections
+        if: matrix.part == 'rest'
+        shell: bash
+        run: |
+          for round in 1 2 3; do
+            for limit in none 64 32; do
+              CASE="$limit" timeout 300 "$(cat binary)" "$TESTS::what_worn_connections_hold" \
+                --exact --ignored --nocapture | grep WORN
+            done
+          done
+      - name: A small limit
+        if: matrix.part == 'rest'
+        shell: bash
+        run: |
+          for round in 1 2 3; do
+            timeout 120 "$(cat binary)" "$TESTS::what_a_small_limit_does" --exact --ignored --nocapture | grep SMALL
+          done

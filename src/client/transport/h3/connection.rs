@@ -509,7 +509,7 @@ mod tests {
     use crate::client::settings::{Protocol, ShadowsocksMethod, ShadowsocksSettings, XhttpMode};
     use crate::link::Link;
 
-    use super::super::super::direct::{Application, Muxed};
+    use super::super::super::direct::{Application, Muxed, layers, vless};
     use super::super::super::h2::pool::Span;
     use super::super::super::h2::tunnels::Body;
     use super::super::super::http2::OneRequest;
@@ -542,6 +542,8 @@ mod tests {
         /// Every second stream is slow.
         is_uneven: bool,
         stopped: Vec<u64>,
+        /// Streams that we have given up without an end.
+        reset: Vec<u64>,
     }
 
     impl QuicStreams for Server {
@@ -591,7 +593,9 @@ mod tests {
         fn is_confirmed(&self, stream: u64) -> bool {
             !self.is_slow && !(self.is_uneven && stream.is_multiple_of(8))
         }
-        fn reset(&mut self, _: u64, _: u32) {}
+        fn reset(&mut self, stream: u64, _: u32) {
+            self.reset.push(stream);
+        }
         fn stop(&mut self, stream: u64, _: u32) {
             self.stopped.push(stream);
         }
@@ -1326,14 +1330,17 @@ mod tests {
     }
 
     /// What a server does next, and how much of an upload it has.
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct Script {
         takes_all: bool,
         ends: bool,
         received: usize,
+        /// Requests with an end from us, and those given up without one.
+        finished: Vec<u64>,
+        reset: Vec<u64>,
     }
 
-    /// XHTTP's `packet-up` over a connection to a server that takes little until its script goes on.
+    /// XHTTP over a connection to a server that takes little until its script goes on.
     struct Scripted {
         machine: Tunnels<Connection<Server>>,
         links: QuicLinks<Server>,
@@ -1369,10 +1376,16 @@ mod tests {
                 moved = true;
             }
             for post in std::mem::take(&mut server.finished) {
+                script.finished.push(post);
                 if post % 4 == 0 && post > 0 {
                     let answer = server.incoming.entry(post).or_default();
                     answer.extend([head(), Bytes::new()]);
                     moved = true;
+                }
+            }
+            for id in std::mem::take(&mut server.reset) {
+                if !script.finished.contains(&id) {
+                    script.reset.push(id);
                 }
             }
             if script.ends && !std::mem::replace(&mut self.has_ended, true) {
@@ -1491,6 +1504,63 @@ mod tests {
                 };
                 if !is_good || got != b"hello" || shut > Duration::from_secs(1) {
                     wrong.push(line);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The same as over HTTP/2: when the application has ended and gone, a protocol that tells the end late
+    /// tells it at once, behind all of the data.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_over_a_late_end_outlives_its_application() {
+        let mut wrong = Vec::new();
+        for mode in [
+            XhttpMode::StreamOne,
+            XhttpMode::StreamUp,
+            XhttpMode::PacketUp,
+        ] {
+            for (limit, takes) in [(150_000, true), (usize::MAX, true), (usize::MAX, false)] {
+                for (name, head, layer) in layers().into_iter().chain([vless()]) {
+                    let script = Arc::<Mutex<Script>>::default();
+                    let sharing = Sharing {
+                        second: Second::Crowded,
+                        ..Sharing::default()
+                    };
+                    let scripted = Scripted {
+                        machine: plain_tunnels(mode, sharing),
+                        links: QuicLinks::default(),
+                        script: script.clone(),
+                        has_ended: false,
+                    };
+                    let mut application = Application::over(scripted, layer);
+                    let sent = application.fill(limit).await + head;
+                    let shut = application.end().await;
+                    let before = script.lock().unwrap().received;
+                    script.lock().unwrap().takes_all = takes;
+                    let stayed = application.leave_for(Duration::from_secs(1)).await;
+                    let script = script.lock().unwrap();
+                    // The download ends at once if it is a request of its own.
+                    let is_upload = |id: &&u64| {
+                        id.is_multiple_of(4) && (mode == XhttpMode::StreamOne || **id > 0)
+                    };
+                    let ends = script.finished.iter().filter(is_upload).count();
+                    let resets = script.reset.iter().filter(is_upload).count();
+                    let is_told = ends == 1 || (mode == XhttpMode::PacketUp && ends > 1);
+                    // With the heads of requests and frames it is a little more.
+                    let is_whole = before < 40_000 && script.received > sent;
+                    let is_well = if takes {
+                        is_told && resets == 0 && is_whole
+                    } else {
+                        // As long as the other protocols' streams stay.
+                        script.received < 40_000 && (9_900..30_300).contains(&stayed.as_millis())
+                    };
+                    if shut.is_err() || !is_well {
+                        wrong.push(format!(
+                            "{name}, {mode:?}, the server takes it: {takes}: shut after {shut:?}, kept {stayed:?}, the server had {before} and took {} of {sent}, {ends} ends, {resets} resets",
+                            script.received
+                        ));
+                    }
                 }
             }
         }

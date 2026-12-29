@@ -94,6 +94,13 @@ pub struct StreamEntry {
     pub kept: usize,
     /// Grows whenever something moves of what `is_sending` is about.
     pub moves: u64,
+    /// How many bytes of the answer the machine keeps outside `pipes` until the application has read what
+    /// is there. Only a protocol that keeps many sets this.
+    pub unread: usize,
+    /// Others need the memory of these bytes. In its next turn the machine ends the stream with
+    /// [`DialError::unread`], unless none are left by then, and takes this back. Only the driver sets
+    /// it, and only where `unread` says that there is something.
+    pub gives_way: bool,
     /// Only a protocol where the rest of an upload may get lost in silence sets this.
     pub upload: Upload,
 }
@@ -122,6 +129,8 @@ impl Default for StreamEntry {
             is_sending: false,
             kept: 0,
             moves: 0,
+            unread: 0,
+            gives_way: false,
             upload: Upload::Untold,
         }
     }
