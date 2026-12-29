@@ -218,6 +218,15 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     }
     /// The server closes the connection when the running requests end.
     fn is_leaving(&self) -> bool;
+    /// How many of our requests it took before it said so, if that was in the middle of the work: the
+    /// limit it has for one connection, as it seems.
+    fn took_at_most(&self) -> Option<u32> {
+        None
+    }
+    /// How many requests it has begun to answer, counted up to the last of them.
+    fn answered(&self) -> u32 {
+        0
+    }
     /// It has seen no request yet.
     fn is_fresh(&self) -> bool;
     /// Uploads were held back by what the server takes over one connection. Says so once.
@@ -281,6 +290,11 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn is_late(&self) -> bool;
     /// Silent for longer than an answer takes, or left behind on another network.
     fn is_doubtful(&self) -> bool;
+    /// If it was asked: when even a jammed network would have brought the answer. Silent for longer, it is rather
+    /// dead than slow.
+    fn overdue_at(&self) -> Option<Instant> {
+        None
+    }
     /// Silent for too long, and not because we know that the network changed.
     fn is_silent(&self) -> bool;
     /// The network under it changed, and it has not answered since.

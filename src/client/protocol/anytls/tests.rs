@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -17,7 +17,7 @@ use zray_simnet::{Path, ServerId, Service, World};
 
 use super::session::{PATIENCE, PAUSE};
 use super::*;
-use crate::client::driver::{Below, LayerStream, Shared, SharedStream, is_cut};
+use crate::client::driver::{Below, LayerStream, Recorded, Shared, SharedStream, Wire, is_cut};
 use crate::client::parting::Parting;
 use crate::client::security::Connector;
 use crate::client::{Limits, Platform};
@@ -497,13 +497,20 @@ impl Below for OnBed {
     }
 }
 
-/// The rest of an upload stands in the connection's queue when the server answers and ends the stream. If the
-/// network has not taken it by then, nobody will: the answer is whole, and then somebody hears of it. TLS's
-/// goodbye after a whole upload costs nothing.
+/// The rest of an upload stands in the connection's queue when the server answers and ends the stream, or only
+/// the last piece does not find room in the network and waits in the driver or in TLS. If the network has not
+/// taken it by then, nobody will: the answer is whole, and then somebody hears of it. TLS's goodbye after a
+/// whole upload costs nothing.
 #[tokio::test(start_paused = true)]
 async fn what_waits_in_the_connections_queue_is_lost_with_the_servers_end() {
-    for (has_left, ends_first) in [(false, true), (true, true), (false, false), (true, false)] {
-        let what = format!("all has left: {has_left}, the application ends first: {ends_first}");
+    /// How much of the queue the network does not take. `None`: it takes nothing.
+    const STAYS: [Option<usize>; 4] = [None, Some(1), Some(1_000), Some(0)];
+    let cases = (0..16).map(|case| (STAYS[case / 4], case & 1 != 0, case & 2 != 0));
+    for (stays, ends_first, is_tls) in cases {
+        let has_left = stays == Some(0);
+        let what = format!(
+            "{stays:?} bytes stay, TLS: {is_tls}, the application ends first: {ends_first}"
+        );
         let mut bed = Bed::new(Server::default);
         let id = bed.ask(10);
         assert_eq!(bed.received(id), 14);
@@ -514,13 +521,20 @@ async fn what_waits_in_the_connections_queue_is_lost_with_the_servers_end() {
         if ends_first {
             stream.shutdown().await.unwrap();
         }
+        // Whoever has a part of a piece keeps the rest of it.
+        let mut network = None;
         {
             let mut bed = bed.lock().unwrap();
             assert!(bed.streams.get(id).unwrap().pipes.up.is_empty(), "{what}");
             let (_, link) = bed.links.iter_mut().next().unwrap();
             assert!(link.pipes.up.len() > 20_000, "{what}");
-            if has_left {
-                link.pipes.up.skip(usize::MAX);
+            if let Some(stays) = stays {
+                let (near, far) = tokio::io::duplex(link.pipes.up.len() - stays);
+                let near = Recorded::new(near, is_tls);
+                let (wire, _) = network.insert((Wire::new(near), far));
+                let mut cx = Context::from_waker(Waker::noop());
+                wire.pump_shared(&mut link.pipes, &mut cx).unwrap();
+                assert!(link.pipes.up.is_empty(), "{what}: more than a piece");
             }
             bed.deliver(&[frame(2, 1, b"answer"), frame(3, 1, b"")].concat());
         }
@@ -1687,6 +1701,100 @@ fn an_answer_to_an_earlier_question_is_not_the_end() {
     assert!(bed.streams.get_mut(id).unwrap().pipes.down.is_finished());
     // An answer that comes after all must find no other stream here.
     assert_eq!((bed.error(id), bed.links.iter_mut().count()), (None, 0));
+}
+
+/// Several questions were open when our end was told. Every answer to one of them is a sign that the server is
+/// there, so the time for the last one begins anew.
+#[test]
+fn every_answer_to_an_earlier_question_gives_more_time() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    bed.is_cut = true;
+    bed.run(Duration::from_secs(46));
+    // Late data makes the first question needless, but its answer still comes.
+    bed.deliver(&frame(2, 1, &[7; 100]));
+    assert_eq!(bed.received(id), 100);
+    bed.run(Duration::from_secs(46));
+    bed.streams.get_mut(id).unwrap().pipes.up.finish();
+    bed.run(PAUSE);
+    for number in 1..=2 {
+        bed.deliver(&frame(9, 0, b""));
+        bed.run(PATIENCE - Duration::from_secs(1));
+        let is_ended = bed.streams.get(id).unwrap().pipes.down.is_ended();
+        assert!(!is_ended, "after answer {number}");
+    }
+    bed.deliver(&frame(9, 0, b""));
+    assert!(bed.streams.get(id).unwrap().pipes.down.is_finished());
+    // It is not one that nobody confirmed: the connection stays.
+    assert_eq!((bed.error(id), bed.links.iter_mut().count()), (None, 1));
+}
+
+/// More than an application's pipe takes.
+const MUCH: usize = 5 * 60_000;
+
+/// It comes for the first stream, and the application reads nothing for so long that a silent server would be
+/// given up.
+fn leave_unread(bed: &mut Bed) {
+    bed.deliver(&frame(2, 1, &[7; MUCH / 5]).repeat(5));
+    bed.run(Duration::from_secs(200));
+}
+
+/// Now it reads all.
+fn read_all(bed: &mut Bed, id: StreamId) -> usize {
+    let mut all = 0;
+    loop {
+        let count = bed.received(id);
+        if count == 0 {
+            return all;
+        }
+        all += count;
+        bed.run(Duration::ZERO);
+    }
+}
+
+/// What the server sends waits here, so its silence means nothing: no question, no end, and no waking up for
+/// a time that has passed.
+#[test]
+fn a_server_is_not_silent_while_the_application_does_not_read() {
+    let mut bed = Bed::new(Server::default);
+    let id = bed.ask(10);
+    assert_eq!(bed.received(id), 14);
+    leave_unread(&mut bed);
+    let server = bed.servers.values().next().unwrap();
+    assert!(server.seen.iter().all(|(command, ..)| *command != 8));
+    assert_eq!(bed.error(id), None);
+    assert_eq!(read_all(&mut bed, id), MUCH);
+    assert_eq!(bed.error(id), None);
+}
+
+/// The same after our end, when an answer to an earlier question has come: the stream does not end before the
+/// application has read everything.
+#[test]
+fn an_end_that_nobody_confirms_waits_for_the_application() {
+    let (mut bed, id) = ended_after_a_question(10);
+    leave_unread(&mut bed);
+    assert_eq!(bed.error(id), None);
+    assert_eq!(read_all(&mut bed, id), MUCH);
+    assert!(!bed.streams.get(id).unwrap().pipes.down.is_ended());
+    bed.run(PATIENCE);
+    assert!(bed.streams.get(id).unwrap().pipes.down.is_finished());
+    assert_eq!(bed.error(id), None);
+}
+
+/// With the first version the stream ends when our end has gone out, but not in front of an answer that waits.
+#[test]
+fn the_first_version_waits_for_the_application_too() {
+    let (mut bed, id) = ended_on(first_version, 20_000);
+    leave_unread(&mut bed);
+    let (_, link) = bed.links.iter_mut().next().unwrap();
+    assert!(link.pipes.up.skip(usize::MAX) > 20_000);
+    bed.run(Duration::ZERO);
+    assert_eq!(read_all(&mut bed, id), MUCH);
+    assert_eq!(bed.error(id), None);
+    let entry = bed.streams.get(id).unwrap();
+    assert!(entry.pipes.down.is_finished());
+    assert_eq!(entry.upload, Upload::Taken);
 }
 
 #[test]

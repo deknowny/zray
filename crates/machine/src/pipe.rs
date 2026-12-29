@@ -28,8 +28,8 @@ pub struct Pipe {
     len: usize,
     /// Bytes ever added.
     added: u64,
-    /// See [`Pipe::lose`].
-    lost: u64,
+    /// Of those taken with [`Pipe::pop_held`]: what the reader still has.
+    held: u64,
     capacity: usize,
     ended: bool,
     one_at_a_time: bool,
@@ -51,7 +51,7 @@ impl Pipe {
             chunks: VecDeque::new(),
             len: 0,
             added: 0,
-            lost: 0,
+            held: 0,
             capacity,
             ended: false,
             one_at_a_time: false,
@@ -82,17 +82,11 @@ impl Pipe {
         self.added
     }
 
-    /// Bytes ever taken: what was added before that place is no longer here.
+    /// Bytes ever taken: what was added before that place is no longer here, nor with a reader that has
+    /// yet to pass it on, see [`Pipe::pop_held`].
     #[must_use]
     pub const fn removed(&self) -> u64 {
-        self.added - self.len as u64 - self.lost
-    }
-
-    /// The last `count` bytes that were taken got nowhere: they count as not taken, and nobody can
-    /// take them again. For the end of a connection.
-    pub const fn lose(&mut self, count: u64) {
-        let removed = self.removed();
-        self.lost += if count < removed { count } else { removed };
+        self.added - self.len as u64 - self.held
     }
 
     /// Chunks waiting: what was written together and not taken yet.
@@ -190,6 +184,21 @@ impl Pipe {
         let chunk = self.chunks.pop_front()?;
         self.taken(chunk.len(), true);
         Some(chunk)
+    }
+
+    /// The same for a reader that may not get rid of the chunk at once. It makes room here, but does not
+    /// count as removed until [`Pipe::passed_on`]. What the reader never gets rid of never counts.
+    pub fn pop_held(&mut self) -> Option<BytesMut> {
+        let chunk = self.pop()?;
+        self.held += chunk.len() as u64;
+        Some(chunk)
+    }
+
+    /// The next `count` bytes of what [`Pipe::pop_held`] gave out have gone on.
+    pub const fn passed_on(&mut self, count: u64) {
+        debug_assert!(count <= self.held, "more than was taken");
+        self.held = self.held.saturating_sub(count);
+        self.version += 1;
     }
 
     /// Up to `limit` bytes from the front, without copying.
@@ -348,17 +357,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_got_nowhere_does_not_count_as_taken() {
-        let mut pipe = Pipe::default();
-        pipe.push_slice(&[7; 10]);
-        pipe.pop_up_to(8);
-        pipe.lose(3);
-        assert_eq!((pipe.added(), pipe.removed(), pipe.len()), (10, 5, 2));
-        pipe.lose(100);
-        assert_eq!((pipe.added(), pipe.removed(), pipe.len()), (10, 0, 2));
-    }
-
-    #[test]
     fn units_come_out_whole_whatever_the_chunks() {
         let mut pipe = Pipe::new(100);
         for part in [&b"ab"[..], b"c", b"", b"defg"] {
@@ -372,6 +370,29 @@ mod tests {
         assert_eq!(pipe.pop().as_deref(), Some(&b"g"[..]));
         assert_eq!(pipe.skip(1), 0);
         assert!(pipe.is_empty() && !pipe.is_finished());
+    }
+
+    /// Whoever looks at the pipe sees no gap between the two: what is not removed is here or on its way.
+    #[test]
+    fn what_a_reader_holds_is_not_removed_yet() {
+        let mut pipe = Pipe::new(10);
+        pipe.push_slice(b"first");
+        pipe.push_slice(b"second");
+        assert_eq!((pipe.room(), pipe.removed()), (0, 0));
+        assert_eq!(pipe.pop_held().as_deref(), Some(&b"first"[..]));
+        assert_eq!((pipe.len(), pipe.room(), pipe.removed()), (6, 4, 0));
+        let version = pipe.version();
+        pipe.passed_on(2);
+        assert_eq!(pipe.removed(), 2);
+        assert_ne!(pipe.version(), version);
+        pipe.passed_on(3);
+        assert_eq!(pipe.removed(), 5);
+        // The end is behind the rest, whoever has it.
+        pipe.finish();
+        assert_eq!(pipe.pop_held().as_deref(), Some(&b"second"[..]));
+        assert!(pipe.is_finished() && pipe.removed() < pipe.added());
+        pipe.passed_on(6);
+        assert_eq!(pipe.removed(), pipe.added());
     }
 
     #[test]

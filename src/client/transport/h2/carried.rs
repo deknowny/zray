@@ -65,7 +65,9 @@ impl Carrier for Connection {
     }
 
     fn line(wire: &Duplex) -> (u64, usize) {
-        (wire.up.removed(), wire.up.len())
+        let taken = wire.up.removed();
+        // With what the driver has yet to pass on.
+        (taken, (wire.up.added() - taken) as usize)
     }
 
     fn has_news(&self) -> bool {
@@ -242,6 +244,14 @@ impl Carrier for Connection {
         Self::is_leaving(self)
     }
 
+    fn took_at_most(&self) -> Option<u32> {
+        Self::took_at_most(self)
+    }
+
+    fn answered(&self) -> u32 {
+        Self::answered(self)
+    }
+
     fn is_fresh(&self) -> bool {
         Self::is_fresh(self)
     }
@@ -256,6 +266,10 @@ impl Carrier for Connection {
 
     fn is_doubtful(&self) -> bool {
         Self::is_doubtful(self)
+    }
+
+    fn overdue_at(&self) -> Option<Instant> {
+        Self::overdue_at(self)
     }
 
     fn is_silent(&self) -> bool {

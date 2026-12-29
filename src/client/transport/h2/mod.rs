@@ -12,6 +12,7 @@ pub(super) mod connection;
 pub(super) mod hpack;
 pub(super) mod pool;
 mod rescue;
+mod servers_limit;
 #[cfg(test)]
 mod simulated;
 mod tables;

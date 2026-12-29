@@ -709,6 +709,8 @@ struct Post {
     request: Request,
     /// What was in it, as long as it may be sent once more.
     kept: Option<Bytes>,
+    /// Went out only to see if the server takes it, so its copy stays.
+    is_probe: bool,
 }
 
 /// After a large `POST` one that could still grow goes no sooner than this: 15 s for the usual share of a
@@ -721,13 +723,15 @@ fn room_to_keep(unanswered: &BTreeMap<u64, Post>) -> usize {
     MAX_KEPT.saturating_sub(kept.map(Bytes::len).sum())
 }
 
-/// Whether a copy of so much fits. The oldest ones make room for it.
+/// Whether a copy of so much fits. The oldest ones make room for it, if that is enough.
 fn make_room(unanswered: &mut BTreeMap<u64, Post>, size: usize) -> bool {
-    if size > MAX_KEPT {
+    let probes = unanswered.values().filter(|post| post.is_probe);
+    let probes = probes.filter_map(|post| post.kept.as_ref()).map(Bytes::len);
+    if size + probes.sum::<usize>() > MAX_KEPT {
         return false;
     }
     let mut room = room_to_keep(unanswered);
-    for post in unanswered.values_mut() {
+    for post in unanswered.values_mut().filter(|post| !post.is_probe) {
         if size <= room {
             break;
         }
@@ -1208,7 +1212,16 @@ impl PacketUp {
             self.wake_at = Some(next);
             return Ok(false);
         }
-        let Some(link) = self.upload_link(scene, first)? else {
+        // One that can go out again may find out if the server takes more over a worn-out connection.
+        let most = self.waiting.len().min(self.size.high as usize);
+        let is_kept = self.refused.is_empty() && most <= room_to_keep(&self.unanswered);
+        let probed = self.former_places.iter().rev().copied().chain([first]);
+        let probed = probed
+            .filter(|_| is_kept)
+            .find(|link| scene.pool.probes(now, *link));
+        // The others still need the next connection.
+        let usual = self.upload_link(scene, first)?;
+        let Some(link) = probed.or(usual) else {
             return Ok(false);
         };
         let mut size = self.size.roll(scene.env).max(1) as usize;
@@ -1255,7 +1268,11 @@ impl PacketUp {
         );
         let request = scene.request(link, &fields, is_in_headers);
         scene.pool.note_post(link, request.id, scene.stream);
-        let post = Post { request, kept };
+        let post = Post {
+            request,
+            kept,
+            is_probe: probed.is_some(),
+        };
         if is_in_headers {
             self.unanswered.insert(number, post);
         } else {
@@ -1354,7 +1371,7 @@ impl PacketUp {
             Ok(None) => Ok(old.filter(|link| !scene.pool.is_doubtful(*link))),
             Ok(found) => {
                 self.stuck_since = None;
-                Ok(found)
+                Ok(old.filter(|link| scene.pool.has_rest(now, *link)).or(found))
             }
             Err(_) if is_open => {
                 if old.is_none() {
@@ -1379,12 +1396,33 @@ mod tests {
 
     use super::*;
 
+    /// Copies by number: the size of each, and whether it is a probe.
+    fn copies(sizes: &[(u64, usize, bool)]) -> BTreeMap<u64, Post> {
+        let link = zray_machine::Links::default().open();
+        let post = |size: usize, is_probe| Post {
+            request: Request { link, id: 1 },
+            kept: Some(Bytes::from(vec![0; size])),
+            is_probe,
+        };
+        let posts = sizes.iter();
+        posts
+            .map(|(number, size, is_probe)| (*number, post(*size, *is_probe)))
+            .collect()
+    }
+
     #[test]
     fn the_oldest_copies_make_room() {
         const KB: usize = 1024;
-        let link = zray_machine::Links::default().open();
+        let left = |posts: &BTreeMap<u64, Post>| -> Vec<u64> {
+            let kept = posts.iter().filter(|(_, post)| post.kept.is_some());
+            kept.map(|(number, _)| *number).collect()
+        };
         // Whatever the order they went out in.
-        let full = [(9, 50 * KB), (7, 50 * KB), (8, 100 * KB)];
+        let full = [
+            (9, 50 * KB, false),
+            (7, 50 * KB, false),
+            (8, 100 * KB, false),
+        ];
         for (size, is_kept, wanted) in [
             (0, true, vec![7, 8, 9]),
             (1, true, vec![8, 9]),
@@ -1393,19 +1431,16 @@ mod tests {
             // It is not protected in any case, so the others keep theirs.
             (201 * KB, false, vec![7, 8, 9]),
         ] {
-            let post = |size: usize| Post {
-                request: Request { link, id: 1 },
-                kept: Some(Bytes::from(vec![0; size])),
-            };
-            let mut posts: BTreeMap<u64, Post> = full
-                .iter()
-                .map(|(number, size)| (*number, post(*size)))
-                .collect();
+            let mut posts = copies(&full);
             assert_eq!(make_room(&mut posts, size), is_kept, "{size}");
-            let left = posts.iter().filter(|(_, post)| post.kept.is_some());
-            let left: Vec<u64> = left.map(|(number, _)| *number).collect();
-            assert_eq!(left, wanted, "{size}");
+            assert_eq!(left(&posts), wanted, "{size}");
         }
+        // Those that find something out keep theirs.
+        let mut posts = copies(&[(1, 150 * KB, true), (2, 50 * KB, false)]);
+        assert!(!make_room(&mut posts, 51 * KB));
+        assert_eq!(left(&posts), [1, 2]);
+        assert!(make_room(&mut posts, 50 * KB));
+        assert_eq!(left(&posts), [1]);
     }
 
     fn parse(extra: &str) -> Result<Options, DialError> {
