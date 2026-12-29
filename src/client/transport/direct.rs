@@ -11,14 +11,18 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, Sleep, timeout};
 use zray_machine::{
-    Env, Layer, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Transparent, Upload,
+    Env, Host, Layer, SeededRandom, StreamEntry, StreamId, StreamState, Streams, Target,
+    Transparent, Upload,
 };
 
+use crate::client::ServerSettings;
 use crate::client::driver::{Below, LayerStream};
 use crate::client::parting::Parting;
+use crate::client::settings::{Protocol, ShadowsocksMethod, ShadowsocksSettings, TrojanSettings};
+use crate::link::Link;
 
 /// A machine with its connections.
-pub(super) trait Muxed: Send + Unpin {
+pub(super) trait Muxed: Send + Unpin + 'static {
     /// Whether all queues of a stream have one limit together, as over a shared TCP connection. Over
     /// QUIC each counts alone.
     const HAS_ONE_LIMIT: bool = true;
@@ -35,13 +39,18 @@ struct Inner<M> {
     streams: Streams,
     stream: StreamId,
     tick: Pin<Box<Sleep>>,
+    /// Waits for the answer, whoever gives the machine its turns.
+    reader: Option<Waker>,
 }
 
-/// And whether it has to [take all](Below::take_all).
-pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>, bool);
+/// And whether it has to [take all](Below::take_all), and whether another one [has the stream](Below::detach).
+pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>, bool, bool);
 
 impl<M> Drop for Direct<M> {
     fn drop(&mut self) {
+        if self.2 {
+            return;
+        }
         let inner = &mut *self.0.lock().unwrap();
         if let Some(entry) = inner.streams.get_mut(inner.stream) {
             entry.abandoned = true;
@@ -57,8 +66,9 @@ impl<M: Muxed> Direct<M> {
             stream: streams.add(),
             streams,
             tick: Box::pin(tokio::time::sleep(TICK)),
+            reader: None,
         };
-        Self(Arc::new(Mutex::new(inner)), false)
+        Self(Arc::new(Mutex::new(inner)), false, false)
     }
 
     fn run(&self, cx: &mut Context<'_>) -> MutexGuard<'_, Inner<M>> {
@@ -81,6 +91,7 @@ fn run<'a, M: Muxed>(inner: &'a Mutex<Inner<M>>, cx: &mut Context<'_>) -> MutexG
         muxed,
         streams,
         tick,
+        reader,
         ..
     } = &mut *inner;
     loop {
@@ -89,7 +100,9 @@ fn run<'a, M: Muxed>(inner: &'a Mutex<Inner<M>>, cx: &mut Context<'_>) -> MutexG
             unix_time: Duration::ZERO,
             random: &mut SeededRandom(1),
         };
-        while muxed.turn(env, streams, cx) {}
+        while muxed.turn(env, streams, cx) {
+            reader.take().into_iter().for_each(Waker::wake);
+        }
         if tick.as_mut().poll(cx).is_pending() {
             return inner;
         }
@@ -111,7 +124,7 @@ impl<M: Muxed> AsyncRead for Direct<M> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.with(cx, |entry| {
+        let reading = self.with(cx, |entry| {
             if let Some(chunk) = entry.pipes.down.pop_up_to(buf.remaining()) {
                 buf.put_slice(&chunk);
                 return Poll::Ready(Ok(()));
@@ -121,7 +134,11 @@ impl<M: Muxed> AsyncRead for Direct<M> {
                 StreamState::Failed(error) => Poll::Ready(Err(error.clone().into_io())),
                 _ => Poll::Pending,
             }
-        })
+        });
+        if reading.is_pending() {
+            self.0.lock().unwrap().reader = Some(cx.waker().clone());
+        }
+        reading
     }
 }
 
@@ -184,6 +201,15 @@ impl<M: Muxed> Below for Direct<M> {
         self.1 = true;
     }
 
+    fn outlives_us(&self) -> bool {
+        true
+    }
+
+    fn detach(&mut self) -> Option<Self> {
+        self.2 = true;
+        Some(Self(self.0.clone(), self.1, false))
+    }
+
     fn is_drained(&self) -> bool {
         let inner = self.0.lock().unwrap();
         let entry = inner.streams.get(inner.stream).unwrap();
@@ -197,13 +223,47 @@ impl<M: Muxed> Below for Direct<M> {
     }
 }
 
+fn layer(change: impl FnOnce(&mut Protocol)) -> Box<dyn Layer> {
+    let link = "vless://5b0c4a8e-93f1-4d27-8c6a-1f2e3d4c5b6a@192.0.2.1:443\
+        ?encryption=none&security=tls&sni=front.test&type=xhttp&path=/p#x";
+    let ServerSettings::Stream(mut server) = Link::parse(link).unwrap().settings else {
+        panic!("not a stream server");
+    };
+    change(&mut server.protocol);
+    let target = Target::new(Host::parse("chat.example"), 443);
+    let protocol = crate::client::protocol::protocol(&server).unwrap();
+    protocol.tcp(&target).unwrap()
+}
+
+/// A layer that tells the end at once, and two that tell it late. And how long what they say before the
+/// data is.
+pub(super) fn layers() -> [(&'static str, usize, Box<dyn Layer>); 3] {
+    let trojan = Protocol::Trojan(TrojanSettings {
+        password: "secret".to_owned(),
+    });
+    let shadowsocks = Protocol::Shadowsocks(ShadowsocksSettings {
+        method: ShadowsocksMethod::None,
+        password: String::new(),
+    });
+    [
+        ("none", 0, Box::new(Transparent)),
+        ("Trojan", 77, layer(|protocol| *protocol = trojan)),
+        ("Shadowsocks", 16, layer(|protocol| *protocol = shadowsocks)),
+    ]
+}
+
+/// VLESS itself, which tells the end at once, and how long its request is.
+pub(super) fn vless() -> (&'static str, usize, Box<dyn Layer>) {
+    ("VLESS", 35, layer(|_| ()))
+}
+
 /// An application on a stream right on its machine.
-pub(super) struct Application<M>(LayerStream<Direct<M>>, Arc<Mutex<Inner<M>>>);
+pub(super) struct Application<M: Muxed>(LayerStream<Direct<M>>, Arc<Mutex<Inner<M>>>);
 
 /// For whatever should not take that long.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-impl<M: Muxed + 'static> Application<M> {
+impl<M: Muxed> Application<M> {
     pub(super) fn new(muxed: M) -> Self {
         Self::over(muxed, Box::new(Transparent))
     }
@@ -294,13 +354,6 @@ impl<M: Muxed + 'static> Application<M> {
         idle(&self.1, time).await;
     }
 
-    /// Leaves, and the machine goes on for so long after it has let the stream go.
-    pub(super) async fn leave_for(self, time: Duration) {
-        let inner = self.1.clone();
-        self.leave().await;
-        idle(&inner, time).await;
-    }
-
     /// Leaves. How long the machine keeps the stream after that.
     pub(super) async fn leave(self) -> Duration {
         let Self(stream, inner) = self;
@@ -315,5 +368,13 @@ impl<M: Muxed + 'static> Application<M> {
             }
             tokio::time::sleep(TICK).await;
         }
+    }
+
+    /// The same, and the machine goes on for `rest` after it has let the stream go.
+    pub(super) async fn leave_for(self, rest: Duration) -> Duration {
+        let inner = self.1.clone();
+        let stayed = self.leave().await;
+        idle(&inner, rest).await;
+        stayed
     }
 }

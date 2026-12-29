@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use zray_machine::SeededRandom;
 use zray_simnet::hostile::{End, play};
 use zray_simnet::messenger::{SESSION, Simple, Step, Target as Messenger};
@@ -53,6 +56,17 @@ struct Shared {
 
 /// A server for a chain such as `xm`, and the client's setting for it.
 fn server(look: &str, chain: &str, padding: &str, seconds: u16) -> (Arc<Shared>, Encryption) {
+    let (shared, client, _) = server_and_setting(look, chain, padding, seconds);
+    (shared, client)
+}
+
+/// The same, and the setting as a link has it.
+fn server_and_setting(
+    look: &str,
+    chain: &str,
+    padding: &str,
+    seconds: u16,
+) -> (Arc<Shared>, Encryption, String) {
     let keys: Vec<_> = chain
         .chars()
         .zip(1..)
@@ -76,7 +90,36 @@ fn server(look: &str, chain: &str, padding: &str, seconds: u16) -> (Arc<Shared>,
         seconds,
         tickets: Mutex::default(),
     };
-    (Arc::new(shared), client)
+    (Arc::new(shared), client, text)
+}
+
+/// A server that shakes hands and only takes, behind a transport that is tested.
+pub(crate) struct Taker {
+    server: Server,
+    taken: Rc<Cell<usize>>,
+}
+
+impl Taker {
+    /// With the client's setting for it, and how much has come behind the handshake.
+    pub(crate) fn new(padding: &str) -> (Self, String, Rc<Cell<usize>>) {
+        let (shared, _, setting) = server_and_setting("native", "x", padding, 0);
+        let (server, taken) = (Server::new(shared, Arc::default()), Rc::default());
+        let taker = Self {
+            server,
+            taken: Rc::clone(&taken),
+        };
+        (taker, setting, taken)
+    }
+}
+
+impl Service for Taker {
+    fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
+        self.server.receive(env, wire)?;
+        let up = &mut self.server.inner.up;
+        self.taken.set(self.taken.get() + up.len());
+        up.skip(up.len());
+        Ok(())
+    }
 }
 
 /// The server's state once the chain is read.
@@ -601,5 +644,23 @@ fn a_sealed_piece_fills_the_frame_below() {
             layer.advance(env, &mut app, &mut wire).unwrap();
         });
         assert_eq!(wire.up.len(), 16_376, "{look}");
+    }
+}
+
+/// An end below would come before the rest of the padding.
+#[test]
+fn padding_that_waits_is_held() {
+    let (_, client) = server("native", "x", ".100-50-50.100-20-20.100-60-60", 0);
+    let mut layer = client.layer();
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let begun = Instant::now();
+    for (after, is_held) in [(0, true), (19, true), (20, false)] {
+        let mut env = Env {
+            now: begun + Duration::from_millis(after),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(5),
+        };
+        layer.advance(&mut env, &mut app, &mut wire).unwrap();
+        assert_eq!(layer.holds(), is_held, "after {after} ms");
     }
 }
