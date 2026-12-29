@@ -19,6 +19,11 @@ const CROWD_FOR: i64 = 7 * 24 * 3600;
 /// Networks and routes not seen for this long are forgotten.
 const FORGET_AFTER: i64 = 30 * 24 * 3600;
 
+/// Less than `span` seconds apart. A record from the future was made while the clock was ahead: it ages, too.
+const fn is_within(at: i64, now: i64, span: i64) -> bool {
+    now.abs_diff(at) < span.unsigned_abs()
+}
+
 /// A penalty that fades.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Penalty {
@@ -28,7 +33,7 @@ pub struct Penalty {
 
 impl Penalty {
     pub(crate) fn at(self, now: i64) -> f64 {
-        let age = now.saturating_sub(self.at).max(0) as f64;
+        let age = now.abs_diff(self.at) as f64;
         self.value * 0.5_f64.powf(age / HALF_LIFE)
     }
 
@@ -62,7 +67,7 @@ pub struct RouteMemory {
 impl RouteMemory {
     pub(crate) fn known_cap(&self, now: i64) -> Option<u64> {
         let cap = self.cap?;
-        (cap.times >= 2 && now - cap.at < VERDICT_FOR).then_some(cap.bytes)
+        (cap.times >= 2 && is_within(cap.at, now, VERDICT_FOR)).then_some(cap.bytes)
     }
 }
 
@@ -95,18 +100,23 @@ pub struct NetworkMemory {
 
 impl NetworkMemory {
     pub(crate) const fn cuts_crowds(&self, now: i64) -> bool {
-        now < self.crowd_cut_until
+        now < self.crowd_cut_until && is_within(self.crowd_cut_until, now, 2 * CROWD_FOR)
     }
 
     /// `certain`: the server answered one handshake of the crowd and not the other. Else it
     /// may be dead, or lose this hello, and the suspicion is short.
     pub(crate) fn crowd_cut(&mut self, now: i64, certain: bool) {
         let lasts = if certain { CROWD_FOR } else { VERDICT_FOR };
-        self.crowd_cut_until = self.crowd_cut_until.max(now + lasts);
+        let until = if self.cuts_crowds(now) {
+            self.crowd_cut_until
+        } else {
+            0
+        };
+        self.crowd_cut_until = until.max(now + lasts);
     }
 
     pub(crate) fn cuts_big_hellos(&self, now: i64) -> bool {
-        self.big_hello_cut_at > 0 && now - self.big_hello_cut_at < VERDICT_FOR
+        self.big_hello_cut_at > 0 && is_within(self.big_hello_cut_at, now, VERDICT_FOR)
     }
 
     pub(crate) fn cap(&self, route: &str, now: i64) -> Option<u64> {
@@ -116,7 +126,7 @@ impl NetworkMemory {
     pub(crate) fn is_good(&self, route: &str, now: i64) -> bool {
         self.routes
             .get(route)
-            .is_some_and(|r| r.good_at > 0 && now - r.good_at < GOOD_FOR)
+            .is_some_and(|r| r.good_at > 0 && is_within(r.good_at, now, GOOD_FOR))
     }
 }
 
@@ -134,13 +144,67 @@ pub struct Memory {
 impl Memory {
     pub(crate) fn forget_old(&mut self, now: i64) {
         self.networks
-            .retain(|_, network| now - network.seen_at < FORGET_AFTER);
+            .retain(|_, network| is_within(network.seen_at, now, FORGET_AFTER));
         for network in self.networks.values_mut() {
             network
                 .routes
-                .retain(|_, route| now - route.seen_at < FORGET_AFTER);
+                .retain(|_, route| is_within(route.seen_at, now, FORGET_AFTER));
         }
         self.needs_big_hello
-            .retain(|_, at| now - *at < FORGET_AFTER);
+            .retain(|_, at| is_within(*at, now, FORGET_AFTER));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Learnt while the clock was a year ahead, read after it was put right.
+    #[test]
+    fn what_was_learnt_with_the_clock_ahead_does_not_last() {
+        let (now, ahead) = (1_800_000_000, 1_800_000_000 + 365 * 24 * 3600);
+        let route = |at| RouteMemory {
+            good_at: at,
+            cap: Some(Cap {
+                bytes: 1,
+                times: 2,
+                at,
+            }),
+            seen_at: at,
+            ..RouteMemory::default()
+        };
+        let network = |at| {
+            let mut network = NetworkMemory {
+                routes: BTreeMap::from([("one".to_owned(), route(at))]),
+                big_hello_cut_at: at,
+                seen_at: at,
+                ..NetworkMemory::default()
+            };
+            network.crowd_cut(at, true);
+            network
+        };
+        let says = |network: &NetworkMemory| {
+            [
+                network.cuts_crowds(now),
+                network.cuts_big_hellos(now),
+                network.cap("one", now).is_some(),
+                network.is_good("one", now),
+            ]
+        };
+        assert_eq!(says(&network(now)), [true; 4]);
+        assert_eq!(says(&network(ahead)), [false; 4]);
+        // A clock that is put back by a minute forgets nothing.
+        assert_eq!(says(&network(now + 60)), [true; 4]);
+        // A short suspicion now is not made as long as the clock was wrong.
+        let mut later = network(ahead);
+        later.crowd_cut(now, false);
+        assert!(later.cuts_crowds(now) && !later.cuts_crowds(now + VERDICT_FOR));
+        let mut memory = Memory {
+            networks: BTreeMap::from([("a".into(), network(ahead)), ("b".into(), network(now))]),
+            needs_big_hello: BTreeMap::from([("one".into(), ahead), ("two".into(), now)]),
+        };
+        memory.forget_old(now);
+        assert_eq!(memory.networks.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(memory.needs_big_hello.keys().collect::<Vec<_>>(), ["two"]);
     }
 }

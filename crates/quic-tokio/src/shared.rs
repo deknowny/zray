@@ -112,7 +112,7 @@ impl Shared {
 
     /// Opens a stream and waits until the machine says that it is open.
     pub async fn open(&self, opening: &Opening) -> Result<SharedStream, DialError> {
-        let stream = {
+        let (stream, task) = {
             let mut state = self.core.lock();
             let id = state.streams.add();
             let caller = Caller {
@@ -122,15 +122,18 @@ impl Shared {
                 opening: opening.clone(),
             };
             state.callers.insert(id, caller);
-            if !std::mem::replace(&mut state.is_running, true) {
-                tokio::spawn(run(self.core.clone()));
-            }
-            SharedStream {
+            let is_running = std::mem::replace(&mut state.is_running, true);
+            let stream = SharedStream {
                 core: self.core.clone(),
                 id,
                 takes_all: false,
-            }
+            };
+            (stream, (!is_running).then(|| Running(self.core.clone())))
         };
+        if let Some(task) = task {
+            // Not under the lock: a runtime that is going drops the task here and now.
+            tokio::spawn(run(task));
+        }
         self.core.work.notify_one();
         poll_fn(|cx| stream.poll_open(cx)).await?;
         Ok(stream)
@@ -539,6 +542,11 @@ impl State {
             if ways.contains_key(&id) {
                 continue;
             }
+            if matches!(link.state, LinkState::Failed(_)) {
+                // An earlier task had it.
+                ways.insert(id, Way::Dead);
+                continue;
+            }
             let (payer, opening) = if link.is_renewal {
                 let deadline = Instant::now() + Links::RENEWAL_LIMIT;
                 (None, Some(Opening::silent(deadline, 1)))
@@ -693,10 +701,14 @@ async fn arrival(ways: &mut Ways) -> (LinkId, Arrival) {
     .await
 }
 
-async fn run(core: Arc<Core>) {
+/// The task while it is there.
+struct Running(Arc<Core>);
+
+async fn run(running: Running) {
+    let core = &running.0;
     let mut ways = Ways::new();
     loop {
-        let round = with_env(|env| core.lock().round(&core, &mut ways, env));
+        let round = with_env(|env| core.lock().round(core, &mut ways, env));
         for (id, transmit) in round.out {
             if let Some(Way::Open(sockets) | Way::Closing(sockets)) = ways.get_mut(&id) {
                 let _ = sockets.send(&transmit).await;
