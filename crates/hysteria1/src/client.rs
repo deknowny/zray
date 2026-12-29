@@ -406,11 +406,8 @@ impl<S: Copy + Ord> Client<S> {
                 continue;
             };
             let mut sessions = self.udp.values_mut();
-            // Nobody reads: drop it, as a socket buffer would.
-            if let Some(session) = sessions.find(|session| session.number == Some(number))
-                && session.packets.down.room() > 0
-            {
-                session.packets.down.push(packet);
+            if let Some(session) = sessions.find(|session| session.number == Some(number)) {
+                session.packets.down.push_newest(packet);
             }
         }
     }
@@ -901,6 +898,27 @@ mod tests {
         bed.run().unwrap();
         assert_eq!(bed.quic.given_up, [1, 2]);
         assert!(bed.client.udp.is_empty());
+    }
+
+    /// Nobody receives for a while: the newest are kept, and the others are counted.
+    #[test]
+    fn packets_that_nobody_takes_are_counted() {
+        let mut bed = Bed::ready();
+        let session = bed.client.open_udp();
+        bed.run().unwrap();
+        bed.answer(1, b"\x01\0\0\x01\0\0\0");
+        bed.run().unwrap();
+        for size in 1..=70 {
+            let datagrams = message::packets(256, size as u16, &packet(size), 1_000).unwrap();
+            bed.quic.incoming.extend(datagrams);
+        }
+        bed.run().unwrap();
+        let down = &mut bed.client.udp(session).unwrap().down;
+        assert_eq!(down.dropped(), 6);
+        for size in 7..=70 {
+            assert_eq!(down.pop().unwrap(), packet(size));
+        }
+        assert!(down.is_empty());
     }
 
     #[test]

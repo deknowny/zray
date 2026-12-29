@@ -307,6 +307,12 @@ until the network changes, it also opens when a fifth request joins four on the 
   beside two such answers a small one still gets through. Later ones go to the new connection. A third such answer
   stops all others on its connection, the request that opened the second one too, until something is read. Over HTTP/3 it is the same, but
   QUIC does not say how much waits there: two answers count that an application has not kept up with for a second.
+- An answer that the application keeps and does not read holds its memory for as long as it is kept. One that is dropped
+  holds none. A connection takes no new requests after 600 to 900 of them, unless `xmux` says otherwise, but it stays
+  while an answer on it is kept, and nothing limits how many such connections there are. Measured on 27.12.2026: ten
+  times in a row an application left two answers unread and then made 950 small requests. That held 12.5 MiB after the
+  first time and 124 MiB after the tenth, and all of it was free again when the answers were dropped. With answers
+  dropped after their first byte nothing stayed.
 - New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
   not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
   still downloads counts.
@@ -432,9 +438,21 @@ It does not count:
 - what waits below the stream: in the queue of TLS, and for the wire of a connection that streams share;
 - the copy of a stream's first piece, up to 16 KiB, and what its second try holds while the opening is silent: tens of
   KiB for a stream, and not for long;
-- uploads over HTTP/3, Hysteria and TUIC, in part or as a whole, and UDP;
+- uploads over HTTP/3, Hysteria and TUIC, in part or as a whole, and UDP. These have limits of their own, see below;
 - what is left of a stream after the application has dropped it. That has a limit of its own, 8 MiB for all such
   streams of a server.
+
+HTTP/3, Hysteria and TUIC have a limit for each connection instead: at most 15 MiB of answers that nobody has read,
+all streams together, and 4 MiB of uploads that the server has not confirmed. Both hold without a ceiling, too. An
+answer that waits unread takes a part of the 15 MiB away from the other streams of its connection until it is read or
+dropped.
+
+A UDP session keeps at most 64 datagrams and 512 KiB of their data in each direction for an application that is slow
+to receive. A small one that came over QUIC may keep the network packet it was in, usually up to 1.5 KB, so 64 of them
+hold up to about 100 KB.
+Inside a stream more of them wait at the server. Over Hysteria and TUIC nothing can wait there, so the oldest are
+thrown away, and `UdpReceiver::dropped` tells how many. What the application sends faster than the connection takes
+it is dropped there, as by a socket, and not counted.
 
 ## What the application must tell
 
