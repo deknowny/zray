@@ -71,10 +71,11 @@ such streams of a transport stay, and with at most 8 MiB that have not left. Wit
 their end go first, and over HTTP/3 those of them whose data has arrived; with more bytes, the oldest that still has
 some, and what it has is lost: the server gets a reset, not an end, and QUIC drops the rest of that stream, too. One
 that has told its end is not reset over HTTP/3: what QUIC has taken still goes out, but the server may drop it, for the
-request is given up before. That is up to 4 MiB for a connection and is not counted here. Over Trojan and Shadowsocks
-all this holds only for an application that stays for 2 s of silence after its `shutdown` and goes on reading: until
-then these protocols have not told the end themselves, and a stream dropped earlier is given up at once. There the end
-may be told after 4 s of silence.
+request is given up before. That is up to 4 MiB for a connection and is not counted here. All this holds for Trojan
+and Shadowsocks, too. To an application that goes on reading they tell the end only after 2 s of silence, sometimes 4 s;
+when it drops the stream after its `shutdown`, at once. So a stream may stay for those 10 to 30 s after its application
+if the server takes nothing. What is lost then is lost without a word to the application: `shutdown` had succeeded, and
+it is gone.
 
 Twice a whole answer over XHTTP with REALITY came without its end, and the stream hung. In 10 000 cut uploads on
 24.12.2026 that did not come back, and what the reason was is not known.
@@ -100,12 +101,14 @@ and in place of the ordinary end. If some of the data is still here, that end wa
 then for as long as the data moves, up to 2 s without: 4 s if nothing does. Over HTTP/2 it is longer while the server
 has not confirmed what fills its window, see below. `shutdown` does not wait longer for that.
 When it returns so, the rest and the end no longer need the application: they are with the connection's side, about 320
-KiB for a stream at most, and leave as described above also if the stream is dropped at once. That is not so over
-Trojan and Shadowsocks, which tell the end only after 2 s of silence: a stream dropped before that is given up, and the
-rest is lost. An application that does not read to the end after `shutdown` does not hear of the loss. If it has read
-the end before, only `shutdown` is left to tell: it waits until the reader would have known, 2 to 4 s if nothing moves
-(over HTTP/2 longer, as above), and returns the error itself. If all of it had left, nobody tells how much the target read, and the upload looks like a
-whole one. WebSocket and HTTPUpgrade have no such word from the server at all. But nothing may follow a WebSocket's
+KiB for a stream at most, and leave as described above also if the stream is dropped at once. A server that takes no
+more of it loses it in the times given there. VLESS with `encryption` is an exception: until its handshake is over and
+its padding has left, it keeps the upload back. `shutdown` may succeed before that, and a stream dropped then is given
+up, and what was kept back is lost, without a false end. An application that does not read to the end after `shutdown`
+does not hear of the loss. If it has read the end before, only `shutdown` is left to tell: it waits until the reader
+would have known, 2 to 4 s if nothing moves (over HTTP/2 longer, as above), and returns the error itself. If all of it
+had left, nobody tells how much the target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have
+no such word from the server at all. But nothing may follow a WebSocket's
 `Close` (RFC 6455, 5.5.1), so a write after the server's is an error, once the reader has the whole answer. That is
 also so for a goodbye of TLS; `shutdown` without such a write succeeds. What was written before and was not in a frame
 yet when the `Close` came is lost, and the error is the same. Frames that were ready still go out, and nobody tells
