@@ -141,7 +141,7 @@ impl AsyncWrite for ProxiedStream {
 /// Shared by both directions; the session ends with the last of them.
 pub(crate) struct Session {
     connection: Arc<Connection>,
-    id: SessionId,
+    pub(crate) id: SessionId,
 }
 
 impl Session {
@@ -188,5 +188,9 @@ impl UdpReceiver for Receiver {
             let packet = poll_fn(|cx| self.0.connection.poll_packet(self.0.id, cx)).await?;
             Ok(packet.map(|packet| (packet.payload, packet.peer)))
         })
+    }
+
+    fn dropped(&self) -> u64 {
+        self.0.connection.dropped_packets(self.0.id)
     }
 }
