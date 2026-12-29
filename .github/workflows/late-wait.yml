@@ -1,0 +1,55 @@
+# Not for merging. How long a client waits for a quiet answer over a late end, on a busy machine.
+name: late-wait
+
+on:
+  push:
+    branches: ["run/late-wait*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  BROWSER_TLS_OFFLINE: "1"
+
+jobs:
+  wait:
+    name: wait ${{ matrix.load }} ${{ matrix.machine }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [0, 12]
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p zray --lib --no-run
+      - run: python3 -I lab/late_wait.py ${{ matrix.load }}
+  red:
+    name: one wait more
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: |
+          sed -i 's/pub const QUIET: Duration = Duration::from_secs(2);/pub const QUIET: Duration = Duration::from_secs(4);/' src/client/protocol/late_end.rs
+      - run: |
+          if git diff --stat --exit-code; then exit 1; fi
+      - run: cargo test --locked -p zray --lib -- --exact client::transport::h2::simulated::an_answer_over_a_late_end_ends_in_time
+  rest:
+    name: the big test and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy
+      - run: cargo test --locked -p zray --lib -- late_end
+      - run: cargo clippy --locked -p zray --all-targets -- -D warnings

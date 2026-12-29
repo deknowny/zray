@@ -141,4 +141,12 @@ pub trait UdpReceiver: Send {
     /// Receives one datagram and its source as the server names it; `None` when the server
     /// ended the session. Cancel safe: dropping the future loses no datagram.
     fn recv_from(&mut self) -> BoxFuture<'_, Result<Option<(Bytes, Target)>, DialError>>;
+
+    /// How many datagrams of the session the library has thrown away so far because they came faster than
+    /// they were received: over QUIC the oldest of more than 64, or of more than 512 KiB. Inside a stream
+    /// they wait and none is lost, so this is 0, and it is over a socket of the session's own as well,
+    /// where only the system knows. What the network or the server loses is never counted.
+    fn dropped(&self) -> u64 {
+        0
+    }
 }
