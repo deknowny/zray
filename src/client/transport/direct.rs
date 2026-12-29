@@ -349,6 +349,11 @@ impl<M: Muxed + 'static> Application<M> {
         }
     }
 
+    /// What the machine and its connections are like now.
+    pub(super) fn look<T>(&self, at: impl FnOnce(&mut M) -> T) -> T {
+        at(&mut self.1.lock().unwrap().muxed)
+    }
+
     /// Does nothing for so long. The machine goes on, as it does in a task of its own.
     pub(super) async fn idle(&self, time: Duration) {
         idle(&self.1, time).await;

@@ -213,9 +213,8 @@ impl Session {
     }
 
     /// Nobody needs the connection any more, or it does not answer. `taken`: how much of the upward pipe
-    /// the driver has. Servers of the first version do not confirm an end, and it may still wait there
-    /// behind the last of an upload whose application has gone. The driver and TLS may hold two more records,
-    /// up to 32 KiB: with such a server a change of network can still lose those and the end.
+    /// the system has. Servers of the first version do not confirm an end, and it may still wait there
+    /// behind the last of an upload whose application has gone.
     pub fn is_over(&self, now: Instant, taken: u64) -> bool {
         if self.tenant.is_none() && !self.is_draining {
             let is_out = taken >= self.told_to;

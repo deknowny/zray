@@ -528,6 +528,10 @@ pub(crate) struct Connection {
     owed: usize,
     returns: Returns,
     is_leaving: bool,
+    /// See [`Connection::took_at_most`].
+    took_at_most: Option<u32>,
+    /// The highest number of a request with a part of an answer.
+    last_answered: u32,
     last_heard: Instant,
     /// Bytes of an unfinished frame that were there the last time.
     unread: usize,
@@ -633,6 +637,8 @@ impl Connection {
             owed: 0,
             returns: Returns::new(now),
             is_leaving: false,
+            took_at_most: None,
+            last_answered: 0,
             last_heard: now,
             unread: 0,
             question: Some(Question {
@@ -709,6 +715,17 @@ impl Connection {
     /// Whether it has seen no request yet.
     pub(crate) const fn is_fresh(&self) -> bool {
         self.next_id == 1
+    }
+
+    /// How many requests the server took before its last `GOAWAY`, if it came without an error while
+    /// some were running: one that closes an idle connection says nothing about a limit. A number that
+    /// we have not reached yet neither.
+    pub(crate) const fn took_at_most(&self) -> Option<u32> {
+        self.took_at_most
+    }
+
+    pub(crate) const fn answered(&self) -> u32 {
+        self.last_answered.div_ceil(2)
     }
 
     /// The server closes the connection when the running requests end.
@@ -899,6 +916,14 @@ impl Connection {
     /// Silent for longer than an answer takes.
     pub(crate) fn is_doubtful(&self) -> bool {
         self.is_suspect || self.is_shunned || self.doubt_at().is_some_and(|at| self.now >= at)
+    }
+
+    /// See [`Carrier::overdue_at`](crate::client::transport::carrier::Carrier::overdue_at). What was sent before
+    /// the `PING` adds its time.
+    pub(crate) fn overdue_at(&self) -> Option<Instant> {
+        let question = self.question.as_ref().filter(|one| one.ping.is_some())?;
+        let patience = REPLACEMENT_PATIENCE + self.uploads.queue(question.behind);
+        Some(question.sent.max(self.last_heard) + patience)
     }
 
     /// Whether the connection shows a sign of life after the request sent at `since`: any answer
@@ -2007,6 +2032,8 @@ impl Connection {
                 let last = number(payload.get(..4).unwrap_or_default())? & 0x7fff_ffff;
                 let code = number(payload.get(4..8).unwrap_or_default())?;
                 self.is_leaving = true;
+                let is_limit = code == 0 && last < self.next_id && self.running > 0;
+                self.took_at_most = is_limit.then(|| last.div_ceil(2));
                 let mut refused = Vec::new();
                 for (id, one) in self.exchanges.range_mut(last.saturating_add(1)..) {
                     if !one.is_over() {
@@ -2106,6 +2133,7 @@ impl Connection {
             .map_err(|_| protocol("a header block that does not decode"))?;
         if let Some(one) = self.exchanges.get_mut(&block.id) {
             one.is_heard = true;
+            self.last_answered = self.last_answered.max(block.id);
         }
         if let Some(tried) = self.tried.as_ref().filter(|tried| tried.id == block.id) {
             if tried.answered_at.is_none() {
@@ -3730,6 +3758,36 @@ mod tests {
         }
     }
 
+    /// After the longest patience and the time that what was sent before the question takes on a slow line. Any
+    /// word of the server begins that anew, and the answer ends it.
+    #[test]
+    fn a_silent_connection_is_overdue_after_its_queue() {
+        for (behind, queue) in [(0, 0), (FEW + 2 * SLOW_RATE, 2)] {
+            let (mut connection, mut wire, now) = heard();
+            connection.uploads.sent += behind;
+            let asked = now + QUIET_AFTER;
+            connection.receive(asked, &mut wire).unwrap();
+            assert_eq!(connection.check(&mut wire), Health::Asked);
+            let ping = wire.up.pop().unwrap();
+            let patience = REPLACEMENT_PATIENCE + Duration::from_secs(queue);
+            let end = asked + patience;
+            for at in [asked, end] {
+                connection.receive(at, &mut wire).unwrap();
+                assert_eq!(connection.overdue_at(), Some(end), "{behind} bytes");
+            }
+            come(&mut wire, kind::SETTINGS, flag::ACK, 0, b"");
+            connection.receive(end, &mut wire).unwrap();
+            assert_eq!(
+                connection.overdue_at(),
+                Some(end + patience),
+                "{behind} bytes"
+            );
+            come(&mut wire, kind::PING, flag::ACK, 0, &ping[FRAME_HEADER..]);
+            connection.receive(end, &mut wire).unwrap();
+            assert_eq!(connection.overdue_at(), None, "{behind} bytes");
+        }
+    }
+
     #[test]
     fn a_quiet_connection_is_asked_doubted_and_given_up() {
         let (mut connection, mut wire, now) = heard();
@@ -4797,6 +4855,35 @@ mod tests {
             assert!(connection.exchange(1).unwrap().broken.is_some());
             assert!(!connection.is_refused(1));
         }
+    }
+
+    #[test]
+    fn a_goaway_in_the_middle_of_the_work_tells_the_limit() {
+        // The last number it names, the code, whether a request is still running.
+        for (last, code, is_running, limit) in [
+            (1, 0, true, Some(1)),
+            (3, 0, true, Some(2)),
+            (0x7fff_ffff, 0, true, None),
+            (3, 11, true, None),
+            (3, 0, false, None),
+        ] {
+            let (mut connection, mut wire, now) = start();
+            assert_eq!(connection.request(&fields(), true, &mut wire), 3);
+            if !is_running {
+                connection.forget(1, &mut wire);
+                connection.forget(3, &mut wire);
+            }
+            let payload = [u32::to_be_bytes(last), u32::to_be_bytes(code)].concat();
+            come(&mut wire, kind::GOAWAY, 0, 0, &payload);
+            connection.receive(now, &mut wire).unwrap();
+            assert_eq!(connection.took_at_most(), limit, "{last} {code}");
+        }
+        let (mut connection, mut wire, now) = start();
+        assert_eq!(connection.request(&fields(), true, &mut wire), 3);
+        assert_eq!(connection.answered(), 0);
+        come(&mut wire, kind::HEADERS, flag::END_HEADERS, 3, OK);
+        connection.receive(now, &mut wire).unwrap();
+        assert_eq!(connection.answered(), 2);
     }
 
     /// What was reset for another reason is not refused by a `GOAWAY` that comes later.

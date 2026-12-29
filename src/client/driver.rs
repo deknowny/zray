@@ -186,6 +186,76 @@ impl Below for SecureStream {
 
 impl Below for tokio::io::DuplexStream {}
 
+/// For tests: a connection that takes a record at a time and has all of it at once, as TLS does. What the
+/// network does not take of it waits here, and until it has, nothing more is taken.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Recorded {
+    io: tokio::io::DuplexStream,
+    /// `None`: everything goes right to the network.
+    record: Option<BytesMut>,
+}
+
+#[cfg(test)]
+impl Recorded {
+    pub(super) fn new(io: tokio::io::DuplexStream, has_records: bool) -> Self {
+        let record = has_records.then(BytesMut::new);
+        Self { io, record }
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while let Some(record) = self.record.as_mut().filter(|one| !one.is_empty()) {
+            let count = ready!(Pin::new(&mut self.io).poll_write(cx, record))?;
+            let _ = record.split_to(count);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+impl AsyncRead for Recorded {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+#[cfg(test)]
+impl AsyncWrite for Recorded {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain(cx))?;
+        let Some(record) = &mut this.record else {
+            return Pin::new(&mut this.io).poll_write(cx, data);
+        };
+        let count = data.len().min(16 * 1024);
+        record.extend_from_slice(&data[..count]);
+        if let Poll::Ready(Err(error)) = this.poll_drain(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_drain(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(cx))?;
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+impl Below for Recorded {}
+
 impl<S: Below> Stream for LayerStream<S> {
     fn max_piece(&self) -> usize {
         self.piece()
@@ -275,7 +345,7 @@ impl Stillness {
 
 /// A socket and the bytes in between.
 #[derive(Debug)]
-struct Wire<S> {
+pub(super) struct Wire<S> {
     io: S,
     pipes: Duplex,
     writing: BytesMut,
@@ -297,7 +367,7 @@ struct Wire<S> {
 }
 
 impl<S: Below> Wire<S> {
-    fn new(io: S) -> Self {
+    pub(super) fn new(io: S) -> Self {
         Self {
             read_size: io.most_at_once(),
             io,
@@ -351,26 +421,43 @@ impl<S: Below> Wire<S> {
             .map_err(|error| DialError::from_io(stage, &error))
     }
 
-    /// The same for a connection that many share. What came before a refused write is with the system
-    /// already, and nothing comes after it. So all of that is read at once, however much it is, and
-    /// nobody gets to ask for anything here in between.
-    fn pump_shared(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+    /// The same for a connection that many share, whose pipes live in [`Links`]. `true`: something
+    /// changed. What came before a refused write is with the system already, and nothing comes after it.
+    /// So all of that is read at once, however much it is, and nobody gets to ask for anything here in
+    /// between.
+    pub(super) fn pump_shared(
+        &mut self,
+        pipes: &mut Duplex,
+        cx: &mut Context<'_>,
+    ) -> Result<bool, DialError> {
+        let before = pipes.version();
+        std::mem::swap(&mut self.pipes, pipes);
         let mut result = self.write(cx);
-        if result.is_ok() {
+        let mut is_refused = result.is_err();
+        if !is_refused {
             result = self.read(cx);
-        } else {
+            // What went before may be the last of somebody's upload. It may have left although there is no
+            // room for more, and TLS sends on what it has while it reads, too. How the connection ended
+            // says more than a refusal then.
+            if let Err(error) = self.flush(cx)
+                && result.is_ok()
+                && !self.pipes.down.is_ended()
+            {
+                (result, is_refused) = (Err(error), true);
+            }
+        }
+        if is_refused {
             self.pipes.down.limit(usize::MAX);
             let rest = std::future::poll_fn(|cx| Poll::Ready(self.read(cx)));
             // A task that has used up its turn would hear that there is nothing, and there is no other
             // turn. How the reading ends says nothing new.
             let _ = pin!(tokio::task::unconstrained(rest)).poll(cx);
         }
-        result.map_err(|error| {
-            // Or an upload whose last bytes got stuck here would pass for one that has left.
-            let stuck = self.writing.len() as u64 + (self.written - self.flushed);
-            self.pipes.up.lose(stuck);
-            DialError::from_io(self.stage, &error)
-        })
+        std::mem::swap(&mut self.pipes, pipes);
+        match result {
+            Ok(()) => Ok(pipes.version() != before),
+            Err(error) => Err(DialError::from_io(self.stage, &error)),
+        }
     }
 
     /// The same, but a refused write is only noted: a whole answer may have come before it. So is
@@ -428,7 +515,9 @@ impl<S: Below> Wire<S> {
                 if self.pipes.up.is_direct() {
                     self.io.write_raw();
                 }
-                let Some(chunk) = self.pipes.up.pop() else {
+                // Whoever looks at the pipe judges by it what has left. This may still wait here, or in
+                // TLS, when the server ends a stream or the connection breaks.
+                let Some(chunk) = self.pipes.up.pop_held() else {
                     break;
                 };
                 self.writing = chunk;
@@ -437,8 +526,9 @@ impl<S: Below> Wire<S> {
                 Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(count)) => {
                     let _ = self.writing.split_to(count);
-                    // Neither TLS nor a socket takes more until what it took before has gone on.
-                    self.flushed = self.written;
+                    // Neither TLS nor a socket takes more until what it took before has gone on. Only a
+                    // socket that cuts the first packets may still have the last of them.
+                    self.pass_on();
                     self.written += count as u64;
                     if self.writing.is_empty() {
                         // Even an empty rest would keep the whole chunk in memory.
@@ -449,13 +539,26 @@ impl<S: Below> Wire<S> {
                 Poll::Pending => return Ok(()),
             }
         }
-        if self.needs_flush() && Pin::new(&mut self.io).poll_flush(cx)?.is_ready() {
-            self.flushed = self.written;
-        }
+        self.flush(cx)?;
         if self.pipes.up.is_finished() && !self.is_shut && !self.needs_flush() {
             self.is_shut = Pin::new(&mut self.io).poll_shutdown(cx)?.is_ready();
         }
         Ok(())
+    }
+
+    fn flush(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.needs_flush() && Pin::new(&mut self.io).poll_flush(cx)?.is_ready() {
+            self.pass_on();
+        }
+        Ok(())
+    }
+
+    /// All that `io` has taken is with the system.
+    const fn pass_on(&mut self) {
+        if self.needs_flush() {
+            self.pipes.up.passed_on(self.written - self.flushed);
+            self.flushed = self.written;
+        }
     }
 
     fn read(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -1999,15 +2102,13 @@ impl LinkIo {
             }
         }
         if let LinkProgress::Open(wire) = &mut self.progress {
-            let before = entry.pipes.version();
-            std::mem::swap(&mut wire.pipes, &mut entry.pipes);
-            let result = wire.pump_shared(cx);
-            std::mem::swap(&mut wire.pipes, &mut entry.pipes);
-            changed |= entry.pipes.version() != before;
-            if let Err(error) = result {
-                changed = true;
-                entry.state = LinkState::Failed(error);
-                self.progress = LinkProgress::Dead;
+            match wire.pump_shared(&mut entry.pipes, cx) {
+                Ok(has_moved) => changed |= has_moved,
+                Err(error) => {
+                    changed = true;
+                    entry.state = LinkState::Failed(error);
+                    self.progress = LinkProgress::Dead;
+                }
             }
         }
         changed
@@ -2302,6 +2403,8 @@ mod tests {
         is_refusing: bool,
         /// What it took is with the system.
         is_flushed: bool,
+        /// Nobody knows yet whether it is. That shows when it reads.
+        late: Option<bool>,
     }
 
     impl AsyncRead for Gone {
@@ -2312,6 +2415,12 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             if !tokio::task::coop::has_budget_remaining() {
                 return Poll::Pending;
+            }
+            if let Some(is_flushed) = self.late.take() {
+                self.is_flushed = is_flushed;
+                if self.answer.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
             }
             if self.answer.is_empty() {
                 return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
@@ -2340,6 +2449,9 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.late.is_some() {
+                return Poll::Pending;
+            }
             Poll::Ready(if self.is_flushed {
                 Ok(())
             } else {
@@ -2378,42 +2490,90 @@ mod tests {
                     at_once,
                     is_refusing: true,
                     is_flushed,
+                    late: None,
                 });
-                wire.pipes.up.push_slice(&[7; 100]);
+                let mut pipes = Duplex::default();
+                pipes.up.push_slice(&[7; 100]);
                 let result = std::future::poll_fn(|cx| {
                     while is_tired && tokio::task::coop::has_budget_remaining() {
                         let _ = pin!(tokio::task::consume_budget()).poll(cx);
                     }
-                    Poll::Ready(wire.pump_shared(cx))
+                    Poll::Ready(wire.pump_shared(&mut pipes, cx))
                 })
                 .await;
                 assert_eq!(result.unwrap_err().reason, Reason::Closed, "{what}");
-                let count = wire.pipes.down.len();
+                let count = pipes.down.len();
                 assert_eq!(count, answer.len(), "{what}");
-                let came = wire.pipes.down.take(count).unwrap();
+                let came = pipes.down.take(count).unwrap();
                 assert!(came[..] == answer[..], "{what}");
-                assert_eq!(wire.pipes.up.removed(), left, "{what}");
+                assert_eq!(pipes.up.removed(), left, "{what}");
             }
         }
     }
 
-    /// It is the reader who hears of the end, and some of ours still waits for room.
+    /// It is the reader who hears of the end, and some of ours still waits for room. What a socket took before
+    /// has left.
     #[tokio::test]
     async fn what_waits_for_room_when_a_shared_connection_ends_has_not_left() {
-        for (takes, at_once, left) in [(0, 100, 0), (40, 100, 0), (80, 40, 40), (100, 100, 100)] {
+        for (takes, at_once) in [(0, 100), (40, 100), (80, 40), (100, 100)] {
             let mut wire = Wire::new(Gone {
                 answer: BytesMut::from(&[7; 20_000][..]),
                 takes,
                 at_once,
                 is_refusing: false,
                 is_flushed: true,
+                late: None,
             });
-            wire.pipes.up.push_slice(&[7; 100]);
-            let result = std::future::poll_fn(|cx| Poll::Ready(wire.pump_shared(cx))).await;
+            let mut pipes = Duplex::default();
+            pipes.up.push_slice(&[7; 100]);
+            let pumped = |cx: &mut Context<'_>| Poll::Ready(wire.pump_shared(&mut pipes, cx));
+            let result = std::future::poll_fn(pumped).await;
             assert_eq!(result.unwrap_err().reason, Reason::Closed, "{takes}");
-            assert_eq!(wire.pipes.down.len(), 20_000, "{takes}");
-            assert_eq!(wire.pipes.up.removed(), left, "{takes}");
+            assert_eq!(pipes.down.len(), 20_000, "{takes}");
+            assert_eq!(pipes.up.removed(), takes as u64, "{takes}");
         }
+    }
+
+    /// TLS gets rid of its record while it reads, or does not, and the same read brings the server's end. The end
+    /// is no error of ours either way.
+    #[tokio::test]
+    async fn what_leaves_while_a_shared_connection_reads_has_left() {
+        for (is_through, left) in [(true, 100), (false, 0)] {
+            let mut wire = Wire::new(Gone {
+                answer: BytesMut::new(),
+                takes: 100,
+                at_once: 100,
+                is_refusing: true,
+                is_flushed: false,
+                late: Some(is_through),
+            });
+            let mut pipes = Duplex::default();
+            pipes.up.push_slice(&[7; 100]);
+            let pumped = |cx: &mut Context<'_>| Poll::Ready(wire.pump_shared(&mut pipes, cx));
+            assert_eq!(std::future::poll_fn(pumped).await, Ok(true), "{left}");
+            assert!(pipes.down.is_ended(), "{left}");
+            assert_eq!(pipes.up.removed(), left);
+        }
+    }
+
+    /// It does not, and there is no end. As after a refused write, all that came gets through.
+    #[tokio::test]
+    async fn a_shared_connection_that_refuses_after_a_read_gives_all_that_came() {
+        let mut wire = Wire::new(Gone {
+            answer: BytesMut::from(&[7; 200_000][..]),
+            takes: 100,
+            at_once: 100,
+            is_refusing: true,
+            is_flushed: false,
+            late: Some(false),
+        });
+        let mut pipes = Duplex::default();
+        pipes.up.push_slice(&[7; 100]);
+        let pumped = |cx: &mut Context<'_>| Poll::Ready(wire.pump_shared(&mut pipes, cx));
+        let result = std::future::poll_fn(pumped).await;
+        assert_eq!(result.unwrap_err().reason, Reason::Closed);
+        assert_eq!(pipes.down.len(), 200_000);
+        assert_eq!(pipes.up.removed(), 0);
     }
 
     /// Without a refusal it reads no more than there is room for.
@@ -2425,13 +2585,15 @@ mod tests {
             at_once: 100,
             is_refusing: true,
             is_flushed: true,
+            late: None,
         });
-        wire.pipes.up.push_slice(&[7; 100]);
-        let result = std::future::poll_fn(|cx| Poll::Ready(wire.pump_shared(cx))).await;
-        assert_eq!(result, Ok(()));
-        assert_eq!(wire.pipes.down.room(), 0);
-        assert!(wire.pipes.down.len() < 100_000);
-        assert_eq!(wire.pipes.up.removed(), 100);
+        let mut pipes = Duplex::default();
+        pipes.up.push_slice(&[7; 100]);
+        let pumped = |cx: &mut Context<'_>| Poll::Ready(wire.pump_shared(&mut pipes, cx));
+        assert_eq!(std::future::poll_fn(pumped).await, Ok(true));
+        assert_eq!(pipes.down.room(), 0);
+        assert!(pipes.down.len() < 100_000);
+        assert_eq!(pipes.up.removed(), 100);
     }
 
     /// Has the whole answer at once, and says of the upload one word after another, the last for ever.

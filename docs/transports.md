@@ -35,6 +35,15 @@ longer for one, a loss included, such an upload is cut, and the application gets
 that was about 1 in 80 over HTTP/3, on slower lines it is more. `stream-up` and
 `stream-one` have no such pauses.
 
+A known limit: three things have to come together. The target has ended its side, the upload still goes on, and its
+share of the line is below about 350 KB/s, so a full `POST` of 352 KiB takes longer than that second. This is reckoned
+from the size, not measured. An application that writes less than its line carries sends smaller `POST`s and does not
+meet it. Requests as large as the line carries in half a second would avoid it, but everybody on a slow line would pay:
+with 12 uploads at 1 MB/s about 24 requests a second instead of 3, and a new connection twice a minute instead of every
+four minutes. So the size does not follow the speed. That is to be looked at again if such an upload is cut for people
+and not only in a test: first how often it happens and at what speed, then smaller requests only for an upload whose
+target has already ended its side.
+
 A known limit: over HTTP/3 most such uploads are cut when a fast line suddenly gets slow. In a test the line fell
 to 700 KB/s after 20 MB and held a queue of 2 s, 1.4 MB. 9 of 176 uploads arrived whole in four runs, and 20 of 20 in
 a fifth on another machine. Where the queue was measured, all that were cut had filled it: more was on its way than
@@ -135,15 +144,15 @@ the server ends the answer and takes no more.
 
 If the connection breaks after a whole answer, an upload counts as cut only if some of it had not left. Over HTTP/3
 that is what QUIC had not taken, over HTTP/2 what still waited in the connection's queue or had left it for TLS and
-could not go on to the system. What the system had taken is lost without a word, so a `stream-up`, `stream-one`,
-`http` or gRPC upload over HTTP/2 may look whole after such a break. So may one whose last piece waited in TLS when the
-server ended the connection in good order. Over HTTP/3 it may, too: after the break nothing tells whether
-the server got what QUIC had taken, the end included, and nobody hears of that loss. An upload looks whole as well if
-the application wrote a little more, up to 16 KiB, between the answer and the break: that passes for a goodbye. With
-`packet-up` it does not: a `POST` without an answer is a loss, whichever the version of HTTP, and so is one that was
-answered before all of it had left. Known limit: a server that ends the tunnel together with the target may reset a
-`POST` that it has already passed on. The answer is whole then, and the application gets an error for an upload that
-arrived. Nothing tells that from a real loss, so the error stays.
+had yet to go on to the system, but for one TLS record that a `fragment` mask (`fm`) still cuts up. What the system
+had taken is lost without a word, so a `stream-up`, `stream-one`, `http` or gRPC upload over HTTP/2 may look whole
+after such a break. Over HTTP/3 it may, too: after the break nothing tells whether the server got what QUIC had taken,
+the end included, and nobody hears of that loss. An upload looks whole as well if the application wrote a little more,
+up to 16 KiB, between the answer and the break: that passes for a goodbye. With `packet-up` it does not: a `POST`
+without an answer is a loss, whichever the version of HTTP, and so is one that was answered before all of it had left.
+Known limit: a server that ends the tunnel together with the target may reset a `POST` that it has already passed on.
+The answer is whole then, and the application gets an error for an upload that arrived. Nothing tells that from a real
+loss, so the error stays.
 
 ### A cut upload
 
@@ -287,6 +296,14 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   that: when the copy of a `POST` had to make room, or it is larger than all of it, its refusal is an error.
   So an upload still breaks off, with an error, when more than 200 KiB of it are on their way as the server's
   `GOAWAY` comes: with 300 ms there and back from about 0.7 MB/s on, with 100 ms from about 2 MB/s on.
+- So that this stays rare, a `GOAWAY` without an error in the middle of the work tells how many requests the server
+  takes over one connection. Then the next one is opened 32 requests before that, and an upload goes on over the old
+  one up to the limit. Fewer than 64 are not taken for a limit. After three such connections one carries all
+  that the server is known to take and then, beyond that, only `POST`s that can go out again: if they are answered,
+  the limit is forgotten; if the server ends the connection at the same number, the next one that finds out comes
+  after twice as many, 63 at most. A server that has begun to take fewer costs once more what was on its way then.
+  The limit is forgotten when the server has not shown it for an hour, and with the end of the program. It holds for
+  all transports over HTTP/2.
 - Over Hysteria 1, Hysteria 2 and TUIC a new stream does not wait for a long upload on the same connection. All streams
   share one limit on what the server has not confirmed yet, 4 MiB, and 128 KiB above it are only
   for streams that have written little lately. HTTP/3 keeps no such room. It does not help where the server itself
@@ -568,9 +585,13 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
   Without loss, also at 12 KB/s, it took none more.
 - While the first is still in doubt, the connection opened instead of it may be silent for 4.5 s: two silent
   connections mean a slow network rather than a dead one, and a third handshake would only make it slower.
-  The price: if both die while the first is in doubt (15 s, on a slow line with an upload up to 90 s) and
-  nobody says that the network changed, a request goes on to a third after 4.5 s, not after a fraction of a
-  second. With 3 s a jammed 12 KB/s network got a third connection in the simulator, with 4 s it did not.
+  Over HTTP/2 that ends when nobody uses the first any more and it has not answered a `PING` for 4.5 s, plus the
+  time of what was sent before: then it is dead rather than slow. The price, if nobody says that the network
+  changed: if both die sooner than that, a request goes on to a third only then, or, if it has asked the second
+  before, when that has been silent for the usual 1 to 3 s. While somebody still waits on the first (15 s, on a slow
+  line with an upload up to 90 s), that is after 4.5 s, not after a fraction of a second. Over HTTP/3 the first
+  counts as long as it is asked, whether anybody uses it or not.
+  With 3 s a jammed 12 KB/s network got a third connection in the simulator, with 4 s it did not.
 - Tried and left off: a second connection as soon as the only one is in use. In the simulator (80 ms there and
   back) a request right after a silent change of network took 0.24 s instead of 6.24 s, and eight uploads at
   once 1.2 s instead of 1.5 s, for one more handshake. But when both connections were in use at the change and
