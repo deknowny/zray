@@ -367,6 +367,31 @@ fn a_network_that_loses_big_hellos_gets_the_small_one_and_is_remembered() {
     assert!(!second.dials[0].2);
 }
 
+/// The link changed under its old key, and the only hello it has now is a small one.
+#[test]
+fn a_route_without_a_big_hello_is_tried_whatever_is_remembered() {
+    let memory = Memory {
+        needs_big_hello: BTreeMap::from([("r0".into(), 1_800_000_000)]),
+        ..Memory::default()
+    };
+    let mut world = World::new(vec![GOOD], Policy::default(), memory, 1);
+    let route = Route {
+        key: "r0".into(),
+        door: "door0".into(),
+        hellos: vec![Hello {
+            name: "qq".into(),
+            big: false,
+        }],
+        udp: true,
+    };
+    world.pilot.set_routes(world.now, vec![route]);
+    world
+        .pilot
+        .open(world.now, Need::Chat, world.now + ms(15_000));
+    world.run(ms(20_000));
+    assert_eq!(world.uses, [(ms(240), 0)]);
+}
+
 #[test]
 fn a_server_that_needs_a_big_hello_behind_a_network_that_loses_it_is_named() {
     let mut world = world(&[Path {

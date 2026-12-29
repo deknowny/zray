@@ -892,6 +892,13 @@ impl Connection {
         Ok(())
     }
 
+    /// How many datagrams nobody received in time.
+    pub(crate) fn dropped_packets(&self, session: SessionId) -> u64 {
+        let mut state = self.shared.lock();
+        let packets = state.protocol.udp(session);
+        packets.map_or(0, |packets| packets.down.dropped())
+    }
+
     /// `None`: the server ended the session.
     pub(crate) fn poll_packet(
         &self,
@@ -960,11 +967,12 @@ mod tests {
     use zray_hysteria2::qpack::NeverIndex;
     use zray_machine::quic::{self, QuicStreams, Stopped};
     use zray_machine::{Host, PacketDuplex};
+    use zray_outbound::UdpReceiver;
     use zray_quic::testing::Server;
     use zray_quic::{Read, Write};
 
     use crate::protocol::Accepted;
-    use crate::stream::ProxiedStream;
+    use crate::stream::{ProxiedStream, Receiver, Session};
 
     use super::*;
 
@@ -1853,6 +1861,25 @@ mod tests {
 
     fn once<T>(future: impl Future<Output = T>) -> Poll<T> {
         std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// The application hears how many datagrams it was too slow for.
+    #[tokio::test]
+    async fn a_slow_receiver_hears_of_what_it_missed() {
+        let stuck = Stuck::new();
+        let session = Session::open(stuck.connection.clone());
+        let id = session.id;
+        let receiver = Receiver(session);
+        assert_eq!(receiver.dropped(), 0);
+        for _ in 0..70 {
+            let mut state = stuck.connection.shared.lock();
+            let packets = state.protocol.udp(id).unwrap();
+            packets.down.push_newest(Packet {
+                payload: Bytes::from_static(b"news"),
+                peer: Target::new(Host::parse("chat.example"), 443),
+            });
+        }
+        assert_eq!(receiver.dropped(), 6);
     }
 
     /// The target may only have nothing to say, and read on.

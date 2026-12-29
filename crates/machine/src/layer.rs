@@ -44,6 +44,12 @@ pub trait Layer: Send {
         false
     }
 
+    /// Something of the application's, or that has to go before it, waits inside the layer: an end told below
+    /// now would be a false one. What still waits in `app` does not count.
+    fn holds(&self) -> bool {
+        false
+    }
+
     /// What the layer sends first may reach the server twice, on two connections: the server
     /// takes both, and only the target could mind. Not so if the server remembers what it saw.
     fn is_replayable(&self) -> bool {
@@ -83,6 +89,10 @@ impl<L: Layer + ?Sized> Layer for Box<L> {
 
     fn has_lost(&self) -> bool {
         (**self).has_lost()
+    }
+
+    fn holds(&self) -> bool {
+        (**self).holds()
     }
 
     fn max_piece(&self, below: usize) -> usize {
@@ -201,6 +211,10 @@ impl<U: Layer, L: Layer> Layer for Stack<U, L> {
 
     fn has_lost(&self) -> bool {
         self.lower.has_lost() || self.upper.has_lost()
+    }
+
+    fn holds(&self) -> bool {
+        !self.between.up.is_empty() || self.upper.holds() || self.lower.holds()
     }
 
     fn max_piece(&self, below: usize) -> usize {
