@@ -30,6 +30,7 @@ pub mod socket;
 pub mod socks_dialer;
 pub mod stream;
 pub mod transport;
+mod unread;
 
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +43,7 @@ pub use security::{Alpn, Connection, Connector, Limits, Second, SecureStream};
 pub use settings::{
     Protocol, RealitySettings, Security, ServerSettings, StreamServer, TlsSettings, Transport,
 };
+pub use unread::Unread;
 
 /// Handshakes one opening may take when nobody decides otherwise: the browser's hello, a second
 /// one in place of a lost or refused first, and one to spare.
@@ -65,6 +67,10 @@ pub struct Platform {
     /// One limit for what all uploads keep in memory, also over several servers. `None`: each has
     /// only its own. Uploads over HTTP/3, Hysteria and TUIC count in part or not at all, UDP does not.
     pub ceiling: Option<Ceiling>,
+    /// One limit for the answers over HTTP/2 that wait for the application. Beyond it the one that it has
+    /// not read for the longest ends with [`Reason::Unread`]. All of a process share 64 MiB unless this
+    /// says otherwise.
+    pub unread: Unread,
 }
 
 impl Platform {
@@ -78,6 +84,7 @@ impl Platform {
             network: Arc::default(),
             allow_unverified: false,
             ceiling: None,
+            unread: Unread::default(),
         }
     }
 }

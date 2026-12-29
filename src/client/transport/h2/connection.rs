@@ -1512,6 +1512,11 @@ impl Connection {
         true
     }
 
+    /// How much of the response waits for somebody to read it.
+    pub(crate) fn unread(&self, id: u32) -> usize {
+        self.exchanges.get(&id).map_or(0, |one| one.body.len())
+    }
+
     /// Nobody needs the exchange any more.
     pub(crate) fn forget(&mut self, id: u32, wire: &mut Duplex) {
         let Some(one) = self.exchanges.remove(&id) else {

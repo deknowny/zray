@@ -71,10 +71,11 @@ such streams of a transport stay, and with at most 8 MiB that have not left. Wit
 their end go first, and over HTTP/3 those of them whose data has arrived; with more bytes, the oldest that still has
 some, and what it has is lost: the server gets a reset, not an end, and QUIC drops the rest of that stream, too. One
 that has told its end is not reset over HTTP/3: what QUIC has taken still goes out, but the server may drop it, for the
-request is given up before. That is up to 4 MiB for a connection and is not counted here. Over Trojan and Shadowsocks
-all this holds only for an application that stays for 2 s of silence after its `shutdown` and goes on reading: until
-then these protocols have not told the end themselves, and a stream dropped earlier is given up at once. There the end
-may be told after 4 s of silence.
+request is given up before. That is up to 4 MiB for a connection and is not counted here. All this holds for Trojan
+and Shadowsocks, too. To an application that goes on reading they tell the end only after 2 s of silence, sometimes 4 s;
+when it drops the stream after its `shutdown`, at once. So a stream may stay for those 10 to 30 s after its application
+if the server takes nothing. What is lost then is lost without a word to the application: `shutdown` had succeeded, and
+it is gone.
 
 Twice a whole answer over XHTTP with REALITY came without its end, and the stream hung. In 10 000 cut uploads on
 24.12.2026 that did not come back, and what the reason was is not known.
@@ -100,12 +101,14 @@ and in place of the ordinary end. If some of the data is still here, that end wa
 then for as long as the data moves, up to 2 s without: 4 s if nothing does. Over HTTP/2 it is longer while the server
 has not confirmed what fills its window, see below. `shutdown` does not wait longer for that.
 When it returns so, the rest and the end no longer need the application: they are with the connection's side, about 320
-KiB for a stream at most, and leave as described above also if the stream is dropped at once. That is not so over
-Trojan and Shadowsocks, which tell the end only after 2 s of silence: a stream dropped before that is given up, and the
-rest is lost. An application that does not read to the end after `shutdown` does not hear of the loss. If it has read
-the end before, only `shutdown` is left to tell: it waits until the reader would have known, 2 to 4 s if nothing moves
-(over HTTP/2 longer, as above), and returns the error itself. If all of it had left, nobody tells how much the target read, and the upload looks like a
-whole one. WebSocket and HTTPUpgrade have no such word from the server at all. But nothing may follow a WebSocket's
+KiB for a stream at most, and leave as described above also if the stream is dropped at once. A server that takes no
+more of it loses it in the times given there. VLESS with `encryption` is an exception: until its handshake is over and
+its padding has left, it keeps the upload back. `shutdown` may succeed before that, and a stream dropped then is given
+up, and what was kept back is lost, without a false end. An application that does not read to the end after `shutdown`
+does not hear of the loss. If it has read the end before, only `shutdown` is left to tell: it waits until the reader
+would have known, 2 to 4 s if nothing moves (over HTTP/2 longer, as above), and returns the error itself. If all of it
+had left, nobody tells how much the target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have
+no such word from the server at all. But nothing may follow a WebSocket's
 `Close` (RFC 6455, 5.5.1), so a write after the server's is an error, once the reader has the whole answer. That is
 also so for a goodbye of TLS; `shutdown` without such a write succeeds. What was written before and was not in a frame
 yet when the `Close` came is lost, and the error is the same. Frames that were ready still go out, and nobody tells
@@ -307,6 +310,8 @@ until the network changes, it also opens when a fifth request joins four on the 
   beside two such answers a small one still gets through. Later ones go to the new connection. A third such answer
   stops all others on its connection, the request that opened the second one too, until something is read. Over HTTP/3 it is the same, but
   QUIC does not say how much waits there: two answers count that an application has not kept up with for a second.
+- An answer that the application keeps and does not read holds its memory, until all such answers together reach
+  [their limit](#one-limit-for-answers-that-nobody-reads). One that is dropped holds none.
 - New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
   not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
   still downloads counts.
@@ -427,14 +432,61 @@ So below about 1 MiB the ceiling slows down even a single upload.
 
 It does not count:
 
-- what the application has not read: a server may fill the windows it was given, over HTTP/2 6 MiB for a stream and
-  15 MiB for a connection;
+- what the application has not read. That has [a limit of its own](#one-limit-for-answers-that-nobody-reads);
 - what waits below the stream: in the queue of TLS, and for the wire of a connection that streams share;
 - the copy of a stream's first piece, up to 16 KiB, and what its second try holds while the opening is silent: tens of
   KiB for a stream, and not for long;
-- uploads over HTTP/3, Hysteria and TUIC, in part or as a whole, and UDP;
+- uploads over HTTP/3, Hysteria and TUIC, in part or as a whole, and UDP. These have limits of their own, see below;
 - what is left of a stream after the application has dropped it. That has a limit of its own, 8 MiB for all such
   streams of a server.
+
+HTTP/3, Hysteria and TUIC have a limit for each connection instead: at most 15 MiB of answers that nobody has read,
+all streams together, and 4 MiB of uploads that the server has not confirmed. Both hold without a ceiling, too. An
+answer that waits unread takes a part of the 15 MiB away from the other streams of its connection until it is read or
+dropped.
+
+A UDP session keeps at most 64 datagrams and 512 KiB of their data in each direction for an application that is slow
+to receive. A small one that came over QUIC may keep the network packet it was in, usually up to 1.5 KB, so 64 of them
+hold up to about 100 KB.
+Inside a stream more of them wait at the server. Over Hysteria and TUIC nothing can wait there, so the oldest are
+thrown away, and `UdpReceiver::dropped` tells how many. What the application sends faster than the connection takes
+it is dropped there, as by a socket, and not counted.
+
+## One limit for answers that nobody reads
+
+An upload can wait, but an answer cannot: a server may fill the windows it was given, over HTTP/2 6 MiB for a stream
+and 15 MiB for a connection. A connection takes no new requests after 600 to 900 of them, unless `xmux` says otherwise,
+but it stays while an answer on it is kept, so there may be many. Without a limit ten of them with two unread answers
+each held 124 MiB (measured on 27.12.2026).
+
+So all answers over HTTP/2 (XHTTP, gRPC and `http`) share one limit for what waits for the application: 64 MiB for the
+whole process. `Platform::unread` takes another one, `Unread::new(bytes)`, which several `Platform`s may share. Beyond
+the limit the answer goes that the application has not read for the longest, and one more if that is not enough. To take
+a single byte is to read. An answer that was read to the end of what had come is as old as the next byte that comes, so
+silence does not make it old.
+
+For a second after a read, and after its first bytes, an answer is in use, and none of these goes while there is another.
+If all are in use, the stream goes that was opened last. So who reads slowly keeps what was begun, and when the limit is
+full of answers that are being read, a new request gets `Reason::Unread` at once. To repeat it at once is of no use.
+
+The server hears that nobody wants the rest, and the upload of the same stream is over, too. The other streams of the
+connection go on. The application still reads what had come as far as its stream, up to about 200 KiB, and then gets an
+error in place of an ordinary end, `Reason::Unread`. A write, a `flush` and a `shutdown` get the same at once, also one
+that already waits. Whoever does neither hears of it the next time. The kind of the `std::io::Error` is only `Other`;
+`DialError::from_io(stage, &error).reason` tells the reason.
+
+What an application should know:
+
+- A download on a long pause, a video for one, is the first to go when others need the memory. It should be able to
+  begin again where it stopped.
+- The server did nothing wrong, and another one would do no better.
+- Below 32 MiB, which two connections may hold, answers may have to go that the application only reads slowly.
+- The bytes count, not the memory behind them. That may be up to four times as much if the server cuts them into
+  pieces of 4 KiB on purpose. And until the connection has its turn more may come of what the server was allowed to
+  send.
+- What waits above the shared connection does not count: the 200 KiB from above.
+- Answers over HTTP/3, Hysteria and TUIC do not count and are never given up. There a connection holds 15 MiB at most,
+  and nothing limits how many such connections there are.
 
 ## What the application must tell
 
