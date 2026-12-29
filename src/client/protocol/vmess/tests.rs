@@ -346,6 +346,29 @@ fn a_sealed_piece_fills_the_frame_below() {
     }
 }
 
+/// A buffer that grew while a chunk of data was sealed may have been copied, and is far larger than
+/// its content.
+#[test]
+fn a_chunk_is_sealed_where_it_was_put() {
+    for body in [Body::Aes128Gcm, Body::Chacha20Poly1305, Body::Plain] {
+        let mut client = layer(body);
+        let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+        app.up.push_slice(b"first");
+        with_env(5, |env| {
+            client.advance(env, &mut app, &mut wire).unwrap();
+            for size in [1, 1_000, MAX_CHUNK, MAX_CHUNK + 1, 3 * MAX_CHUNK] {
+                wire.up.skip(wire.up.len());
+                app.up.push_slice(&vec![1; size]);
+                client.advance(env, &mut app, &mut wire).unwrap();
+                let sealed = wire.up.pop().unwrap();
+                let around = LENGTH_LEN + TAG_LEN + PADDING_LIMIT;
+                let most = size + size.div_ceil(MAX_CHUNK) * around;
+                assert!(sealed.capacity() <= most, "{body:?}, {size}");
+            }
+        });
+    }
+}
+
 /// While the wire is full, pieces wait; each was measured for its own place in the line.
 #[test]
 fn pieces_that_wait_fill_their_frames_too() {
