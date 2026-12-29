@@ -98,6 +98,10 @@ pub trait Below: AsyncRead + AsyncWrite + Unpin + Send {
     /// limit of a queue holds here, nor [`Below::max_piece`]: nobody comes back to write what a limit
     /// would leave over, and nothing follows, so it stays with what the pipes above could hold.
     fn take_all(&mut self) {}
+    /// What was written before an end goes on its way also when this is dropped.
+    fn outlives_us(&self) -> bool {
+        false
+    }
     /// Nothing written waits here for room further down.
     fn is_drained(&self) -> bool {
         true
@@ -139,6 +143,10 @@ impl Below for zray_quic_tokio::SharedStream {
 
     fn take_all(&mut self) {
         Self::take_all(self);
+    }
+
+    fn outlives_us(&self) -> bool {
+        true
     }
 
     fn is_drained(&self) -> bool {
@@ -567,7 +575,7 @@ impl Timer {
 }
 
 /// A connection of its own: a layer between the caller and a stream.
-pub struct LayerStream<S> {
+pub struct LayerStream<S: Below> {
     layer: Box<dyn Layer>,
     app: Duplex,
     wire: Wire<S>,
@@ -621,7 +629,42 @@ pub struct LayerStream<S> {
     share: Option<Share>,
 }
 
-impl<S> std::fmt::Debug for LayerStream<S> {
+/// The application has ended its side and is gone. Trojan and Shadowsocks would tell the end only after a
+/// quiet answer, but nobody waits for one any more, and without the end the stream below counts as given
+/// up. So it is told now, behind all of the data.
+impl<S: Below> Drop for LayerStream<S> {
+    fn drop(&mut self) {
+        // A layer that has just panicked is not asked again: a second panic would end the process.
+        let has_failed = self.failed.is_some() || self.wire.refusal.is_some();
+        let has_failed = has_failed || std::thread::panicking();
+        if has_failed || !self.app.up.is_ended() || !self.wire.io.outlives_us() {
+            return;
+        }
+        self.wire.io.take_all();
+        let cx = &mut Context::from_waker(Waker::noop());
+        loop {
+            let before = self.app.version() + self.wire.pipes.version();
+            let mut random = SystemRandom;
+            let env = &mut env_now(&mut random);
+            let result = self.layer.advance(env, &mut self.app, &mut self.wire.pipes);
+            // Nobody reads it, and it must not hold back the layer.
+            self.app.down.skip(self.app.down.len());
+            if result.is_err() || self.wire.write(cx).is_err() {
+                return;
+            }
+            if self.app.version() + self.wire.pipes.version() == before {
+                break;
+            }
+        }
+        // With something missing before it the end would be a lie. Then the stream is given up, as without this.
+        if self.app.up.is_empty() && !self.layer.holds() && !self.layer.has_lost() {
+            self.wire.pipes.up.finish();
+            let _ = self.wire.write(cx);
+        }
+    }
+}
+
+impl<S: Below> std::fmt::Debug for LayerStream<S> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LayerStream")
@@ -1231,9 +1274,9 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
                 let moves = Below::moves(this);
                 ready!(this.ending.poll(moves, &mut Context::from_waker(&waker)));
                 this.is_let_through = true;
-                // The application may leave at once, and only what is below stays. That is without the end
-                // if the layer tells it late, as Trojan and Shadowsocks do: over HTTP/2 and HTTP/3 a
-                // stream dropped before that counts as given up, and the rest is lost.
+                // The application may leave at once, and only what is below stays. If the layer has not told
+                // the end by then, it does when this is dropped. Not if it still holds something: VLESS with
+                // encryption does until its handshake is over and its padding has left.
                 this.wire.io.take_all();
                 this.drive();
                 this.poll_let_go()
@@ -1674,6 +1717,10 @@ pub struct SharedStream {
 }
 
 impl Below for SharedStream {
+    fn outlives_us(&self) -> bool {
+        true
+    }
+
     fn has_arrived(&self) -> bool {
         let state = &mut *locked(&self.state);
         state
@@ -2105,8 +2152,9 @@ mod tests {
     use super::super::harmless::tests::{hello, record};
     use super::super::protocol::late_end::LateEnd;
     use super::*;
-    use crate::client::Platform;
     use crate::client::settings::Security;
+    use crate::client::{Platform, ServerSettings};
+    use crate::link::Link;
 
     /// Says `answer` and ends, and then takes no more, or takes nothing from the start.
     struct Refusing {
@@ -4180,6 +4228,64 @@ mod tests {
         let writing = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&rest)).await;
         writing.expect("it waits for room").unwrap();
         assert!(!Below::is_drained(&stream));
+    }
+
+    /// Takes everything from its streams. How much, and once the application is gone whether it had ended.
+    struct TakesAll(Arc<Mutex<(usize, Option<bool>)>>);
+
+    impl QuicMultiplexer<Quic> for TakesAll {
+        fn advance(&mut self, _: &mut Env<'_>, streams: &mut Streams, _: &mut QuicLinks<Quic>) {
+            let mut seen = locked(&self.0);
+            for (_, entry) in streams.iter_mut() {
+                (entry.state, entry.upload) = (StreamState::Open, Upload::Open);
+                while let Some(data) = entry.pipes.up.pop() {
+                    seen.0 += data.len();
+                }
+                if entry.abandoned {
+                    seen.1.get_or_insert(entry.pipes.up.is_ended());
+                }
+            }
+        }
+
+        fn close_code(&self) -> u32 {
+            0
+        }
+    }
+
+    /// Trojan tells the end late, and the application goes right after its `shutdown`. The streams of HTTP/3
+    /// are these, not those of the simulated tests.
+    #[tokio::test]
+    async fn a_late_end_is_told_to_a_stream_over_quic() {
+        const SIZE: usize = 100_000;
+        let link = "trojan://secret@192.0.2.1:443?security=tls&sni=front.test&type=xhttp&path=/p#x";
+        let ServerSettings::Stream(server) = Link::parse(link).unwrap().settings else {
+            panic!("not a stream server");
+        };
+        let target = Target::new(Host::parse("chat.example"), 443);
+        let layer = crate::client::protocol::protocol(&server).unwrap();
+        let layer = layer.tcp(&target).unwrap();
+        let no_connections = |_: IpAddr, _: Instant| -> Result<(Quic, Sockets), DialError> {
+            unreachable!("the machine asks for none")
+        };
+        let host = Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let seen = Arc::<Mutex<(usize, Option<bool>)>>::default();
+        let machine = Box::new(TakesAll(seen.clone()));
+        let dialer = Arc::new(SystemDialer);
+        let shared = zray_quic_tokio::Shared::new(machine, host, dialer, no_connections);
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+        let mut stream = LayerStream::new(layer, shared.open(&opening).await.unwrap());
+        let sending = async {
+            stream.write_all(&vec![7; SIZE]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            drop(stream);
+            while locked(&seen).1.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(5), sending).await;
+        sent.expect("the stream is dropped");
+        // Trojan's own head is 77 bytes.
+        assert_eq!(*locked(&seen), (SIZE + 77, Some(true)));
     }
 
     /// What is kept to be sent again after an application wrote `parts`.
