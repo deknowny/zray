@@ -281,7 +281,8 @@ struct Wire<S> {
     writing: BytesMut,
     /// How much `io` has taken.
     written: u64,
-    needs_flush: bool,
+    /// How much of it has gone on to the system.
+    flushed: u64,
     is_shut: bool,
     read_buffer: BytesMut,
     read_size: usize,
@@ -303,7 +304,7 @@ impl<S: Below> Wire<S> {
             pipes: Duplex::default(),
             writing: BytesMut::new(),
             written: 0,
-            needs_flush: false,
+            flushed: 0,
             is_shut: false,
             read_buffer: BytesMut::new(),
             has_read: false,
@@ -348,6 +349,28 @@ impl<S: Below> Wire<S> {
         self.write(cx)
             .and_then(|()| self.read(cx))
             .map_err(|error| DialError::from_io(stage, &error))
+    }
+
+    /// The same for a connection that many share. What came before a refused write is with the system
+    /// already, and nothing comes after it. So all of that is read at once, however much it is, and
+    /// nobody gets to ask for anything here in between.
+    fn pump_shared(&mut self, cx: &mut Context<'_>) -> Result<(), DialError> {
+        let mut result = self.write(cx);
+        if result.is_ok() {
+            result = self.read(cx);
+        } else {
+            self.pipes.down.limit(usize::MAX);
+            let rest = std::future::poll_fn(|cx| Poll::Ready(self.read(cx)));
+            // A task that has used up its turn would hear that there is nothing, and there is no other
+            // turn. How the reading ends says nothing new.
+            let _ = pin!(tokio::task::unconstrained(rest)).poll(cx);
+        }
+        result.map_err(|error| {
+            // Or an upload whose last bytes got stuck here would pass for one that has left.
+            let stuck = self.writing.len() as u64 + (self.written - self.flushed);
+            self.pipes.up.lose(stuck);
+            DialError::from_io(self.stage, &error)
+        })
     }
 
     /// The same, but a refused write is only noted: a whole answer may have come before it. So is
@@ -414,21 +437,22 @@ impl<S: Below> Wire<S> {
                 Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(count)) => {
                     let _ = self.writing.split_to(count);
+                    // Neither TLS nor a socket takes more until what it took before has gone on.
+                    self.flushed = self.written;
                     self.written += count as u64;
                     if self.writing.is_empty() {
                         // Even an empty rest would keep the whole chunk in memory.
                         self.writing = BytesMut::new();
                     }
-                    self.needs_flush = true;
                 }
                 Poll::Ready(Err(error)) => return Err(error),
                 Poll::Pending => return Ok(()),
             }
         }
-        if self.needs_flush && Pin::new(&mut self.io).poll_flush(cx)?.is_ready() {
-            self.needs_flush = false;
+        if self.needs_flush() && Pin::new(&mut self.io).poll_flush(cx)?.is_ready() {
+            self.flushed = self.written;
         }
-        if self.pipes.up.is_finished() && !self.is_shut && !self.needs_flush {
+        if self.pipes.up.is_finished() && !self.is_shut && !self.needs_flush() {
             self.is_shut = Pin::new(&mut self.io).poll_shutdown(cx)?.is_ready();
         }
         Ok(())
@@ -484,9 +508,13 @@ impl<S: Below> Wire<S> {
         Ok(())
     }
 
+    const fn needs_flush(&self) -> bool {
+        self.flushed < self.written
+    }
+
     /// Everything accepted so far is with the socket.
     fn is_flushed(&self) -> bool {
-        self.writing.is_empty() && self.pipes.up.is_empty() && !self.needs_flush
+        self.writing.is_empty() && self.pipes.up.is_empty() && !self.needs_flush()
     }
 
     fn is_drained(&self) -> bool {
@@ -1578,7 +1606,7 @@ impl Shared {
         alpn: Alpn,
         opening: &Opening,
     ) -> Result<SharedStream, DialError> {
-        let stream = {
+        let (stream, task) = {
             let mut state = locked(&self.state);
             let id = state.streams.add();
             let wakers = Arc::<BothWakers>::default();
@@ -1591,29 +1619,32 @@ impl Shared {
                     opening: opening.clone(),
                 },
             );
-            if !state.is_running {
-                state.is_running = true;
-                tokio::spawn(MuxTask {
-                    state: self.state.clone(),
-                    connector: connector.clone(),
-                    alpn,
-                    links: BTreeMap::new(),
-                    woken: Arc::new(Woken {
-                        links: Mutex::default(),
-                        task: Mutex::new(Waker::noop().clone()),
-                    }),
-                    timer: Timer::default(),
-                });
-            }
+            let task = (!state.is_running).then(|| MuxTask {
+                state: self.state.clone(),
+                connector: connector.clone(),
+                alpn,
+                links: BTreeMap::new(),
+                woken: Arc::new(Woken {
+                    links: Mutex::default(),
+                    task: Mutex::new(Waker::noop().clone()),
+                }),
+                timer: Timer::default(),
+            });
+            state.is_running = true;
             state.wake_task();
-            SharedStream {
+            let stream = SharedStream {
                 state: self.state.clone(),
                 id,
                 wakers,
                 max_piece: state.machine.max_piece(),
                 takes_all: false,
-            }
+            };
+            (stream, task)
         };
+        if let Some(task) = task {
+            // Not under the lock: a runtime that is going drops the task here and now.
+            tokio::spawn(task);
+        }
         let opened = std::future::poll_fn(|cx| {
             BothWakers::store(&stream.wakers.reader, cx.waker());
             match locked(&stream.state)
@@ -1970,7 +2001,7 @@ impl LinkIo {
         if let LinkProgress::Open(wire) = &mut self.progress {
             let before = entry.pipes.version();
             std::mem::swap(&mut wire.pipes, &mut entry.pipes);
-            let result = wire.pump(cx);
+            let result = wire.pump_shared(cx);
             std::mem::swap(&mut wire.pipes, &mut entry.pipes);
             changed |= entry.pipes.version() != before;
             if let Err(error) = result {
@@ -2069,7 +2100,12 @@ impl MuxTask {
         for id in ready {
             let turn = links.drive(id, |entry| {
                 let io = self.links.remove(&id).unwrap_or_else(|| LinkIo {
-                    progress: self.connect(streams, waiting, entry.is_renewal),
+                    progress: if matches!(entry.state, LinkState::Failed(_)) {
+                        // An earlier task had it.
+                        LinkProgress::Dead
+                    } else {
+                        self.connect(streams, waiting, entry.is_renewal)
+                    },
                     waker: Arc::new(LinkWaker {
                         id,
                         woken: self.woken.clone(),
@@ -2083,6 +2119,26 @@ impl MuxTask {
             }
         }
         changed
+    }
+}
+
+impl Drop for MuxTask {
+    /// Its runtime has ended, or the machine has panicked, and nobody moves these connections any more.
+    /// Whoever has a stream hears of it, and the next stream gets a task and a connection of its own.
+    fn drop(&mut self) {
+        let state = &mut *locked(&self.state);
+        if !std::mem::take(&mut state.is_running) {
+            return;
+        }
+        state.task = None;
+        let error = DialError::runtime_ended();
+        for (_, link) in state.links.iter_mut() {
+            link.state = LinkState::Failed(error.clone());
+        }
+        for (_, stream) in state.streams.iter_mut() {
+            stream.fail(&error);
+        }
+        state.wake_callers();
     }
 }
 
@@ -2233,6 +2289,149 @@ mod tests {
             let end = stream.read_to_end(&mut got).await;
             assert_eq!((&got[..], end.is_ok()), (answer, is_ordinary), "{end:?}");
         }
+    }
+
+    /// A connection that is gone, with an answer that came before. It takes some of what is written,
+    /// and gives as little at a time as a socket, and nothing to a task that has used up its turn.
+    struct Gone {
+        answer: BytesMut,
+        takes: usize,
+        /// And no more than that by one write.
+        at_once: usize,
+        /// It says so to whoever writes more, and not only to whoever reads.
+        is_refusing: bool,
+        /// What it took is with the system.
+        is_flushed: bool,
+    }
+
+    impl AsyncRead for Gone {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !tokio::task::coop::has_budget_remaining() {
+                return Poll::Pending;
+            }
+            if self.answer.is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            let count = self.answer.len().min(buf.remaining()).min(16 * 1024);
+            buf.put_slice(&self.answer.split_to(count));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Gone {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let count = self.takes.min(self.at_once).min(data.len());
+            self.takes -= count;
+            if count > 0 {
+                Poll::Ready(Ok(count))
+            } else if self.is_refusing {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(if self.is_flushed {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            })
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Below for Gone {}
+
+    /// Three times what a pipe holds has come before the connection refuses to take more. All of it
+    /// gets through, also in a task that has used up its turn. What was refused has not left, nor has
+    /// the last piece it took: only what came before that one is certain.
+    #[tokio::test]
+    async fn a_shared_connection_that_refuses_a_write_gives_all_that_came() {
+        let answer: Vec<u8> = (0..200_000).map(|at| (at % 251) as u8).collect();
+        // How much it takes of 100 bytes.
+        for (takes, at_once, is_flushed, left) in [
+            (0, 100, true, 0),
+            (40, 100, true, 0),
+            (80, 40, true, 40),
+            (100, 100, false, 0),
+            (100, 40, false, 80),
+        ] {
+            for is_tired in [false, true] {
+                let what = format!(
+                    "{takes} taken, {at_once} at once, flushed: {is_flushed}, tired: {is_tired}"
+                );
+                let mut wire = Wire::new(Gone {
+                    answer: BytesMut::from(&answer[..]),
+                    takes,
+                    at_once,
+                    is_refusing: true,
+                    is_flushed,
+                });
+                wire.pipes.up.push_slice(&[7; 100]);
+                let result = std::future::poll_fn(|cx| {
+                    while is_tired && tokio::task::coop::has_budget_remaining() {
+                        let _ = pin!(tokio::task::consume_budget()).poll(cx);
+                    }
+                    Poll::Ready(wire.pump_shared(cx))
+                })
+                .await;
+                assert_eq!(result.unwrap_err().reason, Reason::Closed, "{what}");
+                let count = wire.pipes.down.len();
+                assert_eq!(count, answer.len(), "{what}");
+                let came = wire.pipes.down.take(count).unwrap();
+                assert!(came[..] == answer[..], "{what}");
+                assert_eq!(wire.pipes.up.removed(), left, "{what}");
+            }
+        }
+    }
+
+    /// It is the reader who hears of the end, and some of ours still waits for room.
+    #[tokio::test]
+    async fn what_waits_for_room_when_a_shared_connection_ends_has_not_left() {
+        for (takes, at_once, left) in [(0, 100, 0), (40, 100, 0), (80, 40, 40), (100, 100, 100)] {
+            let mut wire = Wire::new(Gone {
+                answer: BytesMut::from(&[7; 20_000][..]),
+                takes,
+                at_once,
+                is_refusing: false,
+                is_flushed: true,
+            });
+            wire.pipes.up.push_slice(&[7; 100]);
+            let result = std::future::poll_fn(|cx| Poll::Ready(wire.pump_shared(cx))).await;
+            assert_eq!(result.unwrap_err().reason, Reason::Closed, "{takes}");
+            assert_eq!(wire.pipes.down.len(), 20_000, "{takes}");
+            assert_eq!(wire.pipes.up.removed(), left, "{takes}");
+        }
+    }
+
+    /// Without a refusal it reads no more than there is room for.
+    #[tokio::test]
+    async fn a_shared_connection_that_works_is_read_as_far_as_there_is_room() {
+        let mut wire = Wire::new(Gone {
+            answer: BytesMut::from(&[7; 200_000][..]),
+            takes: 100,
+            at_once: 100,
+            is_refusing: true,
+            is_flushed: true,
+        });
+        wire.pipes.up.push_slice(&[7; 100]);
+        let result = std::future::poll_fn(|cx| Poll::Ready(wire.pump_shared(cx))).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(wire.pipes.down.room(), 0);
+        assert!(wire.pipes.down.len() < 100_000);
+        assert_eq!(wire.pipes.up.removed(), 100);
     }
 
     /// Has the whole answer at once, and says of the upload one word after another, the last for ever.
@@ -3936,6 +4135,55 @@ mod tests {
 
         fn revive(&mut self, _now: Instant) {
             self.signals.push("revived");
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all().build().unwrap()
+    }
+
+    /// The application goes on after the runtime that its first stream was opened in.
+    #[test]
+    fn the_end_of_a_runtime_is_the_end_of_its_streams_only() {
+        const SOON: Duration = Duration::from_secs(5);
+        let (world, first, second) = (runtime(), runtime(), runtime());
+        let listener = TcpListener::bind(("127.0.0.1", 0));
+        let listener = world.block_on(listener).unwrap();
+        let shared = Shared::new(Box::new(OneEach::default()));
+        let connector = connector(&listener);
+        let opening = Opening::silent(Instant::now() + Duration::from_secs(20), 4);
+        let open = || shared.open(&connector, Alpn::Default, &opening);
+        let mut old = first.block_on(open()).unwrap();
+        let reading = world.spawn(async move {
+            let result = old.read(&mut [0]).await;
+            (old, result)
+        });
+        world.block_on(tokio::task::yield_now());
+        let gone = first.handle().clone();
+        drop(first);
+        let is_told = |error: &DialError| assert_eq!(error, &DialError::runtime_ended());
+        let (mut old, result) = world
+            .block_on(async { tokio::time::timeout(SOON, reading).await })
+            .expect("the reader was not told")
+            .unwrap();
+        is_told(&DialError::from_io(Stage::Proxy, &result.unwrap_err()));
+        // One that has ended already takes no task.
+        let other = Shared::new(Box::new(OneEach::default()));
+        let refused = gone.block_on(other.open(&connector, Alpn::Default, &opening));
+        is_told(&refused.err().unwrap());
+
+        let new = second.block_on(async { tokio::time::timeout(SOON, open()).await });
+        let _new = new.expect("nobody opens it").unwrap();
+        let old = second.block_on(old.write(b"more"));
+        assert!(old.is_err(), "the old one goes on over a new connection");
+        // One for each of those that opened.
+        for is_there in [true, true, false] {
+            let accepted = async {
+                let limit = Duration::from_millis(200);
+                tokio::time::timeout(limit, listener.accept()).await
+            };
+            assert_eq!(world.block_on(accepted).is_ok(), is_there);
         }
     }
 
