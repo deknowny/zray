@@ -56,6 +56,8 @@ const MAX_CHUNK: usize = 16 * 1024 - TAG_LEN - PADDING_LIMIT;
 const MAX_SEALED: usize = 16 * 1024 - 1;
 /// The length before a chunk.
 const LENGTH_LEN: usize = 2;
+/// The most that ends a direction: a chunk without a payload.
+pub(crate) const MAX_END: usize = LENGTH_LEN + TAG_LEN + PADDING_LIMIT - 1;
 
 pub(super) fn protocol(settings: &VmessSettings) -> Result<Box<dyn ProxyProtocol>, DialError> {
     let body = match settings.cipher {

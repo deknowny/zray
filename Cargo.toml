@@ -42,6 +42,9 @@ zray-opener = { path = "crates/opener" }
 # runtime features needed by the first implementation phases are selected.
 tokio = { version = "1.52.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 
+# Keepalive of TCP and its limit for data without an answer, which tokio does not set. `all` has the limit.
+socket2 = { version = "0.6.3", default-features = false, features = ["all"] }
+
 # DEFLATE of WebSocket messages (RFC 7692): browsers offer it, and a server may take the offer.
 # Pure Rust; zray-browser-tls has it already.
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }

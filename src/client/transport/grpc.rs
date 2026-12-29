@@ -143,7 +143,8 @@ impl Tunnel<Connection> for Call {
         {
             self.framed.push(message(&data));
         }
-        let (mut moved, is_lost) = scene.upload_from(request, &mut self.framed);
+        let (has_sent, is_lost) = scene.upload_from(request, &mut self.framed);
+        let mut moved = has_sent;
 
         let down = &mut entry.pipes.down;
         while down.room() > 0 && !down.is_ended() {
@@ -172,8 +173,9 @@ impl Tunnel<Connection> for Call {
             moved |= scene.send_from(request, &mut self.framed);
         }
         let has_left = entry.pipes.up.is_empty() && self.framed.is_empty();
-        self.following
-            .follow(scene.env.now, entry, is_lost, has_left);
+        let rest = scene.rest(request, has_sent, has_left, entry);
+        let now = scene.env.now;
+        self.following.follow(now, entry, is_lost, has_left, rest);
         Ok(moved)
     }
 
@@ -395,6 +397,27 @@ fn malformed(detail: &str) -> DialError {
         Reason::Protocol,
         format!("gRPC: {detail}"),
     )
+}
+
+/// The application's data in the messages of one upload.
+#[cfg(test)]
+pub(super) struct Contents(Reader);
+
+#[cfg(test)]
+impl Default for Contents {
+    fn default() -> Self {
+        Self(Reader::Prefix)
+    }
+}
+
+#[cfg(test)]
+impl Contents {
+    /// How much of it is in the next part.
+    pub(super) fn count(&mut self, part: &[u8]) -> usize {
+        let mut data = Pipe::default();
+        self.0.read(BytesMut::from(part), &mut data).unwrap();
+        data.len()
+    }
 }
 
 #[cfg(test)]

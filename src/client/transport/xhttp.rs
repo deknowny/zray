@@ -27,7 +27,7 @@ use super::h2::tunnels::{self, Following, Request, Scene, Tunnel, Tunnels};
 use super::http2::OneRequest;
 use super::{Plan, browser, h3};
 use crate::client::security::{Alpn, Limits, Second};
-use crate::client::settings::{Security, StreamServer, XhttpMode, XhttpSettings};
+use crate::client::settings::{Security, StreamServer, Transport, XhttpMode, XhttpSettings};
 use crate::client::unsupported;
 use crate::link::shown_name;
 
@@ -76,6 +76,26 @@ pub(super) fn plan(
     server: &StreamServer,
     limits: &Limits,
 ) -> Result<Plan, DialError> {
+    plan_with(settings, server, limits, true)
+}
+
+/// As if the server had shown that it has no early answers.
+#[cfg(test)]
+pub(super) fn plan_asking_first(
+    settings: &XhttpSettings,
+    server: &StreamServer,
+    limits: &Limits,
+) -> Result<Plan, DialError> {
+    plan_with(settings, server, limits, false)
+}
+
+/// `has_early_answers`: see [`Sharing::has_early_answers`].
+fn plan_with(
+    settings: &XhttpSettings,
+    server: &StreamServer,
+    limits: &Limits,
+    has_early_answers: bool,
+) -> Result<Plan, DialError> {
     let mode = mode(settings.mode, &server.security)?;
     let options = Options::parse(settings.extra.as_ref())?;
     let disguise = &options.disguise;
@@ -103,6 +123,8 @@ pub(super) fn plan(
     sharing.tries = limits.tries;
     sharing.knock = limits.knock;
     sharing.silence = limits.silence;
+    // Of a `GET`. A single request has the application's data with it.
+    sharing.has_early_answers = has_early_answers && mode != XhttpMode::StreamOne;
     let posts = (options.post_size, options.post_interval);
     if matches!(&server.security, Security::Tls(tls) if tls.alpn == ["h3"]) {
         let tunnels: Tunnels<h3::Connection> = tunnels(mode, shape, posts, sharing);
@@ -110,11 +132,24 @@ pub(super) fn plan(
             machine: Box::new(tunnels),
         });
     }
+    if sharing.has_early_answers && !sharing.is_keep_alive_set {
+        let longest = Duration::from_secs_f64(MAX_KEEP_ALIVE);
+        let within = |period: Duration| period.clamp(Duration::from_secs(1), longest);
+        sharing.keep_alive = limits.keep_alive.map(within);
+    }
     let tunnels: Tunnels<Connection> = tunnels(mode, shape, posts, sharing);
     Ok(Plan::Multiplexer {
         alpn: Alpn::Only(&["h2", "http/1.1"]),
         machine: Box::new(tunnels),
     })
+}
+
+/// Whether the download has a request of its own.
+pub(in crate::client) fn is_split(server: &StreamServer) -> bool {
+    let Transport::Xhttp(settings) = &server.transport else {
+        return false;
+    };
+    mode(settings.mode, &server.security).is_ok_and(|mode| mode != XhttpMode::StreamOne)
 }
 
 /// Over connections of either version. `posts`: the size of a `packet-up` request and the pause
@@ -140,6 +175,7 @@ fn tunnels<C: Carrier>(
                 download,
                 place: None,
                 requests: None,
+                trial: None,
                 following: Following::default(),
             })
         } else {
@@ -151,6 +187,7 @@ fn tunnels<C: Carrier>(
                 headers: download,
                 place: None,
                 download: None,
+                trial: None,
                 upload_place: None,
                 former_places: Vec::new(),
                 awaits_next: false,
@@ -535,6 +572,7 @@ fn sharing(xmux: &Map<String, Value>) -> Result<Option<Sharing>, DialError> {
             "hMaxReusableSecs" => &mut sharing.seconds,
             "hKeepAlivePeriod" => {
                 let seconds = value.as_f64().ok_or_else(refuse)?;
+                sharing.is_keep_alive_set = seconds < 0.0 || seconds >= 1.0;
                 if seconds < 0.0 {
                     sharing.keep_alive = None;
                 } else if seconds >= 1.0 {
@@ -561,7 +599,10 @@ struct StreamUp {
     body: tunnels::Body,
     download: Vec<Field>,
     place: Option<LinkId>,
-    requests: Option<(Request, Request)>,
+    /// The second goes out when the first is not on trial any more.
+    requests: Option<(Request, Option<Request>)>,
+    /// See [`Scene::begin_trial`].
+    trial: Option<u64>,
     following: Following,
 }
 
@@ -578,10 +619,24 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
                     return Ok(false);
                 };
                 entry.state = StreamState::Open;
-                *self.requests.insert((
-                    scene.request(link, &self.download, true),
-                    scene.request(link, &self.upload, false),
-                ))
+                self.trial = scene.begin_trial(link);
+                *self
+                    .requests
+                    .insert((scene.request(link, &self.download, true), None))
+            }
+        };
+        if let Some(words) = self.trial {
+            if scene.is_on_trial(download, words)? {
+                return Ok(false);
+            }
+            self.trial = None;
+        }
+        let upload = match upload {
+            Some(upload) => upload,
+            None => {
+                let upload = scene.request(download.link, &self.upload, false);
+                self.requests = Some((download, Some(upload)));
+                upload
             }
         };
         let (sent, is_lost) = self.body.send(scene, upload, &mut entry.pipes.up);
@@ -593,8 +648,9 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
         }
         let has_left = entry.pipes.up.is_empty() && !scene.has_unsent(upload);
         let ended = self.body.end(scene, upload, &mut entry.pipes);
-        self.following
-            .follow(scene.env.now, entry, is_lost, has_left);
+        let rest = scene.rest(upload, sent, has_left, entry);
+        let now = scene.env.now;
+        self.following.follow(now, entry, is_lost, has_left, rest);
         Ok(sent || received || ended)
     }
 
@@ -604,12 +660,18 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
     }
 
     fn is_restless(&self) -> bool {
-        self.following.is_waiting()
+        self.following.is_waiting() || self.trial.is_some()
+    }
+
+    fn is_on_trial(&self) -> bool {
+        self.trial.is_some()
     }
 
     fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
         if let Some((download, upload)) = self.requests.take() {
-            scene.forget(upload);
+            if let Some(upload) = upload {
+                scene.forget(upload);
+            }
             scene.forget(download);
         }
         scene.pool.leave(scene.env.now, &mut self.place);
@@ -629,7 +691,7 @@ impl<C: Carrier> Tunnel<C> for StreamUp {
     }
 
     fn upload(&self) -> Option<Request> {
-        self.requests.map(|(_, upload)| upload)
+        self.requests.and_then(|(_, upload)| upload)
     }
 }
 
@@ -683,6 +745,8 @@ struct PacketUp {
     headers: Vec<Field>,
     place: Option<LinkId>,
     download: Option<Request>,
+    /// See [`Scene::begin_trial`].
+    trial: Option<u64>,
     /// Where the `POST`s go once the first connection has carried enough requests.
     upload_place: Option<LinkId>,
     /// Worn out ones that still owe answers to `POST`s, and the newest until there is another: given
@@ -754,7 +818,11 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
     }
 
     fn is_restless(&self) -> bool {
-        self.has_unsent()
+        self.has_unsent() || self.trial.is_some()
+    }
+
+    fn is_on_trial(&self) -> bool {
+        self.trial.is_some()
     }
 
     fn awaits_connection(&self) -> bool {
@@ -830,11 +898,18 @@ impl PacketUp {
                     return Ok(false);
                 };
                 entry.state = StreamState::Open;
+                self.trial = scene.begin_trial(link);
                 *self
                     .download
                     .insert(scene.request(link, &self.headers, true))
             }
         };
+        if let Some(words) = self.trial {
+            if scene.is_on_trial(download, words)? {
+                return Ok(false);
+            }
+            self.trial = None;
+        }
         let received = scene.receive_into(download, &mut entry.pipes.down)?;
         self.wake_at = None;
         if received {
