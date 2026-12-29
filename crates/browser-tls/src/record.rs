@@ -101,37 +101,69 @@ pub(crate) fn alert_ends(content: &[u8], tls13: bool) -> Result<bool, Error> {
 #[derive(Debug, Default)]
 pub struct HandshakeBuffer {
     buffer: Vec<u8>,
+    /// So much of it has been given out.
+    taken: usize,
 }
 
 impl HandshakeBuffer {
     pub fn push(&mut self, data: &[u8]) {
+        // Here and not for every message: a record may bring thousands of small ones.
+        self.buffer.drain(..std::mem::take(&mut self.taken));
         self.buffer.extend_from_slice(data);
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
+        self.taken == self.buffer.len()
     }
 
     /// The next whole message (type, length, body), if there is one.
     pub fn next_message(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        if self.buffer.len() < 4 {
+        let rest = &self.buffer[self.taken..];
+        if rest.len() < 4 {
             return Ok(None);
         }
-        let length = (usize::from(self.buffer[1]) << 16)
-            | (usize::from(self.buffer[2]) << 8)
-            | usize::from(self.buffer[3]);
+        let length =
+            (usize::from(rest[1]) << 16) | (usize::from(rest[2]) << 8) | usize::from(rest[3]);
         if length > 1 << 18 {
             return Err(Error::protocol(
                 Alert::DecodeError,
                 "handshake message too long",
             ));
         }
-        if self.buffer.len() < 4 + length {
+        let Some(message) = rest.get(..4 + length) else {
             return Ok(None);
+        };
+        let message = message.to_vec();
+        self.taken += message.len();
+        if self.is_empty() {
+            // A connection lives long after its last message.
+            *self = Self::default();
         }
-        let rest = self.buffer.split_off(4 + length);
-        let message = std::mem::replace(&mut self.buffer, rest);
         Ok(Some(message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_come_whole_however_the_records_cut_them() {
+        let messages = [&[0, 0, 0, 0][..], &[1, 0, 0, 2, 7, 8], &[2, 0, 0, 1, 9]];
+        let all = messages.concat();
+        for size in 1..=all.len() {
+            let mut buffer = HandshakeBuffer::default();
+            let mut seen = Vec::new();
+            for piece in all.chunks(size) {
+                buffer.push(piece);
+                assert!(!buffer.is_empty());
+                while let Some(message) = buffer.next_message().unwrap() {
+                    seen.push(message);
+                }
+            }
+            assert_eq!(seen, messages, "{size}");
+            assert!(buffer.is_empty());
+        }
     }
 }

@@ -365,11 +365,8 @@ impl<S: Copy + Ord> Client<S> {
             let Some(packets) = self.udp.get_mut(&SessionId(received.session)) else {
                 continue;
             };
-            // Nobody reads: drop it, as a socket buffer would.
-            if packets.down.room() > 0
-                && let Some(peer) = parse_target(&received.address)
-            {
-                packets.down.push(Packet {
+            if let Some(peer) = parse_target(&received.address) {
+                packets.down.push_newest(Packet {
                     payload: received.payload,
                     peer,
                 });
@@ -577,6 +574,8 @@ mod tests {
         /// It has no room for more.
         is_stuck: bool,
         takes_datagrams: bool,
+        /// Datagrams from the server.
+        incoming: VecDeque<Bytes>,
     }
 
     impl QuicStreams for Fake {
@@ -625,7 +624,7 @@ mod tests {
         fn send_datagram(&mut self, _datagram: Bytes) {}
 
         fn read_datagram(&mut self) -> Option<Bytes> {
-            None
+            self.incoming.pop_front()
         }
     }
 
@@ -696,6 +695,25 @@ mod tests {
         fn state(&mut self, id: StreamId) -> StreamState {
             self.streams.get_mut(id).unwrap().state.clone()
         }
+    }
+
+    /// Nobody receives for a while: the newest are kept, and the others are counted.
+    #[test]
+    fn packets_that_nobody_takes_are_counted() {
+        let (mut bed, _) = Bed::connected();
+        let session = bed.client.open_udp();
+        for size in 1..=70 {
+            let payload = vec![7; size];
+            let datagrams = udp::split(session.0, size as u16, "192.0.2.1:53", &payload, 1_000);
+            bed.quic.incoming.extend(datagrams.unwrap());
+        }
+        bed.run().unwrap();
+        let down = &mut bed.client.udp(session).unwrap().down;
+        assert_eq!(down.dropped(), 6);
+        for size in 7..=70 {
+            assert_eq!(down.pop().unwrap().payload.len(), size);
+        }
+        assert!(down.is_empty());
     }
 
     #[test]
