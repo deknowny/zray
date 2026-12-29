@@ -35,8 +35,9 @@ impl Stage {
     }
 }
 
-/// What went wrong.
+/// What went wrong. There may be more of these one day.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum Reason {
     /// The name does not resolve.
     Dns,
@@ -71,6 +72,9 @@ pub enum Reason {
     Unsupported,
     /// The caller's budget of handshakes is used up (see [`crate::Opening`]).
     BudgetSpent,
+    /// The application left the answer unread, and its memory was needed for others
+    /// ([`DialError::unread`]). Nothing is wrong with the server.
+    Unread,
     /// A local failure: sockets, permissions, randomness.
     Local,
 }
@@ -96,6 +100,7 @@ impl Reason {
             Self::DatagramTooLarge => "datagram_too_large",
             Self::Unsupported => "unsupported",
             Self::BudgetSpent => "budget_spent",
+            Self::Unread => "unread",
             Self::Local => "local",
         }
     }
@@ -147,6 +152,17 @@ impl DialError {
             Stage::Transport,
             Reason::Closed,
             "the server did not take the whole upload",
+        )
+    }
+
+    /// The answer was given up here, because the application had not read it for longer than any other
+    /// and there was no more memory for all of them. Reads and writes get the same.
+    #[must_use]
+    pub fn unread() -> Self {
+        Self::new(
+            Stage::Transport,
+            Reason::Unread,
+            "nobody read the answer, and others needed its memory",
         )
     }
 
@@ -206,6 +222,11 @@ mod tests {
             DialError::from_io(Stage::Proxy, &error.clone().into_io()),
             error
         );
+        // Its kind says nothing, so who wants to know has to ask for the reason.
+        let unread = DialError::unread().into_io();
+        assert_eq!(unread.kind(), io::ErrorKind::Other);
+        let reason = DialError::from_io(Stage::Proxy, &unread).reason;
+        assert_eq!((reason, reason.as_str()), (Reason::Unread, "unread"));
     }
 
     #[test]

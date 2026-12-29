@@ -185,6 +185,11 @@ pub(crate) trait Carrier: Send + Sized + 'static {
         self.request(fields, is_last, wire)
     }
     fn reply(&mut self, id: u64) -> Option<Reply<'_>>;
+    /// How much of the response's body waits here. 0 also where most of it waits elsewhere, and nobody
+    /// says how much: giving it up would not be worth it.
+    fn unread(&self, _id: u64) -> usize {
+        0
+    }
     /// The server has said itself that it did nothing with the request, so another one may take its
     /// place.
     fn is_refused(&self, _id: u64) -> bool {
