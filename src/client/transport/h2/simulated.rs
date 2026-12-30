@@ -174,6 +174,8 @@ struct Echo {
     owed: BTreeMap<u32, usize>,
     /// Says nothing to a `PING`.
     ignores_pings: bool,
+    /// When it next says something that means nothing, as every second from then on.
+    chats_at: Option<Instant>,
     /// How many came after the answer had ended, and when the last one was answered.
     pings: Rc<Cell<(usize, Option<tokio::time::Instant>)>>,
     /// Begins the answer to a `GET` only with the first data of its session.
@@ -256,6 +258,7 @@ impl Echo {
             batch: None,
             owed: BTreeMap::new(),
             ignores_pings: false,
+            chats_at: None,
             pings: Rc::default(),
             answers_late: false,
             unanswered: BTreeSet::new(),
@@ -411,7 +414,8 @@ impl Service for Echo {
     fn wake_at(&self) -> Option<Instant> {
         let awake_at = self.awake_at.filter(|_| !self.sleeps.is_zero());
         let thoughts = self.thoughts.iter().map(|(at, _)| *at);
-        thoughts.chain(awake_at).min()
+        let chats_at = self.chats_at.filter(|_| self.greeted);
+        thoughts.chain(awake_at).chain(chats_at).min()
     }
 
     fn advance(&mut self, env: &mut Env<'_>, wire: &mut Duplex) -> Result<(), DialError> {
@@ -423,6 +427,11 @@ impl Service for Echo {
             if self.unanswered.remove(&id) {
                 self.answer(id, false);
             }
+        }
+        if self.greeted && self.chats_at.is_some_and(|at| env.now >= at) {
+            // A kind that nobody knows.
+            frame(&mut self.out, 0xb, 0, 0, &[]);
+            self.chats_at = Some(env.now + Duration::from_secs(1));
         }
         if !self.greeted {
             let Some(preface) = wire.up.take(24) else {
@@ -625,6 +634,8 @@ struct Phone {
     replays: bool,
     /// The system takes nothing for a silent connection.
     is_full: bool,
+    /// From then on it takes nothing for any, but what comes is still read.
+    takes_until: Duration,
     /// Applications write as through the real driver: pieces of this size, but no more than there is
     /// room for, and the first may reach the target twice if it is small.
     piece: Option<usize>,
@@ -676,6 +687,7 @@ impl Phone {
             is_told: false,
             replays: false,
             is_full: false,
+            takes_until: Duration::MAX,
             piece: None,
             speech: Vec::new(),
             endures: false,
@@ -839,7 +851,14 @@ impl Client for Phone {
                         return has_room && entry.pipes.up.skip(usize::MAX) > 0;
                     }
                     let (before, state) = (entry.pipes.version(), entry.state.clone());
-                    match host.pump(connection, &mut entry.pipes) {
+                    let is_shut = host.elapsed() >= self.takes_until;
+                    let kept =
+                        is_shut.then(|| std::mem::replace(&mut entry.pipes.up, Pipe::new(0)));
+                    let pumped = host.pump(connection, &mut entry.pipes);
+                    if let Some(kept) = kept {
+                        entry.pipes.up = kept;
+                    }
+                    match pumped {
                         Ok(TcpState::Open) if entry.state == LinkState::Connecting => {
                             entry.state = LinkState::Open {
                                 alpn: Some("h2".to_owned()),
@@ -4439,7 +4458,7 @@ fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
             b"answer".to_vec()
         };
         // When the server answers the `PING` after the end of its answer, when it stops the upload, and when
-        // which end is told.
+        // which end is told. Without an answer to the `PING`: it is waited for 85 s, and then the last 2 s run.
         for (what, answers_at, stops_at, expected) in [
             ("stopped", None, Some(100), (100, Upload::Cut)),
             ("silence", Some(100), None, (2_100, Upload::Cut)),
@@ -4447,7 +4466,7 @@ fn the_end_of_the_answer_waits_for_what_becomes_of_the_rest() {
                 "no answer to the PING",
                 None,
                 None,
-                (86_900, Upload::Untold),
+                (87_000, Upload::Untold),
             ),
         ] {
             let mut layer = Alone::new(transport);
@@ -6206,13 +6225,14 @@ async fn a_dead_line_after_the_answer_does_not_hold_anybody() {
 }
 
 /// The same, but the line has only a long pause, and the system freezes the application for that time. Whatever ran
-/// out meanwhile: the line takes the rest as soon as it is tried, and the upload is whole.
+/// out meanwhile: the line takes the rest as soon as it is tried, and the upload is whole. That may be the time of a
+/// line that takes nothing, or, if the application has waited before, that of a `PING`.
 #[tokio::test(start_paused = true)]
 async fn a_frozen_application_does_not_take_the_time_for_a_dead_line() {
     const SIZE: usize = 120_000;
     let mut wrong = Vec::new();
     for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
-        for frozen in [20, 90, 600] {
+        for (waits, frozen) in [(0, 20), (0, 90), (0, 600), (12, 20), (12, 600)] {
             let (one, server) = OverOne::new(transport);
             let mut echo = Echo::new();
             (echo.window, echo.ends_at, echo.dies) = (1_000_000, 1, true);
@@ -6222,6 +6242,7 @@ async fn a_frozen_application_does_not_take_the_time_for_a_dead_line() {
                 let mut application = Application::new(one);
                 assert_eq!(application.fill(SIZE).await, SIZE, "{transport}");
                 let ended = application.end().await;
+                application.idle(Duration::from_secs(waits)).await;
                 let before = taken.get();
                 go_on.send(0).unwrap();
                 // Nobody gives the application a turn, and what the system holds for it goes out.
@@ -6237,7 +6258,7 @@ async fn a_frozen_application_does_not_take_the_time_for_a_dead_line() {
             };
             let all = taken.get();
             let line = format!(
-                "{transport}, frozen for {frozen} s: the server had {before} of {SIZE}, after that {meanwhile}, in the end {all}, the end: {ended:?}, the reader: {read:?}"
+                "{transport}, frozen for {frozen} s after {waits}: the server had {before} of {SIZE}, after that {meanwhile}, in the end {all}, the end: {ended:?}, the reader: {read:?}"
             );
             println!("{line}");
             assert!(
@@ -6250,6 +6271,79 @@ async fn a_frozen_application_does_not_take_the_time_for_a_dead_line() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The answer has ended, and some of the upload is still here: behind a closed window, with a server that answers no
+/// `PING`, or in line, with a system that takes nothing more. While the application waits to hear of the rest, its
+/// device sleeps: the turns are those of the connection, and not one every 2 s. If the server still sends something
+/// to others every second, the device is awake anyway, but the application does not wait longer for that.
+#[test]
+fn an_upload_that_waits_for_an_answer_lets_the_device_sleep() {
+    let mut lines = Vec::new();
+    let mut is_wrong = false;
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for (is_in_line, others_go_on) in [(false, false), (true, false), (true, true)] {
+            // In line: the line has carried some 40 KB by the time of the silence, and the server has answered the first
+            // frame. The system holds 128 KiB, and the connection 64 KiB and a frame.
+            let (size, window, rate) = if is_in_line {
+                (280_000, 1_000_000, Some(50_000))
+            } else {
+                (100_000, 65_535, None)
+            };
+            let mut world = World::new(1, Phone::new(transport, &[(0, size)]));
+            let server = world.add_server(Path {
+                rate,
+                ..Path::default()
+            });
+            let contents = transport == MODES[4];
+            world.listen(server, move || {
+                Box::new(Echo {
+                    is_quiet: true,
+                    ends_at: 1,
+                    window,
+                    batch: Some(2_000_000),
+                    ignores_pings: true,
+                    contents: contents.then(BTreeMap::new),
+                    chats_at: others_go_on.then(Instant::now),
+                    ..Echo::new()
+                })
+            });
+            (world.client.lingers, world.client.endures) = (true, true);
+            let still_at = Duration::from_secs(1);
+            if others_go_on {
+                world.client.takes_until = still_at;
+            } else if is_in_line {
+                world.client.silence_at = still_at;
+            }
+            // By then the answer has ended.
+            world.run(Duration::from_secs(3));
+            let id = world.client.tasks[0].stream.unwrap();
+            let entry = world.client.streams.get(id).unwrap();
+            assert!(
+                entry.pipes.up.is_ended(),
+                "{transport}: it has not sent all"
+            );
+            assert!(entry.pipes.down.is_ended(), "{transport}: no answer");
+            assert!(!entry.pipes.up.is_empty(), "{transport}: nothing waits");
+            let before = TURNS.get();
+            let mut times = (31..1_000).map(|tenths| Duration::from_millis(tenths * 100));
+            let end = times.find(|at| {
+                world.run(*at);
+                let entry = world.client.streams.get(id).unwrap();
+                entry.upload == Upload::Cut || matches!(entry.state, StreamState::Failed(_))
+            });
+            let turns = TURNS.get() - before;
+            lines.push(format!(
+                "{transport}, in line: {is_in_line}, others go on: {others_go_on}: {turns} turns, the end at {end:?}"
+            ));
+            let waited = end.map_or(0, |end| end.as_secs() - 3);
+            is_wrong |= end.is_none_or(|end| end > still_at + Duration::from_secs(90));
+            // There are up to 13 turns, and up to 24 in line. A look every 2 s makes them 24 or more, and 43 or more.
+            let most = if is_in_line { 32 } else { 18 };
+            is_wrong |= waited < 10 || !others_go_on && turns > most;
+        }
+    }
+    assert!(!is_wrong, "\n{}", lines.join("\n"));
 }
 
 /// The answer has ended, and the server's window opens for the rest only later. What the application

@@ -163,10 +163,15 @@ pub(crate) trait Carrier: Send + Sized + 'static {
     fn is_in_line(&self, _id: u64, _wire: &Wire<Self>) -> bool {
         false
     }
+    /// `Some`: the request [is in line](Carrier::is_in_line), and if the line takes nothing more, from anybody,
+    /// it is lost then.
+    fn in_line_until(&mut self, _id: u64, _wire: &Wire<Self>) -> Option<Instant> {
+        None
+    }
     /// Whether a window is closed because the server wants no more, or because it has not seen yet what
-    /// filled it. May ask the server.
-    fn reach(&mut self, _id: u64, _wire: &mut Wire<Self>) -> Reach {
-        Reach::Unknown
+    /// filled it. May ask the server. Of [`Reach::Underway`] also when to look again if nothing comes before.
+    fn reach(&mut self, _id: u64, _wire: &mut Wire<Self>) -> (Reach, Option<Instant>) {
+        (Reach::Unknown, None)
     }
     /// How many bytes the line has taken from the wire so far, and how many wait there for it. Zeros if
     /// nobody knows.

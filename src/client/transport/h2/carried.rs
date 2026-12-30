@@ -60,8 +60,12 @@ impl Carrier for Connection {
         Self::is_in_line(self, number(id), wire)
     }
 
-    fn reach(&mut self, id: u64, wire: &mut Duplex) -> Reach {
-        Self::reach(self, number(id), wire)
+    fn in_line_until(&mut self, id: u64, wire: &Duplex) -> Option<Instant> {
+        Self::in_line_until(self, number(id), wire)
+    }
+
+    fn reach(&mut self, id: u64, wire: &mut Duplex) -> (Reach, Option<Instant>) {
+        self.reach_until(number(id), wire)
     }
 
     fn line(wire: &Duplex) -> (u64, usize) {
