@@ -2714,6 +2714,41 @@ fn another_limit_takes_the_place_of_the_first() {
     assert!((15..=30).contains(&refused.len()), "{refused:?}");
 }
 
+/// The second of two connections ends early, when the first one has long carried more. So that is no limit of the
+/// server, and the upload on the first one stays there to its end.
+#[test]
+fn a_limit_that_another_connection_has_passed_is_none() {
+    let extra = "%7B%22scMaxEachPostBytes%22:1000,%22scMinPostsIntervalMs%22:10,%22xmux%22:%7B%22maxConnections%22:2,%22hMaxRequestTimes%22:600%7D%7D";
+    let transport = format!("type=xhttp&path=/p&mode=packet-up&extra={extra}");
+    let tasks = [(0, 400_000), (2_500, 100_000)];
+    let mut world = World::new(1, Phone::new(&transport, &tasks));
+    let server = world.add_server(Path::default());
+    world.client.endures = true;
+    for task in &mut world.client.tasks {
+        task.is_echoed = false;
+    }
+    let taken = Rc::new(RefCell::new(Vec::<Heard>::new()));
+    let all = taken.clone();
+    world.listen(server, move || {
+        let mut all = all.borrow_mut();
+        let echo = Echo {
+            share: if all.len() == 1 { 70 } else { usize::MAX },
+            ..Echo::new()
+        };
+        all.push(echo.heard.clone());
+        Box::new(echo)
+    });
+    world.run(Duration::from_secs(20));
+    let each: Vec<usize> = taken
+        .borrow()
+        .iter()
+        .map(|one| one.borrow().len())
+        .collect();
+    assert!(!has_ended_badly(&world, 0), "{each:?}");
+    assert!((60..=70).contains(&each[1]), "{each:?}");
+    assert!(each[0] >= 400, "{each:?}");
+}
+
 /// The newest 200 KiB are kept, and nothing waits for room: what the server refuses may be less than what
 /// has no answer yet, but not more than what is kept.
 #[test]
@@ -4577,7 +4612,8 @@ impl Layer for Polite {
 }
 
 /// Serves one connection with `echo`, and pauses before every read. After its first bytes the server
-/// reads nothing until `goes_on` says after how much of it the answer ends.
+/// reads nothing until `goes_on` says after how much of it the answer ends. One that dies has ended it
+/// by then, and `goes_on` brings it back to life.
 async fn serve(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     mut echo: Echo,
@@ -4597,12 +4633,13 @@ async fn serve(
             stream.write_all(&part).await.unwrap();
         }
         if echo.out.is_empty() {
-            if echo.greeted
+            let is_dead = echo.dies && echo.ends_after == 0;
+            if (is_dead || echo.greeted && !echo.dies)
                 && let Some(goes_on) = goes_on.take()
             {
                 echo.ends_after = goes_on.await.unwrap();
-            }
-            if echo.dies && echo.ends_after == 0 {
+                echo.dies = false;
+            } else if is_dead {
                 return std::future::pending().await;
             }
             tokio::time::sleep(pause).await;
@@ -4913,11 +4950,9 @@ impl OverOne {
         let up = &self.links.get_mut(LinkId(0)).unwrap().pipes.up;
         (up.len(), up.added() - up.removed())
     }
-}
 
-impl Muxed for OverOne {
-    fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, cx: &mut Context<'_>) -> bool {
-        self.machine.advance(env, streams, &mut self.links);
+    /// `true`: something moved.
+    fn pump(&mut self, cx: &mut Context<'_>) -> bool {
         // Another connection never opens.
         let Some(link) = self.links.get_mut(LinkId(0)) else {
             return false;
@@ -4943,6 +4978,21 @@ impl Muxed for OverOne {
             "the server is there to the end"
         );
         is_new || has_moved
+    }
+}
+
+impl Muxed for OverOne {
+    fn turn(&mut self, env: &mut Env<'_>, streams: &mut Streams, cx: &mut Context<'_>) -> bool {
+        // As the driver does it when a time has run out.
+        if self
+            .machine
+            .wake_at()
+            .is_some_and(|at| at < env.now - Duration::from_secs(3_601))
+        {
+            self.pump(cx);
+        }
+        self.machine.advance(env, streams, &mut self.links);
+        self.pump(cx)
     }
 }
 
@@ -6152,6 +6202,53 @@ async fn a_dead_line_after_the_answer_does_not_hold_anybody() {
             let hangs = read == Err("no end".to_owned()) || ended == Err("no end");
             let is_silent = read.is_ok() && ended.is_ok();
             if hangs || is_silent || took > Duration::from_secs(90) {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The same, but the line has only a long pause, and the system freezes the application for that time. Whatever ran
+/// out meanwhile: the line takes the rest as soon as it is tried, and the upload is whole.
+#[tokio::test(start_paused = true)]
+async fn a_frozen_application_does_not_take_the_time_for_a_dead_line() {
+    const SIZE: usize = 120_000;
+    let mut wrong = Vec::new();
+    for transport in [MODES[0], MODES[1], MODES[3], MODES[4]] {
+        for frozen in [20, 90, 600] {
+            let (one, server) = OverOne::new(transport);
+            let mut echo = Echo::new();
+            (echo.window, echo.ends_at, echo.dies) = (1_000_000, 1, true);
+            let taken = echo.taken.clone();
+            let (go_on, goes_on) = oneshot::channel();
+            let application = async {
+                let mut application = Application::new(one);
+                assert_eq!(application.fill(SIZE).await, SIZE, "{transport}");
+                let ended = application.end().await;
+                let before = taken.get();
+                go_on.send(0).unwrap();
+                // Nobody gives the application a turn, and what the system holds for it goes out.
+                tokio::time::sleep(Duration::from_secs(frozen)).await;
+                let meanwhile = taken.get();
+                let read = application.read().await.1;
+                application.idle(Duration::from_secs(1)).await;
+                (ended, before, meanwhile, read)
+            };
+            let (ended, before, meanwhile, read) = tokio::select! {
+                () = serve(server, echo, Duration::ZERO, Some(goes_on)) => unreachable!(),
+                result = application => result,
+            };
+            let all = taken.get();
+            let line = format!(
+                "{transport}, frozen for {frozen} s: the server had {before} of {SIZE}, after that {meanwhile}, in the end {all}, the end: {ended:?}, the reader: {read:?}"
+            );
+            println!("{line}");
+            assert!(
+                before < meanwhile && meanwhile < SIZE,
+                "nothing stands in line: {line}"
+            );
+            if all < SIZE || ended.is_err() || read.is_err() {
                 wrong.push(line);
             }
         }

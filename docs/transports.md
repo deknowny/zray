@@ -484,7 +484,8 @@ The library does not watch the device. An application on a phone calls two funct
   was there before and call only for another interface or another own address. Put empty `NetworkNotes`
   into `Platform::network` first: the notes are about the former network.
 - `revive()` when the process runs again after a suspension. It asks whether the connections are alive and
-  does not replace `network_changed()`: if both happened, call both.
+  does not replace `network_changed()`: if both happened, call both. Without the call, too, what came over TCP while
+  the process was frozen is read first, so a connection whose answer is already there is not given up.
 
 Over XHTTP `packet-up` and `stream-up` on HTTP/2 neither sends anything by itself, with one exception: after
 `network_changed()` a `PING` goes out on every connection where somebody waits, and if it is not answered they get

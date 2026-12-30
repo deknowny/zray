@@ -12,8 +12,8 @@ use zray_browser_tls::Profile;
 enum Hello {
     /// The hello belongs to the named browser or to its engine family.
     Kin(Profile),
-    /// No hello of the named browser exists; this one is sent instead.
-    StandIn(Profile),
+    /// The name leaves the browser to us: the one usual on this device, see [`usual`].
+    Any,
 }
 
 /// Every accepted name.
@@ -25,14 +25,20 @@ const NAMES: [(&str, Hello); 11] = [
     ("firefox", Hello::Kin(Profile::Firefox)),
     ("ios", Hello::Kin(Profile::Safari)),
     ("qq", Hello::Kin(Profile::Chrome)),
-    ("random", Hello::StandIn(Profile::Chrome)),
-    ("randomized", Hello::StandIn(Profile::Chrome)),
-    ("randomizednoalpn", Hello::StandIn(Profile::Chrome)),
+    ("random", Hello::Any),
+    ("randomized", Hello::Any),
+    ("randomizednoalpn", Hello::Any),
     ("safari", Hello::Kin(Profile::Safari)),
 ];
 
-/// The name used when the setting is absent or empty.
-const UNSPECIFIED: &str = "chrome";
+/// The browser when the setting does not name one: Safari on an iPhone or iPad, Chrome elsewhere.
+const fn usual(is_ios: bool) -> (&'static str, Profile) {
+    if is_ios {
+        ("safari", Profile::Safari)
+    } else {
+        ("chrome", Profile::Chrome)
+    }
+}
 
 /// A setting that names no browser zray knows.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -62,7 +68,16 @@ impl BrowserChoice {
         parameter: &'static str,
         value: Option<&str>,
     ) -> Result<Self, UnknownBrowser> {
-        let wanted = value.filter(|text| !text.is_empty()).unwrap_or(UNSPECIFIED);
+        Self::on(cfg!(target_os = "ios"), parameter, value)
+    }
+
+    fn on(
+        is_ios: bool,
+        parameter: &'static str,
+        value: Option<&str>,
+    ) -> Result<Self, UnknownBrowser> {
+        let (usual_name, usual_profile) = usual(is_ios);
+        let wanted = value.filter(|text| !text.is_empty()).unwrap_or(usual_name);
         let (name, hello) = NAMES
             .into_iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
@@ -72,7 +87,7 @@ impl BrowserChoice {
             })?;
         let (profile, stand_in) = match hello {
             Hello::Kin(profile) => (profile, false),
-            Hello::StandIn(profile) => (profile, true),
+            Hello::Any => (usual_profile, true),
         };
         Ok(Self {
             name,
@@ -139,6 +154,19 @@ mod tests {
             choose("chrome")
         );
         assert_eq!(choose(""), choose("chrome"));
+    }
+
+    #[test]
+    fn an_iphone_says_the_hello_of_safari_unless_told_otherwise() {
+        let on_iphone = |value| BrowserChoice::on(true, "fp", value).unwrap();
+        assert_eq!(on_iphone(None), choose("safari"));
+        assert_eq!(on_iphone(Some("")), choose("safari"));
+        for name in ["random", "randomized", "randomizednoalpn"] {
+            assert_eq!(on_iphone(Some(name)).profile, Profile::Safari);
+        }
+        for name in ["chrome", "android", "edge", "firefox"] {
+            assert_eq!(on_iphone(Some(name)), choose(name));
+        }
     }
 
     #[test]
