@@ -481,6 +481,13 @@ impl<C: Carrier> Pool<C> {
             }
             is_calm &= member.is_calm();
         }
+        if has_learned {
+            // Another one may have shown before that the server takes more.
+            let connections = self.members.values();
+            for connection in connections.filter_map(|one| one.connection.as_ref()) {
+                self.servers_limit.exceeded(connection.answered());
+            }
+        }
         if has_learned && let Some(bounds) = self.servers_limit.bounds() {
             for member in self.members.values_mut() {
                 member.bound(bounds);

@@ -367,7 +367,8 @@ impl Connector {
                 if browser.stand_in {
                     tracing::warn!(
                         asked = browser.name,
-                        "no hello of this browser, Chrome's is sent instead"
+                        sent = ?browser.profile,
+                        "no hello of this browser, the usual one is sent instead"
                     );
                 }
                 let client = reality::Client::new(
@@ -759,10 +760,8 @@ fn unknown_fingerprint(name: &str) -> DialError {
 /// The browser for a TLS link's `fp`. Xray's `unsafe` is Go's own hello, recognisable as Go,
 /// so it gets the default browser too.
 pub(super) fn tls_profile(fingerprint: &str) -> Result<Profile, DialError> {
-    if fingerprint == "unsafe" {
-        return Ok(Profile::Chrome);
-    }
-    BrowserChoice::from_setting("fp", Some(fingerprint))
+    let named = Some(fingerprint).filter(|name| *name != "unsafe");
+    BrowserChoice::from_setting("fp", named)
         .map(|browser| browser.profile)
         .map_err(|_| unknown_fingerprint(fingerprint))
 }
