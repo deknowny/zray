@@ -838,6 +838,10 @@ impl<C: Carrier> Tunnel<C> for PacketUp {
         self.download.filter(|_| self.lost.is_none())
     }
 
+    fn download(&self) -> Option<Request> {
+        self.download
+    }
+
     fn leave(&mut self) -> bool {
         true
     }
