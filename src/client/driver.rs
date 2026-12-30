@@ -42,8 +42,13 @@ impl Random for SystemRandom {
 
 /// This moment.
 pub(super) fn env_now(random: &mut SystemRandom) -> Env<'_> {
+    env_at(Instant::now(), random)
+}
+
+/// The machine's times run out by `now`.
+fn env_at(now: Instant, random: &mut SystemRandom) -> Env<'_> {
     Env {
-        now: Instant::now(),
+        now,
         unix_time: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default(),
@@ -779,6 +784,9 @@ pub struct LayerStream<S: Below> {
     is_let_through: bool,
     /// The layer has not had its turn yet, see [`Self::read_before_time_counts`].
     is_put_off: bool,
+    /// What time it was before the socket was last asked. The layer goes by that: the process may be frozen at any
+    /// point, and what has come meanwhile is still in the socket.
+    asked_at: Instant,
     /// The end of the answer does, if some of the application's data is still here.
     leaving: Stillness,
     /// An error does, while the reader may still hold a part of the answer.
@@ -859,6 +867,7 @@ impl<S: Below> LayerStream<S> {
             ending: Stillness::default(),
             is_let_through: false,
             is_put_off: false,
+            asked_at: Instant::now(),
             leaving: Stillness::default(),
             holding: Stillness::default(),
             share: None,
@@ -938,11 +947,15 @@ impl<S: Below> LayerStream<S> {
     /// `false`: the layer's turn is put off, and both halves are woken for it.
     fn has_turn(&mut self) -> bool {
         self.is_put_off = false;
-        if !self.timer.is_due(Instant::now()) {
-            return true;
+        let now = Instant::now();
+        if self.timer.is_due(now) {
+            let waker = Waker::from(self.wakers.clone());
+            if !self.read_before_time_counts(&mut Context::from_waker(&waker)) {
+                return false;
+            }
         }
-        let waker = Waker::from(self.wakers.clone());
-        self.read_before_time_counts(&mut Context::from_waker(&waker))
+        self.asked_at = now;
+        true
     }
 
     fn drive_layer(&mut self) {
@@ -951,8 +964,8 @@ impl<S: Below> LayerStream<S> {
         while self.failed.is_none() {
             let before = self.app.version() + self.wire.pipes.version();
             let mut random = SystemRandom;
-            let env = &mut env_now(&mut random);
-            let now = env.now;
+            let now = std::mem::replace(&mut self.asked_at, Instant::now());
+            let env = &mut env_at(now, &mut random);
             let unread = self.app.down.len();
             let result = if self.parting.as_ref().is_some_and(Parting::is_over) {
                 while self.wire.pipes.down.pop().is_some() {}
@@ -2275,14 +2288,19 @@ impl MuxTask {
 
     /// A time has run out, perhaps while the process was frozen. What the server said meanwhile lies in the
     /// sockets, and what the system has sent since has made room there. Neither may pass for silence, so the
-    /// sockets get their turn before the machine. `false`: not now.
-    fn pump_before_time_counts(&mut self, state: &mut MuxState, cx: &mut Context<'_>) -> bool {
-        if !self.timer.is_due(Instant::now()) {
-            return true;
+    /// sockets get their turn before the machine. What time it was before that; `None`: not now.
+    fn pump_before_time_counts(
+        &mut self,
+        state: &mut MuxState,
+        cx: &mut Context<'_>,
+    ) -> Option<Instant> {
+        let now = Instant::now();
+        if !self.timer.is_due(now) {
+            return Some(now);
         }
         // The runtime has not asked the sockets since. The timer wakes this task when it has.
         if !self.timer.has_gone_off(cx) {
-            return false;
+            return None;
         }
         self.pump_links(&mut state.links, &state.streams, &state.waiting);
         // A task that has done much is told that there is nothing to read, whatever there is.
@@ -2290,7 +2308,7 @@ impl MuxTask {
         if is_put_off {
             cx.waker().wake_by_ref();
         }
-        !is_put_off
+        (!is_put_off).then_some(now)
     }
 }
 
@@ -2324,12 +2342,14 @@ impl Future for MuxTask {
         let state = &mut *guard;
         state.task = Some(cx.waker().clone());
         locked(&this.woken.task).clone_from(cx.waker());
-        if !this.pump_before_time_counts(state, cx) {
+        // The machine goes by the time from before the sockets were last asked, see [`LayerStream::asked_at`].
+        let Some(mut asked_at) = this.pump_before_time_counts(state, cx) else {
             return Poll::Pending;
-        }
+        };
         loop {
             let mut random = SystemRandom;
-            let env = &mut env_now(&mut random);
+            let now = std::mem::replace(&mut asked_at, Instant::now());
+            let env = &mut env_at(now, &mut random);
             state
                 .machine
                 .advance(env, &mut state.streams, &mut state.links);
@@ -4746,8 +4766,6 @@ mod tests {
         const TIME: Duration = Duration::from_secs(3);
         const TIMES: usize = 20;
 
-        impl Below for tokio::net::TcpStream {}
-
         /// What runs in the process that is stopped: one connection, shared or not.
         #[tokio::test]
         #[ignore = "the other test runs it in a process of its own"]
@@ -4961,6 +4979,122 @@ mod tests {
             panic!("{seen:?}");
         };
         assert!(after < before, "{seen:?}");
+    }
+
+    impl Below for tokio::net::TcpStream {}
+
+    /// Sends words, one in each round. The process is frozen after the first, until a time is long over.
+    struct FreezesOnce {
+        inner: OneEach,
+        words: usize,
+        asks: Option<std::sync::mpsc::Sender<()>>,
+        at: Option<Instant>,
+        seen: Seen,
+    }
+
+    impl FreezesOnce {
+        fn round(&mut self, now: Instant, pipes: &mut Duplex) {
+            if self.at.is_some_and(|at| now >= at) {
+                self.at = None;
+                locked(&self.seen)[1] = Some((pipes.up.len(), pipes.down.len()));
+            } else if self.words > 0 {
+                self.words -= 1;
+                pipes.up.push_slice(b"word");
+            }
+            if let Some(asks) = self.asks.take() {
+                let time = Duration::from_millis(100);
+                self.at = Some(now + time);
+                asks.send(()).unwrap();
+                std::thread::sleep(time + LATE * 2);
+            }
+        }
+    }
+
+    impl Layer for FreezesOnce {
+        fn advance(
+            &mut self,
+            env: &mut Env<'_>,
+            _app: &mut Duplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            self.round(env.now, wire);
+            Ok(())
+        }
+
+        fn wake_at(&self) -> Option<Instant> {
+            self.at
+        }
+    }
+
+    impl Multiplexer for FreezesOnce {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            let link = self.inner.0.values().next();
+            if let Some(link) = link.and_then(|id| links.get_mut(*id))
+                && matches!(link.state, LinkState::Open { .. })
+            {
+                self.round(env.now, &mut link.pipes);
+            }
+        }
+
+        fn wake_at(&self) -> Option<Instant> {
+            self.at
+        }
+    }
+
+    /// The process is frozen in the middle of a turn, and the turn goes on for some rounds after that. All of it goes
+    /// by the time from before: what came meanwhile is in the socket, and the runtime has not heard of it yet.
+    #[tokio::test]
+    async fn a_freeze_in_the_middle_of_a_turn_is_no_silence() {
+        let mut all = Vec::new();
+        for (is_shared, words) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let server = listener.local_addr().unwrap();
+            let (asks, asked) = std::sync::mpsc::channel();
+            let far = std::thread::spawn(move || {
+                let mut far = listener.accept().unwrap().0;
+                asked.recv().unwrap();
+                std::io::Write::write_all(&mut far, b"answer").unwrap();
+                far
+            });
+            let seen: Seen = Arc::default();
+            let machine = Box::new(FreezesOnce {
+                inner: OneEach::default(),
+                words,
+                asks: Some(asks),
+                at: None,
+                seen: Arc::clone(&seen),
+            });
+            let mut stream: Box<dyn AsyncRead + Unpin> = if is_shared {
+                let platform = Platform::new(Arc::new(SystemDialer));
+                let connector = Connector::new(server.into(), &Security::None, &platform);
+                let connector = Arc::new(connector.unwrap());
+                let opening = Opening::silent(Instant::now() + Duration::from_secs(10), 1);
+                let shared = Shared::new(machine);
+                let stream = shared.open(&connector, Alpn::Default, &opening);
+                Box::new(stream.await.unwrap())
+            } else {
+                let near = tokio::net::TcpStream::connect(server).await.unwrap();
+                Box::new(LayerStream::new(machine, near))
+            };
+            let noted = async {
+                loop {
+                    if let Some(seen) = locked(&seen)[1] {
+                        break seen;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let mut part = [0; 9];
+            let seen = tokio::select! {
+                seen = noted => seen,
+                read = stream.read(&mut part) => unreachable!("nobody hands it on: {read:?}"),
+            };
+            all.push((is_shared, words, seen));
+            drop(far.join().unwrap());
+        }
+        let right = all.iter().all(|(.., seen)| *seen == (0, 6));
+        assert!(right, "shared, words, left and come: {all:?}");
     }
 
     /// A transport with frames that notes how much came at once.
