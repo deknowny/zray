@@ -216,10 +216,33 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   take 3 % longer.
 - There is no second connection for uploads: that rule is about the window of an HTTP/2 connection.
 - When the network goes away in the middle of an upload, a server that owes an acknowledgement is reminded once,
-  about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client
-  up after 10 s. What is under way waits for twice the idle timeout of the server, at most 30 s: it may have heard us
+  about 8 s after its last word. QUIC's own probes come ever more rarely and may miss a server that gives a client up
+  after 10 s. What is under way waits for twice the idle timeout of the server, at most 30 s: it may have heard us
   and still wait for a probe of its own. New requests go to another connection once that timeout is over. After a
-  restart of such a server an old upload learns of it that much later. The same goes for Hysteria 1 and 2 and TUIC.
+  restart of such a server an old upload learns of it that much later. All but the one reminder goes for Hysteria 1
+  and 2 and TUIC, too.
+- **An upload over HTTP/3 may still break off in such a pause**, because that one reminder gets lost with the
+  network, too. In the simulator with Cubic, of 80 uploads each: with a server that waits 10 s 7 broke in a pause of
+  8 s, 26 in one of 9 s and all in one of 15 s; with one that waits 30 s none in 15 s, 14 in 20 s and 46 in 24 s. The
+  server is reminded once, on purpose.
+- Hysteria 1 and 2 and TUIC choose the other way: while something is unacknowledged and the server is silent, no more
+  than about 2 s pass without a packet of ours. Where QUIC's own probe is further away than that, reminders fill the
+  time up to it in about equal parts, one packet each, at least 1.3 s apart. The probe itself still leaves at the moment
+  at which it would have left without them. The first reminder waits for 2 s of silence and for two round trips. There
+  are at most 20 in one silence, and none once the server's idle timeout is over or after 30 s: that is for idle timeouts
+  up to 30 s, with a longer one QUIC's own probes after that time come later than without reminders. RFC 9002 wants the
+  time between probes to double; one packet in a second or two presses on no network. Without anything on its way nothing
+  is sent.
+  **The limits,** in the simulator, of 80 uploads each that the server echoes, without the reminders in brackets:
+  - one probe of QUIC may leave at another moment than without reminders, because quinn shows its nearest timer only:
+    less than half a second off in a pause that begins before the server has confirmed the handshake, and less than 2 s
+    on a way of 4 s there and back, where a keep-alive comes first;
+  - a pause of 9 s leaves a server that waits 10 s one second to hear us, and not always does a packet fall into it: 5
+    broke with Cubic (26), 4 with NewReno (10), 20 with BBR (73), 29 at a fixed 0.8 MB/s (80). In a pause of 8 s none
+    did, whatever the congestion control;
+  - a server made with quinn whose window is full of what it sends us holds back even its acknowledgement until its own
+    next probe. With one that waits 30 s and pauses of 20, 24 and 27 s 6, 20 and 23 broke with Cubic (14, 46, 64), 1, 10
+    and 11 with NewReno (18, 56, 68), none with BBR (2, 18, 46). It is we who end those connections, after our own 30 s.
 - An upload in one request ends with an empty DATA frame: some servers lose a body when the end of the stream
   comes together with it, as when an application sends a few bytes and closes.
 - A server sees more than the network does, so HTTP/3 itself is Chrome's too: the settings with a reserved one, a
@@ -537,8 +560,9 @@ but it stays while an answer on it is kept, so there may be many. Without a limi
 each held 124 MiB (measured on 27.12.2026).
 
 So all answers over HTTP/2 (XHTTP, gRPC and `http`) share one limit for what waits for the application: 64 MiB for the
-whole process. `Platform::unread` takes another one, `Unread::new(bytes)`, which several `Platform`s may share. There
-are two bounds:
+whole process. `Platform::unread` takes another one, `Unread::new(bytes)`, which several `Platform`s may share.
+`Unread::streams()` and `Unread::connections()` tell how many streams there are now and over how many connections they
+go, `most_streams()` and `most_connections()` the most there have been. There are two bounds:
 
 - Beyond the limit an answer goes that the application has not read for a second, first the one that it left first. To
   take a single byte is to read, and for a second after its first bytes an answer is in use, too. An answer that was

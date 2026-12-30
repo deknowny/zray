@@ -16,7 +16,7 @@
 //! what was allowed still comes until the connection's task has its turn. What waits above the shared
 //! connection does not count: up to 64 KiB in the stream's own pipe and twice as much in the layer above it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -63,6 +63,8 @@ struct Answers {
     next: u64,
     /// Whose requests wait for room, in the order they came.
     queue: VecDeque<(u64, Option<Waker>)>,
+    /// The most streams there have been, and the most connections.
+    most: [usize; 2],
 }
 
 struct Answer {
@@ -86,6 +88,12 @@ impl Answer {
         self.begun.max(self.reader.read.load(Ordering::Relaxed))
     }
 
+    /// Its connection. Another home may give one of its own the same name.
+    fn way(&self) -> Option<(*const (), LinkId)> {
+        let home = Arc::as_ptr(&self.home).cast();
+        self.link.map(|link| (home, link))
+    }
+
     /// How much of it may wait soon.
     fn expected(&self, window: usize) -> usize {
         if self.is_chosen {
@@ -107,6 +115,11 @@ pub(super) trait Home: Send + Sync {
 }
 
 impl Answers {
+    fn connections(&self) -> usize {
+        let links = self.all.values().filter_map(Answer::way);
+        links.collect::<BTreeSet<_>>().len()
+    }
+
     /// Beyond the limit those go that are not in use, until there are no more of them. Whom to wake for it.
     fn relieve(&mut self, inner: &Inner, now: impl Fn() -> u64) -> Vec<Waker> {
         let mut woken = Vec::new();
@@ -223,6 +236,30 @@ impl Unread {
         self.lock().queue.len()
     }
 
+    /// How many streams there are now, with those that wait and those that say nothing.
+    #[must_use]
+    pub fn streams(&self) -> usize {
+        self.lock().all.len()
+    }
+
+    /// Over how many connections they go. Each may bring 15 MiB before anybody reads.
+    #[must_use]
+    pub fn connections(&self) -> usize {
+        self.lock().connections()
+    }
+
+    /// The most [streams](Self::streams) there have been at once.
+    #[must_use]
+    pub fn most_streams(&self) -> usize {
+        self.lock().most[0]
+    }
+
+    /// The most [connections](Self::connections) there have been at once.
+    #[must_use]
+    pub fn most_connections(&self) -> usize {
+        self.lock().most[1]
+    }
+
     /// The account of a new stream.
     pub(super) fn account(&self, home: Arc<dyn Home>, stream: StreamId) -> Account {
         let mut answers = self.lock();
@@ -246,6 +283,7 @@ impl Unread {
             is_chosen: false,
         };
         answers.all.insert(id, answer);
+        answers.most[0] = answers.most[0].max(answers.all.len());
         drop(answers);
         Account {
             told: (0, None),
@@ -402,10 +440,13 @@ impl Account {
         if answer.is_chosen {
             return Vec::new();
         }
-        answer.link = link;
+        let is_moved = std::mem::replace(&mut answer.link, link) != link;
         let before = std::mem::replace(&mut answer.bytes, bytes);
         if before == 0 && bytes > 0 {
             answer.begun = now();
+        }
+        if is_moved {
+            answers.most[1] = answers.most[1].max(answers.connections());
         }
         answers.kept = answers.kept - before + bytes;
         let mut woken = answers.relieve(&unread.0, now);
@@ -558,6 +599,28 @@ mod tests {
 
     fn rooms(accounts: &[Account]) -> Vec<bool> {
         accounts.iter().map(Account::has_room).collect()
+    }
+
+    #[test]
+    fn streams_and_their_connections_are_counted() {
+        let (unread, home, other) = (five(), Arc::<Notes>::default(), Arc::<Notes>::default());
+        let count = || (unread.streams(), unread.connections());
+        let most = || (unread.most_streams(), unread.most_connections());
+        let mut here: [Account; 3] = accounts(&unread, &home);
+        // None of them has a connection yet.
+        assert_eq!(count(), (3, 0));
+        here[0].ask_on(1, 0);
+        here[1].ask_on(1, 0);
+        assert_eq!(count(), (3, 1));
+        let [mut there] = accounts(&unread, &other);
+        there.ask_on(1, 0);
+        assert_eq!(count(), (4, 2));
+        here[2].set_on(2, 0, 10);
+        assert_eq!(count(), (4, 3));
+        drop(here);
+        assert_eq!(count(), (1, 1));
+        drop(there);
+        assert_eq!((count(), most()), ((0, 0), (4, 3)));
     }
 
     #[test]

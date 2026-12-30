@@ -77,6 +77,8 @@ impl Attempts {
                     last: self.port,
                 }],
                 hop_interval: Duration::MAX,
+                // Once is enough, on purpose.
+                insists: false,
                 deadline: Some(deadline),
                 pace: Arc::default(),
             };
