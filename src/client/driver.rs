@@ -312,6 +312,9 @@ const SMALL_READ_SIZE: usize = 16 * 1024;
 /// waits for the next bytes all the time, and new buffers for each of them cost speed.
 const SILENCE: Duration = Duration::from_secs(1);
 
+/// So late a timer goes off only in a busy runtime, or after the process was frozen.
+const LATE: Duration = Duration::from_millis(250);
+
 /// How long the end of a connection that refuses our writes may take to show itself to the reader.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
 
@@ -682,6 +685,29 @@ impl Timer {
         self.at.is_some_and(|at| now >= at)
     }
 
+    /// The runtime knows it, too, and has asked the sockets since. `false`: it wakes the task then.
+    fn has_gone_off(&mut self, cx: &mut Context<'_>) -> bool {
+        let (Some(sleep), Some(at)) = (&mut self.sleep, self.at) else {
+            return true;
+        };
+        // To ask alone would not do: a task that has done much may have a timer that wakes nobody.
+        if sleep.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        // The runtime asks the sockets before it looks at its timers. But when a process is frozen, Linux ends the
+        // wait for the sockets without an answer, and the timers go off all the same. The next one goes off only
+        // after the next wait. Once, or nothing would move in a runtime that is always so late: another freeze
+        // within that millisecond is not covered.
+        let now = Instant::now();
+        let is_first = sleep.deadline() == tokio::time::Instant::from_std(at);
+        if !is_first || now.saturating_duration_since(at) < LATE {
+            return true;
+        }
+        let soon = now + Duration::from_millis(1);
+        sleep.as_mut().reset(soon.into());
+        sleep.as_mut().poll(cx).is_ready()
+    }
+
     /// `true`: the time has come, call the machine again.
     fn poll(&mut self, at: Option<Instant>, cx: &mut Context<'_>) -> bool {
         let Some(at) = at else {
@@ -897,19 +923,31 @@ impl<S: Below> LayerStream<S> {
 
     /// Runs until nothing moves.
     fn drive(&mut self) {
-        self.drive_layer();
+        if self.has_turn() {
+            self.drive_layer();
+        }
+        self.tell_share();
+    }
+
+    fn tell_share(&self) {
         if let Some(share) = &self.share {
             share.set(Place::Above, self.kept());
         }
     }
 
+    /// `false`: the layer's turn is put off, and both halves are woken for it.
+    fn has_turn(&mut self) -> bool {
+        self.is_put_off = false;
+        if !self.timer.is_due(Instant::now()) {
+            return true;
+        }
+        let waker = Waker::from(self.wakers.clone());
+        self.read_before_time_counts(&mut Context::from_waker(&waker))
+    }
+
     fn drive_layer(&mut self) {
         let waker = Waker::from(self.wakers.clone());
         let cx = &mut Context::from_waker(&waker);
-        self.is_put_off = false;
-        if self.timer.is_due(Instant::now()) && !self.read_before_time_counts(cx) {
-            return;
-        }
         while self.failed.is_none() {
             let before = self.app.version() + self.wire.pipes.version();
             let mut random = SystemRandom;
@@ -999,6 +1037,10 @@ impl<S: Below> LayerStream<S> {
     fn read_before_time_counts(&mut self, cx: &mut Context<'_>) -> bool {
         if self.failed.is_some() || self.parting.as_ref().is_some_and(Parting::is_over) {
             return true;
+        }
+        if !self.timer.has_gone_off(cx) {
+            self.is_put_off = true;
+            return false;
         }
         let before = self.wire.pipes.down.version();
         let is_wanted = self.app.down.is_ended() || self.app.down.room() > 0;
@@ -1261,6 +1303,10 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         if this.app.up.is_ended() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        // Nobody may come again soon, so what is taken has to go out now. Hence this is asked before, and only once.
+        if !data.is_empty() && !this.has_turn() {
+            return Poll::Pending;
+        }
         // Nobody reads any more, so a server's close may have come unnoticed.
         if this.accepted(data.len()) == 0 || this.has_told_end {
             this.drive();
@@ -1297,7 +1343,12 @@ impl<S: Below> AsyncWrite for LayerStream<S> {
         } else if this.is_whole {
             this.late = this.late.saturating_add(count);
         }
-        this.drive();
+        if count > 0 {
+            this.drive_layer();
+            this.tell_share();
+        } else {
+            this.drive();
+        }
         Poll::Ready(Ok(count))
     }
 
@@ -2221,6 +2272,26 @@ impl MuxTask {
         }
         changed
     }
+
+    /// A time has run out, perhaps while the process was frozen. What the server said meanwhile lies in the
+    /// sockets, and what the system has sent since has made room there. Neither may pass for silence, so the
+    /// sockets get their turn before the machine. `false`: not now.
+    fn pump_before_time_counts(&mut self, state: &mut MuxState, cx: &mut Context<'_>) -> bool {
+        if !self.timer.is_due(Instant::now()) {
+            return true;
+        }
+        // The runtime has not asked the sockets since. The timer wakes this task when it has.
+        if !self.timer.has_gone_off(cx) {
+            return false;
+        }
+        self.pump_links(&mut state.links, &state.streams, &state.waiting);
+        // A task that has done much is told that there is nothing to read, whatever there is.
+        let is_put_off = !tokio::task::coop::has_budget_remaining();
+        if is_put_off {
+            cx.waker().wake_by_ref();
+        }
+        !is_put_off
+    }
 }
 
 impl Drop for MuxTask {
@@ -2253,6 +2324,9 @@ impl Future for MuxTask {
         let state = &mut *guard;
         state.task = Some(cx.waker().clone());
         locked(&this.woken.task).clone_from(cx.waker());
+        if !this.pump_before_time_counts(state, cx) {
+            return Poll::Pending;
+        }
         loop {
             let mut random = SystemRandom;
             let env = &mut env_now(&mut random);
@@ -3855,6 +3929,97 @@ mod tests {
         assert_eq!(stream.read(&mut got).await.unwrap(), 6);
     }
 
+    /// Notes what has come when its time is over.
+    struct Notes {
+        at: Option<Instant>,
+        seen: Seen,
+    }
+
+    impl Layer for Notes {
+        fn advance(
+            &mut self,
+            env: &mut Env<'_>,
+            _app: &mut Duplex,
+            wire: &mut Duplex,
+        ) -> Result<(), DialError> {
+            if self.at.is_some_and(|at| env.now >= at) {
+                self.at = None;
+                locked(&self.seen)[1] = Some((wire.up.len(), wire.down.len()));
+            }
+            Ok(())
+        }
+
+        fn wake_at(&self) -> Option<Instant> {
+            self.at
+        }
+    }
+
+    /// It takes nothing, so it may be over before the layer has its turn. But the layer hears what has come before
+    /// its time counts.
+    #[tokio::test]
+    async fn an_empty_write_after_a_long_pause_reads_first() {
+        let soon = Duration::from_millis(500);
+        for late in [LATE / 5, LATE * 2] {
+            let (near, mut far) = tokio::io::duplex(1000);
+            let seen = Arc::default();
+            let layer = Notes {
+                at: Some(Instant::now() + soon),
+                seen: Arc::clone(&seen),
+            };
+            let mut stream = LayerStream::new(Box::new(layer), near);
+            let read = tokio::time::timeout(soon / 50, stream.read(&mut [0; 9])).await;
+            assert!(read.is_err(), "{read:?}");
+            far.write_all(b"word").await.unwrap();
+            tokio::time::sleep(soon + late).await;
+            assert_eq!(stream.write(&[]).await.unwrap(), 0);
+            let read = tokio::time::timeout(LATE, stream.read(&mut [0; 9])).await;
+            assert!(read.is_err(), "{read:?}");
+            assert_eq!(locked(&seen)[1], Some((0, 4)), "{late:?} late");
+        }
+    }
+
+    /// One write comes after a time of the layer has run out, and nobody touches the stream again. Its task may
+    /// have done much before.
+    #[tokio::test]
+    async fn what_is_written_late_does_not_stay_here() {
+        let soon = Duration::from_millis(50);
+        let mut cases = tokio::task::JoinSet::new();
+        // Tokio lets a task do 128 things at a time.
+        for done in 0..=130 {
+            for pause in [soon * 2, LATE + soon * 2] {
+                cases.spawn(async move {
+                    let (near, mut far) = tokio::io::duplex(1000);
+                    let layer = Gathers {
+                        wakes_at: Some(Instant::now() + soon),
+                    };
+                    let mut stream = LayerStream::new(Box::new(layer), near);
+                    let read = tokio::time::timeout(soon / 5, stream.read(&mut [0; 9])).await;
+                    assert!(read.is_err(), "{read:?}");
+                    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                    for _ in 0..done {
+                        sender.send(()).unwrap();
+                    }
+                    tokio::time::sleep(pause).await;
+                    for _ in 0..done {
+                        receiver.recv().await.unwrap();
+                    }
+                    stream.write_all(b"upload").await.unwrap();
+                    let mut got = [0; 6];
+                    let come = tokio::time::timeout(soon * 40, far.read_exact(&mut got)).await;
+                    assert!(
+                        come.is_ok(),
+                        "{pause:?} later, {done} done: nothing has come"
+                    );
+                    assert_eq!(&got, b"upload");
+                    drop(stream);
+                });
+            }
+        }
+        while let Some(case) = cases.join_next().await {
+            case.unwrap();
+        }
+    }
+
     /// A task that has done much ends the stream after a time of the layer has run out.
     #[tokio::test]
     async fn the_last_words_of_a_layer_leave_with_a_late_turn() {
@@ -4451,6 +4616,238 @@ mod tests {
         let second = tokio::time::timeout(limit, listener.accept()).await;
         assert!(second.expect("one more connection").is_ok());
         assert_eq!(opening.spent(), 1);
+    }
+
+    /// A process that is stopped for a while, as systems do to applications in the background. Linux ends the wait
+    /// for the sockets then without an answer, and only a real stop shows that.
+    #[cfg(target_os = "linux")]
+    mod stopped {
+        use std::io::Write;
+        use std::net::SocketAddr;
+        use std::process::{Child, Command, Stdio};
+
+        use super::*;
+
+        const ASKED: &str = "ZRAY_TEST_STOPPED";
+        /// After so long a time of the connection runs out.
+        const TIME: Duration = Duration::from_secs(3);
+        const TIMES: usize = 20;
+
+        impl Below for tokio::net::TcpStream {}
+
+        /// What runs in the process that is stopped: one connection, shared or not.
+        #[tokio::test]
+        #[ignore = "the other test runs it in a process of its own"]
+        async fn child() {
+            let Ok(asked) = std::env::var(ASKED) else {
+                return;
+            };
+            let (kind, port) = asked.split_once(' ').unwrap();
+            let server = SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse().unwrap()));
+            let at = Some(Instant::now() + TIME);
+            let seen = Arc::default();
+            let mut stream: Box<dyn AsyncRead + Unpin> = if kind == "shared" {
+                let platform = Platform::new(Arc::new(SystemDialer));
+                let connector = Connector::new(server.into(), &Security::None, &platform);
+                let connector = Arc::new(connector.unwrap());
+                let shared = Shared::new(Box::new(Watches {
+                    inner: OneEach::default(),
+                    at,
+                    has_sent: true,
+                    seen: Arc::clone(&seen),
+                }));
+                let opening = Opening::silent(Instant::now() + TIME, 1);
+                let stream = shared.open(&connector, Alpn::Default, &opening);
+                Box::new(stream.await.unwrap())
+            } else {
+                let near = tokio::net::TcpStream::connect(server).await.unwrap();
+                let seen = Arc::clone(&seen);
+                Box::new(LayerStream::new(Box::new(Notes { at, seen }), near))
+            };
+            let noted = async {
+                loop {
+                    if let Some((_, came)) = locked(&seen)[1] {
+                        break came;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let mut part = [0; 9];
+            let came = tokio::select! {
+                came = noted => came,
+                read = stream.read(&mut part) => unreachable!("nobody hands it on: {read:?}"),
+            };
+            assert_eq!(came, 4, "what had come when the time counted");
+        }
+
+        /// When a check fails in between, no stopped process stays behind.
+        struct Ends(Option<Child>);
+
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        /// `Err`: what the process says of it.
+        fn stop(kind: &str) -> Result<(), String> {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let name = format!("{}::child", module_path!().split_once("::").unwrap().1);
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--ignored", "--nocapture"])
+                .env(ASKED, format!("{kind} {port}"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let id = child.id().to_string();
+            let mut child = Ends(Some(child));
+            let mut far = loop {
+                if let Ok((far, _)) = listener.accept() {
+                    break far;
+                }
+                let ended = child.0.as_mut().unwrap().try_wait().unwrap();
+                assert!(ended.is_none(), "the process has ended: {ended:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let tell = |signal: &str| {
+                let told = Command::new("kill").args([signal, &id]).status();
+                assert!(told.unwrap().success(), "{signal}");
+            };
+            // By then it has nothing to do but to wait.
+            std::thread::sleep(TIME / 10);
+            tell("-STOP");
+            far.write_all(b"word").unwrap();
+            std::thread::sleep(TIME + TIME / 10);
+            tell("-CONT");
+            let output = child.0.take().unwrap().wait_with_output().unwrap();
+            if output.status.success() {
+                return Ok(());
+            }
+            let said = [output.stdout, output.stderr].concat();
+            Err(String::from_utf8_lossy(&said).into_owned())
+        }
+
+        #[test]
+        fn a_stopped_process_hears_before_its_time_counts() {
+            let mut wrong = Vec::new();
+            for kind in ["shared", "own"] {
+                let results = std::thread::scope(|scope| {
+                    let all: Vec<_> = (0..TIMES)
+                        .map(|_| scope.spawn(move || stop(kind)))
+                        .collect();
+                    let results = all.into_iter().map(|one| one.join().unwrap());
+                    results.collect::<Vec<_>>()
+                });
+                let failed: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+                println!("{kind}: {} of {TIMES} wrong", failed.len());
+                wrong.extend(failed.into_iter().next());
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+    }
+
+    /// The timer runs, but whoever set it was out of its budget and has not told it whom to wake.
+    #[tokio::test]
+    async fn a_timer_that_knows_no_task_still_wakes_it() {
+        let (mut timer, mut is_first) = (Timer::default(), true);
+        let turns = std::future::poll_fn(move |cx| {
+            if std::mem::take(&mut is_first) {
+                let soon = Duration::from_millis(1);
+                let nobody = &mut Context::from_waker(Waker::noop());
+                assert!(!timer.poll(Some(Instant::now() + soon), nobody));
+                // The runtime looks at its timers only after this turn.
+                std::thread::sleep(soon * 5);
+                assert!(timer.is_due(Instant::now()));
+            }
+            if timer.has_gone_off(cx) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let turns = tokio::time::timeout(Duration::from_secs(1), tokio::spawn(turns)).await;
+        turns.expect("the timer wakes the task").unwrap();
+    }
+
+    /// What waits to go out and what has come: before a time, and when that is over.
+    type Seen = Arc<Mutex<[Option<(usize, usize)>; 2]>>;
+
+    /// Has much to send, and notes it.
+    struct Watches {
+        inner: OneEach,
+        at: Option<Instant>,
+        has_sent: bool,
+        seen: Seen,
+    }
+
+    impl Multiplexer for Watches {
+        fn advance(&mut self, env: &mut Env<'_>, streams: &mut Streams, links: &mut Links) {
+            self.inner.advance(env, streams, links);
+            let link = self.inner.0.values().next();
+            let (Some(at), Some(link)) = (self.at, link.and_then(|id| links.get_mut(*id))) else {
+                return;
+            };
+            if matches!(link.state, LinkState::Open { .. })
+                && !std::mem::replace(&mut self.has_sent, true)
+            {
+                for _ in 0..1_000 {
+                    link.pipes.up.push_slice(&[7; 16 * 1024]);
+                }
+            }
+            let is_over = env.now >= at;
+            locked(&self.seen)[usize::from(is_over)] =
+                Some((link.pipes.up.len(), link.pipes.down.len()));
+            if is_over {
+                self.at = None;
+            }
+        }
+
+        fn wake_at(&self) -> Option<Instant> {
+            self.at
+        }
+    }
+
+    /// The process freezes, and a time runs out meanwhile. The machine does not judge by it before it has what
+    /// came, and before the system was offered what waits.
+    #[tokio::test]
+    async fn after_a_freeze_the_sockets_come_before_the_time() {
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let at = Instant::now() + Duration::from_secs(3);
+        let seen = Arc::default();
+        let shared = Shared::new(Box::new(Watches {
+            inner: OneEach::default(),
+            at: Some(at),
+            has_sent: false,
+            seen: Arc::clone(&seen),
+        }));
+        let _stream = stream(&shared, &listener).await;
+        let mut far = listener.accept().await.unwrap().0.into_std().unwrap();
+        // Everything on the way fills up.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Everything runs on this thread, so nothing of ours does until the next `await`.
+        far.set_nonblocking(false).unwrap();
+        let quiet = Duration::from_millis(50);
+        far.set_read_timeout(Some(quiet)).unwrap();
+        far.write_all(b"word").unwrap();
+        let mut part = vec![0; 1 << 20];
+        while far.read(&mut part).is_ok() {}
+        // So long that it counts as a freeze. Windows needs that here: one wait for the sockets tells one thing of
+        // each, that something has come, and only the next one tells that there is room.
+        std::thread::sleep((at + LATE * 2).saturating_duration_since(Instant::now()));
+        tokio::time::sleep(LATE).await;
+        let seen = *locked(&seen);
+        let [Some((before, 0)), Some((after, 4))] = seen else {
+            panic!("{seen:?}");
+        };
+        assert!(after < before, "{seen:?}");
     }
 
     /// A transport with frames that notes how much came at once.
