@@ -13,6 +13,8 @@ cargo-fuzz = true
 [dependencies]
 bytes = "1.11.1"
 libfuzzer-sys = "0.4"
+# The sum of a file with users, which nobody finds by chance.
+rock = { git = "https://github.com/deknowny/rock-crypto.git", rev = "abb3b723", default-features = false, features = ["asm", "std"] }
 zray = { path = ".." }
 zray-hysteria2 = { path = "../crates/hysteria2" }
 zray-http3 = { path = "../crates/http3" }
@@ -20,6 +22,7 @@ zray-machine = { path = "../crates/machine" }
 zray-quic = { path = "../crates/quic", default-features = false, features = ["fuzzing"] }
 # Plays a server's bytes to one machine and notices what is not a panic: loops, silence, bombs.
 zray-simnet = { path = "../crates/simnet" }
+zray-server = { path = "../crates/server" }
 zray-hysteria1 = { path = "../crates/hysteria1" }
 zray-tuic = { path = "../crates/tuic" }
 
@@ -61,6 +64,27 @@ bench = false
 [[bin]]
 name = "quic_tls"
 path = "fuzz_targets/quic_tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1"
+path = "fuzz_targets/http1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xhttp"
+path = "fuzz_targets/xhttp.rs"
 test = false
 doc = false
 bench = false

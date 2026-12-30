@@ -1085,12 +1085,14 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "libfuzzer-sys",
+ "rock",
  "zray",
  "zray-http3",
  "zray-hysteria1",
  "zray-hysteria2",
  "zray-machine",
  "zray-quic",
+ "zray-server",
  "zray-simnet",
  "zray-tuic",
 ]
@@ -1213,6 +1215,17 @@ dependencies = [
  "zray-machine",
  "zray-outbound",
  "zray-quic",
+]
+
+[[package]]
+name = "zray-server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rock",
+ "serde_json",
+ "thiserror",
+ "zray-machine",
 ]
 
 [[package]]

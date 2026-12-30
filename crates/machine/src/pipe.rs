@@ -259,6 +259,12 @@ impl Pipe {
         Some(&self.chunks[0][..count])
     }
 
+    /// What waits, chunk by chunk from the front, not taken yet: for a writer that hands over many at
+    /// once, and then tells with [`Pipe::skip`] how much was accepted.
+    pub fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        self.chunks.iter().map(|chunk| &chunk[..])
+    }
+
     /// Exactly `count` bytes in one piece; `None` (and nothing taken) until they are there.
     pub fn take(&mut self, count: usize) -> Option<BytesMut> {
         self.peek(count)?;
@@ -535,6 +541,20 @@ mod tests {
             pipe.push(chunk);
             assert_eq!(pipe.chunks.back().map(|last| last.as_ptr()), Some(place));
         }
+    }
+
+    #[test]
+    fn pieces_are_shown_as_they_are_and_stay() {
+        let mut pipe = Pipe::new(100);
+        assert_eq!(pipe.pieces().count(), 0);
+        for part in [&b"ab"[..], b"cde", b"f"] {
+            pipe.push_slice(part);
+        }
+        pipe.skip(3);
+        let version = pipe.version();
+        let shown: Vec<_> = pipe.pieces().collect();
+        assert_eq!(shown, [&b"de"[..], b"f"]);
+        assert_eq!((pipe.len(), pipe.version()), (3, version));
     }
 
     /// A unit may begin at the end of one read and go on in the next.
