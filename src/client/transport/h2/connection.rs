@@ -69,6 +69,9 @@ const SECOND: i128 = 1_000_000_000;
 /// How long the answer to any question may take. Then the connection is dead, unless
 /// [`Connection::silence`] says otherwise.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
+/// The system has just taken something, for the first time in long. A living line takes again within this time, or
+/// the server answers. See [`Connection::reprieve`].
+const REPRIEVE: Duration = Duration::from_secs(2);
 /// More silence than this is not waited for, whatever the application says.
 const MOST_SILENCE: Duration = Duration::from_secs(24 * 3600);
 /// Silence after a question that makes the connection doubtful: three round trips, but not
@@ -547,9 +550,14 @@ pub(crate) struct Connection {
     is_unheard: bool,
     /// Bytes that waited to be sent the last time.
     unsent: usize,
+    /// How much the line had taken when somebody [in line](Connection::in_line_until) looked last, and since when
+    /// it has been no more.
+    stands: Option<(u64, Instant)>,
     /// When the system first took some of them after a silence, and since then no word came. Once
     /// alone proves nothing.
     took_at: Option<Instant>,
+    /// See [`Connection::reprieve`]. Until the next word of the server.
+    reprieved_until: Option<Instant>,
     /// `PING`s so far.
     pings: u64,
     /// `PING`s since the last headers or data.
@@ -652,7 +660,9 @@ impl Connection {
             }),
             is_unheard: true,
             unsent: 0,
+            stands: None,
             took_at: None,
+            reprieved_until: None,
             probe: None,
             probed_at: None,
             probes: 0,
@@ -1303,15 +1313,31 @@ impl Connection {
         })
     }
 
+    /// See [`Carrier::in_line_until`](super::super::carrier::Carrier::in_line_until). What others hear does not
+    /// put it off: the server may go on sending and read nothing.
+    pub(super) fn in_line_until(&mut self, id: u32, wire: &Duplex) -> Option<Instant> {
+        if !self.is_in_line(id, wire) {
+            return None;
+        }
+        let taken = wire.up.removed();
+        let since = match self.stands {
+            // Whoever is in line has something before them, so the line has not been empty since then.
+            Some((count, since)) if count == taken => since,
+            _ => self.now,
+        };
+        self.stands = Some((taken, since));
+        Some(since + PROBE_TIMEOUT)
+    }
+
     /// See [`Carrier::reach`](super::super::carrier::Carrier::reach). The system and the network hold much
     /// that has left the wire, and a server that has not seen it gives no window back.
-    pub(super) fn reach(&mut self, id: u32, wire: &mut Duplex) -> Reach {
+    pub(super) fn reach_until(&mut self, id: u32, wire: &mut Duplex) -> (Reach, Option<Instant>) {
         let Some(one) = self.exchanges.get_mut(&id) else {
-            return Reach::Unknown;
+            return (Reach::Unknown, None);
         };
         let is_let_out = one.window > 0 && self.window > 0;
         if one.is_sent || one.broken.is_some() || is_let_out {
-            return Reach::Unknown;
+            return (Reach::Unknown, None);
         }
         // Its own window waits only for its own data, whatever others do; the connection's for everybody's.
         let is_own = one.window <= 0;
@@ -1333,20 +1359,20 @@ impl Connection {
         };
         let is_over = !is_own && is_long(since);
         if let Some((_, at)) = one.there.filter(|(count, _)| *count == behind || is_over) {
-            return Reach::There(at);
+            return (Reach::There(at), None);
         }
         if is_over {
-            return Reach::Unknown;
+            return (Reach::Unknown, None);
         }
         // Later answers, to questions of others, say nothing new.
         if let Some((_, at)) = self.reached.filter(|(count, _)| *count >= behind) {
             // A late answer does not put the end off beyond that time.
             let at = at.min(since + PROBE_TIMEOUT);
             one.there = Some((behind, at));
-            return Reach::There(at);
+            return (Reach::There(at), None);
         }
         if is_long(since) {
-            return Reach::Unknown;
+            return (Reach::Unknown, None);
         }
         let question = self.question.as_ref();
         let question = question.filter(|one| one.ping.is_some() && one.behind >= behind);
@@ -1355,15 +1381,16 @@ impl Connection {
         let asked_at = self.probe.as_ref().map(|one| one.sent);
         if let Some(at) = asked_at.or_else(|| question.map(|one| one.sent)) {
             return if is_long(at) {
-                Reach::Unknown
+                (Reach::Unknown, None)
             } else {
-                Reach::Underway
+                (Reach::Underway, Some(at.min(since) + PROBE_TIMEOUT))
             };
         }
         if let Some(at) = self.probed_at
             && now.saturating_duration_since(at) < PROBE_PAUSE
         {
-            return Reach::Underway;
+            let until = (at + PROBE_PAUSE).min(since + PROBE_TIMEOUT);
+            return (Reach::Underway, Some(until));
         }
         // One is always left for the question whether the connection lives.
         let may_ask = if self.counts_pings {
@@ -1373,7 +1400,7 @@ impl Connection {
         };
         if !may_ask {
             // Nobody can say it, so the time runs out as with a silent server.
-            return Reach::Underway;
+            return (Reach::Underway, Some(since + PROBE_TIMEOUT));
         }
         self.pings += 1;
         if self.counts_pings {
@@ -1389,7 +1416,12 @@ impl Connection {
             sent: now,
             behind: self.uploads.sent,
         });
-        Reach::Underway
+        (Reach::Underway, Some(since + PROBE_TIMEOUT))
+    }
+
+    #[cfg(test)]
+    fn reach(&mut self, id: u32, wire: &mut Duplex) -> Reach {
+        self.reach_until(id, wire).0
     }
 
     /// Some of the request's body was in the wire when the connection broke. What the system held is
@@ -1578,9 +1610,11 @@ impl Connection {
         }
         // The system takes only a part of what waits: it is full, and gets room from what the
         // server confirms. Our question stands behind all that.
-        let is_draining = !wire.up.is_empty() && wire.up.len() < self.unsent && self.is_flowing();
+        let has_moved = wire.up.len() < self.unsent;
+        let is_draining = !wire.up.is_empty() && has_moved && self.is_flowing();
         if is_news {
             self.took_at = None;
+            self.reprieved_until = None;
         }
         if is_news || is_draining {
             self.last_heard = now;
@@ -1634,6 +1668,9 @@ impl Connection {
             if self.is_stopped() {
                 self.ask_as_well(wire);
             }
+        }
+        if has_moved {
+            self.reprieve();
         }
         if let Some(question) = &self.question
             && let Some(deadline) = self.deadline()
@@ -1694,6 +1731,18 @@ impl Connection {
         !is_long(self.last_heard) || is_long(*self.took_at.get_or_insert(self.now))
     }
 
+    /// The system has taken something when the time is over, or nearly. While the process was frozen the time ran
+    /// out and nobody gave the system more, so that a living line had no chance to show itself. It gets one, and
+    /// only one until the server is heard: a dead line, too, may take a little now and then. After a change of
+    /// network the old line gets none.
+    fn reprieve(&mut self) {
+        let until = self.now + REPRIEVE;
+        let is_ending = self.deadline().is_some_and(|at| at < until);
+        if is_ending && self.reprieved_until.is_none() && !self.is_suspect {
+            self.reprieved_until = Some(until);
+        }
+    }
+
     /// Whether the last [`Connection::receive`] found something new from the server. The next
     /// one may be at the same moment, and then it is old.
     pub(super) const fn has_news(&self) -> bool {
@@ -1739,11 +1788,12 @@ impl Connection {
             let slow = slow.min(self.last_heard + MOST_SLOW).min(deadline);
             one.wait_until.max(least).max(slow)
         });
-        Some(match dead_at {
+        let end = match dead_at {
             Some(at) if self.is_suspect => at.min(deadline),
             Some(at) => at,
             None => deadline,
-        })
+        };
+        Some(self.reprieved_until.map_or(end, |until| end.max(until)))
     }
 
     /// The same for a request that is the question. With a keepalive of its own a `PING` goes first.
@@ -4693,10 +4743,58 @@ mod tests {
         for asked in [0, MAX_ASKS] {
             let usual = stuck_given_up_after(asked, &[]);
             assert!(usual.is_some_and(|second| second <= 30), "{usual:?}");
-            for second in [2, 9, 12, 24] {
+            for second in [2, 9, 12] {
                 assert_eq!(stuck_given_up_after(asked, &[second]), usual, "{second}");
             }
+            // Just before the end, or when it is over: the line has two more seconds to take again.
+            let usual = usual.unwrap();
+            for (second, end) in [(usual - 1, usual + 1), (usual, usual + 2)] {
+                let found = stuck_given_up_after(asked, &[second]);
+                assert_eq!(found, Some(end), "{second}, {asked} asked");
+            }
         }
+    }
+
+    /// The server is gone, and every 1.9 s the system takes the little that the application has written. That puts
+    /// the end off once.
+    #[test]
+    fn a_dead_line_is_reprieved_once() {
+        let given_up_after = |takes: bool| {
+            let (mut connection, mut wire, now) = heard();
+            connection.silence = Duration::from_secs(20);
+            connection.keep_alive = Some(Duration::from_secs(330));
+            connection.window = 1 << 20;
+            connection.exchanges.get_mut(&1).unwrap().window = 1 << 20;
+            connection.uploads.rate = Some(FAST);
+            (1..100_u32).find(|turn| {
+                connection.send(1, &[0; 100], false, &mut wire);
+                connection.credit(&mut wire);
+                if takes {
+                    wire.up.skip(usize::MAX);
+                }
+                let time = now + Duration::from_millis(1_900) * *turn;
+                connection.receive(time, &mut wire).is_err()
+            })
+        };
+        let usual = given_up_after(false).unwrap();
+        let reprieved = given_up_after(true).unwrap();
+        assert!(
+            (usual + 1..=usual + 2).contains(&reprieved),
+            "{usual} and {reprieved} times 1.9 s"
+        );
+    }
+
+    #[test]
+    fn a_line_of_the_old_network_is_not_reprieved() {
+        let (mut connection, mut wire, now) = heard();
+        connection.send(1, &[0; 2_000], false, &mut wire);
+        connection.question(true);
+        connection.receive(now, &mut wire).unwrap();
+        connection.credit(&mut wire);
+        wire.up.skip(100);
+        let end = now + PING_TIMEOUT;
+        assert!(connection.receive(end - LEAST_MARGIN, &mut wire).is_ok());
+        assert!(connection.receive(end, &mut wire).is_err());
     }
 
     /// Nothing but the room it makes tells that the line is alive: the answers stand behind the queue.

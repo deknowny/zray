@@ -158,8 +158,12 @@ const LAST_DATA: Duration = Duration::from_secs(2);
 pub(crate) enum Rest {
     /// The connection cannot tell.
     Unknown,
-    /// It stands in line, maybe behind others, or has moved just now where the driver does not see it.
+    /// It has moved just now where the driver does not see it.
     Moving,
+    /// It stands in line, maybe behind others. If the line takes nothing more: until then.
+    InLine(Instant),
+    /// The server has not said yet that it has all that came before. If it stays silent: until then.
+    Asked(Instant),
     /// The server lets nothing more in. If it is known since when it has all that came before: then.
     Held(Option<Instant>),
 }
@@ -174,6 +178,10 @@ pub(crate) struct Following {
     over_at: Option<Instant>,
     /// When the upload last had a reason to stand other than the server.
     moved_at: Option<Instant>,
+    /// Or it still has one, but no longer than until then.
+    until: Option<Instant>,
+    /// That was the line.
+    is_in_line: bool,
     /// It has stood still for too long. What is left may still go out, and then nothing is lost.
     is_given_up: bool,
     wake_at: Option<Instant>,
@@ -193,9 +201,22 @@ impl Following {
         self.wake_at = None;
         match rest {
             Rest::Moving => self.moved_at = Some(now),
+            // Whatever the server says and the line takes wakes everybody who waits, so nobody has to look
+            // before.
+            Rest::InLine(_) | Rest::Asked(_) | Rest::Unknown => {}
             Rest::Held(since) => self.moved_at = self.moved_at.max(since),
-            Rest::Unknown => {}
         }
+        // The answer to a question says since when the server has it all. That may be long ago, and says nothing
+        // about a line that has just let the upload go.
+        if self.is_in_line || matches!(rest, Rest::Held(None) | Rest::Unknown) {
+            let until = self.until.map(|until| until.min(now));
+            self.moved_at = self.moved_at.max(until);
+        }
+        self.is_in_line = matches!(rest, Rest::InLine(_));
+        self.until = match rest {
+            Rest::InLine(until) | Rest::Asked(until) => Some(until),
+            _ => None,
+        };
         let was_given_up = std::mem::take(&mut self.is_given_up);
         let has_ended = entry.pipes.up.is_ended();
         entry.upload = if is_lost || entry.upload == Upload::Cut && !was_given_up {
@@ -210,10 +231,8 @@ impl Following {
                 self.over_at.get_or_insert(now);
             }
             let theirs = self.over_at.map(|over_at| {
-                let since = self
-                    .moved_at
-                    .map_or(over_at, |moved_at| moved_at.max(over_at));
-                since + LAST_DATA
+                let since = self.until.or(self.moved_at);
+                since.map_or(over_at, |since| since.max(over_at)) + LAST_DATA
             });
             if has_left {
                 Upload::Untold
@@ -221,7 +240,7 @@ impl Following {
                 self.wake_at = Some(ours);
                 Upload::Asked
             } else if let Some(theirs) = theirs.filter(|theirs| now < *theirs) {
-                self.wake_at = Some(theirs);
+                self.wake_at = Some(self.until.unwrap_or(theirs));
                 Upload::Awaited
             } else if (matches!(rest, Rest::Held(Some(_)))
                 || matches!(rest, Rest::Held(None)) && entry.pipes.up.is_empty())
@@ -447,7 +466,16 @@ impl<C: Carrier> Scene<'_, '_, C> {
         if !C::KNOWS_LINE {
             return Rest::Unknown;
         }
-        if self.is_in_line(request) || has_moved && pipes.up.is_empty() {
+        let line = self.pool.get(self.links, request.link);
+        let until = line.and_then(|(connection, wire)| connection.in_line_until(request.id, wire));
+        if let Some(until) = until {
+            return if self.env.now < until {
+                Rest::InLine(until)
+            } else {
+                Rest::Held(Some(until))
+            };
+        }
+        if has_moved && pipes.up.is_empty() {
             return Rest::Moving;
         }
         // Only then a rest may be a loss, and somebody has to be there to hear of it.
@@ -457,9 +485,9 @@ impl<C: Carrier> Scene<'_, '_, C> {
         }
         let line = self.pool.get(self.links, request.link);
         match line.map(|(connection, wire)| connection.reach(request.id, wire)) {
-            Some(Reach::Underway) => Rest::Moving,
-            Some(Reach::There(at)) => Rest::Held(Some(at)),
-            Some(Reach::Unknown) | None => Rest::Held(None),
+            Some((Reach::Underway, until)) => until.map_or(Rest::Moving, Rest::Asked),
+            Some((Reach::There(at), _)) => Rest::Held(Some(at)),
+            Some((Reach::Unknown, _)) | None => Rest::Held(None),
         }
     }
 
@@ -1041,6 +1069,52 @@ mod tests {
 
     use super::super::connection::Connection;
     use super::*;
+
+    /// While the server is asked or the line is full an upload wants no turn before the time is over. The 2 s run
+    /// from the answer, from the end of that time, or from when nobody waits for it any more. After the line they
+    /// never run from an answer that came before.
+    #[test]
+    fn a_question_wakes_nobody_before_its_time() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let (asked, in_line) = (Rest::Asked(at(85)), Rest::InLine(at(85)));
+        for (first, then, rest, wanted) in [
+            (asked, 30, Rest::Held(Some(at(29))), 31),
+            (asked, 85, Rest::Held(None), 87),
+            (asked, 40, Rest::Held(None), 42),
+            (asked, 40, Rest::Unknown, 42),
+            (in_line, 30, Rest::Held(Some(start)), 32),
+            (in_line, 30, Rest::Held(None), 32),
+            (in_line, 30, Rest::Unknown, 32),
+            (in_line, 85, Rest::Held(Some(at(85))), 87),
+        ] {
+            let mut streams = Streams::default();
+            let id = streams.add();
+            let entry = streams.get_mut(id).unwrap();
+            entry.pipes.up.finish();
+            entry.pipes.down.finish();
+            let mut following = Following::default();
+            following.follow(start, entry, false, false, first);
+            assert_eq!(following.wake_at(), Some(at(2)));
+            following.follow(at(2), entry, false, false, first);
+            assert_eq!(following.wake_at(), Some(at(85)));
+            assert_eq!(entry.upload, Upload::Awaited);
+            following.follow(at(then), entry, false, false, rest);
+            assert_eq!(
+                following.wake_at(),
+                Some(at(wanted)),
+                "{first:?}, {then}, {rest:?}"
+            );
+            following.follow(at(wanted), entry, false, false, rest);
+            assert_eq!(following.wake_at(), None);
+            let is_known = rest != Rest::Unknown;
+            assert_eq!(
+                entry.upload == Upload::Cut,
+                is_known,
+                "{first:?}, {then}, {rest:?}"
+            );
+        }
+    }
 
     /// What the tunnels of the test know of each other.
     #[derive(Default)]

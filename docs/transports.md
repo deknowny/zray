@@ -130,7 +130,9 @@ loss nobody hears of.
 
 The error after an answer means that the server did not take the rest within 2 s, not that the rest is gone for good: it
 still goes out if the server lets it in later and the application has not left. Over HTTP/2 no time runs while the rest
-waits for the line, behind other streams or on a slow network. If the server's window is closed, it may only not have
+waits for the line, behind other streams or on a slow network, as long as the line takes something. If it has taken not
+a byte for 85 s, the rest counts as lost and the error comes 2 s later, even if the server still sends to others.
+If the server's window is closed, it may only not have
 seen yet what filled it, so the client sends a `PING` behind that, and the 2 s begin with the answer. If the server
 falls silent, an application that ends its upload may wait up to 90 s for the error. Nothing waits like that for one
 that has left. The number of such questions is limited. gRPC servers hang up on a client with too many `PING`s, and
@@ -485,7 +487,10 @@ The library does not watch the device. An application on a phone calls two funct
   into `Platform::network` first: the notes are about the former network.
 - `revive()` when the process runs again after a suspension. It asks whether the connections are alive and
   does not replace `network_changed()`: if both happened, call both. Without the call, too, what came over TCP while
-  the process was frozen is read first, so a connection whose answer is already there is not given up.
+  the process was frozen is read first, so a connection whose answer is already there is not given up. Over HTTP/2 the
+  question may still stand in line behind an upload then, and there is no answer yet. The connection lives on if the
+  line takes data again one to two seconds after the first time, or the server says something by then. Known limit: a
+  living line that is slower than that is given up.
 
 Over XHTTP `packet-up` and `stream-up` on HTTP/2 neither sends anything by itself, with one exception: after
 `network_changed()` a `PING` goes out on every connection where somebody waits, and if it is not answered they get
@@ -685,6 +690,9 @@ one target that is not allowed, such as port 443 with the flow `xtls-rprx-vision
   Data that the system takes after a second of silence counts as a sign of life only from the second time on, a second
   or more after the first: the room may have been there all along. Linux took half a megabyte 25 s after the server
   was gone, and an upload with `Limits::silence` of 30 s got its error after 55 s. A line that is only slow takes again.
+  The first time, if it comes when the connection is about to be given up, puts that off until 2 s later, once until
+  the server says something, and not after `network_changed()`: the process may have been frozen, and nobody has given
+  the line anything to take.
   Known limit: on a line that was fast and suddenly lets the system take only every 16 s or less often (every 13 s
   with 20 s) the second time comes too late, and the upload breaks. Where the line was measured to be slow the queue
   has its time.
