@@ -4439,6 +4439,119 @@ mod tests {
         }
     }
 
+    /// Waits until the writers have filled it, up to `least` or more, and wait themselves.
+    async fn until_full(ceiling: &Ceiling, least: usize) {
+        let mut before = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = ceiling.kept();
+            if now >= least && now == before {
+                return;
+            }
+            before = now;
+        }
+    }
+
+    /// Where the room comes from that writers wait for.
+    #[derive(Clone, Copy, Debug)]
+    enum Room {
+        /// From writers of other connections, who go in the middle of a write.
+        Left,
+        /// From other connections, whose network takes what waits there.
+        Taken,
+        /// Everywhere the network takes something, and half of the writers go.
+        Both,
+    }
+
+    /// Four shared connections under one ceiling. Sixteen writers fill it, and sixteen others wait until these give
+    /// room. Unless it comes from both, nothing of the others' own moves: only the ceiling can wake them.
+    async fn many_connections_under_one_ceiling(room: Room) {
+        const WRITERS: usize = 16;
+        // If nothing moves, the first keep 64 KiB each, and only without that there is room for all of the others.
+        // These keep 32 KiB then, and the rest is so small that it goes in at once or not at all.
+        let (limit, size) = match room {
+            Room::Left | Room::Taken => (1_280 * 1024, 48_000),
+            Room::Both => (256 * 1024, 1_000_000),
+        };
+        let data: &'static [u8] = &[7; 1_000_000];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let connector = connector(&listener);
+        tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.push(stream);
+            }
+        });
+        let ceiling = Ceiling::new(limit);
+        let connections = [(); 4].map(|()| {
+            Shared::new(Box::new(Holds {
+                inner: OneEach::default(),
+                piece: usize::MAX,
+                held: u64::MAX,
+            }))
+        });
+        let (givers, takers) = match room {
+            Room::Left | Room::Taken => connections.split_at(2),
+            Room::Both => (&connections[..], &connections[..]),
+        };
+        let write = async |shared: &[Shared], size: usize| {
+            let mut writers = tokio::task::JoinSet::new();
+            for shared in shared.iter().cycle().take(WRITERS) {
+                let share = Some(ceiling.share());
+                let opening = Opening::silent(Instant::now() + Duration::from_secs(20), 1);
+                let below = shared.open(&connector, Alpn::Default, &opening).await;
+                let below = below.unwrap();
+                below.count(share.clone());
+                let mut stream = LayerStream::new(Box::new(Transparent), below).under(share);
+                writers.spawn(async move {
+                    stream.write_all(&data[..size]).await.unwrap();
+                    // Its account stays open.
+                    stream
+                });
+            }
+            writers
+        };
+        let mut first = write(givers, data.len()).await;
+        until_full(&ceiling, limit / 2).await;
+        let others = write(takers, size).await;
+        until_full(&ceiling, limit).await;
+        match room {
+            Room::Left => first.shutdown().await,
+            Room::Taken => givers.iter().for_each(Shared::network_changed),
+            Room::Both => {
+                connections.iter().for_each(Shared::network_changed);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                first.shutdown().await;
+            }
+        }
+        let others = others.join_all().await;
+        let first = first.join_all().await;
+        connections.iter().for_each(Shared::network_changed);
+        while ceiling.kept() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop((first, others));
+    }
+
+    /// Several threads move the connections, so one gives room to the writers of the others while they do the same
+    /// for its own. Nobody waits for ever.
+    #[test]
+    fn connections_on_many_threads_share_a_ceiling() {
+        for room in [Room::Left, Room::Taken, Room::Both].repeat(4) {
+            let (done, is_done) = std::sync::mpsc::channel();
+            // Threads that wait for each other's locks would never let the runtime end.
+            std::thread::spawn(move || {
+                let mut runtime = tokio::runtime::Builder::new_multi_thread();
+                let runtime = runtime.worker_threads(4).enable_all().build().unwrap();
+                runtime.block_on(many_connections_under_one_ceiling(room));
+                drop(runtime);
+                done.send(()).unwrap();
+            });
+            let result = is_done.recv_timeout(Duration::from_secs(20));
+            assert_eq!(result, Ok(()), "{room:?}: a lost wake or a deadlock");
+        }
+    }
+
     /// Ends every stream it has when told about the network.
     #[derive(Default)]
     struct EndsOnSignal {
