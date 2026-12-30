@@ -2069,3 +2069,90 @@ fn a_server_that_takes_little() {
         assert!(slowest_beside(keep, UPLOADS, alone, little) < SECOND);
     }
 }
+
+/// Asks for echoes of `len` bytes that nobody reads.
+fn leave_unread(world: &mut World, count: usize, len: usize) -> Vec<StreamId> {
+    let data = pattern(len);
+    let streams: Vec<_> = (0..count)
+        .map(|_| {
+            let stream = world.client.open_bi().unwrap();
+            assert_eq!(world.client.write(stream, &data), Write::Accepted(len));
+            stream
+        })
+        .collect();
+    world.run_for(3 * SECOND);
+    streams
+}
+
+fn read_all(world: &mut World, stream: StreamId) -> usize {
+    let mut count = 0;
+    while let Read::Data(data) = world.client.read(stream, usize::MAX) {
+        count += data.len();
+    }
+    count
+}
+
+#[test]
+fn unread_answers_leave_the_others_their_room() {
+    const KIB: u32 = 1024;
+    let setup = || Setup {
+        holds: Some([150 * KIB, 60 * KIB]),
+        ..Setup::default()
+    };
+    // Without more room nobody gets anything.
+    let mut world = World::new(setup());
+    world.connect();
+    leave_unread(&mut world, 3, 100 * 1024);
+    world.client.note_unread(3);
+    assert_eq!(world.ask(10 * SECOND), None);
+    assert_eq!(world.client.lent(), 0);
+
+    let mut world = World::new(setup());
+    world.connect();
+    world.client.lend_room(150 * KIB, 60 * KIB, 300 * KIB);
+    let unread = leave_unread(&mut world, 3, 100 * 1024);
+    world.client.note_unread(3);
+    assert_eq!(world.client.lent(), 150 * 1024);
+    let time = world.ask(10 * SECOND).expect("an answer");
+    assert!(time < SECOND, "{time:?}");
+    // Given up: what lies of them pays for the room they had.
+    world.client.note_unread(0);
+    assert_eq!(world.client.lent(), 150 * 1024);
+    for stream in unread {
+        world.client.stop(stream, 0_u32.into());
+        world.client.reset(stream, 0_u32.into());
+    }
+    assert_eq!(world.client.lent(), 0);
+    let data = pattern(400 * 1024);
+    assert!(world.echo(&data, 60 * SECOND, |_, _| {}) == data);
+    let time = world.ask(10 * SECOND).expect("an answer");
+    assert!(time < SECOND, "{time:?}");
+}
+
+/// Many short clips one after another, each looked at for a moment. They are given up before the window is
+/// smaller, so the debt is as large as it can be.
+#[test]
+fn answers_given_up_do_not_let_the_server_send_ever_more() {
+    const KIB: u32 = 1024;
+    let mut world = World::new(Setup {
+        holds: Some([150 * KIB, 60 * KIB]),
+        ..Setup::default()
+    });
+    world.connect();
+    world.client.lend_room(150 * KIB, 60 * KIB, 300 * KIB);
+    for _ in 0..20 {
+        let stream = leave_unread(&mut world, 1, 50 * 1024)[0];
+        world.client.note_unread(1);
+        world.client.stop(stream, 0_u32.into());
+        world.client.reset(stream, 0_u32.into());
+        world.client.note_unread(0);
+        assert!(world.client.lent() <= 150 * 1024, "{}", world.client.lent());
+    }
+    // As much as may ever come lies unread now, and no byte more.
+    let unread = leave_unread(&mut world, 8, 100 * 1024);
+    world.client.note_unread(8);
+    world.run_for(3 * SECOND);
+    let count: usize = unread.iter().map(|id| read_all(&mut world, *id)).sum();
+    println!("{count} bytes came");
+    assert!((250 * 1024..=300 * 1024).contains(&count), "{count}");
+}

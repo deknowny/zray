@@ -324,6 +324,14 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   share one limit on what the server has not confirmed yet, 4 MiB, and 128 KiB above it are only
   for streams that have written little lately. HTTP/3 keeps no such room. It does not help where the server itself
   takes less on the whole connection than the network holds: a new stream waits there as before.
+- Over Hysteria 1, Hysteria 2 and TUIC an answer that the application does not read takes no room from the others. For
+  each one that it has not kept up with for a second, the server may send 6 MiB more, until that answer has been read
+  to the end or given up. In all it may send 30 MiB that nobody has read, 15 MiB without such answers. So beside three
+  of them 12 MiB are free, and five stop all others on the connection until something is read. All of it lies in
+  memory. What QUIC has allowed it cannot take back: the extra room stays until as much has been read, and until then
+  it counts in the 30 MiB. What has come of an answer that is given up counts as read. What was still on its way then
+  does not, and a short answer never fills its 6 MiB: after many of those, one after another, less than 12 MiB are
+  free beside three unread answers, or nothing, as without the extra room. An answer that is read brings it back.
 
 ## Several uploads at once (HTTP/2)
 
@@ -479,10 +487,14 @@ It does not count:
 - what is left of a stream after the application has dropped it. That has a limit of its own, 8 MiB for all such
   streams of a server.
 
-HTTP/3, Hysteria and TUIC have a limit for each connection instead: at most 15 MiB of answers that nobody has read,
-all streams together, and 4 MiB of uploads that the server has not confirmed. Both hold without a ceiling, too. An
-answer that waits unread takes a part of the 15 MiB away from the other streams of its connection until it is read or
-dropped.
+HTTP/3, Hysteria and TUIC have limits for each connection instead, all its streams together: one for answers that
+nobody has read, and 4 MiB for uploads that the server has not confirmed. Both hold without a ceiling, too. For answers
+it is:
+
+- over HTTP/3 15 MiB. An answer that waits unread takes a part of that away from the other streams of its connection
+  until it is read or dropped;
+- over Hysteria 1, Hysteria 2 and TUIC 30 MiB. Beside three answers that wait unread up to 12 MiB of that are free for
+  the others. When there is less is told under [Decisions](#decisions).
 
 A UDP session keeps at most 64 datagrams and 512 KiB of their data in each direction for an application that is slow
 to receive. A small one that came over QUIC may keep the network packet it was in, usually up to 1.5 KB, so 64 of them
