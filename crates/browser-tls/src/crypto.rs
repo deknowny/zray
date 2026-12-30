@@ -215,7 +215,13 @@ impl Aead {
 
     /// Encrypts `buffer` in place and appends the tag.
     fn seal(&self, nonce: [u8; 12], aad: &[u8], buffer: &mut Vec<u8>) {
-        let tag: [u8; TAG_LEN] = match self {
+        let tag = self.seal_in_place(nonce, aad, buffer);
+        buffer.extend_from_slice(&tag);
+    }
+
+    /// Encrypts `buffer` in place; returns the tag.
+    fn seal_in_place(&self, nonce: [u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; TAG_LEN] {
+        match self {
             Self::Aes128(key) => {
                 key.seal_in_place_detached(&nonce, aad, buffer)
                     .expect("record below the AEAD limit")
@@ -232,8 +238,7 @@ impl Aead {
                     .expect("record below the AEAD limit");
                 *tag.as_bytes()
             }
-        };
-        buffer.extend_from_slice(&tag);
+        }
     }
 
     /// Checks and strips the tag, decrypting `buffer` in place.
@@ -362,7 +367,48 @@ impl DirectionKeys {
     /// Protects one record: `inner` is the plaintext with its content type and padding
     /// appended (TLSInnerPlaintext); returns the full record with header. TLS 1.2 has no padding:
     /// there it is dropped.
-    pub fn seal_record(&mut self, mut inner: Vec<u8>) -> Vec<u8> {
+    pub fn seal_record(&mut self, inner: Vec<u8>) -> Vec<u8> {
+        if let Layout::Tls12 { explicit_nonce } = self.layout {
+            return self.seal_tls12(inner, explicit_nonce);
+        }
+        let mut record = Vec::new();
+        self.seal_tls13(&[&inner], 0, &mut record);
+        record
+    }
+
+    /// Appends one protected record to `out`: `content` of this type with `padding` zeros after
+    /// it. The same record as of [`DirectionKeys::seal_record`], without a copy on the way.
+    pub fn seal_into(&mut self, content: &[u8], kind: u8, padding: usize, out: &mut Vec<u8>) {
+        if let Layout::Tls12 { explicit_nonce } = self.layout {
+            let inner = [content, &[kind]].concat();
+            out.extend_from_slice(&self.seal_tls12(inner, explicit_nonce));
+        } else {
+            self.seal_tls13(&[content, &[kind]], padding, out);
+        }
+    }
+
+    /// `inner` in parts, with `padding` zeros after it, encrypted where it is written.
+    /// Until then `out` holds plaintext: a failure must stay a panic, or it could be sent.
+    fn seal_tls13(&mut self, inner: &[&[u8]], padding: usize, out: &mut Vec<u8>) {
+        let length = inner.iter().map(|part| part.len()).sum::<usize>() + padding + TAG_LEN;
+        let header = [0x17, 0x03, 0x03, (length >> 8) as u8, length as u8];
+        out.reserve(header.len() + length);
+        out.extend_from_slice(&header);
+        let start = out.len();
+        for part in inner {
+            out.extend_from_slice(part);
+        }
+        out.resize(out.len() + padding, 0);
+        let nonce = self.nonce();
+        self.sequence += 1;
+        let tag = self.aead.seal_in_place(nonce, &header, &mut out[start..]);
+        out.extend_from_slice(&tag);
+    }
+
+    /// A record sealed step by step in buffers of its own, to compare with.
+    #[cfg(test)]
+    pub(crate) fn seal_apart(&mut self, content: &[u8], kind: u8, padding: usize) -> Vec<u8> {
+        let mut inner = [content, &[kind], &vec![0; padding]].concat();
         if let Layout::Tls12 { explicit_nonce } = self.layout {
             return self.seal_tls12(inner, explicit_nonce);
         }
@@ -371,10 +417,7 @@ impl DirectionKeys {
         let nonce = self.nonce();
         self.sequence += 1;
         self.aead.seal(nonce, &header, &mut inner);
-        let mut record = Vec::with_capacity(5 + inner.len());
-        record.extend_from_slice(&header);
-        record.extend_from_slice(&inner);
-        record
+        [&header[..], &inner].concat()
     }
 
     fn seal_tls12(&mut self, mut content: Vec<u8>, explicit_nonce: bool) -> Vec<u8> {
@@ -557,6 +600,38 @@ pub fn ticket_psk(hash: HashAlg, resumption_master: &[u8], nonce: &[u8]) -> Secr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sealed where it is sent from, a record is the same as sealed apart.
+    #[test]
+    fn a_record_is_the_same_wherever_it_is_sealed() {
+        for suite in [
+            CipherSuite::Aes128GcmSha256,
+            CipherSuite::Aes256GcmSha384,
+            CipherSuite::Chacha20Poly1305Sha256,
+        ] {
+            let iv = if suite == CipherSuite::Chacha20Poly1305Sha256 {
+                12
+            } else {
+                4
+            };
+            let tls13 = || DirectionKeys::new(suite, &[1; 48][..suite.hash().len()]);
+            let tls12 = || DirectionKeys::tls12(suite, &[4; 32][..suite.key_len()], &[5; 12][..iv]);
+            for (version, mut apart, mut in_place) in
+                [("1.3", tls13(), tls13()), ("1.2", tls12(), tls12())]
+            {
+                let (mut expected, mut out) = (b"before".to_vec(), b"before".to_vec());
+                for (size, padding) in [(1, 0), (100, 31), (16_383, 1), (16_384, 0)] {
+                    let content = vec![0; size];
+                    expected.extend(apart.seal_apart(&content, 23, padding));
+                    in_place.seal_into(&content, 23, padding, &mut out);
+                    let inner = [&content[..], &[23], &vec![0; padding]].concat();
+                    expected.extend(apart.seal_apart(&content, 23, padding));
+                    out.extend(in_place.seal_record(inner));
+                }
+                assert!(out == expected, "{suite:?}, TLS {version}");
+            }
+        }
+    }
 
     /// The published test vector of the TLS 1.2 PRF with SHA-256 (IETF TLS list, 2009).
     #[test]

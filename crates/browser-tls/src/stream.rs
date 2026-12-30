@@ -54,8 +54,6 @@ pub struct TlsStream<S> {
     /// Decrypted application data not yet read.
     plaintext: Vec<u8>,
     plaintext_read: usize,
-    /// Application bytes of the record being sealed.
-    pending: Vec<u8>,
     /// Sealed records not yet written.
     outgoing: Vec<u8>,
     outgoing_written: usize,
@@ -102,7 +100,6 @@ impl<S> TlsStream<S> {
             first_left: FIRST_BYTES,
             plaintext: Vec::new(),
             plaintext_read: 0,
-            pending: Vec::new(),
             outgoing: Vec::new(),
             outgoing_written: 0,
             post_handshake: record::HandshakeBuffer::default(),
@@ -184,27 +181,24 @@ impl<S> TlsStream<S> {
         self.shaping = shaping;
     }
 
-    /// Seals `pending` into one record (with the shaping's padding).
-    fn seal_pending(&mut self) -> Result<(), Error> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let content = std::mem::take(&mut self.pending);
+    /// Seals `content` as one record at the end of `outgoing`.
+    fn seal_application(&mut self, content: &[u8]) -> Result<(), Error> {
         let exact = self.records_sealed < self.shaping.exact_first_records;
         self.records_sealed += 1;
         let padded = match self.shaping.padding {
             Padding::Browser if !exact => browser_padded_len(content.len())?,
             _ => content.len(),
         };
-        let mut inner = content;
-        inner.push(record::APPLICATION_DATA);
         // Zero padding after the content type (RFC 8446 §5.4), within the plaintext limit.
         let padding = padded
-            .saturating_sub(inner.len() - 1)
-            .min((self.record_limit + 1).saturating_sub(inner.len()));
-        inner.resize(inner.len() + padding, 0);
-        let sealed = self.write_keys.seal_record(inner);
-        self.outgoing.extend_from_slice(&sealed);
+            .saturating_sub(content.len())
+            .min(self.record_limit.saturating_sub(content.len()));
+        self.write_keys.seal_into(
+            content,
+            record::APPLICATION_DATA,
+            padding,
+            &mut self.outgoing,
+        );
         Ok(())
     }
 
@@ -472,8 +466,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
             .max_record
             .min(this.record_limit)
             .min(data.len());
-        this.pending.extend_from_slice(&data[..count]);
-        if let Err(error) = this.seal_pending() {
+        if let Err(error) = this.seal_application(&data[..count]) {
             return Poll::Ready(Err(this.fail(error)));
         }
         // Start writing; what the transport does not take now goes before the next write.
@@ -485,18 +478,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Err(error) = this.seal_pending() {
-            return Poll::Ready(Err(this.fail(error)));
-        }
         ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Err(error) = this.seal_pending() {
-            return Poll::Ready(Err(this.fail(error)));
-        }
         this.seal_close_notify();
         this.write_closed = true;
         ready!(this.poll_drain(cx))?;
@@ -621,5 +608,137 @@ mod tests {
         inner.push(record::HANDSHAKE);
         let record = DirectionKeys::new(SUITE, &[2; 32]).seal_record(inner);
         assert!(matches!(read(&mut stream(record)), Poll::Ready(Err(_))));
+    }
+
+    /// Takes so many bytes at once and waits after every time.
+    struct Narrow {
+        most: usize,
+        is_ready: bool,
+        taken: Vec<u8>,
+    }
+
+    impl AsyncRead for Narrow {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Narrow {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.is_ready = !self.is_ready;
+            if !self.is_ready {
+                return Poll::Pending;
+            }
+            let count = data.len().min(self.most);
+            self.taken.extend_from_slice(&data[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every write begins a record, and only the limits cut it. The bytes outside are those of records
+    /// sealed one by one, whatever the transport takes at once, up to the switch below TLS and after it.
+    #[test]
+    fn records_begin_and_end_where_the_writes_do() {
+        const WRITES: [usize; 12] = [
+            1, 53, 87, 470, 1_330, 4_096, 8_171, 16_383, 16_384, 16_385, 40_000, 5,
+        ];
+        let versions = [
+            || DirectionKeys::new(SUITE, &[1; 32]),
+            || DirectionKeys::tls12(SUITE, &[4; 16], &[5; 4]),
+            || {
+                let suite = CipherSuite::Chacha20Poly1305Sha256;
+                DirectionKeys::tls12(suite, &[4; 32], &[5; 12])
+            },
+        ];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for (version, keys) in versions.into_iter().enumerate() {
+            for (record_limit, max_record) in [(16_384, 16_384), (16_384, 1_300), (4_000, 16_384)] {
+                for most in [1, 1_000, usize::MAX] {
+                    for padding in [Padding::None, Padding::Browser] {
+                        let what = format!(
+                            "{version}, {record_limit}, {max_record}, {most} at once, {padding:?}"
+                        );
+                        let exact_first_records = 2;
+                        let parts = Parts {
+                            write: keys(),
+                            read: keys(),
+                            alpn: None,
+                            resumed: false,
+                            session: None,
+                            shaping: Shaping {
+                                max_record,
+                                padding,
+                                exact_first_records,
+                            },
+                            record_limit,
+                        };
+                        let io = Narrow {
+                            most,
+                            is_ready: false,
+                            taken: Vec::new(),
+                        };
+                        let mut stream = TlsStream::new(io, Vec::new(), parts);
+                        let mut contents = Vec::new();
+                        for (number, size) in WRITES.into_iter().enumerate() {
+                            let data: Vec<u8> = (number as u8..=250).cycle().take(size).collect();
+                            let mut rest = &data[..];
+                            while !rest.is_empty() {
+                                let written = Pin::new(&mut stream).poll_write(&mut cx, rest);
+                                if let Poll::Ready(count) = written {
+                                    let count = count.unwrap();
+                                    let most = record_limit.min(max_record).min(rest.len());
+                                    assert_eq!(count, most, "{what}");
+                                    contents.push(rest[..count].to_vec());
+                                    rest = &rest[count..];
+                                }
+                            }
+                        }
+                        stream.write_raw();
+                        while Pin::new(&mut stream)
+                            .poll_write(&mut cx, b"below")
+                            .is_pending()
+                        {}
+
+                        let mut alone = keys();
+                        let mut taken = &stream.io.taken[..];
+                        for (number, content) in contents.iter().enumerate() {
+                            let length = usize::from(u16::from_be_bytes([taken[3], taken[4]]));
+                            // The padding is drawn at random; everything else follows from it.
+                            let zeros = if alone.is_tls13() {
+                                length - content.len() - 1 - crate::crypto::TAG_LEN
+                            } else {
+                                0
+                            };
+                            let may_pad = padding == Padding::Browser
+                                && number >= exact_first_records
+                                && content.len() < 1_300;
+                            assert!(zeros == 0 || may_pad, "{what}, {number}: {zeros}");
+                            assert!(content.len() + zeros <= record_limit, "{what}, {number}");
+                            let expected =
+                                alone.seal_apart(content, record::APPLICATION_DATA, zeros);
+                            assert!(taken.starts_with(&expected), "{what}, {number}");
+                            taken = &taken[expected.len()..];
+                        }
+                        assert_eq!(taken, &b"below"[..most.min(5)], "{what}");
+                    }
+                }
+            }
+        }
     }
 }

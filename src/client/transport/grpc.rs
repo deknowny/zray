@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use zray_machine::{DialError, LinkId, Pipe, Reason, Stage, StreamEntry, StreamState};
 
 use super::h2::Field;
@@ -138,12 +138,20 @@ impl Tunnel<Connection> for Call {
             }
         };
 
+        let mut has_sent = false;
         if self.framed.is_empty()
             && let Some(data) = whole_piece(&mut entry.pipes.up, MAX_PIECE)
         {
-            self.framed.push(message(&data));
+            if scene.takes_any_frame(request) {
+                let (head, length) = message_head(data.len());
+                scene.send_parts(request, &[&head[..length], &data[..]]);
+                has_sent = true;
+            } else {
+                self.framed.push(message(&data));
+            }
         }
-        let (has_sent, is_lost) = scene.upload_from(request, &mut self.framed);
+        let (has_moved, is_lost) = scene.upload_from(request, &mut self.framed);
+        has_sent |= has_moved;
         let mut moved = has_sent;
 
         let down = &mut entry.pipes.down;
@@ -256,25 +264,31 @@ impl Call {
 
 /// One message with `data` in field 1.
 pub(super) fn message(data: &[u8]) -> BytesMut {
-    let mut field = [0; 5];
-    let mut length = 0;
-    let mut rest = data.len();
+    let (head, length) = message_head(data.len());
+    let mut out = BytesMut::with_capacity(length + data.len());
+    out.extend_from_slice(&head[..length]);
+    out.extend_from_slice(data);
+    out
+}
+
+/// What stands before `size` bytes in field 1 of one message, and how much of it is used.
+fn message_head(size: usize) -> ([u8; 11], usize) {
+    // Room for the longest length of a message, five bytes; ours take two.
+    let mut head = [0; 11];
+    head[5] = 0x0a;
+    let mut length = 6;
+    let mut rest = size;
     loop {
         let last = rest < 0x80;
-        field[length] = rest as u8 & 0x7f | if last { 0 } else { 0x80 };
+        head[length] = rest as u8 & 0x7f | if last { 0 } else { 0x80 };
         length += 1;
         rest >>= 7;
         if last {
             break;
         }
     }
-    let mut out = BytesMut::with_capacity(data.len() + MAX_OVERHEAD);
-    out.put_u8(0);
-    out.put_u32((1 + length + data.len()) as u32);
-    out.put_u8(0x0a);
-    out.put_slice(&field[..length]);
-    out.put_slice(data);
-    out
+    head[1..5].copy_from_slice(&((length - 5 + size) as u32).to_be_bytes());
+    (head, length)
 }
 
 /// Takes the bytes out of messages as they arrive, without waiting for whole ones.

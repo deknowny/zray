@@ -1442,15 +1442,27 @@ impl Connection {
 
     /// Sends a piece of the request's body, not above [`Connection::quota`].
     pub(crate) fn send(&mut self, id: u32, data: &[u8], is_last: bool, wire: &mut Duplex) {
+        self.send_parts(id, &[data], is_last, wire);
+    }
+
+    /// [`Connection::send`] of a piece that lies in several places. It is one frame.
+    pub(crate) fn send_parts(
+        &mut self,
+        id: u32,
+        parts: &[&[u8]],
+        is_last: bool,
+        wire: &mut Duplex,
+    ) {
+        let length: usize = parts.iter().map(|part| part.len()).sum();
         let Some(one) = self.exchanges.get_mut(&id) else {
             return;
         };
         if one.is_sent || one.broken.is_some() {
             return;
         }
-        let is_known = self.uploads.send(self.now, data.len() as u64);
-        one.window -= data.len() as i64;
-        self.window -= data.len() as i64;
+        let is_known = self.uploads.send(self.now, length as u64);
+        one.window -= length as i64;
+        self.window -= length as i64;
         if self.window <= 0 {
             self.full.get_or_insert((self.now, 0));
         }
@@ -1459,8 +1471,8 @@ impl Connection {
         }
         one.is_sent = is_last;
         let flags = if is_last { flag::END_STREAM } else { 0 };
-        push_frame(wire, kind::DATA, flags, id, data);
-        if !data.is_empty() {
+        push_frame_parts(wire, kind::DATA, flags, id, parts);
+        if length > 0 {
             one.sent_to = wire.up.added();
             one.out_to = one.sent_to;
             one.behind = self.uploads.sent;
@@ -1472,7 +1484,7 @@ impl Connection {
             self.prolong();
         }
         if self.asks_behind {
-            if !data.is_empty() {
+            if length > 0 {
                 self.ask_behind(wire);
             }
         } else if self.is_quiet() {
@@ -2292,9 +2304,16 @@ fn put_header(out: &mut BytesMut, length: usize, kind: u8, flags: u8, id: u32) {
 
 /// Every frame is a chunk of its own, so TLS makes it a record of its own.
 fn push_frame(wire: &mut Duplex, kind: u8, flags: u8, id: u32, payload: &[u8]) {
-    let mut frame = BytesMut::with_capacity(FRAME_HEADER + payload.len());
-    put_header(&mut frame, payload.len(), kind, flags, id);
-    frame.extend_from_slice(payload);
+    push_frame_parts(wire, kind, flags, id, &[payload]);
+}
+
+fn push_frame_parts(wire: &mut Duplex, kind: u8, flags: u8, id: u32, payload: &[&[u8]]) {
+    let length = payload.iter().map(|part| part.len()).sum();
+    let mut frame = BytesMut::with_capacity(FRAME_HEADER + length);
+    put_header(&mut frame, length, kind, flags, id);
+    for part in payload {
+        frame.extend_from_slice(part);
+    }
     wire.up.push(frame);
 }
 

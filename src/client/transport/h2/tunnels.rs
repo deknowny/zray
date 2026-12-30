@@ -11,7 +11,8 @@ use zray_machine::{
 
 use super::super::carrier::{Carrier, Reach, Reply};
 use super::Field;
-use super::connection::value;
+use super::carried::number;
+use super::connection::{Connection, MAX_DATA, value};
 use super::pool::{Pool, Sharing};
 use super::rescue::Rescued;
 use crate::client::protocol::late_end::LateEnd;
@@ -613,6 +614,29 @@ impl<C: Carrier> Scene<'_, '_, C> {
     }
 }
 
+impl Scene<'_, '_, Connection> {
+    /// Whether the server takes a frame of any size now. It does not ask about a trial: not for a request
+    /// that may be [on trial](Tunnel::is_on_trial), whose data waits for the server's first word.
+    pub(crate) fn takes_any_frame(&mut self, request: Request) -> bool {
+        self.pool.failure(request.link).is_none()
+            && self
+                .pool
+                .get(self.links, request.link)
+                .is_some_and(|(connection, wire)| {
+                    connection.quota(number(request.id), wire) == MAX_DATA
+                })
+    }
+
+    /// Sends one frame of the request's body, after [`Scene::takes_any_frame`].
+    pub(crate) fn send_parts(&mut self, request: Request, parts: &[&[u8]]) {
+        if let Some((connection, wire)) = self.pool.get(self.links, request.link) {
+            connection.send_parts(number(request.id), parts, false, wire);
+            #[cfg(test)]
+            STRAIGHT.with(|times| times.set(times.get() + 1));
+        }
+    }
+}
+
 /// Makes a tunnel for a new proxied connection.
 pub(crate) type NewTunnel<C> = Box<dyn Fn(&mut Env<'_>) -> Box<dyn Tunnel<C>> + Send>;
 
@@ -635,6 +659,8 @@ thread_local! {
     /// that were copies: with one tunnel, and while a second one tried too.
     pub(super) static HELD: std::cell::Cell<[(usize, usize); 2]> =
         const { std::cell::Cell::new([(0, 0); 2]) };
+    /// How many messages went straight into their frames on this thread, past the queue.
+    pub(super) static STRAIGHT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The multiplexer. What the driver calls is where the kind of connection is.

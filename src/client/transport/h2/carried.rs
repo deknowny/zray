@@ -37,7 +37,7 @@ impl Lines for Links {
 }
 
 /// Zero belongs to no request.
-fn number(id: u64) -> u32 {
+pub(super) fn number(id: u64) -> u32 {
     id.try_into().unwrap_or(0)
 }
 

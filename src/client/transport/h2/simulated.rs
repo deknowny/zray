@@ -26,7 +26,7 @@ use super::super::direct::{Application, Direct, Muxed, layers, vless};
 use super::super::xhttp::plan_asking_first;
 use super::super::{Plan, plan};
 use super::hpack::{Decoder, Encoder};
-use super::tunnels::{HELD, TURNS};
+use super::tunnels::{HELD, STRAIGHT, TURNS};
 use crate::client::driver::{Below, LayerStream, Recorded, Shared, Wire};
 use crate::client::parting::{Parting, is_end_answered, is_reach_told};
 use crate::client::security::{Alpn, Connector};
@@ -6391,6 +6391,86 @@ async fn a_window_that_opens_late_gets_the_rest() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A message goes straight into its frame while the server takes whole frames, and waits in a queue
+/// when it does not. The server gets the same messages in the same order, and the end once, after all.
+#[test]
+fn grpc_messages_keep_their_order_on_both_ways_out() {
+    const WHOLE: usize = super::connection::MAX_DATA;
+    let mut layer = Alone::new(MODES[4]);
+    let (mut app, mut wire) = (Duplex::default(), Duplex::default());
+    let start = Instant::now();
+    let mut sent = Vec::new();
+    let mut turn = |millis, says: &[u8], app: &mut Duplex| {
+        wire.down.push_slice(says);
+        let env = &mut Env {
+            now: start + Duration::from_millis(millis),
+            unix_time: Duration::ZERO,
+            random: &mut SeededRandom(1),
+        };
+        layer.advance(env, app, &mut wire).unwrap();
+        while let Some(part) = wire.up.pop() {
+            sent.extend_from_slice(&part);
+        }
+    };
+    let data: Vec<u8> = (0..=250).cycle().take(200_000).collect();
+    STRAIGHT.set(0);
+    app.up.push_slice(&data[..5]);
+    turn(0, &[], &mut app);
+    app.up.push_slice(&data[5..]);
+    for millis in 1..20 {
+        turn(millis, &[], &mut app);
+    }
+    assert!(!app.up.is_empty(), "the window of the server is too large");
+    // The frames are the same on both ways, so they do not tell which one was taken.
+    let before = STRAIGHT.get();
+    assert!(before > 0, "no message went straight into its frame");
+    let mut more = BytesMut::new();
+    frame(&mut more, 4, 0, 0, &[]);
+    for id in [0, 1] {
+        frame(&mut more, 8, 0, id, &1_000_000_u32.to_be_bytes());
+    }
+    turn(20, &more, &mut app);
+    for millis in 21..60 {
+        turn(millis, &[], &mut app);
+    }
+    assert!(app.up.is_empty());
+    assert!(STRAIGHT.get() > before, "none did after the queue");
+    app.up.finish();
+    turn(60, &[], &mut app);
+    turn(3_000, &[], &mut app);
+
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len();
+    let body = frames(&sent[preface..]);
+    let body: Vec<_> = body.iter().filter(|(kind, ..)| *kind == 0).collect();
+    let ends = body.iter().filter(|(_, flags, ..)| flags & 1 != 0).count();
+    assert_eq!(ends, 1);
+    assert_eq!(body.last().unwrap().1 & 1, 1, "the end is not the last");
+
+    let all: Vec<u8> = body.iter().flat_map(|one| one.3).copied().collect();
+    let (mut got, mut starts, mut at) = (Vec::new(), vec![0], 0);
+    while at < all.len() {
+        let size = u32::from_be_bytes(all[at + 1..at + 5].try_into().unwrap()) as usize;
+        let field = &all[at + 5..at + 5 + size];
+        assert_eq!((all[at], field[0]), (0, 0x0a));
+        let length = 1 + field[1..].iter().take_while(|&&byte| byte >= 0x80).count() + 1;
+        got.extend_from_slice(&field[length..]);
+        at += 5 + size;
+        starts.push(at);
+    }
+    assert!(got == data, "{} bytes came", got.len());
+
+    // The window cut a message, so the queue was in use, and whole frames of whole messages came after it.
+    let mut at = 0;
+    let mut was_split = false;
+    let mut is_whole_again = false;
+    for (.., payload) in body {
+        is_whole_again |= was_split && payload.len() == WHOLE && starts.contains(&at);
+        at += payload.len();
+        was_split |= !starts.contains(&at);
+    }
+    assert!(was_split && is_whole_again);
 }
 
 /// As long as the data moves, the end waits for it.
