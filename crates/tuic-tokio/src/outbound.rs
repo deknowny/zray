@@ -116,12 +116,15 @@ impl Attempt {
                     last: port,
                 }],
                 hop_interval: Duration::MAX,
+                insists: true,
                 deadline: Some(deadline),
                 pace: Arc::default(),
             };
             let mut quic = Quic::new(config, env)?;
             // Or a long upload keeps every new stream waiting.
             quic.keep_room(SEND_WINDOW);
+            // Or a few answers that nobody reads stop all others.
+            chrome::lend_room(&mut quic);
             Ok::<_, DialError>(quic)
         })?;
         let udp_mode = match settings.udp_mode {

@@ -49,9 +49,13 @@ struct World {
 
 impl World {
     fn new(server: Server) -> Self {
+        Self::with(server, Server::client)
+    }
+
+    fn with(server: Server, client: fn(&mut Env<'_>) -> Quic) -> Self {
         let now = Instant::now();
         let mut random = SeededRandom(1);
-        let quic = Server::client(&mut env(now, &mut random));
+        let quic = client(&mut env(now, &mut random));
         let mut world = Self {
             now,
             random,
@@ -269,22 +273,33 @@ fn a_stream_given_up_leaves_its_neighbour_alone() {
     }
 }
 
-/// The network goes away right after the command has left, for a few times as long as we wait.
+/// The network goes away right after the command has left, for a few times as long as we wait. What reminds the
+/// server in the pause carries data too, and must not pass for the command.
 #[test]
 fn a_command_lost_in_a_pause_still_comes_first() {
-    for before in [0, 10, 40, 60, 500, 1100] {
-        let mut world = World::new(Server::strict(command_len(), 1000));
-        let upload = world.send(UPLOAD);
-        world.run_for(ms(200));
-        let given_up = world.send(100);
-        world.settle();
-        world.give_up(given_up);
-        world.run_for(ms(before));
-        world.away_until = world.now + ms(8000);
-        world.streams.get_mut(upload).unwrap().pipes.up.finish();
-        world.run_for(Duration::from_secs(90));
-        assert_whole(&mut world, &format!("a pause after {before} ms"));
-    }
+    let clients: [fn(&mut Env<'_>) -> Quic; 2] = [Server::client, Server::insisting_client];
+    let [quiet, insisting] = clients.map(|client| {
+        let mut all = 0;
+        for before in [0, 10, 40, 60, 500, 1100] {
+            let mut world = World::with(Server::strict(command_len(), 1000), client);
+            let upload = world.send(UPLOAD);
+            world.run_for(ms(200));
+            let given_up = world.send(100);
+            world.settle();
+            world.give_up(given_up);
+            world.run_for(ms(before));
+            world.away_until = world.now + ms(8000);
+            world.streams.get_mut(upload).unwrap().pipes.up.finish();
+            let sent = world.sent;
+            world.run_for(ms(8000));
+            all += world.sent - sent;
+            world.run_for(Duration::from_secs(82));
+            assert_whole(&mut world, &format!("a pause after {before} ms"));
+        }
+        all
+    });
+    // Or there were no reminders.
+    assert!(insisting > quiet, "{quiet}, {insisting}");
 }
 
 /// Two hundred one after another, on good networks and on bad ones.

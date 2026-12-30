@@ -141,12 +141,15 @@ impl Attempt {
                 mask: Some(mask),
                 ports: settings.ports.clone(),
                 hop_interval: settings.hop_interval.unwrap_or(HOP).clamp(MIN_HOP, MAX_HOP),
+                insists: true,
                 deadline: Some(deadline),
                 pace: rate.pace(),
             };
             let mut quic = Quic::new(config, env)?;
             // Or a long upload keeps every new stream waiting.
             quic.keep_room(SEND_WINDOW);
+            // Or a few answers that nobody reads stop all others.
+            chrome::lend_room(&mut quic);
             Ok::<_, DialError>(quic)
         })?;
         let dialer = self.dialer.clone();

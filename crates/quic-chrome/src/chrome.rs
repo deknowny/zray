@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig, VarInt};
 use zray_browser_tls::keyshare::Share;
 use zray_machine::{Env, varint};
-use zray_quic::Hello;
+use zray_quic::{Hello, Quic};
 
 pub const SUITES: [u16; 3] = [0x1301, 0x1302, 0x1303];
 /// X25519MLKEM768, X25519, P-256, P-384.
@@ -48,6 +48,19 @@ pub mod limits {
     pub const BIDI_STREAMS: u32 = 100;
     pub const UNI_STREAMS: u32 = 103;
     pub const DATAGRAM: u32 = 65_536;
+}
+
+/// The server is never allowed more bytes than this that nobody has read: the window above, and
+/// room beside it for two and a half unread answers.
+pub const MOST_UNREAD: u32 = 30 * 1024 * 1024;
+
+/// Answers that lie unread leave the others their room, see [`Quic::lend_room`].
+pub const fn lend_room(quic: &mut Quic) {
+    quic.lend_room(
+        limits::CONNECTION_WINDOW,
+        limits::STREAM_WINDOW,
+        MOST_UNREAD,
+    );
 }
 
 /// quinn's settings that keep what the hello promises. `overhead`: bytes a mask adds to every

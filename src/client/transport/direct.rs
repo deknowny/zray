@@ -22,7 +22,7 @@ use crate::client::settings::{Protocol, ShadowsocksMethod, ShadowsocksSettings, 
 use crate::link::Link;
 
 /// A machine with its connections.
-pub(super) trait Muxed: Send + Unpin {
+pub(super) trait Muxed: Send + Unpin + 'static {
     /// Whether all queues of a stream have one limit together, as over a shared TCP connection. Over
     /// QUIC each counts alone.
     const HAS_ONE_LIMIT: bool = true;
@@ -39,13 +39,18 @@ struct Inner<M> {
     streams: Streams,
     stream: StreamId,
     tick: Pin<Box<Sleep>>,
+    /// Waits for the answer, whoever gives the machine its turns.
+    reader: Option<Waker>,
 }
 
-/// And whether it has to [take all](Below::take_all).
-pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>, bool);
+/// And whether it has to [take all](Below::take_all), and whether another one [has the stream](Below::detach).
+pub(super) struct Direct<M>(Arc<Mutex<Inner<M>>>, bool, bool);
 
 impl<M> Drop for Direct<M> {
     fn drop(&mut self) {
+        if self.2 {
+            return;
+        }
         let inner = &mut *self.0.lock().unwrap();
         if let Some(entry) = inner.streams.get_mut(inner.stream) {
             entry.abandoned = true;
@@ -61,8 +66,9 @@ impl<M: Muxed> Direct<M> {
             stream: streams.add(),
             streams,
             tick: Box::pin(tokio::time::sleep(TICK)),
+            reader: None,
         };
-        Self(Arc::new(Mutex::new(inner)), false)
+        Self(Arc::new(Mutex::new(inner)), false, false)
     }
 
     fn run(&self, cx: &mut Context<'_>) -> MutexGuard<'_, Inner<M>> {
@@ -85,6 +91,7 @@ fn run<'a, M: Muxed>(inner: &'a Mutex<Inner<M>>, cx: &mut Context<'_>) -> MutexG
         muxed,
         streams,
         tick,
+        reader,
         ..
     } = &mut *inner;
     loop {
@@ -93,7 +100,9 @@ fn run<'a, M: Muxed>(inner: &'a Mutex<Inner<M>>, cx: &mut Context<'_>) -> MutexG
             unix_time: Duration::ZERO,
             random: &mut SeededRandom(1),
         };
-        while muxed.turn(env, streams, cx) {}
+        while muxed.turn(env, streams, cx) {
+            reader.take().into_iter().for_each(Waker::wake);
+        }
         if tick.as_mut().poll(cx).is_pending() {
             return inner;
         }
@@ -115,7 +124,7 @@ impl<M: Muxed> AsyncRead for Direct<M> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.with(cx, |entry| {
+        let reading = self.with(cx, |entry| {
             if let Some(chunk) = entry.pipes.down.pop_up_to(buf.remaining()) {
                 buf.put_slice(&chunk);
                 return Poll::Ready(Ok(()));
@@ -125,7 +134,11 @@ impl<M: Muxed> AsyncRead for Direct<M> {
                 StreamState::Failed(error) => Poll::Ready(Err(error.clone().into_io())),
                 _ => Poll::Pending,
             }
-        })
+        });
+        if reading.is_pending() {
+            self.0.lock().unwrap().reader = Some(cx.waker().clone());
+        }
+        reading
     }
 }
 
@@ -192,6 +205,11 @@ impl<M: Muxed> Below for Direct<M> {
         true
     }
 
+    fn detach(&mut self) -> Option<Self> {
+        self.2 = true;
+        Some(Self(self.0.clone(), self.1, false))
+    }
+
     fn is_drained(&self) -> bool {
         let inner = self.0.lock().unwrap();
         let entry = inner.streams.get(inner.stream).unwrap();
@@ -245,7 +263,7 @@ pub(super) struct Application<M: Muxed>(LayerStream<Direct<M>>, Arc<Mutex<Inner<
 /// For whatever should not take that long.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-impl<M: Muxed + 'static> Application<M> {
+impl<M: Muxed> Application<M> {
     pub(super) fn new(muxed: M) -> Self {
         Self::over(muxed, Box::new(Transparent))
     }

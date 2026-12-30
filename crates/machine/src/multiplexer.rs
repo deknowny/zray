@@ -42,6 +42,12 @@ pub trait Multiplexer: Send {
     fn max_piece(&self) -> usize {
         usize::MAX
     }
+
+    /// Whether much of an answer may wait here for the application, see [`StreamEntry::unread`]. Then the
+    /// driver may keep a new stream from asking, see [`StreamEntry::is_held`]. The same at all times.
+    fn holds_answers(&self) -> bool {
+        false
+    }
 }
 
 /// How a stream is doing, set by the multiplexer.
@@ -77,6 +83,10 @@ pub enum Upload {
 /// The most that [`StreamEntry::replay`] keeps.
 pub const MAX_REPLAY: usize = 16 * 1024;
 
+/// So many streams of a multiplexer at most go on without their applications because a layer above still has
+/// to send something. Each may hold two full pipes, so this is 8 MiB.
+pub const MOST_ALONE: usize = 64;
+
 /// A stream's entry.
 pub struct StreamEntry {
     pub pipes: Duplex,
@@ -94,6 +104,19 @@ pub struct StreamEntry {
     pub kept: usize,
     /// Grows whenever something moves of what `is_sending` is about.
     pub moves: u64,
+    /// How many bytes of the answer the machine keeps outside `pipes` until the application has read what
+    /// is there. Only a protocol that keeps many sets this.
+    pub unread: usize,
+    /// Others need the memory of these bytes. In its next turn the machine ends the stream with
+    /// [`DialError::unread`], unless none are left by then, and takes this back. Only the driver sets
+    /// it, and only where `unread` says that there is something.
+    pub gives_way: bool,
+    /// There is no memory yet for one more answer. The machine finds a connection that takes the request,
+    /// tells it in `link`, and asks the server nothing. Only the driver sets this, before the stream's
+    /// first turn, and only for a machine that [holds answers](Multiplexer::holds_answers).
+    pub is_held: bool,
+    /// The connection that brings the answer, or will. Only a machine that holds answers tells it.
+    pub link: Option<LinkId>,
     /// Only a protocol where the rest of an upload may get lost in silence sets this.
     pub upload: Upload,
 }
@@ -122,6 +145,10 @@ impl Default for StreamEntry {
             is_sending: false,
             kept: 0,
             moves: 0,
+            unread: 0,
+            gives_way: false,
+            is_held: false,
+            link: None,
             upload: Upload::Untold,
         }
     }

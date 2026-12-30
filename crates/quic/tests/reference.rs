@@ -117,6 +117,7 @@ async fn first_bytes(
             last: port,
         }],
         hop_interval: Duration::from_secs(30),
+        insists: false,
         deadline: None,
         pace: Arc::new(AtomicU64::new(0)),
     };

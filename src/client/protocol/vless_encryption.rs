@@ -899,4 +899,4 @@ impl Layer for Encrypted {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

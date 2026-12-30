@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use zray_machine::{DialError, LinkId, Pipe, StreamEntry, Upload};
 
 use super::super::carrier::{Carrier, Pulse};
+use super::pool::Pool;
 use super::tunnels::{NewTunnel, Request, Scene, Tunnel};
 
 /// The server is alive, but the response is not there: it is asked again after each of these. The
@@ -455,6 +456,21 @@ impl<C: Carrier> Rescued<C> {
     pub(super) fn kept(&self) -> usize {
         let second = self.second.as_ref();
         self.tunnel.kept() + second.map_or(0, |second| second.tunnel.kept())
+    }
+
+    /// How much of the answers waits below for the application.
+    pub(super) fn unread(&self, pool: &Pool<C>) -> usize {
+        let second = self.second.as_ref().map(|one| &one.tunnel);
+        let rival = self.rival.as_ref().map(|one| &one.tunnel);
+        let all = [Some(&self.tunnel), second, rival].into_iter().flatten();
+        all.filter_map(|tunnel| tunnel.download())
+            .map(|one| pool.unread(one.link, one.id))
+            .sum()
+    }
+
+    /// The connection that brings the answer.
+    pub(super) fn link(&self) -> Option<LinkId> {
+        self.tunnel.download().map(|one| one.link)
     }
 
     pub(super) fn close(&mut self, scene: &mut Scene<'_, '_, C>) {
