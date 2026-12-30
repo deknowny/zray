@@ -1269,6 +1269,7 @@ dependencies = [
  "hex",
  "quinn-proto",
  "rock",
+ "socket2",
  "tokio",
  "zeroize",
  "zray-browser-tls",
@@ -1314,12 +1315,14 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "zray-machine",
+ "zray-quic",
 ]
 
 [[package]]
 name = "zray-tuic-tokio"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "zray-browser-tls",
  "zray-machine",
  "zray-outbound",

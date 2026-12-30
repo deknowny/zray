@@ -3,12 +3,13 @@
 
 use std::fmt;
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, Read as _};
 use std::net::IpAddr;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use socket2::SockRef;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout_at};
@@ -30,6 +31,9 @@ const MOST_OLD: usize = 2;
 
 /// A socket that reports errors is not asked again at once.
 const AFTER_ERROR: Duration = Duration::from_millis(20);
+
+/// So often [`Sockets::take_waiting`] asks one socket at most.
+const MOST_WAITING: usize = 32;
 
 /// Makes a non-blocking socket fit to reach an address (a phone binds it to an interface).
 pub type Bind = Box<dyn Fn(IpAddr) -> io::Result<std::net::UdpSocket> + Send + Sync>;
@@ -115,6 +119,49 @@ impl Sockets {
             }
         }
         None
+    }
+
+    /// Hands over what waits in the sockets at this very moment, up to 32 datagrams of each. True: there may be more.
+    ///
+    /// It asks the system. [`Sockets::receive`] and [`Sockets::try_receive`] know only what the runtime has heard
+    /// of, and that may be too little: when a process runs again after a freeze, the timers of the runtime can go
+    /// off before it has asked for news of the sockets.
+    pub fn take_waiting(&mut self, mut hand: impl FnMut(u64, BytesMut)) -> bool {
+        let mut has_more = false;
+        for (number, socket) in all(self.current.as_ref(), &self.old) {
+            let socket = SockRef::from(socket);
+            let (mut is_empty, mut has_read) = (false, false);
+            for _ in 0..MOST_WAITING {
+                // Two calls: one that gives both would need a buffer nobody has written to.
+                match socket.peek_sender() {
+                    Ok(from) => {
+                        let Ok(length) = (&*socket).read(&mut self.buffer) else {
+                            continue;
+                        };
+                        has_read = true;
+                        let from = from.as_socket();
+                        if from.is_some_and(|from| is_same(from.ip(), self.server)) {
+                            hand(number, BytesMut::from(&self.buffer[..length]));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        is_empty = true;
+                        break;
+                    }
+                    // Windows tells of a datagram of ours that was refused before it gives what has come, and says so
+                    // again and again until it is read. Elsewhere it is enough to have asked, and to read now would
+                    // take a datagram whose sender nobody has seen.
+                    Err(_) => {
+                        if cfg!(windows) {
+                            let _ = (&*socket).read(&mut self.buffer);
+                        }
+                    }
+                }
+            }
+            // A socket that has only errors to tell is not asked again at once.
+            has_more |= has_read && !is_empty;
+        }
+        has_more
     }
 
     /// The next datagram of the server and the number of its socket. Dropping the future loses nothing.
@@ -280,6 +327,107 @@ mod tests {
         let wait = tokio::time::timeout(Duration::from_millis(100), sockets.receive());
         assert!(wait.await.is_err());
         assert_eq!(sockets.try_receive(), None);
+        server.send_to(b"x", seen[0]).await.unwrap();
+        std::thread::sleep(ARRIVES);
+        assert_eq!(waiting(&mut sockets), (vec![], false));
+    }
+
+    /// So long a datagram takes on this machine at the very most.
+    const ARRIVES: Duration = Duration::from_millis(100);
+
+    fn waiting(sockets: &mut Sockets) -> (Vec<(u64, BytesMut)>, bool) {
+        let mut all = Vec::new();
+        let has_more = sockets.take_waiting(|socket, datagram| all.push((socket, datagram)));
+        (all, has_more)
+    }
+
+    /// The runtime has had no turn since they came.
+    #[tokio::test]
+    async fn what_waits_is_there_before_the_runtime_knows() {
+        let (mut sockets, server, seen) = moved(LINGER, 2).await;
+        let server = server.into_std().unwrap();
+        assert_eq!(waiting(&mut sockets), (vec![], false));
+        for (datagram, to) in [(b"1", seen[1]), (b"2", seen[0]), (b"3", seen[1])] {
+            server.send_to(datagram, to).unwrap();
+        }
+        std::thread::sleep(ARRIVES);
+        assert_eq!(sockets.try_receive(), None);
+        let all = [(2, "1"), (2, "3"), (1, "2")];
+        let all = all.map(|(socket, data)| (socket, BytesMut::from(data)));
+        assert_eq!(waiting(&mut sockets), (all.to_vec(), false));
+        for _ in 0..=MOST_WAITING {
+            server.send_to(b"x", seen[1]).unwrap();
+        }
+        std::thread::sleep(ARRIVES);
+        let (first, has_more) = waiting(&mut sockets);
+        assert_eq!((first.len(), has_more), (MOST_WAITING, true));
+        assert_eq!(waiting(&mut sockets).0.len(), 1);
+    }
+
+    /// Whoever asks all the time asks at the very moment when something comes, too.
+    #[tokio::test]
+    async fn however_often_the_sockets_are_asked_nothing_is_lost() {
+        const COUNT: usize = 200;
+        let (mut sockets, server, seen) = moved(LINGER, 1).await;
+        let (server, to) = (server.into_std().unwrap(), seen[0]);
+        let (heard, next) = std::sync::mpsc::channel();
+        let sending = std::thread::spawn(move || {
+            let arrives = |_: &usize| {
+                server.send_to(b"x", to).unwrap();
+                next.recv_timeout(Duration::from_secs(2)).is_ok()
+            };
+            (0..COUNT).take_while(arrives).count()
+        });
+        while !sending.is_finished() {
+            for _ in waiting(&mut sockets).0 {
+                let _ = heard.send(());
+            }
+        }
+        assert_eq!(sending.join().unwrap(), COUNT);
+    }
+
+    /// Windows tells of a datagram of ours that nobody wanted as an error of the next reading.
+    #[tokio::test]
+    async fn a_refusal_does_not_hide_what_comes_after_it() {
+        let (mut sockets, server, seen) = moved(LINGER, 1).await;
+        let server = server.into_std().unwrap();
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let nobody = socket.local_addr().unwrap();
+        drop(socket);
+        let ours = SockRef::from(&sockets.current.as_ref().unwrap().1);
+        ours.send_to(b"x", &nobody.into()).unwrap();
+        std::thread::sleep(ARRIVES);
+        server.send_to(b"answer", seen[0]).unwrap();
+        std::thread::sleep(ARRIVES);
+        let answer = (1, BytesMut::from("answer"));
+        assert_eq!(waiting(&mut sockets), (vec![answer], false));
+    }
+
+    /// The runtime does not see that something was read past it. Windows tells it only once that something has
+    /// come, until it has looked for itself.
+    #[tokio::test]
+    async fn after_what_was_taken_the_next_datagram_still_wakes() {
+        let (mut sockets, server, seen) = moved(LINGER, 1).await;
+        let server = server.into_std().unwrap();
+        for has_heard in [false, true, false, true] {
+            let wait = tokio::time::timeout(ARRIVES, sockets.receive());
+            assert!(wait.await.is_err());
+            server.send_to(b"taken", seen[0]).unwrap();
+            if has_heard {
+                sleep(ARRIVES).await;
+            } else {
+                std::thread::sleep(ARRIVES);
+            }
+            let taken = (1, BytesMut::from("taken"));
+            assert_eq!(waiting(&mut sockets), (vec![taken], false));
+            let next = async {
+                sleep(ARRIVES).await;
+                server.send_to(b"next", seen[0]).unwrap();
+            };
+            let wait = tokio::time::timeout(ARRIVES * 50, sockets.receive());
+            let (received, ()) = tokio::join!(wait, next);
+            assert_eq!(received.expect("it wakes"), (1, "next".into()));
+        }
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ use quinn_proto::{
 };
 use zray_browser_tls::Error as TlsError;
 use zray_browser_tls::verify::ServerCertVerifier;
+use zray_machine::quic::Sending;
 use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 
 use crate::keys::ResetKey;
@@ -670,6 +671,13 @@ impl Quic {
     /// again, and other streams would die with the connection.
     pub fn check(&mut self, env: &mut Env<'_>) {
         self.check_at(env.now);
+    }
+
+    pub(crate) fn sending(&self) -> Sending {
+        Sending {
+            pieces: self.connection.stats().frame_tx.stream,
+            idle_at: self.recovery.idle_at(),
+        }
     }
 
     pub(crate) fn check_at(&mut self, now: Instant) {

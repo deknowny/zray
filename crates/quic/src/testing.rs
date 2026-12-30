@@ -1,14 +1,14 @@
 //! A QUIC server and a network for tests, both without IO: the same seed gives the same losses,
 //! delays and reordering.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use quinn_proto::congestion::ControllerFactory;
+use quinn_proto::congestion::{ControllerFactory, CubicConfig};
 use quinn_proto::crypto::{
     self, AeadKey, CryptoError, ExportKeyingMaterialError, HandshakeTokenKey, HeaderKey, KeyPair,
     Keys, PacketKey, UnsupportedVersion,
@@ -32,6 +32,7 @@ use zray_machine::{Env, PortRange, Random, SeededRandom};
 
 use self::hello::{PlainHello, encode_extensions};
 use crate::keys::{self, ResetKey};
+use crate::recovery::Recovering;
 use crate::{Config, Event, Hello, PacketMask, Quic, Read, Write};
 
 #[path = "../tests/support/hello.rs"]
@@ -341,6 +342,20 @@ struct EchoServer {
     answer: Option<Vec<u8>>,
     /// Streams whose echo the client has confirmed to the last byte.
     delivered: usize,
+    /// Reads without answering, and closes the connection if a stream is given up before so many of its
+    /// bytes were read.
+    strict: Option<usize>,
+    heard: BTreeMap<StreamId, Heard>,
+}
+
+/// What a strict server has read of a stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Heard {
+    pub bytes: usize,
+    /// The client said that this was all.
+    pub is_ended: bool,
+    /// The client gave it up.
+    pub is_given_up: bool,
 }
 
 /// The echoing server for other crates; the caller carries the datagrams.
@@ -364,6 +379,28 @@ impl Server {
         Self(server)
     }
 
+    /// Our model of a server that wants a command first on every stream: it closes the connection if a
+    /// stream is given up before `command` bytes of it were read. It answers nothing and allows so many
+    /// `streams` at once.
+    #[must_use]
+    pub fn strict(command: usize, streams: u32) -> Self {
+        let mut transport = transport();
+        transport.max_concurrent_bidi_streams(VarInt::from_u32(streams));
+        let mut server = EchoServer::with(false, SEED, transport);
+        server.strict = Some(command);
+        Self(server)
+    }
+
+    /// What a strict server has read, in the order of the streams.
+    pub fn heard(&self) -> impl Iterator<Item = Heard> {
+        self.0.heard.values().copied()
+    }
+
+    /// When to call [`Server::run`] although nothing came.
+    pub fn wake_at(&mut self) -> Option<Instant> {
+        self.0.connection.as_mut()?.1.poll_timeout()
+    }
+
     /// Trusts it, for a client of the caller's own. It speaks only [`Server::ALPN`].
     #[must_use]
     pub fn verifier() -> Arc<dyn ServerCertVerifier> {
@@ -374,7 +411,25 @@ impl Server {
 
     /// A client that trusts it.
     pub fn client(env: &mut Env<'_>) -> Quic {
-        Quic::new(config(&Setup::default(), env.now), env).unwrap()
+        // As our clients have it: without that nobody knows when nothing waits to leave.
+        let setup = Setup {
+            congestion: Some(Arc::new(Recovering(Arc::new(CubicConfig::default())))),
+            ..Setup::default()
+        };
+        Quic::new(config(&setup, env.now), env).unwrap()
+    }
+
+    /// The same for a server on that port.
+    pub fn client_at(env: &mut Env<'_>, port: u16) -> Quic {
+        let ports = PortRange {
+            first: port,
+            last: port,
+        };
+        let setup = Setup {
+            ports,
+            ..Setup::default()
+        };
+        Quic::new(config(&setup, env.now), env).unwrap()
     }
 
     pub fn receive(&mut self, now: Instant, datagram: BytesMut) {
@@ -447,6 +502,8 @@ impl EchoServer {
             refuses: false,
             answer: None,
             delivered: 0,
+            strict: None,
+            heard: BTreeMap::new(),
         }
     }
 
@@ -500,7 +557,35 @@ impl EchoServer {
             while let Some(data) = connection.datagrams().recv() {
                 let _ = connection.datagrams().send(data, true);
             }
+            let mut is_offended = false;
             self.streams.retain(|id, (data, ended)| {
+                if let Some(command) = self.strict {
+                    let heard = self.heard.entry(*id).or_default();
+                    let mut stream = connection.recv_stream(*id);
+                    let Ok(mut chunks) = stream.read(true) else {
+                        return false;
+                    };
+                    loop {
+                        match chunks.next(64 * 1024) {
+                            Ok(Some(chunk)) => heard.bytes += chunk.bytes.len(),
+                            Ok(None) => heard.is_ended = true,
+                            Err(ReadError::Reset(_)) => heard.is_given_up = true,
+                            Err(ReadError::Blocked) => break,
+                        }
+                        if heard.is_ended || heard.is_given_up {
+                            break;
+                        }
+                    }
+                    let _ = chunks.finalize();
+                    // Or the stream would count as open for ever.
+                    if heard.is_ended {
+                        let _ = connection.send_stream(*id).finish();
+                    } else if heard.is_given_up {
+                        let _ = connection.send_stream(*id).reset(VarInt::from_u32(0));
+                    }
+                    is_offended |= heard.is_given_up && heard.bytes < command;
+                    return !heard.is_ended && !heard.is_given_up;
+                }
                 if self.refuses {
                     let mut stream = connection.send_stream(*id);
                     let _ = stream.write(REFUSAL);
@@ -542,6 +627,9 @@ impl EchoServer {
                 }
                 true
             });
+            if is_offended {
+                connection.close(now, VarInt::from_u32(1), Bytes::new());
+            }
             let mut packet = Vec::new();
             let Some(transmit) = connection.poll_transmit(now, 1, &mut packet) else {
                 return out;
@@ -601,6 +689,8 @@ pub(crate) struct World {
     pub events: Vec<Event>,
     /// Datagrams and bytes the client sent.
     pub sent: (u64, u64),
+    /// The server's ports it sent to.
+    pub ports: BTreeSet<u16>,
     pub random: SeededRandom,
     server: EchoServer,
     flights: BTreeMap<(Instant, u64), Flight>,
@@ -748,6 +838,7 @@ impl World {
             conditions: setup.conditions,
             events: Vec::new(),
             sent: (0, 0),
+            ports: BTreeSet::new(),
             random,
             server: EchoServer::new(
                 setup.retry,
@@ -842,6 +933,7 @@ impl World {
         while let Some(transmit) = self.with_env(|client, env| client.transmit(env)) {
             self.sent.0 += 1;
             self.sent.1 += transmit.datagram.len() as u64;
+            self.ports.insert(transmit.path.port);
             // Every new socket has a port of its own.
             let port = FIRST_PORT + transmit.path.socket as u16;
             let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);

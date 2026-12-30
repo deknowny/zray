@@ -11,6 +11,8 @@
 mod connection;
 mod dial;
 mod ending;
+#[cfg(test)]
+mod frozen;
 mod pool;
 mod protocol;
 mod server;

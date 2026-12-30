@@ -1185,6 +1185,7 @@ dependencies = [
  "bytes",
  "quinn-proto",
  "rock",
+ "socket2",
  "tokio",
  "zeroize",
  "zray-browser-tls",

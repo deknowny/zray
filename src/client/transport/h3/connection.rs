@@ -500,7 +500,7 @@ mod tests {
     use bytes::{Bytes, BytesMut};
     use zray_http3::message;
     use zray_http3::qpack::NeverIndex;
-    use zray_machine::quic::{Read, Stopped};
+    use zray_machine::quic::{Read, Sending, Stopped};
     use zray_machine::{Host, SeededRandom, StreamState, Target, Upload};
 
     use crate::client::ServerSettings;
@@ -612,6 +612,10 @@ mod tests {
 
         fn round_trip(&self) -> Option<Duration> {
             Some(TRIP)
+        }
+
+        fn sending(&self) -> Sending {
+            Sending::default()
         }
     }
 

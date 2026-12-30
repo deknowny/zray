@@ -25,7 +25,7 @@ use zray_machine::{
 use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
 
-use crate::connection::with_env;
+use crate::connection::{hear, with_env};
 use crate::dial::{Site, dial};
 
 /// Datagrams of one connection made or taken under one lock, so that streams get their turn.
@@ -476,11 +476,23 @@ impl State {
 
     /// Takes what waits in the sockets, a share from each.
     fn receive(&mut self, ways: &mut Ways, env: &mut Env<'_>) {
+        let is_judged = !self.signals.is_empty()
+            || self
+                .links
+                .iter_mut()
+                .filter_map(|(_, link)| link.quic.as_mut()?.wake_at())
+                .chain(self.machine.wake_at())
+                .any(|at| at <= env.now);
         for (id, way) in ways {
             let Way::Open(sockets) = way else { continue };
             let Some(quic) = self.links.get_mut(*id).and_then(|link| link.quic.as_mut()) else {
                 continue;
             };
+            if is_judged {
+                // Every one of them: the time of any may have come.
+                hear(quic, sockets, env);
+                continue;
+            }
             for _ in 0..BATCH {
                 let Some((socket, datagram)) = sockets.try_receive() else {
                     break;
@@ -627,7 +639,10 @@ async fn handshake(
     opening: &Opening,
 ) -> Result<(Quic, Sockets), DialError> {
     loop {
-        with_env(|env| quic.advance(env));
+        with_env(|env| {
+            hear(&mut quic, &mut sockets, env);
+            quic.advance(env);
+        });
         let mut result = None;
         while let Some(event) = quic.poll_event() {
             match event {

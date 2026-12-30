@@ -12,7 +12,7 @@ description = "A sans-IO QUIC client for zray: quinn-proto with TLS 1.3 on rock"
 [features]
 default = ["tokio"]
 # UDP sockets on tokio under the machine.
-tokio = ["dep:tokio"]
+tokio = ["dep:socket2", "dep:tokio"]
 # A server for the fuzzer that sees the secrets of the handshake. Never in a product.
 fuzzing = []
 # The server of our own tests for the tests of other crates. Never in a product.
@@ -36,6 +36,8 @@ bytes = { version = "1.11.1", default-features = false, features = ["std"] }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
 
 tokio = { version = "1.52.3", default-features = false, features = ["net", "rt", "time"], optional = true }
+# Asks a socket itself, not only what the runtime has heard of it, see Sockets::take_waiting. tokio has it already.
+socket2 = { version = "0.6.3", default-features = false, optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.52.3", default-features = false, features = ["macros", "net", "rt-multi-thread", "time"] }

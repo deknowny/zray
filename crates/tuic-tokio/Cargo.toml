@@ -20,3 +20,8 @@ zray-machine = { path = "../machine" }
 # The contract this crate implements, and the host's sockets and resolver.
 zray-outbound = { path = "../outbound" }
 zray-browser-tls = { path = "../browser-tls", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+# A server without IO.
+zray-quic = { path = "../quic", features = ["testing", "tokio"] }
+bytes = { version = "1.11.1", default-features = false, features = ["std"] }

@@ -12,3 +12,7 @@ description = "TUIC v5 client as sans-IO state machines, written from the protoc
 bytes = { version = "1.11.1", default-features = false, features = ["std"] }
 # Time, randomness, pipes, packets in pieces and typed failures shared by every machine.
 zray-machine = { path = "../machine" }
+
+[dev-dependencies]
+# The QUIC machine and the server of our own tests, in virtual time.
+zray-quic = { path = "../quic", default-features = false, features = ["testing"] }

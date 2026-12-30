@@ -70,6 +70,18 @@ pub trait Liveness {
     fn heard_at(&self) -> Option<Instant>;
     /// The usual time between a question and its answer.
     fn round_trip(&self) -> Option<Duration>;
+    fn sending(&self) -> Sending;
+}
+
+/// What is known of the way of written bytes into the network. That they were accepted says little: on a
+/// bad network they may wait for long.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sending {
+    /// How many pieces of streams have left. Streams with something to send take turns, one piece each.
+    pub pieces: u64,
+    /// The last time it was seen that nothing written waited to leave, first or again. `None` also if
+    /// nobody can tell.
+    pub idle_at: Option<Instant>,
 }
 
 /// One of a [`QuicMultiplexer`]'s connections.

@@ -306,6 +306,20 @@ XHTTP goes over QUIC if the link says exactly `alpn=h3`, as from Xray 26.11.9; `
   after twice as many, 63 at most. A server that has begun to take fewer costs once more what was on its way then.
   The limit is forgotten when the server has not shown it for an hour, and with the end of the program. It holds for
   all transports over HTTP/2.
+- A TUIC stream that the application gives up is reset only when the server must have read its command: after three
+  round trips and 1 s in which the server was heard all the time, counted from when the command had left. QUIC tells
+  that only roughly: nothing waited to leave any more, or every stream had had four turns. If the reset came first,
+  a server might take the stream for a mistake and close the connection with all the others. In a silence of the
+  network the time begins anew.
+  Until then such a stream goes on sending what QUIC had taken already. That takes a part of the line, and an upload
+  beside it is slower for as long. It also holds one of the streams the server allows: after many at once a new request
+  may wait for as long. The server also opens a connection to a target nobody
+  needs any more, and closes it with the reset.
+- TUIC has no word for a wrong password: the server closes the connection, and may end the stream just before. So
+  as long as a server has answered nothing on a connection, the end of a stream without an answer is told only after
+  250 ms, or as soon as the connection ends, and then as a refusal. A server that needs longer to close looks like one
+  that could not reach the target. The price: a target nobody listens at is told 250 ms later if it was the first
+  request on a connection.
 - Over Hysteria 1, Hysteria 2 and TUIC a new stream does not wait for a long upload on the same connection. All streams
   share one limit on what the server has not confirmed yet, 4 MiB, and 128 KiB above it are only
   for streams that have written little lately. HTTP/3 keeps no such room. It does not help where the server itself
@@ -486,11 +500,13 @@ The library does not watch the device. An application on a phone calls two funct
   was there before and call only for another interface or another own address. Put empty `NetworkNotes`
   into `Platform::network` first: the notes are about the former network.
 - `revive()` when the process runs again after a suspension. It asks whether the connections are alive and
-  does not replace `network_changed()`: if both happened, call both. Without the call, too, what came over TCP while
-  the process was frozen is read first, so a connection whose answer is already there is not given up. Over HTTP/2 the
-  question may still stand in line behind an upload then, and there is no answer yet. The connection lives on if the
-  line takes data again one to two seconds after the first time, or the server says something by then. Known limit: a
-  living line that is slower than that is given up.
+  does not replace `network_changed()`: if both happened, call both. Without the call, too, what came while the
+  process was frozen is read first, over TCP and over QUIC, so a connection whose answer is already there is not given
+  up. Over HTTP/2 the question may still stand in line behind an upload then, and there is no answer yet. The
+  connection lives on if the line takes data again one to two seconds after the first time, or the server says
+  something by then. Known limit: a living line that is slower than that is given up. After a freeze longer than its
+  idle timeout the server has closed the connection itself, and nothing here helps. An opening is another matter: its
+  time goes on during a freeze, and once it is over, the opening fails even if the answer is there.
 
 Over XHTTP `packet-up` and `stream-up` on HTTP/2 neither sends anything by itself, with one exception: after
 `network_changed()` a `PING` goes out on every connection where somebody waits, and if it is not answered they get
