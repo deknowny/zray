@@ -18,6 +18,7 @@ mod protocol;
 mod server;
 mod shared;
 mod stream;
+mod unread;
 mod verifier;
 
 pub use connection::{Parts, with_env};

@@ -112,7 +112,11 @@ struct Found<'a> {
 /// Another server may do better.
 const fn is_the_servers(error: &DialError) -> bool {
     match error.reason {
-        Reason::Local | Reason::Unsupported | Reason::Unverified => false,
+        Reason::Local
+        | Reason::Unread
+        | Reason::NoRoom
+        | Reason::Unsupported
+        | Reason::Unverified => false,
         Reason::Auth => true,
         _ => !matches!(error.stage, Stage::Proxy | Stage::Target),
     }
@@ -411,6 +415,15 @@ mod tests {
     use zray_outbound::{Host, UdpReceiver, UdpSender};
 
     use super::*;
+
+    /// Another server would do no better with an application that does not read.
+    #[test]
+    fn an_answer_that_nobody_read_is_not_the_servers_fault() {
+        assert!(!is_the_servers(&DialError::unread()));
+        assert!(!is_the_servers(&DialError::no_room()));
+        let closed = DialError::new(DialError::unread().stage, Reason::Closed, "");
+        assert!(is_the_servers(&closed));
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum Mood {

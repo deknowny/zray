@@ -411,9 +411,19 @@ impl Server {
 
     /// A client that trusts it.
     pub fn client(env: &mut Env<'_>) -> Quic {
+        Self::made_client(None, env)
+    }
+
+    /// One that takes so much on the whole connection, and on a stream, before it has read it.
+    pub fn client_holding(windows: [u32; 2], env: &mut Env<'_>) -> Quic {
+        Self::made_client(Some(windows), env)
+    }
+
+    fn made_client(holds: Option<[u32; 2]>, env: &mut Env<'_>) -> Quic {
         // As our clients have it: without that nobody knows when nothing waits to leave.
         let setup = Setup {
             congestion: Some(Arc::new(Recovering(Arc::new(CubicConfig::default())))),
+            holds,
             ..Setup::default()
         };
         Quic::new(config(&setup, env.now), env).unwrap()
@@ -441,6 +451,11 @@ impl Server {
     pub fn run(&mut self, now: Instant) -> Vec<BytesMut> {
         let sent = self.0.run(now);
         sent.into_iter().map(|(_, datagram)| datagram).collect()
+    }
+
+    /// Gives up every answer that is not over.
+    pub fn break_off(&mut self) {
+        self.0.break_off();
     }
 
     /// How many streams the client has whole, their ends included.
@@ -525,6 +540,15 @@ impl EchoServer {
                 self.connection.as_mut().unwrap().1.handle_event(event);
             }
             _ => {}
+        }
+    }
+
+    fn break_off(&mut self) {
+        let Some((_, connection)) = &mut self.connection else {
+            return;
+        };
+        for id in std::mem::take(&mut self.streams).into_keys() {
+            let _ = connection.send_stream(id).reset(VarInt::from_u32(0));
         }
     }
 
@@ -721,6 +745,8 @@ pub(crate) struct Setup {
     pub takes: Option<u32>,
     /// The same of every stream.
     pub takes_each: Option<u32>,
+    /// How much the client takes on the whole connection, and on a stream.
+    pub holds: Option<[u32; 2]>,
     /// From the start.
     pub deadline: Option<Duration>,
     /// A hello of two packets and a mask that lets the first go only with the second.
@@ -771,6 +797,7 @@ impl Default for Setup {
             patience: Duration::from_secs(30),
             takes: None,
             takes_each: None,
+            holds: None,
             deadline: None,
             held: false,
             congestion: None,
@@ -785,6 +812,11 @@ fn config(setup: &Setup, now: Instant) -> Config {
     }
     if let Some(congestion) = &setup.congestion {
         transport.congestion_controller_factory(congestion.clone());
+    }
+    if let Some([connection, stream]) = setup.holds {
+        transport
+            .receive_window(VarInt::from_u32(connection))
+            .stream_receive_window(VarInt::from_u32(stream));
     }
     Config {
         verify_name: "server".into(),
@@ -1069,6 +1101,11 @@ impl World {
     /// The server goes on reading but answers no more.
     pub(crate) fn mute(&mut self) {
         self.server.mute = true;
+    }
+
+    /// The server gives up every answer that is not over.
+    pub(crate) fn break_off(&mut self) {
+        self.server.break_off();
     }
 
     /// From now on the server answers every new stream with [`REFUSAL`] and stops it.
