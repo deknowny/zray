@@ -154,17 +154,6 @@ impl Pipe {
         }
     }
 
-    /// The same for a pipe that may hold much for long. A chunk behind `near` bytes waits, and gets memory
-    /// of its own, exactly as much as it is long: the buffer it came in may be nearly empty, or stay for
-    /// this chunk alone. What is nearer is about to be taken, and a copy would only cost time.
-    pub fn push_waiting(&mut self, chunk: BytesMut, near: usize) {
-        if self.len < near || chunk.len() < OWN_BELOW {
-            self.push_joined(chunk);
-        } else {
-            self.push_slice(&chunk);
-        }
-    }
-
     /// Adds a copy of `data` as one chunk.
     pub fn push_slice(&mut self, data: &[u8]) {
         self.add(BytesMut::from(data));
@@ -481,48 +470,6 @@ mod tests {
                 // The first one had nothing to wait behind.
                 assert!(sum <= 4 * len + READ + JOINED, "{way}, {size}: {sum}");
             }
-        }
-    }
-
-    /// However the server cuts what it sends, a chunk far behind keeps no more than its length.
-    #[test]
-    fn what_waits_for_long_keeps_no_buffers() {
-        const READ: usize = 16 * 1024;
-        const NEAR: usize = 64 * 1024;
-        for size in [1, JOINED, OWN_BELOW - 1, OWN_BELOW, 12_000, READ - 9, READ] {
-            let mut pipe = Pipe::new(usize::MAX);
-            let count = 4 * NEAR / size + 100;
-            for _ in 0..count {
-                let mut chunk = BytesMut::with_capacity(READ);
-                chunk.resize(size, 7);
-                pipe.push_waiting(chunk, NEAR);
-            }
-            assert_eq!(pipe.len(), count * size);
-            let (mut near, mut far, mut length) = (0, 0, 0);
-            while let Some(chunk) = pipe.pop() {
-                if near < NEAR + READ {
-                    near += chunk.len();
-                } else {
-                    length += chunk.len();
-                    far += kept(chunk, READ);
-                }
-            }
-            assert!(
-                length > NEAR && far <= length + JOINED,
-                "{size}: {far} of {length}"
-            );
-        }
-    }
-
-    #[test]
-    fn what_is_near_is_not_copied() {
-        let mut pipe = Pipe::new(usize::MAX);
-        for is_copied in [false, false, true, true] {
-            let chunk = BytesMut::zeroed(16 * 1024).split_to(OWN_BELOW);
-            let place = chunk.as_ptr();
-            pipe.push_waiting(chunk, 2 * OWN_BELOW);
-            let last = pipe.chunks.back().map(|last| last.as_ptr());
-            assert_eq!(last != Some(place), is_copied);
         }
     }
 

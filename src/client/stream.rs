@@ -13,7 +13,7 @@ use zray_outbound::{BoxFuture, BoxStream, Dialer, Outbound, UdpSession};
 
 use super::Platform;
 use super::ceiling::{Ceiling, Share};
-use super::driver::{LayerStream, Shared, SharedStream, datagram_session, packet_session, within};
+use super::driver::{LayerStream, Shared, datagram_session, packet_session, within};
 use super::parting::{Parting, is_end_answered, is_reach_told};
 use super::protocol::{ProxyProtocol, Udp, protocol};
 use super::security::{Alpn, Connector, Limits};
@@ -75,7 +75,7 @@ impl StreamOutbound {
                 },
                 Plan::Multiplexer { alpn, machine } => Transport::Shared {
                     alpn,
-                    shared: Shared::new(machine).under(platform.unread.clone()),
+                    shared: Shared::new(machine),
                 },
                 Plan::Quic { machine } => Transport::Quic(h3::shared(machine, server, platform)?),
             },
@@ -126,7 +126,9 @@ impl StreamOutbound {
                 Ok(Box::new(stream))
             }
             Transport::Shared { alpn, shared } => {
-                let mut stream = self.open_shared(shared, *alpn, opening).await?;
+                let mut stream = self
+                    .shared_step(opening, shared.open(&self.connector, *alpn, opening))
+                    .await?;
                 if self.may_resend(layer.as_ref()) {
                     stream = stream.replayable();
                 }
@@ -153,20 +155,6 @@ impl StreamOutbound {
         }
     }
 
-    /// How long it waits for room is not the server's fault, so only the opening's deadline ends that.
-    async fn open_shared(
-        &self,
-        shared: &Shared,
-        alpn: Alpn,
-        opening: &Opening,
-    ) -> Result<SharedStream, DialError> {
-        let stream = shared.begin(&self.connector, alpn, opening);
-        self.shared_step(opening, stream.connected()).await?;
-        stream.room(opening.deadline).await?;
-        self.shared_step(opening, stream.opened()).await?;
-        Ok(stream)
-    }
-
     /// Whether a first write that got lost may go over another connection.
     fn may_resend(&self, layer: &dyn Layer) -> bool {
         self.limits.resend && layer.is_replayable()
@@ -189,7 +177,9 @@ impl StreamOutbound {
                 Ok(packet_session(layer, stream, opening))
             }
             Transport::Shared { alpn, shared } => {
-                let stream = self.open_shared(shared, *alpn, opening).await?;
+                let stream = self
+                    .shared_step(opening, shared.open(&self.connector, *alpn, opening))
+                    .await?;
                 Ok(packet_session(layer, stream, opening))
             }
             Transport::Quic(shared) => {

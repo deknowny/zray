@@ -20,8 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use zray_machine::quic::{QuicLinks, QuicMultiplexer};
 use zray_machine::{
-    Env, LinkId, LinkState, Links, MAX_REPLAY, MOST_ALONE, StreamEntry, StreamId, StreamState,
-    Streams, Upload,
+    Env, LinkId, LinkState, Links, MAX_REPLAY, StreamEntry, StreamId, StreamState, Streams, Upload,
 };
 use zray_outbound::{BoxFuture, DialError, Dialer, Host, Opening, Progress, Reason, Stage};
 use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
@@ -56,8 +55,6 @@ struct State {
     signals: Vec<Signal>,
     is_running: bool,
     has_handle: bool,
-    /// How many streams have been [detached](SharedStream::detach).
-    alone: usize,
 }
 
 /// Who uses a stream, and what they were last woken for.
@@ -102,7 +99,6 @@ impl Shared {
             signals: Vec::new(),
             is_running: false,
             has_handle: true,
-            alone: 0,
         };
         Self {
             core: Arc::new(Core {
@@ -131,8 +127,6 @@ impl Shared {
                 core: self.core.clone(),
                 id,
                 takes_all: false,
-                is_alone: false,
-                is_given_away: false,
             };
             (stream, (!is_running).then(|| Running(self.core.clone())))
         };
@@ -173,10 +167,6 @@ pub struct SharedStream {
     id: StreamId,
     /// See [`SharedStream::take_all`].
     takes_all: bool,
-    /// It came from [`SharedStream::detach`].
-    is_alone: bool,
-    /// Another one has the stream now.
-    is_given_away: bool,
 }
 
 fn gone() -> DialError {
@@ -223,27 +213,6 @@ impl SharedStream {
     /// write the rest.
     pub const fn take_all(&mut self) {
         self.takes_all = true;
-    }
-
-    /// The application goes, but whatever is above this stream still has something to send. The stream goes on
-    /// with the one returned, and nothing happens to it when this one is dropped. `None`: with [`MOST_ALONE`]
-    /// of them there is no more room for what nobody waits for.
-    #[must_use]
-    pub fn detach(&mut self) -> Option<Self> {
-        let mut state = self.core.lock();
-        if self.is_given_away || state.alone >= MOST_ALONE {
-            return None;
-        }
-        state.alone += 1;
-        drop(state);
-        self.is_given_away = true;
-        Some(Self {
-            core: self.core.clone(),
-            id: self.id,
-            takes_all: self.takes_all,
-            is_alone: true,
-            is_given_away: false,
-        })
     }
 
     /// The machine has taken everything written.
@@ -310,10 +279,6 @@ impl SharedStream {
 impl Drop for SharedStream {
     fn drop(&mut self) {
         let mut state = self.core.lock();
-        state.alone -= usize::from(self.is_alone);
-        if self.is_given_away {
-            return;
-        }
         state.callers.remove(&self.id);
         if let Some(entry) = state.streams.get_mut(self.id) {
             entry.abandoned = true;

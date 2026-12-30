@@ -77,7 +77,7 @@ struct ServerSession {
     done: bool,
 }
 
-const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
+pub(crate) const SUITE: CipherSuite = CipherSuite::Aes128GcmSha256;
 /// SHA-256 of "HelloRetryRequest" (RFC 8446 §4.1.3).
 const RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
@@ -152,7 +152,7 @@ impl ServerSession {
         let mut schedule = Schedule::new(hash, None);
         let (client, server) = schedule.handshake(&shared, &hash.digest(&self.transcript));
         self.outgoing
-            .push_back((hello, Some(keys::keys(SUITE, &server, &client))));
+            .push_back((hello, Some(keys::keys(SUITE, &server, &client, None))));
 
         let mut name = Vec::new();
         push_block8(&mut name, ALPN.as_bytes());
@@ -191,7 +191,9 @@ impl ServerSession {
         self.client_finished = Some(hash.finished(&client, &digest));
         let (client, server) = schedule.application(&digest);
         self.outgoing
-            .push_back((flight, Some(keys::keys(SUITE, &server, &client))));
+            .push_back((flight, Some(keys::keys(SUITE, &server, &client, None))));
+        #[cfg(test)]
+        SECRETS.set(Some([client.clone(), server.clone()]));
         self.application = Some((client, server));
     }
 }
@@ -233,7 +235,7 @@ impl crypto::Session for ServerSession {
         let (client, server) = self.application.as_mut()?;
         *client = keys::next_secret(SUITE.hash(), client);
         *server = keys::next_secret(SUITE.hash(), server);
-        Some(keys::packet_keys(SUITE, server, client))
+        Some(keys::packet_keys(SUITE, server, client, None))
     }
     fn is_valid_retry(&self, _: &ConnectionId, _: &[u8], _: &[u8]) -> bool {
         false
@@ -246,6 +248,13 @@ impl crypto::Session for ServerSession {
     ) -> Result<(), ExportKeyingMaterialError> {
         Err(ExportKeyingMaterialError)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The client's and the server's of the last handshake, for a test that goes on in the server's place.
+    pub(crate) static SECRETS: std::cell::RefCell<Option<[SecretBytes; 2]>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -1101,6 +1110,12 @@ impl World {
     /// The server goes on reading but answers no more.
     pub(crate) fn mute(&mut self) {
         self.server.mute = true;
+    }
+
+    /// The server goes on with new keys (RFC 9001 §6).
+    pub(crate) fn renew_keys(&mut self) {
+        let (_, connection) = self.server.connection.as_mut().unwrap();
+        connection.force_key_update();
     }
 
     /// The server gives up every answer that is not over.

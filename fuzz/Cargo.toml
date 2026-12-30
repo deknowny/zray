@@ -64,3 +64,10 @@ path = "fuzz_targets/quic_tls.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "quic_arrivals"
+path = "fuzz_targets/quic_arrivals.rs"
+test = false
+doc = false
+bench = false

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod arrivals;
 pub mod bbr;
 mod keys;
 mod machine;
@@ -42,5 +43,9 @@ pub mod congestion {
 #[cfg(feature = "tokio")]
 pub use sockets::{Bind, Sockets};
 pub use tls::Hello;
+/// For the fuzzer.
 #[cfg(feature = "fuzzing")]
-pub use tls::fuzzing;
+pub mod fuzzing {
+    pub use crate::arrivals::fuzz as arrivals;
+    pub use crate::tls::fuzzing::*;
+}

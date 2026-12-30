@@ -18,6 +18,7 @@ use zray_browser_tls::verify::ServerCertVerifier;
 use zray_machine::quic::Sending;
 use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 
+use crate::arrivals::Arrivals;
 use crate::keys::ResetKey;
 use crate::pace::Pace;
 use crate::recovery::Recovery;
@@ -197,6 +198,7 @@ pub struct Quic {
     tls_failure: Arc<OnceLock<TlsError>>,
     /// After so much silence the server has given us up, if it said so.
     patience: Arc<OnceLock<Duration>>,
+    arrivals: Arrivals,
     started: Instant,
     handshake_until: Option<Instant>,
     connected: bool,
@@ -291,6 +293,7 @@ impl Quic {
 
         let tls_failure = Arc::new(OnceLock::new());
         let patience = Arc::new(OnceLock::new());
+        let arrivals = Arrivals::default();
         let mut client = quinn_proto::ClientConfig::new(Arc::new(ClientConfig {
             verify_name: config.verify_name,
             verifier: config.verifier,
@@ -298,6 +301,7 @@ impl Quic {
             hello: Mutex::new(Some(config.hello)),
             failure: tls_failure.clone(),
             patience: patience.clone(),
+            arrivals: arrivals.clone(),
         }));
         client.transport_config(config.transport);
         let first_id: [u8; 20] = env.bytes();
@@ -333,6 +337,7 @@ impl Quic {
             events: VecDeque::new(),
             tls_failure,
             patience,
+            arrivals,
             started: env.now,
             handshake_until: config.deadline,
             connected: false,
@@ -843,6 +848,9 @@ impl Quic {
 
     /// Passes events between quinn's halves and out.
     fn settle(&mut self) {
+        if self.connection.is_closed() {
+            self.arrivals.lock().over();
+        }
         while let Some(event) = self.connection.poll_endpoint_events() {
             if let Some(event) = self.endpoint.handle_event(self.handle, event) {
                 self.connection.handle_event(event);
@@ -856,6 +864,10 @@ impl Quic {
                     Event::Connected
                 }
                 ProtoEvent::ConnectionLost { reason } => {
+                    if matches!(reason, ConnectionError::TransportError(_)) {
+                        // The server broke the rules. Its last packet was counted before quinn saw that.
+                        drop(self.arrivals.lock());
+                    }
                     if std::mem::replace(&mut self.closed, true) {
                         continue;
                     }
@@ -925,7 +937,9 @@ impl Quic {
 
     /// A new two-way stream; `None` until the server allows more ([`Event::Available`]).
     pub fn open_bi(&mut self) -> Option<StreamId> {
-        self.connection.streams().open(Dir::Bi)
+        let stream = self.connection.streams().open(Dir::Bi)?;
+        self.arrivals.lock().opened(stream);
+        Some(stream)
     }
 
     /// A new stream only we send on.
@@ -935,7 +949,9 @@ impl Quic {
 
     /// The next stream the server opened.
     pub fn accept(&mut self, dir: Dir) -> Option<StreamId> {
-        self.connection.streams().accept(dir)
+        let stream = self.connection.streams().accept(dir)?;
+        self.arrivals.lock().accepted(stream);
+        Some(stream)
     }
 
     /// From now on answers that lie unread, see [`Quic::note_unread`], take no room from the others.
@@ -978,16 +994,34 @@ impl Quic {
         let _ = chunks.finalize();
         match &read {
             Read::Data(data) => {
+                self.arrivals.lock().read(stream, data.len());
                 if let Some(window) = &mut self.window {
                     window.read(data.len());
                 }
                 self.unanswered.remove(&stream);
                 self.warm.insert(stream);
             }
-            Read::End | Read::Reset => self.forget(stream),
+            Read::End | Read::Reset => {
+                self.arrivals.lock().ended(stream);
+                self.forget(stream);
+            }
             Read::Blocked => {}
         }
         read
+    }
+
+    /// How much of `stream`, or of all together, the server has sent and nobody has read. A hole counts, since
+    /// the server has used the window for it. `None`: the server said what we do not know or what it may
+    /// not, and there may be as much as the windows allow.
+    #[must_use]
+    pub fn unread(&self, stream: Option<StreamId>) -> Option<u64> {
+        self.arrivals.lock().unread(stream)
+    }
+
+    /// So much quinn has counted as read since the start.
+    #[cfg(test)]
+    pub(crate) fn credited(&self) -> u64 {
+        self.arrivals.lock().credited()
     }
 
     /// No answer is to come on it any more.
@@ -1168,6 +1202,7 @@ impl Quic {
         // What the server has given up was counted as read when that came, and there is nothing left to stop.
         let reset = self.connection.recv_stream(stream).received_reset();
         if matches!(reset, Ok(Some(_))) {
+            self.arrivals.lock().stopped(stream);
             self.forget(stream);
             return;
         }
@@ -1177,6 +1212,7 @@ impl Quic {
             while matches!(self.read(stream, usize::MAX), Read::Data(_)) {}
         }
         let _ = self.connection.recv_stream(stream).stop(code);
+        self.arrivals.lock().stopped(stream);
         self.forget(stream);
     }
 

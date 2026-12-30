@@ -14,8 +14,7 @@ bytes = { version = "1.11.1", default-features = false, features = ["std"] }
 zray-machine = { path = "../machine" }
 # The transport settings and the keys of the first packets. No crypto backend enabled: no ring,
 # no rustls.
-# The bound: see zray-quic.
-quinn-proto = { version = ">=0.11.19, <0.11.20", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
 # The QUIC machine whose hello and datagrams this is; no sockets of its own here.
 zray-quic = { path = "../quic", default-features = false }
 # Key shares in the hello's interface.

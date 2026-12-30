@@ -35,9 +35,8 @@ impl Stage {
     }
 }
 
-/// What went wrong. There may be more of these one day.
+/// What went wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[non_exhaustive]
 pub enum Reason {
     /// The name does not resolve.
     Dns,
@@ -72,12 +71,6 @@ pub enum Reason {
     Unsupported,
     /// The caller's budget of handshakes is used up (see [`crate::Opening`]).
     BudgetSpent,
-    /// The application left the answer unread, and its memory was needed for others
-    /// ([`DialError::unread`]). Nothing is wrong with the server.
-    Unread,
-    /// Other answers took all the memory there is for them until the opening's deadline
-    /// ([`DialError::no_room`]). The server was not asked, so nothing is known against it.
-    NoRoom,
     /// A local failure: sockets, permissions, randomness.
     Local,
 }
@@ -103,8 +96,6 @@ impl Reason {
             Self::DatagramTooLarge => "datagram_too_large",
             Self::Unsupported => "unsupported",
             Self::BudgetSpent => "budget_spent",
-            Self::Unread => "unread",
-            Self::NoRoom => "no_room",
             Self::Local => "local",
         }
     }
@@ -169,28 +160,6 @@ impl DialError {
         )
     }
 
-    /// The stream had a connection and waited until its deadline to use it: there was no memory for one
-    /// more answer, and the application was still reading the others.
-    #[must_use]
-    pub fn no_room() -> Self {
-        Self::new(
-            Stage::Transport,
-            Reason::NoRoom,
-            "other answers have taken all the memory there is for them",
-        )
-    }
-
-    /// The answer was given up here, because the application had not read it for longer than any other
-    /// and there was no more memory for all of them. Reads and writes get the same.
-    #[must_use]
-    pub fn unread() -> Self {
-        Self::new(
-            Stage::Transport,
-            Reason::Unread,
-            "nobody read the answer, and others needed its memory",
-        )
-    }
-
     /// Classifies an IO error seen at `stage`. A [`DialError`] travelling inside an
     /// [`io::Error`] (see [`DialError::into_io`]) comes out unchanged.
     #[must_use]
@@ -246,17 +215,6 @@ mod tests {
         assert_eq!(
             DialError::from_io(Stage::Proxy, &error.clone().into_io()),
             error
-        );
-        // Its kind says nothing, so who wants to know has to ask for the reason.
-        let unread = DialError::unread().into_io();
-        assert_eq!(unread.kind(), io::ErrorKind::Other);
-        let reason = DialError::from_io(Stage::Proxy, &unread).reason;
-        assert_eq!((reason, reason.as_str()), (Reason::Unread, "unread"));
-        let no_room = DialError::no_room();
-        assert_eq!(no_room.reason.as_str(), "no_room");
-        assert_eq!(
-            DialError::from_io(Stage::Proxy, &no_room.clone().into_io()),
-            no_room
         );
     }
 

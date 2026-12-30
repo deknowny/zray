@@ -23,10 +23,8 @@ const SETTINGS: [(u16, u32); 4] = [
     (0x6, 262_144),
 ];
 const HEADER_TABLE: usize = 65_536;
-/// So much of one answer comes before anybody reads.
-pub(crate) const STREAM_WINDOW: usize = 6 * 1024 * 1024;
-/// And so much over one connection.
-pub(crate) const CONNECTION_WINDOW: usize = 15 * 1024 * 1024;
+const STREAM_WINDOW: usize = 6 * 1024 * 1024;
+const CONNECTION_WINDOW: usize = 15 * 1024 * 1024;
 
 /// What both windows are before anybody changes them.
 const INITIAL_WINDOW: i64 = 65_535;
@@ -34,9 +32,6 @@ const INITIAL_WINDOW: i64 = 65_535;
 const LEAST_RETURN: usize = 64 * 1024;
 /// Whatever was read of a window goes back with the first read so long after the last time.
 const RETURN_AFTER: Duration = Duration::from_secs(5);
-/// Behind so much of an answer the rest waits for a reader that does not keep up. One turn of the
-/// connection's task reads no more.
-const NEAR: usize = 64 * 1024;
 /// With more than this unread, the others return the connection's window sooner than by halves.
 const MUCH_UNREAD: usize = STREAM_WINDOW / 2;
 const MAX_WINDOW: i64 = 0x7fff_ffff;
@@ -1586,11 +1581,6 @@ impl Connection {
         true
     }
 
-    /// How much of the response waits for somebody to read it.
-    pub(crate) fn unread(&self, id: u32) -> usize {
-        self.exchanges.get(&id).map_or(0, |one| one.body.len())
-    }
-
     /// Nobody needs the exchange any more.
     pub(crate) fn forget(&mut self, id: u32, wire: &mut Duplex) {
         let Some(one) = self.exchanges.remove(&id) else {
@@ -1891,7 +1881,7 @@ impl Connection {
                 if let Some(one) = self.exchanges.get_mut(&id)
                     && one.broken.is_none()
                 {
-                    one.body.push_waiting(data, NEAR);
+                    one.body.push_joined(data);
                     self.note(id);
                 }
                 return Ok(true);
@@ -2647,41 +2637,6 @@ mod tests {
             kept += if is_cut { READ } else { chunk.capacity() };
         }
         assert!(kept <= 200 * PIECE + READ, "{kept}");
-    }
-
-    /// Two answers come in the same reads, one of them is read at once, and no read fills its buffer. The
-    /// other one keeps what it holds, and not the reads.
-    #[test]
-    fn an_answer_that_waits_does_not_keep_what_came_beside_it() {
-        const READ: usize = 16 * 1024;
-        const PIECE: usize = 5_000;
-        const COUNT: usize = 200;
-        let (mut connection, mut wire, now) = heard();
-        assert_eq!(connection.request(&fields(), false, &mut wire), 3);
-        come(&mut wire, kind::HEADERS, flag::END_HEADERS, 3, OK);
-        for _ in 0..COUNT {
-            let mut other = Duplex::default();
-            push_frame(&mut other, kind::DATA, 0, 1, &[0; PIECE]);
-            push_frame(&mut other, kind::DATA, 0, 3, &[0; PIECE]);
-            let mut read = BytesMut::with_capacity(READ);
-            while let Some(part) = other.up.pop() {
-                read.extend_from_slice(&part);
-            }
-            wire.down.push(read);
-            connection.receive(now, &mut wire).unwrap();
-            let read = &mut connection.exchanges.get_mut(&3).unwrap().body;
-            assert_eq!(read.skip(PIECE), PIECE);
-        }
-        let body = &mut connection.exchanges.get_mut(&1).unwrap().body;
-        assert_eq!(body.len(), COUNT * PIECE);
-        let mut kept = 0;
-        while let Some(mut chunk) = body.pop() {
-            // Whoever is alone with a buffer may have the rest of it.
-            let is_cut = chunk.try_reclaim(READ / 2);
-            kept += if is_cut { READ } else { chunk.capacity() };
-        }
-        let near = (NEAR / PIECE + 1) * READ;
-        assert!(kept <= COUNT * PIECE + near, "{kept}");
     }
 
     /// Two answers nobody reads leave the third its share of the connection's window.

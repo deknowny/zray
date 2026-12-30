@@ -1400,15 +1400,6 @@ impl<C: Carrier> Pool<C> {
         connection.is_some_and(|connection| connection.is_refused(request))
     }
 
-    /// See [`Carrier::unread`].
-    pub(crate) fn unread(&self, id: LinkId, request: u64) -> usize {
-        let connection = self
-            .members
-            .get(&id)
-            .and_then(|one| one.connection.as_ref());
-        connection.map_or(0, |connection| connection.unread(request))
-    }
-
     /// Why the connection broke, if it did.
     pub(crate) fn failure(&self, id: LinkId) -> Option<DialError> {
         match self.members.get(&id) {

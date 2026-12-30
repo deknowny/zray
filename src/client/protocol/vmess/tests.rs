@@ -1,9 +1,5 @@
-use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use uuid::Uuid;
 use zray_machine::{Host, SeededRandom};
 use zray_simnet::hostile::{End, play};
@@ -11,7 +7,6 @@ use zray_simnet::messenger::{SESSION, Simple, Target as Messenger};
 use zray_simnet::{Path, ServerId, Service, World};
 
 use super::*;
-use crate::client::driver::{Below, LayerStream};
 
 const BODIES: [Body; 4] = [
     Body::Aes128Gcm,
@@ -309,62 +304,6 @@ fn every_end_has_its_reason() {
     assert_eq!(reason(|answer| answer.fill(7)), Reason::Protocol);
     // The first chunk's payload, behind both parts of the header and the chunk's length.
     assert_eq!(reason(|answer| answer[18 + 23 + 2] ^= 1), Reason::Protocol);
-}
-
-/// Says all it has and then that it gave the rest up.
-struct GivenUp(BytesMut);
-
-impl AsyncRead for GivenUp {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.0.is_empty() {
-            return Poll::Ready(Err(DialError::unread().into_io()));
-        }
-        let count = buf.remaining().min(self.0.len());
-        buf.put_slice(&self.0.split_to(count));
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for GivenUp {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Ready(Ok(data.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl Below for GivenUp {}
-
-/// The answer is given up in the middle of a chunk. That is no fault of the server, as an end there
-/// would be.
-#[tokio::test]
-async fn an_answer_that_is_given_up_inside_a_chunk_says_why() {
-    for body in BODIES {
-        let (client, mut answer) = answered(body, &[700, 700], false);
-        answer.truncate(answer.len() - 100);
-        let mut stream = LayerStream::new(Box::new(client), GivenUp(answer));
-        let mut got = Vec::new();
-        let error = stream.read_to_end(&mut got).await.unwrap_err();
-        let reason = DialError::from_io(Stage::Proxy, &error).reason;
-        assert_eq!(reason, Reason::Unread, "{body:?}");
-        // Without chunks the bytes are the answer's own.
-        let whole = if body == Body::Raw { 1_300 } else { 700 };
-        assert_eq!(got.len(), whole, "{body:?}");
-    }
 }
 
 /// More chunks than the counter in the nonce has numbers.

@@ -372,9 +372,7 @@ impl Link {
                 self.end(Cause::Certificate, stage, reason)
             }
             (_, Reason::Auth) => self.end(Cause::UserRefused, stage, reason),
-            (_, Reason::Local | Reason::Unread | Reason::NoRoom | Reason::Unsupported) => {
-                self.end(Cause::Other, stage, reason);
-            }
+            (_, Reason::Local | Reason::Unsupported) => self.end(Cause::Other, stage, reason),
             (Stage::Resolve, _) => self.end(Cause::Dns, stage, reason),
             (Stage::Connect, _) => {
                 let cause = match reason {

@@ -2157,65 +2157,6 @@ fn answers_given_up_do_not_let_the_server_send_ever_more() {
     assert!((250 * 1024..=300 * 1024).contains(&count), "{count}");
 }
 
-/// A client that takes 150 KiB, 60 on a stream and 300 with what is lent.
-fn lending() -> World {
-    const KIB: u32 = 1024;
-    let mut world = World::new(Setup {
-        holds: Some([150 * KIB, 60 * KIB]),
-        ..Setup::default()
-    });
-    world.connect();
-    world.client.lend_room(150 * KIB, 60 * KIB, 300 * KIB);
-    world
-}
-
-/// Our count of what quinn allows the server, against what the server then sends: quinn does not tell. Another version may
-/// pay a debt off otherwise than this one.
-#[test]
-fn the_server_may_send_what_is_counted() {
-    let mut world = lending();
-    // A debt as large as can be, and half of it paid.
-    for count in [8, 0, 8] {
-        world.client.note_unread(count);
-    }
-    assert_eq!(world.client.lent(), 150 * 1024);
-    let data = pattern(75 * 1024);
-    let echo = world.echo(&data, 10 * SECOND, |world, _| world.client.note_unread(8));
-    assert!(echo == data);
-    world.client.note_unread(8);
-    let counted = 150 * 1024 + usize::try_from(world.client.lent()).unwrap();
-    let unread = leave_unread(&mut world, 8, 100 * 1024);
-    let count: usize = unread.iter().map(|id| read_all(&mut world, *id)).sum();
-    println!("{count} bytes came, {counted} are counted");
-    // Quinn tells the server of more room only when it is an eighth of the window.
-    let least = counted - 300 * 1024 / 8;
-    assert!((least..=counted).contains(&count), "{count}");
-}
-
-/// Four videos on pause, played to the end, and four others on pause.
-#[test]
-fn a_download_beside_answers_left_unread_again_goes_on() {
-    let mut world = lending();
-    let first = leave_unread(&mut world, 4, 100 * 1024);
-    world.client.note_unread(4);
-    let mut count = 0;
-    for _ in 0..20 {
-        world.run_for(SECOND);
-        count += first
-            .iter()
-            .map(|id| read_all(&mut world, *id))
-            .sum::<usize>();
-    }
-    assert_eq!(count, 400 * 1024);
-    world.client.note_unread(0);
-    assert_eq!(world.client.lent(), 150 * 1024);
-    world.client.note_unread(4);
-    leave_unread(&mut world, 4, 100 * 1024);
-    let data = pattern(400 * 1024);
-    let echo = world.echo(&data, 20 * SECOND, |world, _| world.client.note_unread(4));
-    assert!(echo == data);
-}
-
 /// An answer that the server breaks off counts as read once, whoever gives it up after that.
 #[test]
 fn answers_broken_off_do_not_widen_the_window() {

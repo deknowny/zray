@@ -10,6 +10,8 @@ use rock::chacha20;
 use zeroize::Zeroizing;
 use zray_browser_tls::crypto::{CipherSuite, HashAlg, SecretBytes};
 
+use crate::arrivals::Arrivals;
+
 const TAG_LEN: usize = 16;
 /// The initial salt of QUIC v1 (RFC 9001 §5.2).
 const INITIAL_SALT: [u8; 20] = [
@@ -34,11 +36,13 @@ enum Aead {
 pub(crate) struct Packet {
     aead: Aead,
     iv: [u8; 12],
+    /// Told of everything that is opened.
+    arrivals: Option<Arrivals>,
 }
 
 impl Packet {
     /// The key is built in place: moving it out of a `Result` would leave a copy behind.
-    pub(crate) fn new(suite: CipherSuite, secret: &[u8]) -> Self {
+    pub(crate) fn new(suite: CipherSuite, secret: &[u8], arrivals: Option<Arrivals>) -> Self {
         let hash = suite.hash();
         let key = hash.expand_label(secret, b"quic key", b"", suite.key_len());
         let iv = hash.expand_label(secret, b"quic iv", b"", 12);
@@ -55,6 +59,7 @@ impl Packet {
                 )),
             },
             iv: iv[..].try_into().expect("12 bytes asked for"),
+            arrivals,
         }
     }
 
@@ -119,6 +124,9 @@ impl PacketKey for Packet {
                 .map_err(|_| CryptoError)?,
         }
         payload.truncate(split);
+        if let Some(arrivals) = &self.arrivals {
+            arrivals.lock().packet(packet, payload);
+        }
         Ok(())
     }
 
@@ -225,14 +233,19 @@ impl HeaderKey for Header {
     }
 }
 
-/// Both directions' keys from their traffic secrets.
-pub(crate) fn keys(suite: CipherSuite, local: &[u8], remote: &[u8]) -> Keys {
+/// Both directions' keys from their traffic secrets. `arrivals` is told of what they open.
+pub(crate) fn keys(
+    suite: CipherSuite,
+    local: &[u8],
+    remote: &[u8],
+    arrivals: Option<&Arrivals>,
+) -> Keys {
     Keys {
         header: KeyPair {
             local: Box::new(Header::new(suite, local)),
             remote: Box::new(Header::new(suite, remote)),
         },
-        packet: packet_keys(suite, local, remote),
+        packet: packet_keys(suite, local, remote, arrivals),
     }
 }
 
@@ -240,10 +253,11 @@ pub(crate) fn packet_keys(
     suite: CipherSuite,
     local: &[u8],
     remote: &[u8],
+    arrivals: Option<&Arrivals>,
 ) -> KeyPair<Box<dyn PacketKey>> {
     KeyPair {
-        local: Box::new(Packet::new(suite, local)),
-        remote: Box::new(Packet::new(suite, remote)),
+        local: Box::new(Packet::new(suite, local, None)),
+        remote: Box::new(Packet::new(suite, remote, arrivals.cloned())),
     }
 }
 
@@ -270,7 +284,7 @@ pub fn initial(dst_cid: &ConnectionId, side: Side) -> Keys {
     } else {
         (&server, &client)
     };
-    keys(CipherSuite::Aes128GcmSha256, local, remote)
+    keys(CipherSuite::Aes128GcmSha256, local, remote, None)
 }
 
 /// Checks a Retry packet's integrity tag (the last 16 bytes of `payload`).
@@ -360,12 +374,12 @@ mod tests {
         let suite = CipherSuite::Chacha20Poly1305Sha256;
         let mut packet = unhex("4200bff401");
         packet.extend([0; TAG_LEN]);
-        Packet::new(suite, &secret).encrypt(654_360_564, &mut packet, 4);
+        Packet::new(suite, &secret, None).encrypt(654_360_564, &mut packet, 4);
         Header::new(suite, &secret).encrypt(1, &mut packet);
         assert_eq!(packet, unhex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb"));
         Header::new(suite, &secret).decrypt(1, &mut packet);
         let mut payload = BytesMut::from(&packet[4..]);
-        Packet::new(suite, &secret)
+        Packet::new(suite, &secret, None)
             .decrypt(654_360_564, &packet[..4], &mut payload)
             .unwrap();
         assert_eq!(payload[..], [1]);
@@ -381,7 +395,7 @@ mod tests {
             CipherSuite::Chacha20Poly1305Sha256,
         ];
         for suite in suites {
-            let key = Packet::new(suite, &[3; 48][..suite.hash().len()]);
+            let key = Packet::new(suite, &[3; 48][..suite.hash().len()], None);
             for len in [1, 15, 16, 17, 100, 255, 256, 257, 1350] {
                 let sealed = |number, byte| {
                     let mut packet = header.to_vec();

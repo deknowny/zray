@@ -842,36 +842,6 @@ fn short_variants_differ_from_the_full_hello_only_by_ml_kem() {
     }
 }
 
-/// The longest short hello of every profile: a name of 60 characters and the longest ECH GREASE.
-#[test]
-fn the_longest_short_hello_is_one_segment() {
-    const SEGMENT: usize = 1200;
-    let name = format!("{}.example.com", "a".repeat(48));
-    assert_eq!(name.len(), 60);
-    let longest = [
-        Profile::Chrome,
-        Profile::Edge,
-        Profile::Firefox,
-        Profile::AndroidWebView,
-        Profile::TelegramAndroid,
-        Profile::Safari,
-    ]
-    .map(|profile| {
-        // Chromium draws one of four ECH lengths: 100 hellos have the longest one among them.
-        let record = (0..100).map(|_| {
-            let mut options = HelloOptions::new(Some(&name));
-            options.post_quantum = false;
-            build(profile, options).unwrap().2.record().len()
-        });
-        (profile, record.max().unwrap())
-    });
-    println!("bytes with the record's header: {longest:?}");
-    assert!(
-        longest.iter().all(|(_, length)| *length <= SEGMENT),
-        "{longest:?}"
-    );
-}
-
 fn full_len(parsed: &Parsed, kind: u16) -> usize {
     extension(parsed, kind).unwrap().len()
 }

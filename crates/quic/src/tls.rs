@@ -27,6 +27,7 @@ use zray_browser_tls::verify::{
     ServerCertVerifier, ServerKey, VerifyContext, check_certificate_verify,
 };
 
+use crate::arrivals::Arrivals;
 use crate::keys;
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -83,6 +84,8 @@ pub(crate) struct ClientConfig {
     pub failure: Arc<OnceLock<Error>>,
     /// How long the server waits in silence before it gives the connection up, if it said so.
     pub patience: Arc<OnceLock<Duration>>,
+    /// What the packets of the established connection bring.
+    pub arrivals: Arrivals,
 }
 
 impl fmt::Debug for ClientConfig {
@@ -292,7 +295,7 @@ impl Session {
         let mut schedule = Schedule::new(suite.hash(), None);
         let (client, server) = schedule.handshake(&shared, &suite.hash().digest(&self.transcript));
         self.outgoing
-            .push_back((Vec::new(), Some(keys::keys(suite, &client, &server))));
+            .push_back((Vec::new(), Some(keys::keys(suite, &client, &server, None))));
         self.handshake = Some(Handshake {
             suite,
             schedule,
@@ -467,8 +470,8 @@ impl Session {
         self.transcript.extend_from_slice(&flight);
         let verify = hash.finished(&handshake.client, &hash.digest(&self.transcript));
         flight.extend(handshake_message(FINISHED, &verify));
-        self.outgoing
-            .push_back((flight, Some(keys::keys(suite, &client, &server))));
+        let keys = keys::keys(suite, &client, &server, Some(&self.config.arrivals));
+        self.outgoing.push_back((flight, Some(keys)));
         self.exporter = Some(handshake.schedule.exporter_master(&digest));
         self.application = Some((client, server));
         self.retry_suite = Some(suite);
@@ -549,7 +552,8 @@ impl crypto::Session for Session {
         let (client, server) = self.application.as_mut()?;
         *client = keys::next_secret(suite.hash(), client);
         *server = keys::next_secret(suite.hash(), server);
-        Some(keys::packet_keys(suite, client, server))
+        let arrivals = Some(&self.config.arrivals);
+        Some(keys::packet_keys(suite, client, server, arrivals))
     }
 
     fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {

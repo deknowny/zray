@@ -17,6 +17,8 @@ use zray_browser_tls::verify::{
     AcceptAnyChain, ServerCertVerifier, ServerKey, VerifyContext, certificate_verify_message,
 };
 
+use crate::arrivals::Arrivals;
+
 use super::{
     CERTIFICATE, CERTIFICATE_VERIFY, ClientConfig, ENCRYPTED_EXTENSIONS, FINISHED, Hello,
     MAX_MESSAGE, SERVER_HELLO, Session, TRANSPORT_PARAMETERS,
@@ -183,6 +185,7 @@ pub fn handshake(data: &[u8]) -> bool {
         hello: Mutex::new(Some(Box::new(hello))),
         failure: Arc::new(OnceLock::new()),
         patience: Arc::new(OnceLock::new()),
+        arrivals: Arrivals::default(),
     };
     let mut session = Session::new(Arc::new(config), b"parameters".to_vec()).expect("a session");
     let mut proofs = (false, false);

@@ -8,7 +8,7 @@ pub mod shadowsocks;
 pub mod trojan;
 pub mod vision;
 pub mod vless;
-pub(super) mod vless_encryption;
+mod vless_encryption;
 pub mod vmess;
 
 use std::fmt::Debug;

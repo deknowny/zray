@@ -29,7 +29,6 @@ use super::hpack::{Decoder, Encoder};
 use super::tunnels::{HELD, STRAIGHT, TURNS};
 use crate::client::driver::{Below, LayerStream, Recorded, Shared, Wire};
 use crate::client::parting::{Parting, is_end_answered, is_reach_told};
-use crate::client::protocol::vless_encryption::tests::Taker;
 use crate::client::security::{Alpn, Connector};
 use crate::client::settings::{
     Protocol, Security, ShadowsocksMethod, ShadowsocksSettings, StreamServer, Transport,
@@ -37,8 +36,6 @@ use crate::client::settings::{
 };
 use crate::client::{Limits, Platform, Second, ServerSettings};
 use crate::link::Link;
-
-mod unread;
 
 const MODES: [&str; 5] = [
     "type=xhttp&path=/p&mode=stream-one",
@@ -129,8 +126,6 @@ struct Echo {
     stops: Rc<Cell<bool>>,
     /// Gives no room back: what is more than its first window stays with the client.
     stays_shut: bool,
-    /// From then on it gives none, and says nothing more to any upload.
-    is_shut: Rc<Cell<bool>>,
     /// Once so much has come, the answer ends, with nothing more in it.
     ends_at: usize,
     /// Then nothing moves on the line any more.
@@ -202,8 +197,6 @@ struct Echo {
     ends: Rc<Cell<(usize, usize, usize)>>,
     /// The uploads that have ended.
     whole: BTreeSet<u32>,
-    /// Takes the only upload and answers it, in place of the echo.
-    behind: Option<(Box<dyn Service>, Duplex)>,
 }
 
 type Came = Rc<RefCell<Vec<(u8, u32)>>>;
@@ -239,7 +232,6 @@ impl Echo {
             refuses_rest: false,
             stops: Rc::default(),
             stays_shut: false,
-            is_shut: Rc::default(),
             ends_at: usize::MAX,
             dies: false,
             opens_after: None,
@@ -278,7 +270,6 @@ impl Echo {
             came: Came::default(),
             ends: Rc::default(),
             whole: BTreeSet::new(),
-            behind: None,
             gives: 0,
             greeted: false,
             decoder: Decoder::new(4096),
@@ -320,9 +311,6 @@ impl Echo {
             None => payload.len(),
         };
         self.data.set(self.data.get() + data);
-        if self.is_shut.get() {
-            return;
-        }
         if let Some(batch) = self.batch {
             for id in [0, id] {
                 let owed = self.owed.entry(id).or_default();
@@ -359,18 +347,7 @@ impl Echo {
             self.uploads.remove(&id);
             return;
         }
-        if let Some((service, wire)) = &mut self.behind {
-            wire.up.push_slice(payload);
-            let env = &mut Env {
-                now: Instant::now(),
-                unix_time: Duration::ZERO,
-                random: &mut SeededRandom(1),
-            };
-            service.advance(env, wire).unwrap();
-            while let Some(part) = wire.down.pop_up_to(16_384) {
-                frame(&mut self.out, 0, 0, to, &part);
-            }
-        } else if to != ELSEWHERE && !self.is_quiet && !self.has_ended(to) {
+        if to != ELSEWHERE && !self.is_quiet && !self.has_ended(to) {
             *self.echoed.entry(to).or_default() += payload.len();
             let is_last = self.has_ended(to);
             frame(&mut self.out, 0, u8::from(is_last), to, payload);
@@ -531,7 +508,7 @@ impl Service for Echo {
                         if !self.has_ended(to) {
                             frame(&mut self.out, 0, 1, to, &[]);
                         }
-                    } else if is_last && !self.is_mute && !self.is_shut.get() && self.answers > 0 {
+                    } else if is_last && !self.is_mute && self.answers > 0 {
                         self.answers -= 1;
                         self.answer(id, true);
                     }
@@ -5479,9 +5456,8 @@ async fn an_upload_outlives_its_application() {
     }
 }
 
-/// Lets so many bytes through and keeps the rest above it. And whether it would ever take more, as after a
-/// handshake.
-struct Narrow(usize, bool);
+/// Lets so many bytes through and keeps the rest above it.
+struct Narrow(usize);
 
 impl Layer for Narrow {
     fn advance(
@@ -5499,10 +5475,6 @@ impl Layer for Narrow {
         wire.down.forward(&mut app.down);
         Ok(())
     }
-
-    fn is_open(&self) -> bool {
-        !self.1
-    }
 }
 
 /// One layer has given all of the data and the end to the next, and that one still has some of it when the
@@ -5516,7 +5488,7 @@ async fn an_end_is_not_told_while_a_layer_holds_data() {
             let (one, wire) = OverOne::new(transport);
             let echo = Echo::new();
             let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
-            let layer = Box::new(Stack::new(Transparent, Narrow(passes, false)));
+            let layer = Box::new(Stack::new(Transparent, Narrow(passes)));
             let application = async {
                 let mut application = Application::over(one, layer);
                 assert_eq!(application.fill(ALL).await, ALL);
@@ -5533,93 +5505,6 @@ async fn an_end_is_not_told_while_a_layer_holds_data() {
                 wrong.push(format!(
                     "{transport}, {passes} of {ALL} pass: the server took, and ends, resets and cut uploads: {seen:?}"
                 ));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-}
-
-/// The same if that layer still waits for the server: it gets 10 s, and then the upload is cut.
-#[tokio::test(start_paused = true)]
-async fn an_end_is_not_told_if_a_handshake_never_ends() {
-    let mut wrong = Vec::new();
-    for transport in [MODES[0], MODES[3]] {
-        let (one, wire) = OverOne::new(transport);
-        let echo = Echo::new();
-        let (taken, ends) = (echo.taken.clone(), echo.ends.clone());
-        let layer = Box::new(Stack::new(Transparent, Narrow(1_000, true)));
-        let application = async {
-            let mut application = Application::over(one, layer);
-            assert_eq!(application.fill(2_000).await, 2_000);
-            let _ = tokio::time::timeout(Duration::from_millis(100), application.end()).await;
-            application.leave_for(Duration::from_secs(1)).await
-        };
-        let stayed = tokio::select! {
-            () = serve(wire, echo, Duration::ZERO, None) => unreachable!(),
-            stayed = application => stayed,
-        };
-        let seen = (taken.get(), ends.get());
-        if seen != (1_000, (0, 1, 1)) || !(9_900..10_200).contains(&stayed.as_millis()) {
-            wrong.push(format!(
-                "{transport}: the server took, and ends, resets and cut uploads: {seen:?}, after {stayed:?}"
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-}
-
-/// VLESS with encryption sends nothing of the application's before the server has answered its handshake,
-/// and the rest of its own padding may wait as well. An application that has written, ended and left by then
-/// has been told that all is well: so the server gets all of it, and then the end.
-#[tokio::test]
-async fn an_upload_that_waits_for_a_handshake_outlives_its_application() {
-    const SIZE: usize = 1_000;
-    /// What VLESS says before it.
-    const HEAD: usize = 35;
-    /// The server answers after so long.
-    const PAUSE: Duration = Duration::from_millis(100);
-    let mut wrong = Vec::new();
-    for transport in [MODES[0], MODES[1], MODES[3]] {
-        // The second one's last piece leaves 300 ms after the first.
-        for padding in [".100-50-50", ".100-50-50.100-300-300.100-60-60"] {
-            // One that stays for a second to read.
-            for stays in [1_000, 0] {
-                let (taker, setting, taken) = Taker::new(padding);
-                let mut server = server_of(transport);
-                let Protocol::Vless(settings) = &mut server.protocol else {
-                    panic!("not VLESS");
-                };
-                settings.encryption = Some(setting);
-                let target = Target::new(zray_machine::Host::parse("chat.example"), 443);
-                let layer = crate::client::protocol::protocol(&server).unwrap();
-                let layer = layer.tcp(&target).unwrap();
-                let (one, wire) = OverOne::new(transport);
-                let mut echo = Echo::new();
-                echo.behind = Some((Box::new(taker), Duplex::default()));
-                let ends = echo.ends.clone();
-                let application = async {
-                    let mut application = Application::over(one, layer);
-                    assert_eq!(application.fill(SIZE).await, SIZE);
-                    let shut = application.end().await;
-                    let reading = application.read();
-                    let _ = tokio::time::timeout(Duration::from_millis(stays), reading).await;
-                    let stayed = application.leave_for(Duration::from_secs(1)).await;
-                    (shut, stayed)
-                };
-                let (shut, stayed) = tokio::select! {
-                    () = serve(wire, echo, PAUSE, None) => unreachable!(),
-                    result = application => result,
-                };
-                let (taken, (ends, resets, cuts)) = (taken.get(), ends.get());
-                let line = format!(
-                    "{transport}, padding {padding}, leaves after {stays} ms: shut after {shut:?}, kept {stayed:?}, the server took {taken} of {}, {ends} ends, {resets} resets, {cuts} uploads cut",
-                    HEAD + SIZE
-                );
-                println!("{line}");
-                let is_whole = taken == HEAD + SIZE && ends == 1 && cuts == 0;
-                if !is_whole && shut.is_ok() {
-                    wrong.push(line);
-                }
             }
         }
     }

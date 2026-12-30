@@ -86,13 +86,6 @@ when it drops the stream after its `shutdown`, at once. So a stream may stay for
 if the server takes nothing. What is lost then is lost without a word to the application: `shutdown` had succeeded, and
 it is gone.
 
-VLESS with encryption can send nothing of the application's before the server has answered its handshake, nor before the
-last piece of its own padding, which may be told to wait. If the application has written, ended and gone by then, the
-stream goes on without it until everything is with the transport, for 10 s at most; the times above begin after that. If
-the server does not answer by then, or a longer padding is not over, the data is lost and the server gets a reset, not an
-end. Nobody hears of it. At most 64 such streams of a server go on, with up to 128 KiB each. What the next ones have is
-lost at once.
-
 Twice a whole answer over XHTTP with REALITY came without its end, and the stream hung. In 10 000 cut uploads on
 24.12.2026 that did not come back, and what the reason was is not known.
 
@@ -118,9 +111,9 @@ then for as long as the data moves, up to 2 s without: 4 s if nothing does. Over
 has not confirmed what fills its window, see below. `shutdown` does not wait longer for that.
 When it returns so, the rest and the end no longer need the application: they are with the connection's side, about 320
 KiB for a stream at most, and leave as described above also if the stream is dropped at once. A server that takes no
-more of it loses it in the times given there. VLESS with `encryption` keeps the upload back until its handshake is
-over and its padding has left. `shutdown` may succeed before that, and a stream dropped then goes on for up to 10 s
-more, as described above. An application that does not read to the end after `shutdown`
+more of it loses it in the times given there. VLESS with `encryption` is an exception: until its handshake is over and
+its padding has left, it keeps the upload back. `shutdown` may succeed before that, and a stream dropped then is given
+up, and what was kept back is lost, without a false end. An application that does not read to the end after `shutdown`
 does not hear of the loss. If it has read the end before, only `shutdown` is left to tell: it waits until the reader
 would have known, 2 to 4 s if nothing moves (over HTTP/2 longer, as above), and returns the error itself. If all of it
 had left, nobody tells how much the target read, and the upload looks like a whole one. WebSocket and HTTPUpgrade have
@@ -353,14 +346,18 @@ in the background, and nobody waits for it. What runs stays where it is, so the 
 until the network changes, it also opens when a fifth request joins four on the only connection.
 
 - Answers an application does not read stay in memory and hold their part of the connection's window, 6 MiB each at
-  most of 15. The others live on the rest. The memory behind them is [hardly more](#one-limit-for-answers-that-nobody-reads).
-  With more than 9 MiB unread the
+  most of 15. The others live on the rest. The memory behind them may be up to four times as much, if the server
+  cuts them into pieces of 4 KiB on purpose; smaller ones are copied while they wait. With more than 9 MiB unread the
   next request opens a second connection in the background, on the terms below, and does not wait for it:
   beside two such answers a small one still gets through. Later ones go to the new connection. A third such answer
   stops all others on its connection, the request that opened the second one too, until something is read. Over HTTP/3 it is the same, but
   QUIC does not say how much waits there: two answers count that an application has not kept up with for a second.
-- An answer that the application keeps and does not read holds its memory, until all such answers together reach
-  [their limit](#one-limit-for-answers-that-nobody-reads). One that is dropped holds none.
+- An answer that the application keeps and does not read holds its memory for as long as it is kept. One that is dropped
+  holds none. A connection takes no new requests after 600 to 900 of them, unless `xmux` says otherwise, but it stays
+  while an answer on it is kept, and nothing limits how many such connections there are. Measured on 27.12.2026: ten
+  times in a row an application left two answers unread and then made 950 small requests. That held 12.5 MiB after the
+  first time and 124 MiB after the tenth, and all of it was free again when the answers were dropped. With answers
+  dropped after their first byte nothing stayed.
 - New requests go where fewer are busy. A `packet-up` tunnel that has sent everything and got nothing for 0.5 s does
   not count there: the server cannot be told of its end, so it keeps its place for 7 s after the answer. One that
   still downloads counts.
@@ -473,45 +470,22 @@ what waits in memory. At the limit a write waits, nothing is lost. One upload ge
 equal part each. Every stream may keep 32 KiB in any case, so the limit is the ceiling and 32 KiB for each stream.
 Writes at the same moment may go beyond it by up to 32 KiB each.
 
-A write that waits there is woken when there is room for it, not for every piece of its stream that leaves. So a small
-write of a stream that already keeps nearly 32 KiB waits until about 16 KiB of them have left.
-
-Several `Platform`s share the limit if each has a clone of it, one for every link, say. The limit for
-[answers](#one-limit-for-answers-that-nobody-reads) is another one and is shared in the same way:
-
-```rust
-let ceiling = Ceiling::new(16 * 1024 * 1024); // what waits to be sent
-let unread = Unread::new(64 * 1024 * 1024); // what waits to be read
-for link in links {
-    let mut platform = Platform::new(dialer.clone());
-    platform.ceiling = Some(ceiling.clone());
-    platform.unread = unread.clone();
-    outbounds.push(outbound(&Link::parse(link)?.settings, &platform)?);
-}
-```
-
-`ceiling.kept()` and `unread.kept()` say how much waits now. `tests/one_limit.rs` does this with two servers.
-
 An upload keeps its part for as long as its server takes nothing. About ten such uploads may take nearly the whole
 ceiling, and then every other one goes on with 32 KiB for each round trip: 2.6 Mbit/s at 100 ms.
 
 How large it should be: one upload alone may keep up to 448 KiB by its own limit and gets at most half of the ceiling.
 So below about 1 MiB the ceiling slows down even a single upload.
 
-Uploads that reach the ceiling cost more of the processor, because they go out in smaller pieces. With 16 MiB and 50
-uploads at once our client needed 18 to 28 % more processor time for each megabyte and 12 to 16 % less memory, and was at
-most 1 % slower (XHTTP on ARM, 40 and 200 Mbit/s, round trips of 50 and 100 ms, measured on 30.12.2026).
-
 It does not count:
 
-- what the application has not read. That has [a limit of its own](#one-limit-for-answers-that-nobody-reads);
+- what the application has not read: a server may fill the windows it was given, over HTTP/2 6 MiB for a stream and
+  15 MiB for a connection;
 - what waits below the stream: in the queue of TLS, and for the wire of a connection that streams share;
 - the copy of a stream's first piece, up to 16 KiB, and what its second try holds while the opening is silent: tens of
   KiB for a stream, and not for long;
 - uploads over HTTP/3, Hysteria and TUIC, in part or as a whole, and UDP. These have limits of their own, see below;
 - what is left of a stream after the application has dropped it. That has a limit of its own, 8 MiB for all such
-  streams of a server. VLESS with encryption may keep as much again until its handshakes are over, and over HTTP/2 a
-  part of that counts.
+  streams of a server.
 
 HTTP/3, Hysteria and TUIC have limits for each connection instead, all its streams together: one for answers that
 nobody has read, and 4 MiB for uploads that the server has not confirmed. Both hold without a ceiling, too. For answers
@@ -528,68 +502,6 @@ hold up to about 100 KB.
 Inside a stream more of them wait at the server. Over Hysteria and TUIC nothing can wait there, so the oldest are
 thrown away, and `UdpReceiver::dropped` tells how many. What the application sends faster than the connection takes
 it is dropped there, as by a socket, and not counted.
-
-## One limit for answers that nobody reads
-
-An upload can wait, but an answer cannot: a server may fill the windows it was given, over HTTP/2 6 MiB for a stream
-and 15 MiB for a connection. A connection takes no new requests after 600 to 900 of them, unless `xmux` says otherwise,
-but it stays while an answer on it is kept, so there may be many. Without a limit ten of them with two unread answers
-each held 124 MiB (measured on 27.12.2026).
-
-So all answers over HTTP/2 (XHTTP, gRPC and `http`) share one limit for what waits for the application: 64 MiB for the
-whole process. `Platform::unread` takes another one, `Unread::new(bytes)`, which several `Platform`s may share. There
-are two bounds:
-
-- Beyond the limit an answer goes that the application has not read for a second, first the one that it left first. To
-  take a single byte is to read, and for a second after its first bytes an answer is in use, too. An answer that was
-  read to the end of what had come is as old as the next byte that comes, so silence does not make it old. One that is
-  read never goes, however slowly. So there may be more than the limit.
-- With twice the limit a new stream waits. It has its connection and has not asked the server for anything. Those that
-  are open go on, their uploads too. Whoever came first gets the first room. If the opening's deadline ends the wait,
-  the error is `Reason::NoRoom`: the server was not asked, so nothing is known against it. `Unread::waiting()` tells
-  how many wait now. While slow readers keep all that memory in use, the others wait as long as these downloads take.
-
-Nobody knows what an answer will bring, so the second bound goes by a guess. In its first 2 s an answer counts as if
-its window was full, 6 MiB, unless the application has read all there was before that. Later it counts as twice of what
-waits of it, up to the same 6 MiB. All answers on one connection count as 15 MiB at most. So a hundred small requests
-over one connection wait for nobody. Where a link gives every stream a connection of its own (`xmux`), 22 new ones go
-at once with 64 MiB, 11 with 32 and 3 with 8. The next ones follow as soon as these are read, or after 2 s.
-
-When an answer goes, the server hears that nobody wants the rest, and the upload of the same stream is over, too. The
-other streams of the connection go on. The application still reads what had come as far as its stream, up to about 200
-KiB, and then gets an error in place of an ordinary end, `Reason::Unread`. A write, a `flush` and a `shutdown` get the
-same at once, also one that already waits. Whoever does neither hears of it the next time. The kind of the
-`std::io::Error` is only `Other`; `DialError::from_io(stage, &error).reason` tells the reason.
-
-What an application should know:
-
-- A download on a long pause, a video for one, is the first to go when others need the memory. It should be able to
-  begin again where it stopped.
-- The server did nothing wrong, and another one would do no better.
-- Neither bound is exact. The second one keeps back only new streams. Those that were open before may all begin to
-  bring something at once, and each connection may then hold its 15 MiB. The limit does not hold that back: a hundred
-  streams on 8 connections took up to 143 MiB, with 32 MiB as with 64 (measured on 30.12.2026).
-- To wait for room takes time, and more with a small limit. 16 links were asked at once, 100 ms away. With 32 MiB the
-  last answer came after 205 ms and not after 103. It took 308 ms if 8 of the servers took the request and were silent,
-  and 2.2 s if 12 were. With 8 MiB and 3 silent servers it took 2.6 s. So look for a server that answers with fewer at
-  once.
-- A hundred answers of 8 MiB, each read with 1 MB/s, took 35 to 38 s with 32 MiB if all were asked for at once, and
-  101 s if one came every 50 ms: whoever is first in line keeps back the others. Without the second bound it was 13 s.
-- The bytes count, not the memory behind them. The first 64 KiB of an answer, like what waits above the connection,
-  may take up to four times as much if the server cuts them into pieces of 4 KiB. The rest takes what it holds. And
-  until the connection has its turn more may come of what the server was allowed to send.
-- What waits above the shared connection does not count: the 200 KiB from above, for a moment up to 240, and so much
-  for every open stream. With a hundred of them these are 23 MiB more than what counts, whatever the limit is.
-- It costs processor time where the application falls behind, because what waits far behind is copied: without that,
-  small TLS records would keep three times the memory. On ARM a gigabyte took 3 % more of it with TLS records of 16 KiB
-  and 4 % more with smaller ones. With no line in front of the server, at 1.1 GB/s, it was 5 % more, and 5 % less
-  speed. One that keeps up with 100 MB/s pays nothing that shows: 0.5 % on average at most, and 1.3 % at the edge of
-  the error (measured on 30.12.2026).
-- If the runtime that carried a connection ends, its answers do not count any more, but they stay in memory until the
-  same `Outbound` opens its next stream, or until it is dropped with all its streams. To read them or to drop them
-  alone does not help.
-- Answers over HTTP/3, Hysteria and TUIC do not count and are never given up. There a connection holds 15 MiB at most
-  over HTTP/3 and 30 MiB over Hysteria and TUIC, and nothing limits how many such connections there are.
 
 ## What the application must tell
 

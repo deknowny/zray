@@ -46,8 +46,6 @@ struct Waiting {
     id: u64,
     kept: usize,
     waker: Waker,
-    /// It got nothing, see [`Share::waits`].
-    is_refused: bool,
 }
 
 impl Inner {
@@ -150,7 +148,6 @@ impl Share {
         let mut inner = self.0.ceiling.lock();
         let kept = inner.kept_by(id);
         let room = inner.room(kept);
-        let is_refused = room < wanted.min(PIECE);
         let place = inner.waiting.iter().position(|one| one.id == id);
         let former = if room >= wanted {
             place.and_then(|place| inner.waiting.remove(place))
@@ -159,7 +156,6 @@ impl Share {
                 id,
                 kept,
                 waker: waker.clone(),
-                is_refused,
             };
             if let Some(place) = place {
                 Some(std::mem::replace(&mut inner.waiting[place], one))
@@ -171,33 +167,7 @@ impl Share {
         drop(inner);
         // Its waker may be the last thing that holds a task, and with it another stream of ours.
         drop(former);
-        if is_refused { 0 } else { room }
-    }
-
-    /// The writer waits for nothing but room here: it got none, and nothing of its own waits above the shared
-    /// connection. It is woken here as soon as it gets some, so there is no use in waking it for every piece
-    /// that leaves.
-    pub(crate) fn waits(&self) -> bool {
-        let id = self.0.id;
-        let inner = self.0.ceiling.lock();
-        let has_own = inner
-            .parts
-            .get(&id)
-            .is_none_or(|parts| parts[Place::Above as usize] > 0);
-        !has_own
-            && inner
-                .waiting
-                .iter()
-                .any(|one| one.id == id && one.is_refused)
-    }
-
-    /// The writer does something else now, and waits for other things.
-    pub(crate) fn stop_asking(&self) {
-        let id = self.0.id;
-        let mut inner = self.0.ceiling.lock();
-        if let Some(one) = inner.waiting.iter_mut().find(|one| one.id == id) {
-            one.is_refused = false;
-        }
+        if room < wanted.min(PIECE) { 0 } else { room }
     }
 
     /// So much of the stream is there from now on.
@@ -492,33 +462,6 @@ mod tests {
         assert_eq!(calls[1].count(), 0);
         all[0].keep(kept - STEP - 16);
         assert_eq!(calls[1].count(), 1);
-    }
-
-    /// Only who got nothing waits here alone, and only until it is woken, does something else, or has something
-    /// above the shared connection that has to move.
-    #[test]
-    fn who_got_nothing_waits_for_nothing_else() {
-        let ceiling = Ceiling::new(LIMIT);
-        let full = ceiling.share();
-        full.keep(LIMIT);
-        let share = ceiling.share();
-        let ask = || share.room(ALWAYS, Waker::noop());
-        assert!(!share.waits());
-        share.set(Place::Shared, ALWAYS - PIECE);
-        assert_eq!(ask(), PIECE);
-        assert!(!share.waits(), "it got something");
-        share.set(Place::Shared, ALWAYS);
-        assert_eq!(ask(), 0);
-        assert!(share.waits());
-        share.set(Place::Above, 1);
-        assert!(!share.waits(), "something waits above");
-        share.set(Place::Above, 0);
-        share.stop_asking();
-        assert!(!share.waits(), "it does something else");
-        assert_eq!(ask(), 0);
-        assert!(share.waits());
-        share.set(Place::Shared, ALWAYS - PIECE);
-        assert!(!share.waits(), "it has been woken");
     }
 
     /// What waits inside a shared connection counts too, until the last holder is gone.
