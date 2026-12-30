@@ -651,10 +651,10 @@ impl Relay {
         }
     }
 
-    fn ports(&self) -> usize {
+    /// The addresses the client sent from and the ports it sent to.
+    fn seen(&self) -> (HashSet<SocketAddr>, HashSet<u16>) {
         let state = self.state.lock().unwrap();
-        let ports: HashSet<u16> = state.routes.keys().map(|key| key.1).collect();
-        ports.len()
+        state.routes.keys().copied().unzip()
     }
 
     /// Whoever used the network until now is cut off; new sockets get through.
@@ -774,8 +774,9 @@ async fn a_stream_lives_through_port_hops() {
         worst = worst.max(ping(&mut stream, LIMIT).await);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Two hops; one of them may pick the port used before.
-    assert!(relay.ports() >= 2, "{} ports", relay.ports());
+    // Two hops, each from a socket of its own. The ports are drawn, and each may be the one used before.
+    let (addresses, ports) = relay.seen();
+    assert!(addresses.len() >= 3, "from {addresses:?} to {ports:?}");
     assert!(worst < Duration::from_secs(1), "{worst:?}");
 }
 

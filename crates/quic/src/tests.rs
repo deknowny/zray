@@ -216,6 +216,8 @@ fn ports_hop_on_time_and_streams_live() {
     world.connect();
     world.run_for(95 * SECOND);
     assert_eq!(world.peers().len(), 4, "hops at 30, 60 and 90 s");
+    // Drawn from 10,001, always the same here.
+    assert_eq!(world.ports.len(), 4, "{:?}", world.ports);
     assert_eq!(world.echo(b"still here", SECOND, |_, _| {}), b"still here");
 }
 

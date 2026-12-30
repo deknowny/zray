@@ -58,6 +58,8 @@ struct Flight {
     /// The usual round trip, measured here: quinn's own may still be the one assumed at the start.
     /// It grows at once and shrinks slowly.
     round_trip: Duration,
+    /// See [`zray_machine::quic::Sending`].
+    idle_at: Option<Instant>,
     /// So much may still leave although the window is full.
     room: u64,
     /// So much has.
@@ -71,6 +73,7 @@ impl Default for Flight {
             bytes: 0,
             unanswered_since: None,
             round_trip: UNKNOWN,
+            idle_at: None,
             room: 0,
             #[cfg(test)]
             above: 0,
@@ -146,6 +149,9 @@ impl Controller for Guarded {
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
         with(&self.flight, |flight| {
             flight.bytes = in_flight;
+            if app_limited {
+                flight.idle_at = Some(now);
+            }
             // If more is unanswered, the next probe says so. What is in flight does not: it may be
             // a lost probe of the packet size, which quinn does not report.
             flight.unanswered_since = None;
@@ -341,6 +347,11 @@ impl Recovery {
         if let Some(flight) = &self.flight {
             with(flight, |flight| *flight = old);
         }
+    }
+
+    /// See [`zray_machine::quic::Sending`]. `None` also if the connection has another controller.
+    pub(crate) fn idle_at(&self) -> Option<Instant> {
+        with(self.flight.as_ref()?, |flight| flight.idle_at)
     }
 
     #[cfg(test)]

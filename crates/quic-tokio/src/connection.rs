@@ -56,6 +56,13 @@ pub fn with_env<T>(act: impl FnOnce(&mut Env<'_>) -> T) -> T {
     })
 }
 
+/// What has come is heard before the machine judges by the clock. The order is the clock, the sockets, the judgement
+/// by that clock: then a process may be frozen at any point in between, and an answer that is there still counts. The
+/// runtime alone would not do, see [`Sockets::take_waiting`]. True: there may be more.
+pub(crate) fn hear(quic: &mut Quic, sockets: &mut Sockets, env: &mut Env<'_>) -> bool {
+    sockets.take_waiting(|socket, datagram| quic.receive_on(env, socket, datagram))
+}
+
 #[derive(Default)]
 struct Wakers {
     alive: Option<Waker>,
@@ -430,23 +437,27 @@ fn writable(entry: &StreamEntry) -> bool {
     entry.pipes.up.room() > 0 || matches!(entry.state, StreamState::Failed(_))
 }
 
+/// So many batches of datagrams are read after a sleep.
+const MOST_SLEPT: usize = 64;
+
 /// Runs the connection until it is over.
 async fn drive(shared: Arc<Shared>, mut sockets: Sockets) {
     let mut out = Vec::with_capacity(BATCH);
     loop {
         let (more, wake_at, over, settled, steps, opening) = {
-            let mut state = shared.lock();
-            if std::mem::take(&mut state.woken) {
-                // What came during the sleep goes first, or it would spoil the timing.
-                with_env(|env| {
-                    state.quic.advance(env);
-                    while let Some((socket, datagram)) = sockets.try_receive() {
-                        state.quic.receive_on(env, socket, datagram);
-                    }
+            let state = &mut *shared.lock();
+            let more = with_env(|env| {
+                if std::mem::take(&mut state.woken) {
+                    // All that came during the sleep goes first, or it would spoil the timing. A socket holds less
+                    // than that.
+                    let mut rounds = 0..MOST_SLEPT;
+                    while hear(&mut state.quic, &mut sockets, env) && rounds.next().is_some() {}
                     state.quic.revive(env);
-                });
-            }
-            let more = with_env(|env| state.run(env, &mut out));
+                } else if state.wake_at().is_some_and(|at| at <= env.now) {
+                    hear(&mut state.quic, &mut sockets, env);
+                }
+                state.run(env, &mut out)
+            });
             (
                 more,
                 state.wake_at(),
@@ -956,7 +967,7 @@ impl Member for Connection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Wake;
@@ -978,7 +989,7 @@ mod tests {
 
     /// Sends what the application writes as it is, and gives it what comes back.
     #[derive(Default)]
-    struct Plain {
+    pub(crate) struct Plain {
         open: BTreeMap<StreamId, (zray_quic::StreamId, BytesMut, bool)>,
         /// Ends say nothing about whether all went well.
         doubts: bool,

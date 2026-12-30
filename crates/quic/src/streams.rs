@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use quinn_proto::{Dir, StreamId};
-use zray_machine::quic::{self, Liveness, QuicStreams, Read, Stopped};
+use zray_machine::quic::{self, Liveness, QuicStreams, Read, Sending, Stopped};
 
 use crate::machine::{self, Quic};
 
@@ -86,5 +86,9 @@ impl Liveness for Quic {
 
     fn round_trip(&self) -> Option<Duration> {
         (!self.is_connecting()).then(|| self.rtt())
+    }
+
+    fn sending(&self) -> Sending {
+        self.sending()
     }
 }
