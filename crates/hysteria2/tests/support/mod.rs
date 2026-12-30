@@ -94,6 +94,7 @@ impl Driver {
                 last: address.port(),
             }],
             hop_interval: Duration::from_secs(30),
+            insists: true,
             pace: rate.pace(),
             deadline: None,
         };

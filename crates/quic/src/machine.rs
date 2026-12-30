@@ -20,7 +20,7 @@ use zray_machine::{DialError, Env, PortRange, Reason, Stage};
 
 use crate::keys::ResetKey;
 use crate::pace::Pace;
-use crate::recovery::Recovery;
+use crate::recovery::{Recovery, Step};
 use crate::spare::{Health, PATIENCE};
 use crate::tls::{ClientConfig, Hello};
 use crate::window::Window;
@@ -95,6 +95,10 @@ pub struct Config {
     pub hop_interval: Duration,
     /// The handshake is given up then at the latest, whatever our own limits are.
     pub deadline: Option<Instant>,
+    /// While the server is silent and owes an acknowledgement, let no more than about two seconds pass without a
+    /// packet, instead of one reminder in all. An upload gets over a longer pause of the network. For 30 s, so for
+    /// idle timeouts up to that: quinn's own probes after them come later than without.
+    pub insists: bool,
     /// Bytes per second to send at, whatever the congestion controller says; 0: it decides.
     pub pace: Arc<AtomicU64>,
 }
@@ -316,7 +320,7 @@ impl Quic {
         Ok(Self {
             endpoint,
             handle,
-            recovery: Recovery::new(&connection, chance),
+            recovery: Recovery::new(&connection, chance, config.insists),
             connection,
             mask: config.mask,
             ports: config.ports,
@@ -435,12 +439,14 @@ impl Quic {
 
     /// Handles everything whose time has come. Harmless at any moment.
     pub fn advance(&mut self, env: &mut Env<'_>) {
+        let mut is_probing = false;
         while self
             .connection
             .poll_timeout()
             .is_some_and(|at| at <= env.now)
         {
             self.connection.handle_timeout(env.now);
+            is_probing = true;
         }
         self.settle();
         if self.closed {
@@ -462,9 +468,20 @@ impl Quic {
         if self.connected && self.hop_at.is_some_and(|at| at <= env.now) {
             self.move_to_new_socket(env);
         }
-        if self.remind_at().is_some_and(|at| at <= env.now) {
-            self.recovery.remind();
-            self.connection.ping();
+        // What a timer has just asked for has not left yet. Only then is it known whether more is needed.
+        let step = self.next_step(Some(env.now));
+        let step = step.filter(|(at, _)| *at <= env.now);
+        if let Some((_, step)) = step.filter(|(_, step)| !is_probing || *step != Step::Again) {
+            let timer = self.connection.poll_timeout();
+            if let Some(probe) = self.recovery.remind(env, step, timer) {
+                // Our reminders have put it off, see `recovery.rs`: it leaves when it was due. quinn is told a time
+                // that has not come. That is the time of its nearest timer, so no other one runs out with it, and
+                // the packet leaves at the real time.
+                self.connection.handle_timeout(probe);
+                self.settle();
+            } else {
+                self.connection.ping();
+            }
         }
         self.nudge(env.now);
     }
@@ -508,9 +525,15 @@ impl Quic {
         (self.connected && !self.closed).then_some(at)
     }
 
-    fn remind_at(&self) -> Option<Instant> {
-        let at = self.recovery.remind_at(self.heard_at);
-        at.filter(|_| self.connected && !self.closed)
+    /// What the recovery is to do next. What comes after `by` may be left out.
+    fn next_step(&mut self, by: Option<Instant>) -> Option<(Instant, Step)> {
+        if !Recovery::may_act(self.heard_at, by) {
+            return None;
+        }
+        let patience = self.patience.get().copied();
+        let timer = self.connection.poll_timeout();
+        let step = self.recovery.next_step(self.heard_at, patience, timer);
+        step.filter(|_| self.connected && !self.closed)
     }
 
     fn most_nudges(&self) -> i32 {
@@ -539,7 +562,7 @@ impl Quic {
             let hop = self.hop_at.filter(|_| self.connected);
             let given_up = self.given_up_at().filter(|_| !self.in_doubt);
             let doubt = self.check_until.into_iter().chain(given_up).min();
-            let reminder = self.remind_at();
+            let reminder = self.next_step(at).map(|step| step.0);
             let more = deadline
                 .into_iter()
                 .chain(hop)
@@ -703,6 +726,16 @@ impl Quic {
         state(&self.connection, self.path.socket)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reminding(&self) -> bool {
+        self.recovery.is_reminding()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lost_packets(&self) -> u64 {
+        self.connection.stats().path.lost_packets
+    }
+
     /// Bytes that left above the congestion window.
     #[cfg(test)]
     pub(crate) fn above(&self) -> u64 {
@@ -724,6 +757,41 @@ impl Quic {
     #[cfg(test)]
     pub(crate) const fn reminders(&self) -> u64 {
         self.recovery.reminders
+    }
+
+    /// One of ours is to leave now and has not yet.
+    #[cfg(test)]
+    pub(crate) fn is_reminder_due(&mut self, now: Instant) -> bool {
+        let step = self.next_step(Some(now));
+        step.is_some_and(|(at, step)| at <= now && step != Step::Probe)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn last_step(&self) -> Option<Step> {
+        self.recovery.last_step
+    }
+
+    /// What is remembered of quinn's next probe.
+    #[cfg(test)]
+    pub(crate) const fn probe_after(&self) -> Option<Duration> {
+        self.recovery.probe_after()
+    }
+
+    /// Probes that left when they were due although quinn's timer, the second time, had been put off.
+    #[cfg(test)]
+    pub(crate) fn hurried(&self) -> &[(Instant, Instant)] {
+        &self.recovery.hurried
+    }
+
+    /// Of the probes that our reminders have put off, how many left as probes, how many as a ping because
+    /// another timer of quinn's came first, and how many as a ping for no reason.
+    #[cfg(test)]
+    pub(crate) fn probes(&self) -> [usize; 3] {
+        let pinged = &self.recovery.pinged;
+        let is_right =
+            |(probe, timer): &&(Instant, Instant)| *timer + Duration::from_millis(1) < *probe;
+        let right = pinged.iter().filter(is_right).count();
+        [self.recovery.hurried.len(), right, pinged.len() - right]
     }
 
     /// The usual round trip, which tells how long a silence is a pause.
