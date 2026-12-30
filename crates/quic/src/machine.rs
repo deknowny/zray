@@ -23,6 +23,7 @@ use crate::pace::Pace;
 use crate::recovery::Recovery;
 use crate::spare::{Health, PATIENCE};
 use crate::tls::{ClientConfig, Hello};
+use crate::window::Window;
 
 /// Silence after the first packet that means UDP does not get through.
 const NO_ANSWER: Duration = Duration::from_secs(5);
@@ -236,6 +237,8 @@ pub struct Quic {
     light_waits: Option<u64>,
     /// How much each stream wrote lately, see [`LIGHT_SHARE`].
     shares: BTreeMap<StreamId, usize>,
+    /// See [`Quic::lend_room`].
+    window: Option<Window>,
     closed: bool,
 }
 
@@ -353,6 +356,7 @@ impl Quic {
             is_queue_short: false,
             light_waits: None,
             shares: BTreeMap::new(),
+            window: None,
             closed: false,
         })
     }
@@ -934,6 +938,29 @@ impl Quic {
         self.connection.streams().accept(dir)
     }
 
+    /// From now on answers that lie unread, see [`Quic::note_unread`], take no room from the others.
+    /// `ordinary` and `each`: the receive windows of the connection and of a stream, as in the
+    /// [`TransportConfig`](crate::TransportConfig). The server is never allowed more than `most`
+    /// bytes that nobody has read.
+    pub const fn lend_room(&mut self, ordinary: u32, each: u32, most: u32) {
+        self.window = Some(Window::new(ordinary as u64, each as u64, most as u64));
+    }
+
+    /// So many answers lie unread now. To be told after every turn, also when it is the same number.
+    pub fn note_unread(&mut self, count: usize) {
+        let window = self.window.as_mut().and_then(|window| window.turn(count));
+        if let Some(window) = window.and_then(|window| VarInt::from_u64(window).ok()) {
+            self.connection.set_receive_window(window);
+        }
+    }
+
+    /// So many bytes more than usual the server may send because of unread answers. They may lie in
+    /// memory.
+    #[must_use]
+    pub fn lent(&self) -> u64 {
+        self.window.as_ref().map_or(0, Window::extra)
+    }
+
     /// At most `limit` bytes in order.
     pub fn read(&mut self, stream: StreamId, limit: usize) -> Read {
         let mut receive = self.connection.recv_stream(stream);
@@ -949,8 +976,11 @@ impl Quic {
         };
         // Whether credit is now due shows at the next `transmit` anyway.
         let _ = chunks.finalize();
-        match read {
-            Read::Data(_) => {
+        match &read {
+            Read::Data(data) => {
+                if let Some(window) = &mut self.window {
+                    window.read(data.len());
+                }
                 self.unanswered.remove(&stream);
                 self.warm.insert(stream);
             }
@@ -1135,6 +1165,17 @@ impl Quic {
 
     /// Asks the server to send no more on `stream`.
     pub fn stop(&mut self, stream: StreamId, code: VarInt) {
+        // What the server has given up was counted as read when that came, and there is nothing left to stop.
+        let reset = self.connection.recv_stream(stream).received_reset();
+        if matches!(reset, Ok(Some(_))) {
+            self.forget(stream);
+            return;
+        }
+        // Quinn does not say how much it drops with a stream, and that pays a debt off too. So whoever
+        // gives an unread answer up has to have told [`Quic::note_unread`] before: this makes the debt.
+        if self.lent() > 0 {
+            while matches!(self.read(stream, usize::MAX), Read::Data(_)) {}
+        }
         let _ = self.connection.recv_stream(stream).stop(code);
         self.forget(stream);
     }

@@ -123,6 +123,10 @@ impl Carrier for Connection {
         Self::request(self, fields, is_last, wire).into()
     }
 
+    fn unread(&self, id: u64) -> usize {
+        Self::unread(self, number(id))
+    }
+
     fn try_request(
         &mut self,
         fields: &[Field],
@@ -328,6 +332,10 @@ impl Multiplexer for Tunnels<Connection> {
 
     fn max_piece(&self) -> usize {
         self.max_piece
+    }
+
+    fn holds_answers(&self) -> bool {
+        true
     }
 
     fn wake_at(&self) -> Option<Instant> {

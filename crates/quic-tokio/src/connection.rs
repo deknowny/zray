@@ -22,6 +22,7 @@ use zray_quic::{Event, Quic, Sockets, Transmit, VarInt};
 use crate::ending::Ending;
 use crate::pool::Member;
 use crate::protocol::Protocol;
+use crate::unread::Unread;
 
 /// Datagrams made or taken under one lock, so that streams get their turn.
 const BATCH: usize = 32;
@@ -94,6 +95,7 @@ pub(crate) struct State {
     stream_wakers: BTreeMap<StreamId, Wakers>,
     /// Streams whose application has said its last.
     endings: BTreeMap<StreamId, Ending>,
+    unread: Unread,
     packet_wakers: HashMap<SessionId, Waker>,
     secured: bool,
     settled: bool,
@@ -164,6 +166,7 @@ impl State {
             streams: Streams::default(),
             stream_wakers: BTreeMap::new(),
             endings: BTreeMap::new(),
+            unread: Unread::default(),
             packet_wakers: HashMap::new(),
             secured: false,
             settled: false,
@@ -202,6 +205,7 @@ impl State {
         if let Some(error) = cut {
             self.cut(env, error, was_secured);
         } else if self.secured && self.error.is_none() {
+            self.let_go();
             let mut result = self.advance_protocol(env);
             if result.is_ok() && self.advance_endings(env.now) {
                 result = self.advance_protocol(env);
@@ -209,6 +213,7 @@ impl State {
             if let Err(error) = result {
                 self.end(error);
             } else {
+                self.note_unread(env.now);
                 self.settled = self.protocol.accepted().is_some();
             }
         }
@@ -220,6 +225,29 @@ impl State {
         }
         self.wake();
         out.len() == BATCH
+    }
+
+    /// Answers that were given up take no more room before the protocol lets go of them: what lies of them
+    /// is thrown away then, and pays for the room they had, see [`Quic::stop`].
+    fn let_go(&mut self) {
+        let (streams, callers) = (&self.streams, &self.stream_wakers);
+        let is_there =
+            |id: &StreamId| callers.contains_key(id) && streams.get(*id).is_some_and(may_get_more);
+        if let Some(count) = self.unread.keep(is_there) {
+            self.quic.note_unread(count);
+        }
+    }
+
+    /// The protocol has just filled the pipes.
+    fn note_unread(&mut self, now: Instant) {
+        let streams = &self.streams;
+        let fullness = |id: &StreamId| {
+            let entry = streams.get(*id).filter(|entry| may_get_more(entry))?;
+            Some((*id, entry.pipes.down.room() == 0))
+        };
+        let all = self.stream_wakers.keys().filter_map(fullness);
+        let count = self.unread.turn(now, all);
+        self.quic.note_unread(count);
     }
 
     /// QUIC is over. The last words of the server may have come together with its end.
@@ -354,7 +382,8 @@ impl State {
 
     fn wake_at(&mut self) -> Option<Instant> {
         let ending = self.endings.values().filter_map(Ending::wake_at).min();
-        let all = [self.quic.wake_at(), self.protocol.wake_at(), ending];
+        let unread = self.unread.wake_at();
+        let all = [self.quic.wake_at(), self.protocol.wake_at(), ending, unread];
         all.into_iter().flatten().min()
     }
 
@@ -408,6 +437,12 @@ fn readable(entry: &StreamEntry) -> bool {
     !entry.pipes.down.is_empty()
         || entry.pipes.down.is_ended()
         || matches!(entry.state, StreamState::Failed(_))
+}
+
+/// Of what the server sends on it.
+fn may_get_more(entry: &StreamEntry) -> bool {
+    let is_over = entry.abandoned || matches!(entry.state, StreamState::Failed(_));
+    !is_over && !entry.pipes.down.is_ended()
 }
 
 /// Read to the last byte that the protocol has handed over, and not to the end.
@@ -1002,6 +1037,8 @@ pub(crate) mod tests {
         session_end: Option<DialError>,
         /// Whose applications have ended.
         finished: Arc<Mutex<Vec<StreamId>>>,
+        /// Tells the server of streams that are given up.
+        stops: bool,
     }
 
     impl Protocol for Plain {
@@ -1044,6 +1081,11 @@ pub(crate) mod tests {
             let gone: Vec<_> = abandoned.map(|(id, _)| id).collect();
             for id in gone {
                 streams.remove(id);
+                if self.stops
+                    && let Some((stream, ..)) = self.open.remove(&id)
+                {
+                    quic.stop(stream, VarInt::from_u32(0));
+                }
             }
             for (id, entry) in streams.iter_mut() {
                 let (stream, unsent, is_sent) = self.open.entry(id).or_insert_with(|| {
@@ -1213,6 +1255,45 @@ pub(crate) mod tests {
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|at| (at % 251) as u8).collect()
+    }
+
+    /// What lies of them pays for their room, but only if the window is smaller before it is thrown away.
+    #[test]
+    fn answers_given_up_give_their_room_back_at_once() {
+        const KIB: u32 = 1024;
+        let plain = Plain {
+            stops: true,
+            ..Plain::default()
+        };
+        let mut bench = Bench::aged(plain, Duration::from_secs(10));
+        bench.connection.shared.lock().quic = with_env(|env| {
+            env.now -= bench.age;
+            let mut quic = Server::client_holding([1500 * KIB, 600 * KIB], env);
+            quic.lend_room(1500 * KIB, 600 * KIB, 3000 * KIB);
+            quic
+        });
+        bench.server = Server::answering(pattern(1000 * 1024), 64 * 1024);
+        bench.until(|bench| bench.connection.shared.lock().settled);
+        let target = Target::new(Host::parse("target.invalid"), 80);
+        let unread = [(); 3].map(|()| bench.connection.open_stream(&target));
+        bench.send();
+        for id in unread {
+            bench.stream = id;
+            bench.write(b"request", false);
+        }
+        // The window is nearly full, and all pipes are.
+        bench.until(|bench| bench.server.sent() > 1400 * 1024);
+        bench.age -= Duration::from_millis(1100);
+        bench.send();
+        assert_eq!(bench.connection.shared.lock().quic.lent(), 1500 * 1024);
+        // Now each has brought a window of its own, 64 KiB of that are in the pipe.
+        bench.until(|bench| bench.server.sent() > 1800 * 1024);
+        for id in unread {
+            bench.connection.abandon(id);
+        }
+        bench.send();
+        let lent = bench.connection.shared.lock().quic.lent();
+        assert!(lent < 150 * 1024, "{lent}");
     }
 
     #[test]

@@ -55,6 +55,11 @@ pub(crate) trait Tunnel<C: Carrier>: Send {
     /// The request whose response carries the download, once it is sent.
     fn request(&self) -> Option<Request>;
 
+    /// The same, also where [`Tunnel::request`] does not name it for a reason of its own.
+    fn download(&self) -> Option<Request> {
+        self.request()
+    }
+
     /// The connection that its next request waits for. An upload whose own connection still takes a few
     /// beyond its share names one, too: somebody who left may then go for nothing, but no more until the
     /// free place is taken.
@@ -148,6 +153,10 @@ pub(crate) struct Scene<'a, 'e, C: Carrier> {
     /// Whose turn it is.
     pub stream: StreamId,
     owners: &'a mut Owners,
+    /// See [`StreamEntry::is_held`].
+    is_held: bool,
+    /// The connection that would take its request now.
+    held_at: Option<LinkId>,
 }
 
 /// How long the application's own end waits until all of its data has left. Not longer: it may be an
@@ -345,12 +354,17 @@ pub(crate) struct Request {
 }
 
 impl<C: Carrier> Scene<'_, '_, C> {
-    /// See [`Pool::ready`].
+    /// See [`Pool::ready`]. A stream that [is held](StreamEntry::is_held) keeps its place there and waits on.
     pub(crate) fn ready(
         &mut self,
         place: &mut Option<LinkId>,
     ) -> Result<Option<LinkId>, DialError> {
-        self.pool.ready(self.env, self.links, self.stream, place)
+        let found = self.pool.ready(self.env, self.links, self.stream, place)?;
+        if self.is_held {
+            self.held_at = found;
+            return Ok(None);
+        }
+        Ok(found)
     }
 
     /// Sends a request on a connection that is [`Pool::ready`].
@@ -725,6 +739,7 @@ impl<C: Carrier> Tunnels<C> {
                 self.remove(*id, env, links);
                 streams.remove(*id);
             }
+            self.give_way(*id, env, streams, links);
         }
         self.gather(env.now, &mut ready);
         self.make_way(env, streams, links);
@@ -814,12 +829,16 @@ impl<C: Carrier> Tunnels<C> {
             links,
             stream: id,
             owners: &mut self.owners,
+            is_held: entry.is_held,
+            held_at: None,
         };
         // With `packet-up` it is on its way until every request is answered.
         let is_on_its_way = tunnel.upload().is_none_or(|one| scene.has_unsent(one));
         let had_data = !entry.pipes.up.is_empty() || is_on_its_way;
         let result = tunnel.advance(scene, entry, &self.new);
         entry.kept = tunnel.kept();
+        entry.unread = tunnel.unread(scene.pool);
+        entry.link = tunnel.link().or(scene.held_at);
         match result {
             Ok(progress) => {
                 if had_data || tunnel.is_restless(entry) {
@@ -837,12 +856,53 @@ impl<C: Carrier> Tunnels<C> {
             Err(error) => {
                 tunnel.close(scene);
                 entry.state = StreamState::Failed(error);
-                entry.kept = 0;
+                (entry.kept, entry.unread) = (0, 0);
                 slot.tunnel = None;
                 // What it held may be what another waits for.
                 true
             }
         }
+    }
+
+    /// Others need the memory of an answer that nobody reads: see [`StreamEntry::gives_way`]. The server
+    /// is told, and the connection's window is free for the others. What the application has not taken from
+    /// the stream's own pipe stays there, and the error comes after it.
+    fn give_way(
+        &mut self,
+        id: StreamId,
+        env: &mut Env<'_>,
+        streams: &mut Streams,
+        links: &mut C::Lines,
+    ) {
+        let Some(entry) = streams.serve(id) else {
+            return;
+        };
+        // Of one that the application has left nothing is kept, and its upload may still go on.
+        if !std::mem::take(&mut entry.gives_way) || entry.abandoned {
+            return;
+        }
+        let Some(slot) = self.tunnels.get_mut(&id) else {
+            return;
+        };
+        let Some(tunnel) = &mut slot.tunnel else {
+            return;
+        };
+        // It may have been read since.
+        if tunnel.unread(&self.pool) == 0 {
+            return;
+        }
+        tunnel.close(&mut Scene {
+            env,
+            pool: &mut self.pool,
+            links,
+            stream: id,
+            owners: &mut self.owners,
+            is_held: false,
+            held_at: None,
+        });
+        entry.state = StreamState::Failed(DialError::unread());
+        (entry.kept, entry.unread) = (0, 0);
+        slot.tunnel = None;
     }
 
     /// The application is gone. `true`: its tunnel stays for a while, see [`Leaving`]. Without an end
@@ -979,6 +1039,8 @@ impl<C: Carrier> Tunnels<C> {
             links,
             stream: id,
             owners: &mut self.owners,
+            is_held: false,
+            held_at: None,
         };
         // What had not arrived is lost, however little of it seems to wait here.
         if upload.is_some_and(|one| scene.pool.failure(one.link).is_some()) {
@@ -1064,6 +1126,8 @@ impl<C: Carrier> Tunnels<C> {
                 links,
                 stream: id,
                 owners: &mut self.owners,
+                is_held: false,
+                held_at: None,
             });
         }
     }

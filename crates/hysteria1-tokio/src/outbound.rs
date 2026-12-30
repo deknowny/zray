@@ -147,6 +147,8 @@ impl Attempt {
             let mut quic = Quic::new(config, env)?;
             // Or a long upload keeps every new stream waiting.
             quic.keep_room(SEND_WINDOW);
+            // Or a few answers that nobody reads stop all others.
+            chrome::lend_room(&mut quic);
             Ok::<_, DialError>(quic)
         })?;
         let dialer = self.dialer.clone();
