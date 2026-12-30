@@ -519,7 +519,9 @@ rules for silent connections below are all there is.
 
 Streams that share a connection share a lock, and some `Waker`s are called and dropped while it is held. So `wake`
 may only put its task into a queue. Neither `wake` nor the drop of a `Waker` may poll a task or drop one that has a
-stream of the same connection: that stream would wait for the lock for ever.
+stream of a shared connection, this one or another: it would wait for the lock for ever, or two threads for each
+other's. Under a common `Ceiling` a connection that gives room back wakes the streams of the others, too, while it
+holds its own lock.
 
 tokio does neither. Its `wake` queues the task, and a task's future is dropped when it ends, is aborted or the
 runtime shuts down, not with the last `Waker`. This was read in the source of tokio 1.52.3, 1.53.3 and 1.54.1. It is
